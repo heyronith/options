@@ -1,23 +1,16 @@
 """Bounded, atomic chain refresh. No inferred production response fields."""
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date, datetime
 from decimal import Decimal
-from zoneinfo import ZoneInfo
 
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.schemas import OptionContract
 
 from .sdk import Failure, ProviderError
+from .sessions import market_date
 from .state import identity, standard
-from .webull_contracts import ContractRequest, Terms, documented_row
-
-EASTERN = ZoneInfo("America/New_York")
-
-
-def market_date(ns: int) -> date:
-    return datetime.fromtimestamp(ns // 1_000_000_000, EASTERN).date()
+from .webull_contracts import ContractRequest, documented_row
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +88,6 @@ class Discovery:
         fetch: Callable[[ContractRequest], Awaitable[object]],
         *,
         synthetic: bool = False,
-        terms: Mapping[str, Terms] | None = None,
         max_pages: int = 100,
         max_records: int = 25000,
     ):
@@ -108,7 +100,6 @@ class Discovery:
         self.config, self.fetch = config, fetch
         self.synthetic = synthetic
         self.decode = synthetic_page if synthetic else webull_page
-        self.terms = terms or {}
         self.max_pages, self.max_records = max_pages, max_records
 
     async def refresh(self, now_ns: int) -> Universe:
@@ -152,7 +143,7 @@ class Discovery:
                             raise ProviderError(Failure.MALFORMED)
                         symbols[symbol] = key
                     try:
-                        values = row if self.synthetic else documented_row(row, self.terms)
+                        values = row if self.synthetic else documented_row(row, now_ns)
                         c = OptionContract.model_validate(values)
                         dte = (market_date(c.expiration_timestamp_ns) - today).days
                     except (ValueError, OverflowError, OSError, KeyError, TypeError):
@@ -162,7 +153,7 @@ class Discovery:
                         raise ProviderError(Failure.MALFORMED)
                     if (
                         not standard(c)
-                        or c.expiration_timestamp_ns <= now_ns
+                        or c.decision_end_ns <= now_ns
                         or c.right not in self.config.directions
                         or not self.config.min_dte <= dte <= self.config.max_dte
                     ):

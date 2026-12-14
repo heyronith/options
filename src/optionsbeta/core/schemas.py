@@ -95,6 +95,32 @@ class UnderlyingQuote(ImmutableModel):
         return self
 
 
+class EquityTerms(ImmutableModel):
+    """Scheduled cutoffs and simple displayed quoting increments, not fill assumptions."""
+
+    source_revision: str = Field(min_length=1)
+    underlying_id: str = Field(min_length=1)
+    clearing_method: str = Field(min_length=1)
+    effective_ns: TimestampNs
+    last_regular_ns: TimestampNs
+    last_curb_ns: TimestampNs
+    expiration_ns: TimestampNs
+    low_tick: PositiveDecimal
+    high_tick: PositiveDecimal
+    threshold: PositiveDecimal
+
+    @model_validator(mode="after")
+    def validate_times(self) -> EquityTerms:
+        if not self.effective_ns < self.last_regular_ns <= self.last_curb_ns < self.expiration_ns:
+            raise ValueError("invalid contract clock")
+        return self
+
+    def increment(self, price: Decimal) -> Decimal:
+        if not isinstance(price, Decimal) or not price.is_finite() or price < 0:
+            raise ValueError("invalid premium")
+        return self.low_tick if price < self.threshold else self.high_tick
+
+
 class OptionContract(ImmutableModel):
     instrument_id: str = Field(min_length=1)
     underlying: str = Field(min_length=1)
@@ -108,6 +134,22 @@ class OptionContract(ImmutableModel):
     deliverable: str | None = None
     tick_size: PositiveDecimal | None = None
     tradable: bool | None = Field(default=None, strict=True)
+    equity_terms: EquityTerms | None = None
+
+    @property
+    def decision_end_ns(self) -> int:
+        return (
+            self.equity_terms.last_regular_ns if self.equity_terms else self.expiration_timestamp_ns
+        )
+
+    @model_validator(mode="after")
+    def consistent_terms(self) -> OptionContract:
+        if self.equity_terms and (
+            self.equity_terms.expiration_ns != self.expiration_timestamp_ns
+            or self.tick_size is not None
+        ):
+            raise ValueError("inconsistent contract terms")
+        return self
 
 
 class OptionQuote(ImmutableModel):
@@ -228,20 +270,24 @@ class AccountState(ImmutableModel):
 PayloadT = TypeVar("PayloadT", bound=ImmutableModel)
 
 
-EVENT_SCHEMA_VERSIONS: Mapping[EventType, int] = MappingProxyType({
-    EventType.UNDERLYING_QUOTE: 1,
-    EventType.OPTION_QUOTE: 1,
-    EventType.CANDLE: 1,
-    EventType.FEATURE_SNAPSHOT: 1,
-    EventType.ACCOUNT_STATE: 1,
-})
-EVENT_PAYLOAD_TYPES: Mapping[EventType, type[ImmutableModel]] = MappingProxyType({
-    EventType.UNDERLYING_QUOTE: UnderlyingQuote,
-    EventType.OPTION_QUOTE: OptionQuote,
-    EventType.CANDLE: Candle,
-    EventType.FEATURE_SNAPSHOT: FeatureSnapshot,
-    EventType.ACCOUNT_STATE: AccountState,
-})
+EVENT_SCHEMA_VERSIONS: Mapping[EventType, int] = MappingProxyType(
+    {
+        EventType.UNDERLYING_QUOTE: 1,
+        EventType.OPTION_QUOTE: 1,
+        EventType.CANDLE: 1,
+        EventType.FEATURE_SNAPSHOT: 1,
+        EventType.ACCOUNT_STATE: 1,
+    }
+)
+EVENT_PAYLOAD_TYPES: Mapping[EventType, type[ImmutableModel]] = MappingProxyType(
+    {
+        EventType.UNDERLYING_QUOTE: UnderlyingQuote,
+        EventType.OPTION_QUOTE: OptionQuote,
+        EventType.CANDLE: Candle,
+        EventType.FEATURE_SNAPSHOT: FeatureSnapshot,
+        EventType.ACCOUNT_STATE: AccountState,
+    }
+)
 
 
 def _validate_event_contract(

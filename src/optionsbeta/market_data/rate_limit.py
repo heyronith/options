@@ -52,6 +52,7 @@ class Endpoint(StrEnum):
     OPTIONS = "options"
     CONTRACTS = "contracts"
     BARS = "bars"
+    STOCK_BARS = "stock_bars"
     SUBSCRIBE = "subscribe"
     CONFIG = "config"
     LOGIN = "login"

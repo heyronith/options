@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 from conftest import contract, synthetic
+from test_candles import MINUTE, OPEN, group
 from test_discovery import NOW, page
 from test_polling import Time
 
@@ -83,6 +84,9 @@ class HTTP:
         self.feed = feed
         self.contracts, self.depth, self.stocks = feed.contracts, feed.depth, feed.stocks
 
+    async def stock_bars(self, symbol, category):
+        return group(symbol, (self.feed.t.utc_now_ns() - OPEN) // MINUTE)
+
     async def close(self):
         self.feed.http_closed = True
 
@@ -123,6 +127,8 @@ def test_replay_recovery_shortlist_refresh_and_shutdown():
         assert engine.snapshot(feed.symbol, now - 1) is None
         assert engine.snapshot(feed.symbol, now + 1) is None
         assert feed.pages == 2
+        await until(engine, lambda: engine.candles("SIM"))
+        assert len(engine.candles("SIM")) == 31
         feed.t.advance(4 * SECOND)
         assert engine.status == Status.DEGRADED
         assert engine.snapshot(feed.symbol, now) is None
@@ -130,6 +136,7 @@ def test_replay_recovery_shortlist_refresh_and_shutdown():
         assert await feed.acks.get() == 2
         assert engine.status != Status.READY
         assert engine.stream.lifecycle.gap.end_ns is None
+        assert not engine.candles("SIM") and not engine.bar_coverage
         assert engine.state.latest(feed.symbol, now, SECOND) is None
         feed.push()
         await until(engine, lambda: engine.status == Status.READY)
@@ -206,13 +213,11 @@ def test_failed_recovery_and_unexpected_shutdown():
 
 def test_sdk_requests_to_decision_view_through_concrete_adapters():
     """Synthetic HTTP and SDK message input. No socket, account or provider data."""
-    from decimal import Decimal
 
     from test_discovery import synthetic_row
-    from test_mqtt import Fake
+    from test_mqtt import Fake, message
 
     from optionsbeta.market_data.sdk import WebullHTTP
-    from optionsbeta.market_data.webull_contracts import Terms
 
     async def run():
         clock = Time(NOW)
@@ -239,17 +244,19 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
                 if name.endswith("/contracts/list"):
                     return Response({"data": [row]})
                 if name.endswith("/stocks/snapshots/list"):
-                    return Response([dict(symbol="SIM", price="1", instrument_id="stock")])
+                    return Response([dict(symbol="AAPL", price="1", instrument_id="stock")])
                 if name.endswith("/depths/list"):
                     return Response(
                         dict(
-                            symbol="SIM",
+                            symbol="AAPL",
                             instrument_id="stock",
                             quote_time=str(ms),
                             bids=[dict(price="1", size="2")],
                             asks=[dict(price="2", size="3")],
                         )
                     )
+                if name.endswith("/stocks/bars/list"):
+                    return Response(dict(result=group("AAPL", 31)))
                 assert name.endswith("/options/snapshots/list")
                 return Response(
                     [
@@ -268,15 +275,16 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
         class StreamClient(Fake):
             def subscribe(self, *args):
                 super().subscribe(*args)
-                self.send(str(clock.utc_now_ns() // 1_000_000))
+                book = message(str(clock.utc_now_ns() // 1_000_000))
+                book.basic.symbol = "AAPL"
+                self.on_quotes_message(self, "quote", book)
 
         service = MarketRuntime.webull(
-            UniverseConfig(tickers=("SIM",)),
-            {"SIM": "US_STOCK"},
+            UniverseConfig(tickers=("AAPL",)),
+            {"AAPL": "US_STOCK"},
             budgets,
             WebullHTTP(HTTPClient()),
             StreamClient,
-            {"id": Terms(NOW + 3600 * SECOND, Decimal(".01"), "stock")},
         )
         task = asyncio.create_task(service.run())
         try:
@@ -284,7 +292,9 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
             view = service.snapshot(symbol, clock.utc_now_ns())
             assert view.stock.source == "webull.mqtt" and view.option.source == "webull.http"
             assert view.option.quote.instrument_id == view.contract.instrument_id
-            assert len(budgets.history) == 5
+            await until(service, lambda: service.candles("AAPL"))
+            assert service.candles("AAPL")[-1].source == "webull.m1.rth"
+            assert len(budgets.history) == 6
         finally:
             service.stop()
             await task

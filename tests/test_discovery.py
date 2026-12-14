@@ -102,12 +102,14 @@ def test_incomplete_conflicting_or_unverified_chain_never_published():
 def synthetic_row():
     return dict(
         instrument_id="id",
-        symbol="SIM261214C00001000",
+        symbol="AAPL261218C00001000",
         status="LISTING",
         tradable_status="OC",
-        expiration_date="2026-12-14",
-        root_symbol="SIM",
-        underlying_symbol="SIM",
+        expiration_date="2026-12-18",
+        expired_cycle="MONTHLY",
+        ppind=True,
+        root_symbol="AAPL",
+        underlying_symbol="AAPL",
         underlying_instrument_id="stock",
         underlying_type="EQUITY_CALL_OPTION",
         option_type="CALL",
@@ -120,7 +122,7 @@ def synthetic_row():
         deliverables=[
             dict(
                 asset_type="EQUITY",
-                symbol="SIM",
+                symbol="AAPL",
                 instrument_id="stock",
                 amount="100",
                 allocation_percentage="100",
@@ -132,23 +134,52 @@ def synthetic_row():
     )
 
 
-def test_documented_shape_requires_independent_expiry_and_tick():
-    from optionsbeta.market_data.webull_contracts import Terms
+def test_dated_equity_terms_and_signed_price_bands():
+    from datetime import date
+
+    from optionsbeta.market_data.sessions import instant, regular_session
+    from optionsbeta.market_data.webull_contracts import documented_row
 
     row = synthetic_row()
+    config = UniverseConfig(tickers=("AAPL",))
 
-    def check(**kwargs):
-        return refresh({"data": [row]}, synthetic=False, **kwargs)
+    def check(change):
+        return refresh({"data": [row | change]}, synthetic=False, config=config)
 
-    assert check().rejected == 1
-    terms = {"id": Terms(NOW + 1000, Decimal(".01"), "stock")}
-    assert len(check(terms=terms).contracts) == 1
+    (contract,) = check({}).contracts
+    terms = contract.equity_terms
+    expiry = date(2026, 12, 18)
+    assert terms.last_regular_ns == contract.decision_end_ns == instant(expiry, 16)
+    assert terms.last_curb_ns == instant(expiry, 16, 15)
+    assert terms.expiration_ns == contract.expiration_timestamp_ns == instant(expiry, 23, 59)
+    assert contract.tick_size is None
+    assert terms.increment(Decimal("2.99")) == Decimal(".01")
+    assert terms.increment(Decimal("3")) == Decimal(".05")
+    assert terms.increment(Decimal("3.01")) == Decimal(".05")
+    assert regular_session(date(2026, 12, 24)).close_ns == instant(date(2026, 12, 24), 13)
+    for day in (date(2026, 12, 25), date(2026, 12, 26), date(2027, 1, 4)):
+        assert regular_session(day) is None
     for change in (
         dict(tradable_status="CO"),
-        dict(symbol="SIM261214P00001000"),
+        dict(ppind=False),
+        dict(ppind="true"),
+        dict(expired_cycle="WEEKLY"),
+        dict(symbol="AAPL261218P00001000"),
         dict(settlement_method="CASH"),
         dict(underlying_instrument_id="wrong"),
+        dict(deliverables=[dict(row["deliverables"][0], amount="99")]),
+        dict(expiration_date="2026-12-24"),
+        dict(root_symbol="AAPL1"),
+        dict(multiplier="100.1"),
+        dict(underlying_type="ETF_CALL_OPTION"),
     ):
-        assert refresh({"data": [row | change]}, synthetic=False, terms=terms).rejected == 1
-    row["deliverables"][0]["amount"] = "99"
-    assert check(terms=terms).rejected == 1
+        assert check(change).rejected == 1
+    for code in ("CCC", "BTOB", "PHYSICAL", "PHYS", "CADF", "POST", "UNKNOWN", None):
+        result = check(dict(deliverables=[dict(row["deliverables"][0], settlement_method=code)]))
+        if code in ("CCC", "BTOB", "PHYSICAL", "PHYS"):
+            assert result.contracts[0].equity_terms.clearing_method == code
+        else:
+            assert result.rejected == 1
+    for cutoff in (terms.effective_ns - 1, terms.last_regular_ns, terms.expiration_ns):
+        with pytest.raises(ValueError):
+            documented_row(row, cutoff)

@@ -19,6 +19,9 @@ from webull.core.http.initializer.token.bean.create_token_request import (
     CreateTokenRequest,
 )
 from webull.core.request import ApiRequest
+from webull.data.request.get_batch_historical_bars_request import (
+    BatchHistoricalBarsRequest,
+)
 from webull.data.request.get_option_bars_request import GetOptionBarsRequest
 from webull.data.request.get_option_contracts_request_v2 import (
     GetOptionContractsRequestV2,
@@ -235,6 +238,19 @@ class WebullHTTP:
         request.set_category(category)
         request.set_depth("1")
         request.set_overnight_required("false")
+        return await self._send(request)
+
+    async def stock_bars(self, symbol: str, category: str) -> object:
+        """Read-only stock batch query. Explicit JSON false is dropped by the SDK setter."""
+        stock_symbols((symbol,), category)
+        request = BatchHistoricalBarsRequest()
+        request.set_symbols([symbol])
+        request.set_category(category)
+        request.set_timespan("M1")
+        request.set_count(390)
+        request.set_adjust_type("NO_ADJ")
+        request.set_trading_sessions(["RTH"])
+        request.add_body_params("real_time_required", False)
         return await self._send(request)
 
     async def history(self, symbol: str) -> object:

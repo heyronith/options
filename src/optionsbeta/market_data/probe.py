@@ -21,11 +21,14 @@ from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.clock import SystemClock
 
-from .discovery import Discovery, market_date, webull_page
+from .candles import completed_bars
+from .discovery import Discovery, webull_page
 from .local_config import local_values
 from .mqtt import MQTT
 from .rate_limit import SECOND, Budgets, Endpoint
 from .sdk import Failure, ProviderError, WebullHTTP, classify
+from .sessions import market_date
+from .webull_contracts import EQUITY_CLEARING, EXPIRY, hundred
 from .webull_stream import depth_observation, snapshot_ids
 
 HOSTS = {
@@ -181,6 +184,36 @@ def history_coverage(body: object, option: str, expected_id: str | None) -> dict
     }
 
 
+def term_checks(row: dict, pid: str | None) -> dict[str, bool]:
+    """Allowlisted comparisons only. Diagnostics never grant eligibility."""
+    legs = row.get("deliverables")
+    leg = legs[0] if isinstance(legs, list) and len(legs) == 1 and isinstance(legs[0], dict) else {}
+    return dict(
+        monthly=row.get("expired_cycle") == "MONTHLY",
+        penny=row.get("ppind") is True,
+        penny_text=row.get("ppind") == "true",
+        underlying=bool(pid and row.get("underlying_instrument_id") == pid),
+        equity=row.get("underlying_type") == "EQUITY_CALL_OPTION",
+        physical=row.get("settlement_method") == "PHYSICAL",
+        american=row.get("style") == "AMERICAN",
+        usd=row.get("currency") == "USD",
+        multiplier=hundred(row.get("multiplier")),
+        one_leg=bool(leg),
+        stock=leg.get("asset_type") == "EQUITY",
+        leg_symbol=leg.get("symbol") == row.get("underlying_symbol"),
+        leg_id=bool(pid and leg.get("instrument_id") == pid),
+        shares=hundred(leg.get("amount")),
+        allocation=hundred(leg.get("allocation_percentage")),
+        t1=leg.get("settlement_type") == "T_1",
+        delivery=leg.get("settlement_method") in EQUITY_CLEARING,
+        **{
+            "clearing_" + method: leg.get("settlement_method") == method
+            for method in EQUITY_CLEARING
+        },
+        regular=leg.get("settlement_status") == "REGULAR",
+    )
+
+
 async def diagnose(
     http: WebullHTTP,
     stream: MQTT,
@@ -191,12 +224,14 @@ async def diagnose(
     samples: int,
     environment: str = "sandbox",
     verify_in_app: bool = False,
+    static_check: bool = False,
 ) -> dict:
     result = {"environment": environment, "entitlements": "inferred_access_only"}
     clock = budgets.clock
     ids: dict[str, str] = {}
     option_id = None
     spot = None
+    qualified = {}
 
     async def stocks():
         nonlocal spot
@@ -259,7 +294,10 @@ async def diagnose(
                         and strike.is_finite()
                         and re.fullmatch(r"[A-Z0-9.]{1,10}\d{6}C\d{8}", symbol)
                     ):
-                        rank = (dte, abs(strike - spot), symbol)
+                        reviewed = row["expiration_date"] == EXPIRY.isoformat()
+                        rank = (not reviewed, dte, abs(strike - spot), symbol)
+                        if reviewed and (best is None or rank < best):
+                            result["term_checks"] = term_checks(row, ids.get(stock))
                         if best is None or rank < best:
                             best = rank
                 except (KeyError, ValueError, TypeError, InvalidOperation):
@@ -268,7 +306,17 @@ async def diagnose(
 
         chain = Discovery(UniverseConfig(tickers=(stock,)), fetch)
         universe = await chain.refresh(clock.utc_now_ns())
-        if best:
+        qualified.update(
+            {
+                c.option_symbol: c
+                for c in universe.contracts
+                if c.equity_terms and c.equity_terms.underlying_id == ids.get(stock)
+            }
+        )
+        result["metadata_qualified"] = len(qualified)
+        if not option and qualified and spot:
+            option = min(qualified, key=lambda s: (abs(qualified[s].strike - spot), s))
+        elif best:
             option = best[-1]
         result.update(records=observed, metadata_present=complete)
         result.update(
@@ -288,6 +336,12 @@ async def diagnose(
             )
             (q,) = rows
             option_id = q.instrument_id
+            if option in qualified:
+                result["qualified_identity_match"] = (
+                    option == q.symbol and qualified[option].instrument_id == option_id
+                )
+                if not result["qualified_identity_match"]:
+                    raise ProviderError(Failure.MALFORMED)
             age = clock.utc_now_ns() - q.timestamp_ns
             if age < 0 or not all((q.ask, q.bid, q.ask_size, q.bid_size)):
                 raise ProviderError(Failure.MALFORMED)
@@ -305,6 +359,16 @@ async def diagnose(
         body = await budgets.call(Endpoint.BARS, lambda: http.history(option))
         result["bar_schema"] = history_shape(body, option, option_id)
         result.update(history_coverage(body, option, option_id))
+
+    async def stock_history():
+        if not ids.get(stock):
+            raise ProviderError(Failure.INCOMPLETE)
+        start = clock.utc_now_ns()
+        body = await budgets.call(Endpoint.STOCK_BARS, lambda: http.stock_bars(stock, category))
+        result["stock_bar_schema"] = history_shape(body, stock, ids[stock])
+        result["completed_minutes"] = len(
+            completed_bars(body, stock, ids[stock], start, synthetic=False)
+        )
 
     async def mqtt():
         try:
@@ -353,8 +417,11 @@ async def diagnose(
             ("chain", contracts),
             ("option", snapshots),
             ("history", bars),
+            ("stock_history", stock_history),
             ("mqtt", mqtt),
         ):
+            if static_check and name == "mqtt":
+                continue
             try:
                 await check()
                 result[name] = "response_validated"
@@ -380,6 +447,7 @@ def probe(
     samples: int = 1,
     environment: str = "sandbox",
     verify_in_app: bool = False,
+    static_check: bool = False,
     file: Path | None = None,
     getenv=os.getenv,
 ) -> dict:
@@ -404,7 +472,16 @@ def probe(
         http, stream = _clients(environment, stock, category, budgets, getenv)
         return asyncio.run(
             diagnose(
-                http, stream, budgets, stock, category, option, samples, environment, verify_in_app
+                http,
+                stream,
+                budgets,
+                stock,
+                category,
+                option,
+                samples,
+                environment,
+                verify_in_app,
+                static_check,
             )
         )
     except Exception as exc:
@@ -417,6 +494,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--authorize-read", choices=HOSTS)
     parser.add_argument("--verify-in-app", action="store_true")
+    parser.add_argument("--static-check", action="store_true")
     parser.add_argument("--local-env", action="store_true")
     parser.add_argument("--stock", default="")
     parser.add_argument("--option", default="")
@@ -429,6 +507,7 @@ def main() -> None:
                 authorized=bool(args.authorize_read),
                 environment=args.authorize_read,
                 verify_in_app=args.verify_in_app,
+                static_check=args.static_check,
                 file=Path(".env") if args.local_env else None,
                 stock=args.stock,
                 option=args.option,

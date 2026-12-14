@@ -12,19 +12,22 @@ from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.schemas import OptionContract
 
+from .candles import BarCoverage, CandleIngestor
 from .discovery import Discovery, Universe
 from .equity_stream import EquityStream, EquityTransport
 from .mqtt import MQTT, StreamingClient
 from .polling import DEFAULT_POLICY, Policy, Poller
 from .rate_limit import SECOND, Budgets, Endpoint
 from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
-from .state import MarketState, Observation, Update
+from .sessions import MINUTE, in_session
+from .state import CandleObservation, MarketState, Observation, Update
 from .stream_lifecycle import StreamStatus
-from .webull_contracts import ContractRequest, Terms
+from .webull_contracts import ContractRequest
 from .webull_stream import depth_observation, snapshot_ids
 
 
 class Queries(Protocol):
+    async def stock_bars(self, symbol: str, category: str) -> object: ...
     async def stocks(self, symbols: tuple[str, ...], category: str) -> object: ...
     async def depth(self, symbol: str, category: str) -> object: ...
     async def contracts(self, page: ContractRequest) -> object: ...
@@ -62,7 +65,6 @@ class MarketRuntime:
         broker: ReadOnlyMarketDataBroker,
         *,
         synthetic: bool,
-        terms: Mapping[str, Terms] | None = None,
         policy: Policy = DEFAULT_POLICY,
         shortlist: int = 100,
         capacity: int = 256,
@@ -85,8 +87,11 @@ class MarketRuntime:
             synthetic=synthetic,
         )
         self.state.replace(config.tickers, ())
+        self.ingestor = CandleIngestor(queries, budgets, self.state)
+        self.bar_coverage: dict[str, BarCoverage] = {}
+        self._bars = asyncio.Event()
         self.poller = Poller(broker, budgets, self.state, policy)
-        self.discovery = Discovery(config, self._page, synthetic=synthetic, terms=terms)
+        self.discovery = Discovery(config, self._page, synthetic=synthetic)
         self.stream = EquityStream(
             transport,
             config.tickers,
@@ -123,7 +128,6 @@ class MarketRuntime:
         budgets: Budgets,
         http: WebullHTTP,
         factory: Callable[[], StreamingClient],
-        terms: Mapping[str, Terms],
         *,
         policy: Policy = DEFAULT_POLICY,
         capacity: int = 256,
@@ -144,7 +148,6 @@ class MarketRuntime:
             transport,
             WebullReadOnlyAdapter(http),
             synthetic=False,
-            terms=terms,
             policy=policy,
             capacity=capacity,
         )
@@ -193,6 +196,8 @@ class MarketRuntime:
             ) != b.model_dump(exclude={"data_quality"}):
                 raise ProviderError(Failure.MALFORMED)
             del self._recovered[symbol]
+            if not self._recovered:
+                self._bars.set()
         try:
             outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
         except ValueError:
@@ -207,6 +212,8 @@ class MarketRuntime:
     def _invalidate(self) -> None:
         self.state.invalidate()
         self._recovered.clear()
+        self.bar_coverage.clear()
+        self._bars.set()
         self._needs_selection = True
         self._poll.set()
         self.changed.set()
@@ -286,8 +293,8 @@ class MarketRuntime:
         if not self.state.synthetic:
             for c in contracts:
                 if (
-                    self.discovery.terms[c.instrument_id].underlying_id
-                    != self._identities[c.underlying]
+                    c.equity_terms is None
+                    or c.equity_terms.underlying_id != self._identities[c.underlying]
                 ):
                     raise ProviderError(Failure.MALFORMED)
         generation = self.state.generation
@@ -364,6 +371,36 @@ class MarketRuntime:
             else:
                 await self._wait(self._poll, None if delay is None else delay / SECOND)
 
+    def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
+        """Only a contiguous, complete tail through the last closed RTH minute."""
+        now = self.clock.utc_now_ns()
+        coverage = self.bar_coverage.get(symbol)
+        if (
+            self._halt.is_set()
+            or not self.stream.ready
+            or not in_session(now)
+            or not coverage
+            or coverage.failure
+        ):
+            return ()
+        bars = self.state.bar_history(symbol, now)
+        return bars if bars and bars[-1].candle.end_ns == now - now % MINUTE else ()
+
+    async def _bar_loop(self) -> None:
+        while True:
+            self._bars.clear()
+            if self.stream.ready and not self._recovered and in_session(self.clock.utc_now_ns()):
+                generation = self.stream.generation
+                for symbol, category in self.categories.items():
+                    report = await self.ingestor.refresh(symbol, category, self._identities[symbol])
+                    if not self.stream.ready or self.stream.generation != generation:
+                        break
+                    self.bar_coverage[symbol] = report
+                    self.changed.set()
+            next_minute = (MINUTE - self.clock.utc_now_ns() % MINUTE) / SECOND + 1
+            retry = any(r.failure for r in self.bar_coverage.values())
+            await self._wait(self._bars, min(10, next_minute) if retry else next_minute)
+
     def refresh(self) -> None:
         self._refresh.set()
 
@@ -387,6 +424,7 @@ class MarketRuntime:
                     group.create_task(self.stream.run()),
                     group.create_task(self._discover()),
                     group.create_task(self._poll_loop()),
+                    group.create_task(self._bar_loop()),
                 )
                 await stop
                 for worker in workers:

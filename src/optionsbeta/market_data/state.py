@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 
 from optionsbeta.core.schemas import (
@@ -44,7 +45,7 @@ def standard(contract: OptionContract) -> bool:
         and contract.settlement_type is SettlementType.PHYSICAL
         and contract.contract_multiplier == 100
         and contract.deliverable == f"100 shares {contract.underlying}"
-        and contract.tick_size is not None
+        and (contract.tick_size is not None or contract.equity_terms is not None)
         and contract.tradable is True
     )
 
@@ -64,6 +65,17 @@ class Observation:
             raise ValueError("invalid provider id")
 
 
+@dataclass(frozen=True, slots=True)
+class CandleObservation:
+    candle: Candle
+    received_ns: int
+    available_ns: int
+    source: str
+    provider_id: str
+    session_date: date
+    generation: int
+
+
 class MarketState:
     def __init__(
         self,
@@ -80,12 +92,13 @@ class MarketState:
         self._depth = quotes_per_instrument
         self._candle_capacity = candles_per_instrument
         self._quotes: dict[str, deque[Observation]] = {}
-        self._candles: dict[str, deque[tuple[int, Candle]]] = {}
+        self._candles: dict[str, deque[CandleObservation]] = {}
         self._stocks: set[str] = set()
         self._contracts: dict[str, OptionContract] = {}
         self._ids: dict[str, str] = {}
         self._blocked: dict[str, int] = {}
         self.generation = 0
+        self.stock_generation = 0
 
     def replace(self, symbols: tuple[str, ...], contracts: tuple[OptionContract, ...]) -> None:
         stocks = set(symbols)
@@ -116,10 +129,13 @@ class MarketState:
             self._candles.pop(key, None)
             self._ids.pop(key, None)
             self._blocked.pop(key, None)
+        if self._stocks != stocks:
+            self.stock_generation += 1
         self._stocks, self._contracts = stocks, options
         self.generation += 1
 
     def invalidate(self) -> None:
+        self.stock_generation += 1
         self.generation += 1
         self._quotes.clear()
         self._candles.clear()
@@ -141,7 +157,7 @@ class MarketState:
                 raise ValueError("option identity mismatch")
             if (q.last_trade_timestamp_ns or 0) > received:
                 return Update.FUTURE
-            if received >= c.expiration_timestamp_ns:
+            if received >= c.decision_end_ns:
                 return Update.STALE
         elif not isinstance(q, UnderlyingQuote) or key != q.symbol or key not in self._stocks:
             raise ValueError("unexpected underlying")
@@ -183,7 +199,7 @@ class MarketState:
     def latest(self, key: str, now_ns: int, max_age_ns: int) -> Observation | None:
         if max_age_ns < 0:
             raise ValueError("negative freshness budget")
-        if key in self._contracts and self._contracts[key].expiration_timestamp_ns <= now_ns:
+        if key in self._contracts and self._contracts[key].decision_end_ns <= now_ns:
             return None
         for item in reversed(self._quotes.get(key, ())):
             if item.received_ns <= now_ns:
@@ -209,7 +225,21 @@ class MarketState:
             return a, b
         return None
 
-    def put_candle(self, candle: Candle, *, received_ns: int) -> Update:
+    def clear_candles(self, key: str) -> None:
+        self._candles.pop(key, None)
+
+    def bar_history(self, key: str, now_ns: int) -> tuple[CandleObservation, ...]:
+        return tuple(item for item in self._candles.get(key, ()) if item.available_ns <= now_ns)
+
+    def put_candle(
+        self,
+        candle: Candle,
+        *,
+        received_ns: int,
+        available_ns: int | None = None,
+        provider_id: str | None = None,
+        session_date: date | None = None,
+    ) -> Update:
         key = candle.instrument_id
         if key not in self._stocks and key not in self._contracts:
             raise ValueError("unadmitted candle")
@@ -220,17 +250,29 @@ class MarketState:
             return Update.INCOMPLETE
         history = self._candles.setdefault(key, deque(maxlen=self._candle_capacity))
         if history:
-            received, last = history[-1]
+            received, last = history[-1].received_ns, history[-1].candle
             if candle.start_ns < last.start_ns or received_ns < received:
                 return Update.OUT_OF_ORDER
             if candle == last:
                 return Update.DUPLICATE
             if candle.start_ns < last.end_ns:
                 return Update.CONFLICT
-        history.append((received_ns, candle))
+        if not self.synthetic and (not provider_id or not session_date or not available_ns):
+            raise ValueError("missing candle provenance")
+        if available_ns is not None and available_ns < received_ns:
+            raise ValueError("candle cannot be available before receipt")
+        history.append(
+            CandleObservation(
+                candle,
+                received_ns,
+                available_ns or received_ns,
+                "synthetic" if self.synthetic else "webull.m1.rth",
+                provider_id or key,
+                session_date or date.min,
+                self.stock_generation,
+            )
+        )
         return Update.ACCEPTED
 
     def candles(self, instrument_id: str, *, now_ns: int) -> tuple[Candle, ...]:
-        return tuple(
-            c for received, c in self._candles.get(instrument_id, ()) if received <= now_ns
-        )
+        return tuple(item.candle for item in self.bar_history(instrument_id, now_ns))
