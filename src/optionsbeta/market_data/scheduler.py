@@ -30,6 +30,7 @@ class PollScheduler:
         self._max_symbols = max_symbols
         self._candidates: dict[str, Candidate] = {}
         self._attempted: dict[str, int] = {}
+        self._priority_turns = 0
 
     def replace(self, candidates: tuple[Candidate, ...]) -> None:
         new = {candidate.symbol: candidate for candidate in candidates}
@@ -45,6 +46,14 @@ class PollScheduler:
             raise ValueError("monotonic time moved backwards")
         due = [c for c in self._candidates.values() if c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns]
         due.sort(key=lambda c: (c.priority, self._attempted.get(c.symbol, -1), c.symbol))
+        # Reserve one slot every fourth nonempty batch for the oldest due
+        # lower-priority candidate, avoiding indefinite starvation.
+        if self._priority_turns >= 3:
+            lower = [c for c in due if c.priority is not Priority.POSITION]
+            if lower:
+                oldest = min(lower, key=lambda c: (self._attempted.get(c.symbol, -1), c.symbol))
+                due.remove(oldest)
+                due.insert(0, oldest)
         return tuple(c.symbol for c in due[:batch_size])
 
     def mark_attempt(self, symbols: tuple[str, ...], now_ns: int) -> None:
@@ -53,3 +62,8 @@ class PollScheduler:
         if now_ns < 0 or any(now_ns < value for value in self._attempted.values()):
             raise ValueError("monotonic time moved backwards")
         self._attempted.update({symbol: now_ns for symbol in symbols})
+        if symbols:
+            if any(self._candidates[s].priority is not Priority.POSITION for s in symbols):
+                self._priority_turns = 0
+            else:
+                self._priority_turns += 1

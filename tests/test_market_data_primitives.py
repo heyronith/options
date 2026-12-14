@@ -29,6 +29,15 @@ def test_scheduler_prioritizes_positions_and_does_not_retry_failure_early() -> N
     assert scheduler.due(10) == ("A",)
 
 
+def test_scheduler_reserves_capacity_for_lower_priority() -> None:
+    scheduler = PollScheduler(2)
+    scheduler.replace((Candidate("P", Priority.POSITION, 1), Candidate("L", Priority.OTHER, 1)))
+    for now in range(3):
+        assert scheduler.due(now, batch_size=1) == ("P",)
+        scheduler.mark_attempt(("P",), now)
+    assert scheduler.due(3, batch_size=1) == ("L",)
+
+
 def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() -> None:
     state = MarketState(max_instruments=2, candles_per_instrument=2)
     stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")
