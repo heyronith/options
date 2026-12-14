@@ -1,0 +1,172 @@
+"""Webull 3.1.3. Only typed market queries can reach ApiClient.get_response."""
+
+import asyncio
+import math
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from enum import StrEnum
+from typing import Protocol
+
+from webull.core.exception.exceptions import ClientException, ServerException
+from webull.core.request import ApiRequest
+from webull.data.request.get_option_bars_request import GetOptionBarsRequest
+from webull.data.request.get_option_contracts_request_v2 import GetOptionContractsRequestV2
+from webull.data.request.get_option_snapshot_request import GetOptionSnapshotRequest
+from webull.data.request.get_snapshot_request import GetSnapshotRequest
+
+from optionsbeta.broker.webull_read_only import OPTIONS_SNAPSHOT_PATH
+from .state import identity
+from .webull_contracts import ContractRequest
+
+
+class Failure(StrEnum):
+    TIMEOUT = "timeout"
+    NETWORK = "network"
+    DENIED = "denied"
+    THROTTLED = "throttled"
+    UNAVAILABLE = "unavailable"
+    MALFORMED = "malformed"
+    OVERLOAD = "overload"
+    UNSUPPORTED = "unsupported"
+    SDK = "sdk"
+
+
+class ProviderError(Exception):
+    def __init__(self, kind: Failure):
+        self.kind = kind
+        super().__init__(kind.value)
+
+
+def status_failure(status: int) -> Failure:
+    if status == 429:
+        return Failure.THROTTLED
+    if status in (401, 403):
+        return Failure.DENIED
+    if status in (408, 504):
+        return Failure.TIMEOUT
+    return Failure.UNAVAILABLE if status >= 500 else Failure.SDK
+
+
+def classify(error: Exception) -> Failure:
+    if isinstance(error, ProviderError):
+        return error.kind
+    if isinstance(error, ServerException):
+        return status_failure(error.get_http_status() or 0)
+    if isinstance(error, TimeoutError):
+        return Failure.TIMEOUT
+    if isinstance(error, (OSError, ClientException)):
+        return Failure.NETWORK
+    if isinstance(error, (ValueError, TypeError, KeyError)):
+        return Failure.MALFORMED
+    return Failure.SDK
+
+
+class Response(Protocol):
+    status_code: int
+    def json(self, *, parse_float: type[Decimal]) -> object: ...
+    def close(self) -> None: ...
+
+
+class Client(Protocol):
+    def get_response(self, api_request: ApiRequest) -> Response: ...
+
+
+def _read(client: Client, request: ApiRequest) -> object:
+    try:
+        response = client.get_response(request)
+        try:
+            if response.status_code != 200:
+                raise ProviderError(status_failure(response.status_code))
+            return response.json(parse_float=Decimal)
+        finally:
+            response.close()
+    except Exception as exc:
+        failure = classify(exc)
+    raise ProviderError(failure)
+
+
+def stock_symbols(symbols: tuple[str, ...], category: str) -> None:
+    if (category not in ("US_STOCK", "US_ETF") or not 1 <= len(symbols) <= 20
+            or len(symbols) != len(set(symbols)) or not all(map(identity, symbols))):
+        raise ValueError("invalid stock request")
+
+
+class WebullHTTP:
+    """No work queue. A timed-out call holds its slot until the worker really exits."""
+
+    def __init__(self, client: Client, *, timeout: float = 5, workers: int = 3):
+        if not math.isfinite(timeout) or timeout <= 0 or not 1 <= workers <= 4:
+            raise ValueError("invalid HTTP limits")
+        self._client = client
+        self._timeout = timeout
+        self._pool = ThreadPoolExecutor(max_workers=workers)
+        self._workers = workers
+        self._pending: set[asyncio.Future] = set()
+        self._closed = False
+
+    def _done(self, future: asyncio.Future) -> None:
+        self._pending.discard(future)
+        if not future.cancelled():
+            future.exception()  # Observe failures even after cancellation/timeout.
+
+    async def _send(self, request: ApiRequest) -> object:
+        if self._closed or len(self._pending) >= self._workers:
+            raise ProviderError(Failure.OVERLOAD)
+        request.set_connect_timeout(self._timeout)
+        request.set_read_timeout(self._timeout)
+        future = asyncio.get_running_loop().run_in_executor(self._pool, _read, self._client, request)
+        self._pending.add(future)
+        future.add_done_callback(self._done)
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await asyncio.shield(future)
+        except TimeoutError:
+            raise ProviderError(Failure.TIMEOUT) from None
+
+    async def close(self) -> None:
+        self._closed = True
+        self._pool.shutdown(wait=False, cancel_futures=True)
+        if self._pending:
+            _, stuck = await asyncio.wait(self._pending, timeout=self._timeout)
+            if stuck:
+                raise ProviderError(Failure.TIMEOUT)
+
+    async def get_json(self, path: str, params: Mapping[str, str]) -> object:
+        if (path != OPTIONS_SNAPSHOT_PATH or set(params) != {"symbols", "category"}
+                or params["category"] != "US_OPTION"):
+            raise ValueError("unsupported query")
+        symbols = params["symbols"].split(",")
+        if len(set(symbols)) != len(symbols) or len(symbols) > 20 or not all(map(identity, symbols)):
+            raise ValueError("invalid options")
+        request = GetOptionSnapshotRequest()
+        request.set_symbols(symbols)
+        request.set_category("US_OPTION")
+        return await self._send(request)
+
+    async def contracts(self, page: ContractRequest) -> object:
+        if not identity(page.underlying_symbols):
+            raise ValueError("one underlying per discovery request")
+        request = GetOptionContractsRequestV2()
+        request.set_category("US_OPTION")
+        request.set_underlying_symbols(page.underlying_symbols)
+        request.set_show_deliverables("true")
+        request.set_pagination_key(page.pagination_key)
+        return await self._send(request)
+
+    async def stocks(self, symbols: tuple[str, ...], category: str) -> object:
+        stock_symbols(symbols, category)
+        request = GetSnapshotRequest()
+        request.set_symbols(list(symbols))
+        request.set_category(category)
+        return await self._send(request)
+
+    async def history(self, symbol: str) -> object:
+        if not identity(symbol):
+            raise ValueError("invalid symbol")
+        request = GetOptionBarsRequest()
+        request.set_symbols(symbol)
+        request.set_category("US_OPTION")
+        request.set_timespan("M1")
+        request.set_count("200")
+        return await self._send(request)
