@@ -57,10 +57,15 @@ class Observation:
     source: str
     provider_id: str | None = None
     session: str | None = None
+    available_ns: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.received_ns) is not int or self.received_ns <= 0 or not identity(self.source):
             raise ValueError("invalid provenance")
+        if self.available_ns is None:
+            object.__setattr__(self, "available_ns", self.received_ns)
+        elif type(self.available_ns) is not int or self.available_ns < self.received_ns:
+            raise ValueError("invalid processing time")
         if self.provider_id is not None and not identity(self.provider_id):
             raise ValueError("invalid provider id")
 
@@ -170,12 +175,17 @@ class MarketState:
             self._ids[key] = pid
         if q.timestamp_ns > received:
             return Update.FUTURE
-        if received - q.timestamp_ns > max_age_ns:
+        available = observation.available_ns or received
+        if available - q.timestamp_ns > max_age_ns:
             return Update.STALE
         history = self._quotes.setdefault(key, deque(maxlen=self._depth))
         if history:
             old = history[-1]
-            if q.timestamp_ns < old.quote.timestamp_ns or received < old.received_ns:
+            if (
+                q.timestamp_ns < old.quote.timestamp_ns
+                or received < old.received_ns
+                or available < (old.available_ns or old.received_ns)
+            ):
                 return Update.OUT_OF_ORDER
             if q.timestamp_ns == old.quote.timestamp_ns:
                 if q == old.quote and observation.session == old.session:
@@ -202,7 +212,7 @@ class MarketState:
         if key in self._contracts and self._contracts[key].decision_end_ns <= now_ns:
             return None
         for item in reversed(self._quotes.get(key, ())):
-            if item.received_ns <= now_ns:
+            if (item.available_ns or item.received_ns) <= now_ns:
                 if (
                     item.quote.timestamp_ns > self._blocked.get(key, 0)
                     and now_ns - item.quote.timestamp_ns <= max_age_ns

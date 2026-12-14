@@ -89,7 +89,9 @@ def test_probe_coverage_latency_and_isolated_failure():
         result = await diagnose(http, stream, b, "SIM", "US_STOCK", "OPT", 2)
         assert http.closed and stream.closed and result["subscription_ack"]
         assert result["history"] == "malformed" and result["excluded"] == 1
-        assert result["option_age_ns"] == [1000, 2000] and result["depth_age_ns"] == 1_000_000
+        assert (
+            result["option_age_ns"] == [1000, 2_500_001_000] and result["depth_age_ns"] == 1_000_000
+        )
         assert "hidden-id" not in json.dumps(result)
 
     asyncio.run(run())

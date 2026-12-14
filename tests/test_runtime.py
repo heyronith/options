@@ -92,7 +92,7 @@ class HTTP:
 
 
 def runtime(feed):
-    b = Budgets(feed.t, sleep=feed.t.sleep)
+    b = Budgets(feed.t, environment="production", sleep=feed.t.sleep)
     return MarketRuntime(
         UniverseConfig(tickers=("SIM",)),
         {"SIM": "US_STOCK"},
@@ -221,7 +221,7 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
 
     async def run():
         clock = Time(NOW)
-        budgets = Budgets(clock, sleep=clock.sleep)
+        budgets = Budgets(clock, environment="production", sleep=clock.sleep)
         row = synthetic_row()
         symbol = row["symbol"]
 
@@ -329,3 +329,167 @@ def test_empty_batch_revokes_readiness_until_new_synchronized_book():
             await task
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_current_only_views_do_not_backdate_recovery_or_membership():
+    from optionsbeta.market_data.sdk import Failure
+
+    async def run():
+        feed = Feed()
+        engine = MarketRuntime(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            Budgets(feed.t, environment="production", sleep=feed.t.sleep),
+            HTTP(feed),
+            feed,
+            feed,
+            synthetic=True,
+        )
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            first = feed.t.utc_now_ns()
+            feed.push()
+            feed.t.advance(100)
+            await until(engine, lambda: engine.status == Status.READY)
+            current = engine.snapshot("FAR")
+            assert (
+                current.stock.received_ns == first < current.stock.available_ns == current.cutoff_ns
+            )
+            assert engine.state.latest("SIM", first, SECOND) is None
+            assert engine.snapshot("FAR", first) is None
+            assert engine.snapshot("FAR", current.cutoff_ns) == current
+            engine.state.suppress(feed.symbol)
+            assert engine.snapshot(feed.symbol) is None and engine.snapshot("FAR")
+            engine.poller.transport_failure = Failure.NETWORK
+            assert engine.status == Status.DEGRADED and engine.snapshot("FAR") is None
+            feed.t.advance(1)
+            engine.poller.transport_failure = None
+            assert engine.snapshot("FAR", current.cutoff_ns) is None
+            assert engine.snapshot("FAR")
+            engine.monitor("FAR")
+            assert engine.snapshot("FAR").revision > current.revision
+            feed.symbol = "NEW"
+            engine.refresh()
+            await until(engine, lambda: engine.snapshot("NEW"))
+            assert engine.snapshot("NEW", current.cutoff_ns) is None
+            assert engine.snapshot("FAR").generation > current.generation
+            feed.inbox.put_nowait(ConnectionError())
+            await feed.acks.get()
+            assert not engine.snapshot("FAR")
+            feed.t.advance(SECOND)
+            feed.push()
+            await until(engine, lambda: engine.snapshot("FAR"))
+            assert engine.snapshot("FAR").stream_generation > current.stream_generation
+            assert not engine.snapshot("FAR", current.cutoff_ns)
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_default_scale_multiple_windows_mixed_liquidity_and_throttle():
+    """Virtual 100-contract universe, paced requests and synthetic transport latency."""
+    from collections import Counter
+
+    from optionsbeta.market_data.discovery import Universe
+    from optionsbeta.market_data.rate_limit import WINDOW, Endpoint
+    from optionsbeta.market_data.sdk import Failure, ProviderError
+
+    async def run():
+        feed = Feed()
+        t = feed.t
+        start = []
+
+        class Network:
+            latency = 80_000_000
+
+            async def get_option_snapshots(self, symbols):
+                start.append(t.monotonic_ns())
+                sent = t.utc_now_ns()
+                t.advance(self.latency)
+                fresh()
+                if len(start) == 245:
+                    raise ProviderError(Failure.THROTTLED)
+                if len(start) == 15:
+                    symbols = symbols[1:]
+                return tuple(synthetic(s, sent, s) for s in symbols)
+
+        network = Network()
+        b = Budgets(t, environment="production", sleep=t.sleep)
+        engine = MarketRuntime(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            b,
+            HTTP(feed),
+            feed,
+            network,
+            synthetic=True,
+        )
+        await b.warmup()
+
+        def fresh():
+            n = t.utc_now_ns()
+            engine._consume(Observation(synthetic(timestamp_ns=n), n, "synthetic", "stock"))
+
+        stream = engine.stream.lifecycle
+        stream.connected()
+        stream.acknowledged()
+        stream.snapshot_received()
+        fresh()
+        stream.recovered(t.utc_now_ns())
+        engine._phase = Status.STARTING
+        rows = tuple(contract(str(i), str(i), strike="1" if i < 36 else "100") for i in range(100))
+        engine.universe = Universe(rows, 0, 0, 1, True)
+        engine._select()
+        assert engine.admission.limit == 57 and engine.excluded_capacity == 43
+        engine.monitor("99")
+        assert engine.admission.limit == 58 and engine.excluded_capacity == 42
+        hits = Counter()
+        position = []
+        for i in range(530):
+            delay = engine.poller.scheduler.delay_ns(t.monotonic_ns())
+            t.advance(delay)
+            fresh()
+            report = await engine.poller.step()
+            assert 0 < len(report.requested) <= 20
+            if "99" in report.requested:
+                position.append(start[-1])
+            if i == 244:
+                assert report.failure == Failure.THROTTLED
+                assert not engine.snapshot("99") and engine.status == Status.DEGRADED
+                continue
+            assert engine.status == Status.READY
+            if report.missing:
+                assert i == 14 and len(report.missing) == 1
+                assert not engine.snapshot(report.missing[0])
+            assert report.received == report.usable
+            assert set(report.ages_ns) == {network.latency}
+            assert report.service_ns == network.latency
+            assert report.stock_ages_ns == (0,) * len(report.usable)
+            hits.update(report.usable)
+        assert set(hits) == set(engine.poller.contracts)
+        assert hits["99"] > hits["0"] > hits["40"] > 50
+        assert (
+            max(y - x for x, y in zip(position, position[1:], strict=False) if y - x < WINDOW)
+            <= SECOND
+        )
+        assert start[245] - start[244] >= WINDOW
+        assert all(y - x >= SECOND // 4 for x, y in zip(start, start[1:], strict=False))
+        assert all(y - x >= WINDOW for x, y in zip(start, start[240:], strict=False))
+        assert b.limits[Endpoint.OPTIONS].capacity == 240
+        assert len(b.history) == 512 and len(engine.poller.history) == 256
+        network.latency = 400_000_000
+        t.advance(SECOND)
+        await engine.poller.step()
+        engine._select()
+        assert engine.admission.limit == 20 and engine.poller.position == "99"
+        network.latency = 600_000_000
+        t.advance(SECOND)
+        await engine.poller.step()
+        engine._select()
+        assert not engine.admission.sustainable and engine.status == Status.DEGRADED
+        assert tuple(engine.poller.contracts) == ("99",)
+
+    asyncio.run(run())

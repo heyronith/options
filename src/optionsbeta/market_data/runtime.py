@@ -1,8 +1,8 @@
-"""Supervised, read-only ingestion. Decisions use immutable as-of views on the owner loop."""
+"""Supervised, read-only ingestion. Decisions use immutable current views on the owner loop."""
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
 from typing import Protocol
@@ -46,6 +46,8 @@ class Status(StrEnum):
 class Snapshot:
     cutoff_ns: int
     generation: int
+    stream_generation: int
+    revision: int
     contract: OptionContract
     stock: Observation
     option: Observation
@@ -91,6 +93,8 @@ class MarketRuntime:
         self.bar_coverage: dict[str, BarCoverage] = {}
         self._bars = asyncio.Event()
         self.poller = Poller(broker, budgets, self.state, policy)
+        self.admission = self.poller.admission(shortlist, False)
+        self.excluded_capacity = 0
         self.discovery = Discovery(config, self._page, synthetic=synthetic)
         self.stream = EquityStream(
             transport,
@@ -199,6 +203,7 @@ class MarketRuntime:
             if not self._recovered:
                 self._bars.set()
         try:
+            item = replace(item, available_ns=self.clock.utc_now_ns())
             outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
         except ValueError:
             raise ProviderError(Failure.MALFORMED) from None
@@ -230,6 +235,9 @@ class MarketRuntime:
 
     @property
     def status(self) -> Status:
+        return self._status_at(self.clock.utc_now_ns())
+
+    def _status_at(self, now: int) -> Status:
         if self._phase != Status.STARTING:
             return self._phase
         if (
@@ -242,29 +250,38 @@ class MarketRuntime:
             return Status.DEGRADED
         if not self.stream.ready or self.universe is None:
             return Status.STARTING
-        now = self.clock.utc_now_ns()
         if (
-            not self._complete_books(now)
+            self._recovered
             or self._needs_selection
             or not self.poller.contracts
-            or self.poller.failed
-            or not all(self.poller.pair(c, now) for c in self.poller.contracts.values())
+            or self.poller.transport_failure
+            or not self.admission.sustainable
+            or not any(self.poller.pair(c, now) for c in self.poller.contracts.values())
         ):
             return Status.DEGRADED
         return Status.READY
 
-    def snapshot(self, symbol: str, cutoff_ns: int) -> Snapshot | None:
+    def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Atomic, current decision only. A supplied time must match the clock exactly."""
+        now = self.clock.utc_now_ns()
+        if cutoff_ns is not None and (type(cutoff_ns) is not int or cutoff_ns != now):
+            return None
+        cutoff_ns = now
         c = self.poller.contracts.get(symbol)
-        if (
-            self.status != Status.READY
-            or not c
-            or not self._admitted_ns <= cutoff_ns <= self.clock.utc_now_ns()
-        ):
+        if self._status_at(now) != Status.READY or not c or self._admitted_ns > cutoff_ns:
             return None
         pair = self.poller.pair(c, cutoff_ns)
         if not pair:
             return None
-        return Snapshot(cutoff_ns, self.state.generation, c, *pair, self.state.synthetic)
+        return Snapshot(
+            cutoff_ns,
+            self.state.generation,
+            self.stream.generation,
+            self.poller.revision,
+            c,
+            *pair,
+            self.state.synthetic,
+        )
 
     def monitor(self, position: str | None) -> None:
         """One existing position by instrument ID. Never create an order."""
@@ -289,7 +306,9 @@ class MarketRuntime:
                 spots[s] = item.quote.bid
         if len(spots) != len(self.config.tickers):
             return
-        contracts = self.universe.shortlist(spots, self.shortlist, self.position)
+        self.admission = self.poller.admission(self.shortlist, self.position is not None)
+        contracts = self.universe.shortlist(spots, self.admission.limit, self.position)
+        self.excluded_capacity = len(self.universe.contracts) - len(contracts)
         if not self.state.synthetic:
             for c in contracts:
                 if (
@@ -364,6 +383,15 @@ class MarketRuntime:
                 continue
             report = await self.poller.step()
             if report:
+                plan = self.poller.admission(self.shortlist, self.position is not None)
+                if (
+                    plan.limit != self.admission.limit
+                    or plan.sustainable != self.admission.sustainable
+                ):
+                    self._needs_selection = True
+                    self._select()
+                else:
+                    self.admission = plan
                 self.changed.set()
             delay = self.poller.scheduler.delay_ns(self.clock.monotonic_ns())
             if delay == 0:

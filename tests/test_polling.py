@@ -32,7 +32,7 @@ def test_shared_limits_429_cooldown_and_headroom():
 
         for _ in range(6):
             await b.call(Endpoint.OPTIONS, read)
-        assert t.monotonic_ns() == WINDOW
+        assert t.monotonic_ns() == WINDOW + 50 * SECOND
         await b.call(Endpoint.STOCKS, read)
         await b.call(Endpoint.OPTIONS, read)
         assert t.monotonic_ns() == WINDOW * 2
@@ -43,7 +43,7 @@ def test_shared_limits_429_cooldown_and_headroom():
         with pytest.raises(ProviderError, match="throttled"):
             await b.call(Endpoint.OPTIONS, throttle)
         await b.call(Endpoint.STOCKS, read)
-        assert t.monotonic_ns() == WINDOW * 2
+        assert t.monotonic_ns() == WINDOW * 2 + 10 * SECOND
         await b.call(Endpoint.OPTIONS, read)
         assert b.history[-1].wait_ns == WINDOW
 
@@ -58,6 +58,9 @@ class Broker:
     async def get_option_snapshots(self, symbols):
         self.calls.append(symbols)
         now = self.t.utc_now_ns()
+        self.state.put_quote(
+            "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=SECOND
+        )
         self.t.advance(7)
         if self.mode == "timeout":
             raise TimeoutError
@@ -75,7 +78,7 @@ class Broker:
 
 async def setup(names, **kw):
     t = Time(1)
-    budgets = Budgets(t, sleep=t.sleep)
+    budgets = Budgets(t, environment="production", sleep=t.sleep)
     await budgets.warmup()
     broker = Broker(t)
     state = broker.state = MarketState(max_instruments=50, candles_per_instrument=1, synthetic=True)
@@ -162,6 +165,9 @@ def test_transient_failure_blocks_books_during_retry_backoff():
         broker.mode = "timeout"
 
         async def retry_wait(delay):
+            if delay != 0.1:
+                await clock.sleep(delay)
+                return
             assert poller.failed == {"P"}
             assert poller.state.latest("P", clock.utc_now_ns(), SECOND) is None
             await clock.sleep(delay)

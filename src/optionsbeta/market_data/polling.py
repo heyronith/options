@@ -10,6 +10,7 @@ from optionsbeta.core.schemas import OptionContract, OptionQuote
 from .rate_limit import SECOND, Budgets, Endpoint
 from .scheduler import Candidate, PollScheduler, Priority
 from .sdk import Failure, ProviderError
+from .sessions import in_session
 from .state import MarketState, Observation, Update
 
 
@@ -43,10 +44,20 @@ class Coverage:
     attempts: int
     processing_ns: int
     backlog: int
+    ages_ns: tuple[int, ...]
+    stock_ages_ns: tuple[int, ...]
+    service_ns: int
 
     @property
     def missing(self) -> tuple[str, ...]:
         return tuple(s for s in self.requested if s not in self.received)
+
+
+@dataclass(frozen=True, slots=True)
+class Admission:
+    limit: int
+    slot_ns: int
+    sustainable: bool
 
 
 DEFAULT_POLICY = Policy()
@@ -69,6 +80,26 @@ class Poller:
         self.position: str | None = None
         self.revision = 0
         self._busy = False
+        self.transport_failure: Failure | None = None
+        self._service: deque[int] = deque(maxlen=32)
+
+    def admission(self, requested: int, position: bool) -> Admission:
+        """Worst-case liquid demand, reserve a seat per batch and one spare
+        dispatch per cycle when possible. Never admit a second batch on
+        best-effort configurations whose cadence cannot be sustained.
+        """
+        p = self.policy
+        slot = max(self.budgets.spacing_ns, max(self._service, default=0))
+        cycles = min(p.liquid_ns, p.max_age_ns) // slot
+        sustainable = cycles > 0 and (not position or slot <= p.position_ns)
+        if not sustainable:
+            return Admission(min(requested, 1 if position else p.batch), slot, False)
+        # A one-symbol request cannot share a slot with an active position.
+        if p.batch == 1 and position:
+            return Admission(1, slot, True)
+        slots = max(1, cycles - 1)
+        limit = slots * max(1, p.batch - 1) + int(position)
+        return Admission(min(requested, limit), slot, True)
 
     def _candidate(self, c: OptionContract, now: int) -> Candidate:
         p = self.policy
@@ -105,13 +136,25 @@ class Poller:
         self.scheduler.replace(tuple(self._candidate(c, now) for c in self.contracts.values()))
 
     def pair(self, c: OptionContract, now: int) -> tuple[Observation, Observation] | None:
-        return self.state.synchronized(
+        pair = self.state.synchronized(
             c.underlying,
             c.instrument_id,
             now_ns=now,
             max_age_ns=self.policy.max_age_ns,
             max_skew_ns=self.policy.max_skew_ns,
         )
+
+        if pair and not self.state.synthetic:
+            terms = c.equity_terms
+            if (
+                not terms
+                or now < terms.effective_ns
+                or pair[0].provider_id != terms.underlying_id
+                or not in_session(now)
+                or not all(in_session(x.quote.timestamp_ns) for x in pair)
+            ):
+                return None
+        return pair
 
     async def step(self) -> Coverage | None:
         if self._busy:
@@ -131,11 +174,13 @@ class Poller:
         def current() -> bool:
             return tag == (self.state.generation, self.revision)
 
+        dispatch = None
+
         async def send() -> tuple[OptionQuote, ...]:
             if not current():
                 raise ProviderError(Failure.OBSOLETE)
             # Budget waits may change priorities. Reselect before the first attempt.
-            nonlocal symbols
+            nonlocal symbols, dispatch
             if attempts == 1:
                 symbols = self.scheduler.due(
                     self.clock.monotonic_ns(), batch_size=self.policy.batch
@@ -143,6 +188,7 @@ class Poller:
                 if not symbols:
                     raise ProviderError(Failure.OBSOLETE)
                 self.scheduler.mark_attempt(symbols, self.clock.monotonic_ns())
+            dispatch = self.clock.monotonic_ns()
             return await self.broker.get_option_snapshots(symbols)
 
         rows: tuple[OptionQuote, ...] = ()
@@ -158,6 +204,7 @@ class Poller:
             except ProviderError as exc:
                 if current() and exc.kind != Failure.OBSOLETE:
                     # No healthy window between a failed call and a delayed retry.
+                    self.transport_failure = exc.kind
                     self.failed.update(symbols)
                     for symbol in symbols:
                         self.state.suppress(self.contracts[symbol].instrument_id)
@@ -173,6 +220,8 @@ class Poller:
         start, now = self.clock.monotonic_ns(), self.clock.utc_now_ns()
         received: list[str] = []
         usable: list[str] = []
+        ages = []
+        stock_ages = []
         if not current() or failure == Failure.OBSOLETE:
             failure = Failure.OBSOLETE
         else:
@@ -186,18 +235,21 @@ class Poller:
                     failure = Failure.MALFORMED
                     break
                 received.append(row.symbol)
+                ages.append(now - row.timestamp_ns)
             if failure != Failure.MALFORMED:
                 for row in rows:
                     c = self.contracts[row.symbol]
                     source = "synthetic" if self.state.synthetic else "webull.http"
                     outcome = self.state.put_quote(
                         c.instrument_id,
-                        Observation(row, now, source),
+                        Observation(row, now, source, available_ns=self.clock.utc_now_ns()),
                         max_age_ns=self.policy.max_age_ns,
                     )
                     if outcome in (Update.ACCEPTED, Update.DUPLICATE):
-                        if self.pair(c, now):
+                        instant = self.clock.utc_now_ns()
+                        if pair := self.pair(c, instant):
                             usable.append(row.symbol)
+                            stock_ages.append(instant - pair[0].quote.timestamp_ns)
                     else:
                         self.state.suppress(c.instrument_id)
             for symbol in symbols:
@@ -208,8 +260,12 @@ class Poller:
                 else:
                     self.failed.add(symbol)
                     failure = failure or Failure.INCOMPLETE
+            self.transport_failure = None if failure in (None, Failure.INCOMPLETE) else failure
             self.adapt()
         end = self.clock.monotonic_ns()
+        service = 0 if dispatch is None else end - dispatch
+        if dispatch is not None and failure in (None, Failure.INCOMPLETE):
+            self._service.append(service)
         report = Coverage(
             symbols,
             tuple(received),
@@ -218,6 +274,9 @@ class Poller:
             attempts,
             end - start,
             self.scheduler.backlog(end),
+            tuple(ages),
+            tuple(stock_ages),
+            service,
         )
         self.history.append(report)
         return report

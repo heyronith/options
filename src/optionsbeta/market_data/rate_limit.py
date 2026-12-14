@@ -66,6 +66,7 @@ WINDOW = 60 * SECOND
 @dataclass(frozen=True, slots=True)
 class Attempt:
     endpoint: Endpoint
+    started_ns: int
     wait_ns: int
     latency_ns: int
     failure: Failure | None
@@ -105,6 +106,8 @@ class Budgets:
             if endpoint in (Endpoint.LOGIN, Endpoint.VERIFY):
                 limit, window = 10, 10 * SECOND
             self.limits[endpoint] = RollingRateLimit(limit, window, headroom, start_ns=start)
+        option_cap = self.limits[Endpoint.OPTIONS].capacity
+        self.spacing_ns = (WINDOW + option_cap - 1) // option_cap
         self.blocked: dict[Endpoint, int] = {}
         self.history: deque[Attempt] = deque(maxlen=512)
         self.waits = 0
@@ -125,6 +128,9 @@ class Budgets:
                 break
             self.waits += 1
             await self.sleep(wait / SECOND)
+        if endpoint == Endpoint.OPTIONS:
+            # Anchor to the actual admission. Idle time never accumulates burst credits.
+            self.blocked[endpoint] = start + self.spacing_ns
         failure = None
         try:
             async with asyncio.timeout(self.timeout):
@@ -145,4 +151,4 @@ class Budgets:
             raise
         finally:
             latency = self.clock.monotonic_ns() - start
-            self.history.append(Attempt(endpoint, start - before, latency, failure))
+            self.history.append(Attempt(endpoint, start, start - before, latency, failure))
