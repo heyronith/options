@@ -155,3 +155,41 @@ def test_required_verification_does_not_trigger_login_without_opt_in():
         assert result == {"status": "app_verification_required"} and http.closed
 
     asyncio.run(run())
+
+
+def test_pending_login_is_bounded_and_never_reissued(capsys):
+    async def run():
+        clock = Time(1)
+
+        class Pending:
+            created = checked = 0
+
+            async def check_config(self):
+                return True
+
+            async def verify_session(self, pending=None):
+                if pending:
+                    self.checked += 1
+                else:
+                    self.created += 1
+                return "synthetic-private"
+
+            async def close(self):
+                self.closed = True
+
+        http = Pending()
+        result = await diagnose(
+            http,
+            None,
+            Budgets(clock, sleep=clock.sleep),
+            "SIM",
+            "US_STOCK",
+            "",
+            1,
+            verify_in_app=True,
+        )
+        assert result["status"] == "verification_timeout"
+        assert http.created == 1 and http.checked == 59 and http.closed
+        assert "synthetic-private" not in str(capsys.readouterr()) + str(result)
+
+    asyncio.run(run())

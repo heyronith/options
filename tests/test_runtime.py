@@ -290,3 +290,32 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
             await task
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_empty_batch_revokes_readiness_until_new_synchronized_book():
+    async def run():
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            feed.push()
+            await until(engine, lambda: engine.status == Status.READY)
+            feed.omit = True
+            feed.t.advance(2 * SECOND)
+            feed.push()
+            await until(engine, lambda: bool(engine.poller.failed))
+            assert engine.status == Status.DEGRADED
+            assert engine.snapshot(feed.symbol, feed.t.utc_now_ns()) is None
+            assert engine.poller.history[-1].missing == (feed.symbol,)
+            feed.omit = False
+            feed.t.advance(2 * SECOND)
+            feed.push()
+            await until(engine, lambda: engine.status == Status.READY)
+            view = engine.snapshot(feed.symbol, feed.t.utc_now_ns())
+            assert view.option.quote.timestamp_ns == feed.t.utc_now_ns()
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))

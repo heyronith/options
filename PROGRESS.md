@@ -25,9 +25,15 @@ Branch `phase-02-market-data`, [draft PR #2](https://github.com/heyronith/option
 Run from the repository root with `UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache` in this workspace. The checkout initially passed 59 tests.
 
 - `uv sync --extra dev --locked --python 3.12.13`, `uv lock --check --python 3.12.13` and `uv pip check` passed. The lock resolved 39 packages and 38 installed packages checked compatible.
-- `uv run --locked pytest -q` passed 106 tests with one Paho TLS deprecation warning. `uv run --locked python -m optionsbeta.market_data.probe` returned disabled. Loaded `config/system.yaml` and asserted mock offline replay, 5% trade and daily caps, mandatory settled cash, one position, long calls and puts only, no leverage/overnight, and disabled orders/live mode. No risk settings changed.
+- `uv run --locked pytest -q` passed 108 tests with one Paho TLS deprecation warning. `uv run --locked python -m optionsbeta.market_data.probe` returned disabled. Loaded `config/system.yaml` and asserted mock offline replay, 5% trade and daily caps, mandatory settled cash, one position, long calls and puts only, no leverage/overnight, and disabled orders/live mode. No risk settings changed.
 - `uv run --locked python scripts/measure_synthetic.py` measured 10,000 synthetic single-book protobuf decodes, normalizations and state writes after 100 warmups. One local run measured p50 5,666 ns, p95 5,875 ns and p99 7,000 ns. This excludes sockets, callback queues, polling, scheduling and application load.
 - `git diff --check origin/main...HEAD`, `git diff --cached --check`, `.venv/bin/python scripts/scan.py` and `git check-ignore .env` check whitespace, indexed files, reachable historical blobs and messages, secret patterns, binaries, restricted artifact names and synthetic fixture labeling. The scan is heuristic and supplements inspection. The local file is ignored. No secrets, account identifiers or market observations belong in Git.
+
+### Authenticated validation and review gate
+
+- The first local attempt found an empty private file and stopped before network access. After the owner saved the production credentials, Webull accepted the signed configuration query. The initial diagnostic refused a token-required configuration. The updated probe used the SDK's login and check requests with one in-memory challenge and a bounded verification window. The request reached pending status, but the probe did not receive an active session before the deadline. A timeout does not establish an entitlement denial.
+- Reproduction with the owner's explicit approval only: `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --samples 3 --verify-in-app`. The local file remains ignored. Avoid reissuing unverified login requests. No credentials, identifiers or provider payloads are included in these results.
+- The final offline regression cases bound the number of pending login polls under a virtual clock and confirm readiness is revoked after an empty option batch until a synchronized replacement arrives. Both Actions events passed at `916a015`. Current branch checks must pass again after the evidence update. No independent approval or merge is implied.
 
 ## Phase 2 start — 2026-12-14
 

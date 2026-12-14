@@ -262,12 +262,20 @@ async def diagnose(
             pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
             if pending:
                 print('{"status":"verification_pending"}', flush=True)
-            async with asyncio.timeout(295):
-                while pending:
-                    await budgets.sleep(5)
-                    pending = await budgets.call(
-                        Endpoint.VERIFY, partial(http.verify_session, pending)
-                    )
+            try:
+                async with asyncio.timeout(295):
+                    # The iteration cap also bounds replay under a virtual clock.
+                    for _ in range(59):
+                        if not pending:
+                            break
+                        await budgets.sleep(5)
+                        pending = await budgets.call(
+                            Endpoint.VERIFY, partial(http.verify_session, pending)
+                        )
+            except TimeoutError:
+                return {"status": "verification_timeout"}
+            if pending:
+                return {"status": "verification_timeout"}
             result["authentication"] = "session_verified"
         for name, check in (
             ("stock", stocks),
