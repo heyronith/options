@@ -404,7 +404,7 @@ def test_replay_subscriber_close_fails_delivery_and_same_bus_retry_stays_closed(
         with pytest.raises(EventBusClosedError, match="before acknowledging"):
             await replay
         assert clock.utc_now_ns() == event.received_timestamp_ns
-        with pytest.raises(EventBusClosedError, match="before acknowledging"):
+        with pytest.raises(RuntimeError, match="clock failed"):
             await replay_events([event], bus=bus, clock=clock)
 
         consumer.cancel()
@@ -415,38 +415,54 @@ def test_replay_subscriber_close_fails_delivery_and_same_bus_retry_stays_closed(
     asyncio.run(scenario())
 
 
-def test_replay_subscriber_close_fails_delivery_and_same_bus_retry_stays_closed() -> None:
+def test_cancelled_producer_invalidates_clock_and_bus() -> None:
     async def scenario() -> None:
-        start = 1_000
-        event = make_event("00000000-0000-0000-0000-000000000032", start + 1)
-        bus = EventBus()
+        bus = EventBus(dedupe_capacity=1)
         subscriber = bus.subscribe()
-        clock = ReplayClock(start_utc_ns=start)
-        received = asyncio.Event()
-        hold_handler = asyncio.Event()
-
-        async def consume_without_ack() -> None:
-            await subscriber.get()
-            received.set()
-            await hold_handler.wait()
-
-        consumer = asyncio.create_task(consume_without_ack())
-        replay = asyncio.create_task(replay_events([event], bus=bus, clock=clock))
-        await received.wait()
-        bus.unsubscribe(subscriber)
-
-        with pytest.raises(EventBusClosedError, match="before acknowledging"):
-            await replay
-        assert clock.utc_now_ns() == event.received_timestamp_ns
-        with pytest.raises(EventBusClosedError, match="before acknowledging"):
-            await replay_events([event], bus=bus, clock=clock)
-
-        consumer.cancel()
+        clock = ReplayClock(1000)
+        first = make_event("00000000-0000-0000-0000-000000000040", 1001)
+        later = make_event("00000000-0000-0000-0000-000000000041", 1002)
+        producer = asyncio.create_task(replay_events([first], bus=bus, clock=clock))
+        received = await asyncio.wait_for(subscriber.get(), 1)
+        producer.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await consumer
+            await asyncio.wait_for(producer, 1)
+        with pytest.raises(RuntimeError, match="clock failed"):
+            await asyncio.wait_for(replay_events([later], bus=bus, clock=clock), 1)
+        assert clock.utc_now_ns() == first.received_timestamp_ns
+        with pytest.raises(EventBusError):
+            await bus.publish(later)
+        subscriber.acknowledge(received.event_id)
+        with pytest.raises(EventBusClosedError, match="session failed"):
+            await bus.publish(later)
         bus.close()
 
-    asyncio.run(scenario())
+    asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_subscriber_failure_isolates_later_events_and_dedupe() -> None:
+    async def scenario() -> None:
+        bus = EventBus(dedupe_capacity=1)
+        subscriber = bus.subscribe()
+        clock = ReplayClock(1000)
+        first = make_event("00000000-0000-0000-0000-000000000042", 1001)
+        later = make_event("00000000-0000-0000-0000-000000000043", 1002)
+        producer = asyncio.create_task(replay_events([first], bus=bus, clock=clock))
+        await asyncio.wait_for(subscriber.get(), 1)
+        bus.unsubscribe(subscriber)
+        with pytest.raises(EventBusClosedError):
+            await asyncio.wait_for(producer, 1)
+        bus.subscribe()
+        with pytest.raises(EventBusClosedError, match="session failed"):
+            await bus.publish(later)
+        with pytest.raises(EventBusClosedError, match="session failed"):
+            await bus.publish_and_wait(later)
+        with pytest.raises(RuntimeError, match="clock failed"):
+            await replay_events([later], bus=bus, clock=clock)
+        assert clock.utc_now_ns() == first.received_timestamp_ns
+        bus.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))
 
 
 def test_replay_rejects_out_of_order_timestamps() -> None:

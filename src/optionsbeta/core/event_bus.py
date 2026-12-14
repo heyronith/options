@@ -120,6 +120,7 @@ class EventBus:
         self._pending_acknowledgements: dict[UUID, _AcknowledgementBarrier] = {}
         self._failed_acknowledgements: dict[UUID, EventBusError] = {}
         self._closed = False
+        self._replay_failed = False
 
     def subscribe(self) -> Subscription:
         if self._closed:
@@ -129,6 +130,8 @@ class EventBus:
         return subscription
 
     async def publish(self, event: EventT) -> PublishOutcome:
+        if self._pending_acknowledgements:
+            raise EventBusError("ordinary publishing is disabled during replay delivery")
         outcome, _ = self._enqueue(event, wait_for_acknowledgement=False)
         return outcome
 
@@ -137,12 +140,15 @@ class EventBus:
 
         Queue-full/no-subscriber failures happen before enqueue and do not mark
         the event as seen. A caller may retry the same event after resolving
-        backpressure. If this coroutine is cancelled after enqueue, delivery
-        remains pending; retrying the same event waits on that original barrier.
+        backpressure. Cancellation after enqueue invalidates this bus.
         """
         outcome, barrier = self._enqueue(event, wait_for_acknowledgement=True)
         if barrier is not None:
-            await barrier.completed.wait()
+            try:
+                await barrier.completed.wait()
+            except asyncio.CancelledError:
+                self._replay_failed = True
+                raise
             if barrier.failure is not None:
                 raise barrier.failure
         return outcome
@@ -152,6 +158,10 @@ class EventBus:
     ) -> tuple[PublishOutcome, _AcknowledgementBarrier | None]:
         if self._closed:
             raise EventBusClosedError("event bus is closed")
+        if self._replay_failed:
+            raise EventBusClosedError("replay session failed; restart from a reconciled checkpoint")
+        if self._pending_acknowledgements:
+            raise EventBusError("replay delivery is already pending")
         if event.event_id in self._seen:
             failure = self._failed_acknowledgements.get(event.event_id)
             if failure is not None:
@@ -204,6 +214,7 @@ class EventBus:
     def _fail_pending_for(self, subscription: Subscription, message: str) -> None:
         for event_id, barrier in tuple(self._pending_acknowledgements.items()):
             if subscription in barrier.waiting_for:
+                self._replay_failed = True
                 barrier.failure = EventBusClosedError(message)
                 self._failed_acknowledgements[event_id] = barrier.failure
                 self._pending_acknowledgements.pop(event_id, None)

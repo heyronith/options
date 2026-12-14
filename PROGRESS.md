@@ -55,6 +55,12 @@ The review corrections remain on `phase-01-foundation`; no risk constraint or li
 - **Validation on the corrected tree:** `UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv sync --extra dev --locked` — passed; `uv lock --check --python 3.12.13` — passed; offline/mock/risk safety assertions — passed; `uv run --locked pytest -q` — **45 passed**. No dependency versions or lock entries changed.
 - Await independent re-review on the pushed correction commit. Keep PR #1 open, do not merge and do not start Phase 2.
 
+## Independent re-review corrections
+
+- Producer cancellation and subscriber failure now invalidate the replay bus and clock; recovery requires a fresh bus and clock from a reconciled checkpoint. Ordinary publishing cannot bypass a pending replay barrier, and session failure is independent of dedupe eviction. Pre-enqueue backpressure remains retryable.
+- Removed the duplicate test definition. Added bounded cancellation and subscriber-failure regressions, including a dedupe capacity of one and attempted ordinary publishing. Full locked suite: 47 passed. Lock validation and offline safety checks passed.
+- Phase 3 must add a canonical event-type/version dispatcher for mixed-event deserialization before storage integration. Re-review remains pending; no merge or Phase 2 work is authorized.
+
 ## Remaining blockers and next steps
 
 Do not begin a live or paper execution loop until Phase 2 verifies data interfaces and the missing option stream/quote history blocker is resolved or scope is explicitly redesigned. Next gated work is Phase 2 market-data ingestion, buffers, chain discovery, rate limiting and stale-data handling, using only verified read-only interfaces and clearly labeled fixtures. Later phases remain unstarted.
