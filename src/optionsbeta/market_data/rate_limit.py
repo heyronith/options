@@ -1,6 +1,14 @@
 """Conservative monotonic rolling-window request budget."""
 
+import asyncio
 from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import StrEnum
+
+from optionsbeta.broker.webull_read_only import IncompleteSnapshotBatchError
+from optionsbeta.core.clock import Clock
+from .sdk import Failure, ProviderError, classify
 from decimal import Decimal, ROUND_FLOOR
 
 
@@ -33,3 +41,91 @@ class RollingRateLimit:
             return self._requests[0] + self.window_ns - now_ns
         self._requests.append(now_ns)
         return 0
+
+
+class Endpoint(StrEnum):
+    STOCKS = "stocks"
+    OPTIONS = "options"
+    CONTRACTS = "contracts"
+    BARS = "bars"
+    SUBSCRIBE = "subscribe"
+    CONFIG = "config"
+
+
+SECOND = 1_000_000_000
+WINDOW = 60 * SECOND
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    endpoint: Endpoint
+    wait_ns: int
+    latency_ns: int
+    failure: Failure | None
+
+
+class Budgets:
+    """One instance per app/environment shared by all ingestion tasks.
+
+    Each attempt spends a slot. No implicit retries. Start the stream only after
+    warmup, so the initial conservative window cannot expire its handshake.
+    """
+    def __init__(self, clock: Clock, *, environment: str = "sandbox",
+                 headroom: Decimal = Decimal("0.2"), timeout: float = 6,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep):
+        if environment not in {"sandbox", "production"} or not 0 < timeout <= 60:
+            raise ValueError("invalid endpoint policy")
+        self.clock, self.sleep, self.timeout = clock, sleep, timeout
+        start = clock.monotonic_ns()
+        self.ready_at = start + WINDOW
+        self.limits = {}
+        for endpoint in Endpoint:
+            # Use the lower published subscribe row. Config is an internal
+            # conservative ceiling, not a claim about a published quota.
+            limit = 300 if environment == "production" else 30
+            if endpoint in (Endpoint.CONTRACTS, Endpoint.SUBSCRIBE):
+                limit = min(limit, 60)
+            if endpoint == Endpoint.CONFIG:
+                limit = 6
+            self.limits[endpoint] = RollingRateLimit(limit, WINDOW, headroom, start_ns=start)
+        self.blocked: dict[Endpoint, int] = {}
+        self.history: deque[Attempt] = deque(maxlen=512)
+        self.waits = 0
+
+    async def warmup(self) -> None:
+        wait = self.ready_at - self.clock.monotonic_ns()
+        if wait > 0:
+            await self.sleep(wait / SECOND)
+
+    async def call[T](self, endpoint: Endpoint, operation: Callable[[], Awaitable[T]]) -> T:
+        before = self.clock.monotonic_ns()
+        while True:
+            start = self.clock.monotonic_ns()
+            wait = self.blocked.get(endpoint, 0) - start
+            if wait <= 0:
+                wait = self.limits[endpoint].reserve(start)
+            if not wait:
+                break
+            self.waits += 1
+            await self.sleep(wait / SECOND)
+        failure = None
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await operation()
+        except asyncio.CancelledError:
+            failure = Failure.CANCELLED
+            raise
+        except IncompleteSnapshotBatchError:
+            failure = Failure.INCOMPLETE
+            raise
+        except (ProviderError, OSError, ValueError) as exc:
+            failure = classify(exc)
+            if failure == Failure.THROTTLED:
+                self.blocked[endpoint] = self.clock.monotonic_ns() + WINDOW
+            raise ProviderError(failure) from None
+        except Exception:
+            failure = Failure.SDK
+            raise
+        finally:
+            latency = self.clock.monotonic_ns() - start
+            self.history.append(Attempt(endpoint, start - before, latency, failure))

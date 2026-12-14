@@ -28,6 +28,7 @@ class PollScheduler:
         if max_symbols < 1:
             raise ValueError("max_symbols must be positive")
         self._max_symbols = max_symbols
+        self._rotation: dict[str, None] = {}
         self._candidates: dict[str, Candidate] = {}
         self._attempted: dict[str, int] = {}
         self._priority_turns = 0
@@ -36,6 +37,9 @@ class PollScheduler:
         new = {candidate.symbol: candidate for candidate in candidates}
         if len(new) != len(candidates) or len(new) > self._max_symbols:
             raise ValueError("duplicate or excessive candidates")
+        self._rotation = dict.fromkeys(s for s in self._rotation if s in new)
+        for symbol in sorted(new):
+            self._rotation.setdefault(symbol)
         self._candidates = new
         self._attempted = {key: value for key, value in self._attempted.items() if key in new}
 
@@ -47,10 +51,11 @@ class PollScheduler:
         due = [c for c in self._candidates.values() if c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns]
         due.sort(key=lambda c: (c.priority, self._attempted.get(c.symbol, -1), c.symbol))
         # Reserve one slot every fourth nonempty batch for the oldest due
-        # lower-priority candidate, avoiding indefinite starvation.
+        # waiting candidate. New entrants join the tail, even under churn.
         if self._priority_turns >= 3:
             if due:
-                oldest = min(due, key=lambda c: (self._attempted.get(c.symbol, -1), c.symbol))
+                eligible = {c.symbol for c in due}
+                oldest = self._candidates[next(s for s in self._rotation if s in eligible)]
                 due.remove(oldest)
                 due.insert(0, oldest)
         return tuple(c.symbol for c in due[:batch_size])
@@ -61,8 +66,19 @@ class PollScheduler:
         if now_ns < 0 or any(now_ns < value for value in self._attempted.values()):
             raise ValueError("monotonic time moved backwards")
         self._attempted.update({symbol: now_ns for symbol in symbols})
+        for symbol in symbols:
+            self._rotation.pop(symbol)
+            self._rotation[symbol] = None
         if symbols:
             if self._priority_turns >= 3:
                 self._priority_turns = 0
             else:
                 self._priority_turns += 1
+
+    def delay_ns(self, now_ns: int) -> int | None:
+        return min((max(0, self._attempted.get(c.symbol, now_ns - c.interval_ns)
+                        + c.interval_ns - now_ns) for c in self._candidates.values()), default=None)
+
+    def backlog(self, now_ns: int) -> int:
+        return sum(c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns
+                   for c in self._candidates.values())

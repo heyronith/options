@@ -142,6 +142,11 @@ class MarketState:
         history.append(observation)
         return Update.ACCEPTED
 
+    def suppress(self, key: str) -> None:
+        """An omitted or invalid book needs a strictly newer valid observation."""
+        if history := self._quotes.get(key):
+            self._blocked[key] = max(history[-1].quote.timestamp_ns, self._blocked.get(key, 0))
+
     def latest(self, key: str, now_ns: int, max_age_ns: int) -> Observation | None:
         if max_age_ns < 0:
             raise ValueError("negative freshness budget")

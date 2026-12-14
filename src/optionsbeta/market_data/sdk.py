@@ -30,6 +30,9 @@ class Failure(StrEnum):
     OVERLOAD = "overload"
     UNSUPPORTED = "unsupported"
     SDK = "sdk"
+    CANCELLED = "cancelled"
+    INCOMPLETE = "incomplete"
+    OBSOLETE = "obsolete"
 
 
 class ProviderError(Exception):
