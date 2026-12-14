@@ -4,8 +4,15 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from optionsbeta.config import ConfigurationError, OperatingMode, load_config
+from optionsbeta.config import (
+    ConfigurationError,
+    ForecastingConfig,
+    OperatingMode,
+    UniverseConfig,
+    load_config,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,3 +80,24 @@ def test_unknown_configuration_fields_are_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError, match="failed schema validation") as error:
         load_config(path)
     assert "should-not-be-accepted" not in str(error.value)
+
+
+def test_tickers_are_normalized_before_duplicate_validation() -> None:
+    with pytest.raises(ValidationError, match="must not contain duplicates"):
+        UniverseConfig(tickers=("SPY", "spy"))
+
+
+def test_forecast_horizons_must_align_to_candle_interval() -> None:
+    with pytest.raises(ValidationError, match="align to candle_interval_seconds"):
+        ForecastingConfig(horizons_seconds=(30, 60), candle_interval_seconds=60)
+
+
+def test_duplicate_yaml_mapping_keys_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate.yaml"
+    path.write_text(
+        "system:\n  mode: offline_replay\n  mode: paper\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="not valid safe YAML"):
+        load_config(path)

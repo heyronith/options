@@ -7,6 +7,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
+from yaml.constructor import ConstructorError
+from yaml.nodes import MappingNode
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from optionsbeta.core.schemas import NonNegativeDecimal
@@ -14,6 +16,42 @@ from optionsbeta.core.schemas import NonNegativeDecimal
 
 class ConfigurationError(ValueError):
     """Configuration could not be loaded safely or validated."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate keys at every mapping level."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader, node: MappingNode, deep: bool = False
+) -> dict[object, object]:
+    loader.flatten_mapping(node)
+    mapping: dict[object, object] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError:
+            raise ConstructorError(
+                "while constructing configuration mapping",
+                node.start_mark,
+                "mapping keys must be hashable",
+                key_node.start_mark,
+            ) from None
+        if duplicate:
+            raise ConstructorError(
+                "while constructing configuration mapping",
+                node.start_mark,
+                "duplicate YAML mapping key",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
 
 
 class OperatingMode(StrEnum):
@@ -96,9 +134,10 @@ class UniverseConfig(StrictConfig):
     def validate_tickers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if not value or any(not ticker or ticker != ticker.strip() for ticker in value):
             raise ValueError("tickers must be non-empty symbols without surrounding whitespace")
-        if len(set(value)) != len(value):
+        normalized = tuple(ticker.upper() for ticker in value)
+        if len(set(normalized)) != len(normalized):
             raise ValueError("tickers must not contain duplicates")
-        return tuple(ticker.upper() for ticker in value)
+        return normalized
 
     @field_validator("directions")
     @classmethod
@@ -133,6 +172,12 @@ class ForecastingConfig(StrictConfig):
         if tuple(sorted(set(value))) != value:
             raise ValueError("horizons_seconds must be strictly increasing")
         return value
+
+    @model_validator(mode="after")
+    def horizons_align_to_candle_interval(self) -> ForecastingConfig:
+        if any(horizon % self.candle_interval_seconds for horizon in self.horizons_seconds):
+            raise ValueError("forecast horizons must align to candle_interval_seconds")
+        return self
 
 
 class RiskConfig(StrictConfig):
@@ -189,7 +234,7 @@ def load_config(path: str | Path) -> AppConfig:
         raise ConfigurationError(f"could not read configuration file: {config_path}") from exc
 
     try:
-        document = yaml.safe_load(text)
+        document = yaml.load(text, Loader=_UniqueKeySafeLoader)
     except yaml.YAMLError as exc:
         raise ConfigurationError(f"configuration is not valid safe YAML: {config_path}") from exc
 

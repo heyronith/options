@@ -36,6 +36,8 @@ flowchart TD
 ```
 Four schedules: hot path normalizes events, updates state and checks risk/orders/positions; pricing/ranking uses current valid forecasts on relevant changes; model workers run batched inference on new complete candles or validated intervals; analytics writer buffers observations asynchronously. Never block risk/order handling on model inference or analytical queries. Prioritize order events; discard/coalesce obsolete quote work only with explicit gap tracking. Every decision references exact as-of snapshot, model version, quote ages and forecast expiration. Use monotonic time for timeouts and UTC for persisted timestamps. Reprice on fresh quotes; invalidate forecasts when materially stale or incompatible. No assumption of HFT: measure actual Webull push/REST limits and network delay.
 
+Phase 1 replay uses a deterministic processing barrier: the replay producer publishes one event and does not advance the shared `ReplayClock` until every active subscriber acknowledges that its handler finished. Consumers must call `Subscription.acknowledge(event_id)` after processing. A stalled subscriber intentionally stalls replay rather than letting handlers observe a future as-of time. Queue-full or no-subscriber failures happen before delivery, leave the clock at the attempted event timestamp, and may be retried with the same event after the cause is cleared. A subscriber that closes after enqueue fails that event; recover from a reconciled checkpoint on a fresh bus. The live `publish` path remains non-blocking and reports queue overflow explicitly.
+
 ## 3. Proposed configuration (experimental, not optimized)
 ```yaml
 system:
@@ -74,6 +76,8 @@ The 5% full-premium cap allows at most $5 exposure before fees on $100; it may e
 
 ## 4. Internal schemas and components
 These are internal normalized contracts, not claims about Webull response fields. Version schemas. Prices per share in USD unless noted; monetary/account fields Decimal or integer ticks/cents. Float for models, annualized IV/rates in decimal, Greek units explicitly standardized (theta per day or second, vega per 1 vol point or unit, rho convention). UTC nanoseconds for persisted times; nullable fields must never be filled with fabricated values. Validate bid/ask, timestamp, units, corporate actions, session, contract multipliers and deliverables.
+
+The current event registry supports schema version 1 only and binds each `EventType` to exactly one payload model. Unknown versions and mismatched payloads fail at model validation and serialization; adding a version requires an explicit migration/compatibility policy. Configured forecast horizons must be integer multiples of the configured candle interval so future inference workers cannot silently consume misaligned horizons.
 
 ### 01 Configuration
 Pydantic typed YAML, validated at startup; disallow incompatible operating modes and unsafe settings. Config revision included in decisions.

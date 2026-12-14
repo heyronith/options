@@ -26,6 +26,23 @@ class BrokerDataError(ValueError):
     """The provider returned data outside the reviewed normalized contract."""
 
 
+class IncompleteSnapshotBatchError(BrokerDataError):
+    """A requested snapshot batch omitted one or more symbols."""
+
+    def __init__(
+        self,
+        requested_symbols: Sequence[str],
+        quotes: Sequence[OptionQuote],
+    ) -> None:
+        self.requested_symbols = tuple(requested_symbols)
+        self.quotes = tuple(quotes)
+        received = {quote.symbol for quote in self.quotes}
+        self.missing_symbols = tuple(
+            symbol for symbol in self.requested_symbols if symbol not in received
+        )
+        super().__init__(f"option snapshot batch is incomplete ({len(self.missing_symbols)} missing)")
+
+
 def _optional_decimal(record: Mapping[str, Any], field: str) -> Decimal | None:
     raw = record.get(field)
     if raw is None or raw == "":
@@ -66,12 +83,14 @@ def _timestamp_ms_to_ns(record: Mapping[str, Any], field: str, *, required: bool
     if isinstance(raw, bool) or isinstance(raw, float):
         raise BrokerDataError(f"invalid timestamp field: {field}")
     try:
-        timestamp_ms = int(raw)
-    except (TypeError, ValueError):
+        timestamp_ms = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
         raise BrokerDataError(f"invalid timestamp field: {field}") from None
-    if timestamp_ms <= 0:
+    if not timestamp_ms.is_finite() or timestamp_ms <= 0:
         raise BrokerDataError(f"invalid timestamp field: {field}")
-    return timestamp_ms * 1_000_000
+    if timestamp_ms != timestamp_ms.to_integral_value():
+        raise BrokerDataError(f"fractional timestamp field: {field}")
+    return int(timestamp_ms) * 1_000_000
 
 
 def _normalize_snapshot(record: Mapping[str, Any]) -> OptionQuote:
@@ -108,14 +127,23 @@ def _normalize_snapshot(record: Mapping[str, Any]) -> OptionQuote:
 
 
 class WebullReadOnlyAdapter:
-    """Normalize only the documented HTTP option-snapshot response."""
+    """Normalize documented snapshots and reject incomplete requested batches.
+
+    This adapter does not cache quotes. A missing symbol never reuses an older
+    quote or refreshes its age. It tracks symbol/instrument identity only and
+    fails closed if that identity changes during the adapter's lifetime.
+    """
 
     def __init__(self, transport: ReadOnlyGetTransport) -> None:
         self._transport = transport
+        self._instrument_ids_by_symbol: dict[str, str] = {}
+        self._symbols_by_instrument_id: dict[str, str] = {}
 
     async def get_option_snapshots(self, symbols: Sequence[str]) -> tuple[OptionQuote, ...]:
         if len(symbols) > MAX_OPTION_SYMBOLS_PER_REQUEST:
             raise ValueError("Webull option snapshot requests support at most 20 symbols")
+        if any(not isinstance(symbol, str) for symbol in symbols):
+            raise ValueError("each option symbol must be a string")
         if len(set(symbols)) != len(symbols):
             raise ValueError("option symbols must be unique")
         if any(not symbol or symbol != symbol.strip() or "," in symbol for symbol in symbols):
@@ -133,6 +161,7 @@ class WebullReadOnlyAdapter:
         requested = set(symbols)
         quotes: list[OptionQuote] = []
         returned: set[str] = set()
+        returned_instruments: set[str] = set()
         for record in response:
             if not isinstance(record, Mapping):
                 raise BrokerDataError("option snapshot records must be objects")
@@ -141,6 +170,23 @@ class WebullReadOnlyAdapter:
                 raise BrokerDataError("provider returned a symbol that was not requested")
             if quote.symbol in returned:
                 raise BrokerDataError("provider returned a duplicate option symbol")
+            if quote.instrument_id in returned_instruments:
+                raise BrokerDataError("provider returned a duplicate instrument identifier")
+            known_instrument = self._instrument_ids_by_symbol.get(quote.symbol)
+            if known_instrument is not None and known_instrument != quote.instrument_id:
+                raise BrokerDataError("option symbol changed instrument identity")
+            known_symbol = self._symbols_by_instrument_id.get(quote.instrument_id)
+            if known_symbol is not None and known_symbol != quote.symbol:
+                raise BrokerDataError("instrument identifier changed symbol identity")
             returned.add(quote.symbol)
+            returned_instruments.add(quote.instrument_id)
             quotes.append(quote)
+
+        missing = tuple(symbol for symbol in symbols if symbol not in returned)
+        if missing:
+            raise IncompleteSnapshotBatchError(symbols, quotes)
+
+        for quote in quotes:
+            self._instrument_ids_by_symbol[quote.symbol] = quote.instrument_id
+            self._symbols_by_instrument_id[quote.instrument_id] = quote.symbol
         return tuple(quotes)

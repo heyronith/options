@@ -12,6 +12,7 @@ from optionsbeta.broker.mock import MockFixtureError, MockReadOnlyBroker
 from optionsbeta.broker.webull_read_only import (
     OPTIONS_SNAPSHOT_PATH,
     BrokerDataError,
+    IncompleteSnapshotBatchError,
     WebullReadOnlyAdapter,
 )
 from optionsbeta.core.schemas import DataQuality
@@ -118,6 +119,86 @@ def test_malformed_or_unrequested_provider_data_fails_closed() -> None:
         missing_identifier = WebullReadOnlyAdapter(FakeReadOnlyTransport([documented_shape(instrument_id=None)]))
         with pytest.raises(BrokerDataError, match="string field"):
             await missing_identifier.get_option_snapshots(["SIM-20261214-P-100"])
+
+    asyncio.run(scenario())
+
+
+def test_empty_or_partial_response_reports_explicit_missing_symbols_without_cache_fallback() -> None:
+    async def scenario() -> None:
+        requested = ["SIM-20261214-P-100", "SIM-20261214-C-100"]
+        transport = FakeReadOnlyTransport(
+            [
+                documented_shape(symbol=requested[0], instrument_id="SIM-ID-1"),
+                documented_shape(symbol=requested[1], instrument_id="SIM-ID-2"),
+            ]
+        )
+        adapter = WebullReadOnlyAdapter(transport)
+        assert len(await adapter.get_option_snapshots(requested)) == 2
+
+        transport.response = []
+        with pytest.raises(IncompleteSnapshotBatchError) as empty_error:
+            await adapter.get_option_snapshots(requested)
+        assert empty_error.value.requested_symbols == tuple(requested)
+        assert empty_error.value.missing_symbols == tuple(requested)
+        assert empty_error.value.quotes == ()
+
+        partial_record = documented_shape(symbol=requested[0], instrument_id="SIM-ID-1")
+        transport.response = [partial_record]
+        with pytest.raises(IncompleteSnapshotBatchError) as partial_error:
+            await adapter.get_option_snapshots(requested)
+        assert partial_error.value.missing_symbols == (requested[1],)
+        assert tuple(quote.symbol for quote in partial_error.value.quotes) == (requested[0],)
+        assert all(quote.symbol != requested[1] for quote in partial_error.value.quotes)
+
+        calls_before_empty_request = len(transport.calls)
+        assert await adapter.get_option_snapshots([]) == ()
+        assert len(transport.calls) == calls_before_empty_request
+
+    asyncio.run(scenario())
+
+
+def test_duplicate_instrument_ids_and_identity_changes_are_rejected() -> None:
+    async def scenario() -> None:
+        first_symbol = "SIM-20261214-P-100"
+        second_symbol = "SIM-20261214-C-100"
+        duplicate_id_transport = FakeReadOnlyTransport(
+            [
+                documented_shape(symbol=first_symbol, instrument_id="SIM-ID-1"),
+                documented_shape(symbol=second_symbol, instrument_id="SIM-ID-1"),
+            ]
+        )
+        duplicate_adapter = WebullReadOnlyAdapter(duplicate_id_transport)
+        with pytest.raises(BrokerDataError, match="duplicate instrument"):
+            await duplicate_adapter.get_option_snapshots([first_symbol, second_symbol])
+
+        transport = FakeReadOnlyTransport(
+            [documented_shape(symbol=first_symbol, instrument_id="SIM-ID-1")]
+        )
+        adapter = WebullReadOnlyAdapter(transport)
+        assert len(await adapter.get_option_snapshots([first_symbol])) == 1
+
+        transport.response = [
+            documented_shape(symbol=first_symbol, instrument_id="SIM-ID-2")
+        ]
+        with pytest.raises(BrokerDataError, match="changed instrument identity"):
+            await adapter.get_option_snapshots([first_symbol])
+
+        transport.response = [
+            documented_shape(symbol=second_symbol, instrument_id="SIM-ID-1")
+        ]
+        with pytest.raises(BrokerDataError, match="changed symbol identity"):
+            await adapter.get_option_snapshots([second_symbol])
+
+    asyncio.run(scenario())
+
+
+def test_fractional_snapshot_timestamps_are_rejected_not_truncated() -> None:
+    async def scenario() -> None:
+        adapter = WebullReadOnlyAdapter(
+            FakeReadOnlyTransport([documented_shape(quote_time="1797260400000.5")])
+        )
+        with pytest.raises(BrokerDataError, match="fractional timestamp"):
+            await adapter.get_option_snapshots(["SIM-20261214-P-100"])
 
     asyncio.run(scenario())
 

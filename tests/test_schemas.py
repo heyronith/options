@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from optionsbeta.core.schemas import (
     DataQuality,
@@ -69,6 +70,87 @@ def test_event_envelope_payload_is_typed_and_immutable() -> None:
     with pytest.raises(ValidationError):
         event.payload = make_quote()
 
+
+def test_event_type_payload_mismatch_and_unknown_schema_versions_are_rejected() -> None:
+    quote = make_quote()
+    timestamp = quote.timestamp_ns
+
+    with pytest.raises(ValidationError, match="requires Candle payload"):
+        EventEnvelope[OptionQuote](
+            event_id=uuid4(),
+            event_type=EventType.CANDLE,
+            schema_version=1,
+            source="synthetic-test",
+            received_timestamp_ns=timestamp,
+            payload=quote,
+        )
+
+    with pytest.raises(ValidationError, match="unsupported event schema version"):
+        EventEnvelope[OptionQuote](
+            event_id=uuid4(),
+            event_type=EventType.OPTION_QUOTE,
+            schema_version=2,
+            source="synthetic-test",
+            received_timestamp_ns=timestamp,
+            payload=quote,
+        )
+
+
+def test_event_envelope_serialization_revalidates_contract_and_round_trips() -> None:
+    quote = make_quote()
+    event = EventEnvelope[OptionQuote](
+        event_id=uuid4(),
+        event_type=EventType.OPTION_QUOTE,
+        schema_version=1,
+        source="synthetic-test",
+        source_timestamp_ns=quote.timestamp_ns,
+        received_timestamp_ns=quote.timestamp_ns,
+        payload=quote,
+    )
+
+    restored = EventEnvelope[OptionQuote].model_validate_json(event.model_dump_json())
+    assert restored == event
+
+    invalid_constructed_event = EventEnvelope[OptionQuote].model_construct(
+        event_id=uuid4(),
+        event_type=EventType.CANDLE,
+        schema_version=1,
+        source="synthetic-test",
+        received_timestamp_ns=quote.timestamp_ns,
+        payload=quote,
+    )
+    with pytest.raises(PydanticSerializationError, match="requires Candle payload"):
+        invalid_constructed_event.model_dump_json()
+
+    unsupported_constructed_event = EventEnvelope[OptionQuote].model_construct(
+        event_id=uuid4(),
+        event_type=EventType.OPTION_QUOTE,
+        schema_version=7,
+        source="synthetic-test",
+        received_timestamp_ns=quote.timestamp_ns,
+        payload=quote,
+    )
+    with pytest.raises(PydanticSerializationError, match="unsupported event schema version"):
+        unsupported_constructed_event.model_dump_json()
+
+    invalid_constructed_quote = OptionQuote.model_construct(
+        instrument_id="SIM-INVALID",
+        symbol="SIM-INVALID",
+        timestamp_ns=quote.timestamp_ns,
+        bid=Decimal("2.00"),
+        ask=Decimal("1.00"),
+        data_quality=DataQuality.SYNTHETIC,
+    )
+    invalid_payload_event = EventEnvelope[OptionQuote].model_construct(
+        event_id=uuid4(),
+        event_type=EventType.OPTION_QUOTE,
+        schema_version=1,
+        source="synthetic-test",
+        received_timestamp_ns=quote.timestamp_ns,
+        payload=invalid_constructed_quote,
+    )
+    with pytest.raises(PydanticSerializationError, match="ask must not be below bid"):
+        invalid_payload_event.model_dump_json()
 
 def test_schema_defaults_are_conservative_and_feature_missingness_is_explicit() -> None:
     underlying = UnderlyingQuote(symbol="SPY", timestamp_ns=1)

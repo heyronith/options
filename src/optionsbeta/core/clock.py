@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from typing import Protocol
 
 
@@ -28,6 +31,7 @@ class ReplayClock:
             raise ValueError("start_utc_ns must be positive")
         self._utc_ns = start_utc_ns
         self._monotonic_ns = 0
+        self._replay_lock = asyncio.Lock()
 
     def utc_now_ns(self) -> int:
         return self._utc_ns
@@ -41,3 +45,9 @@ class ReplayClock:
         delta = timestamp_ns - self._utc_ns
         self._utc_ns = timestamp_ns
         self._monotonic_ns += delta
+
+    @asynccontextmanager
+    async def replay_session(self) -> AsyncIterator[None]:
+        """Serialize producers sharing this clock for one replay session."""
+        async with self._replay_lock:
+            yield

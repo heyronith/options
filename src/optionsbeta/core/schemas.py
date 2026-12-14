@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Generic, TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    model_serializer,
+    model_validator,
+)
 
 
 def _parse_decimal(value: object) -> Decimal:
@@ -219,6 +228,49 @@ class AccountState(ImmutableModel):
 PayloadT = TypeVar("PayloadT", bound=ImmutableModel)
 
 
+EVENT_SCHEMA_VERSIONS: Mapping[EventType, int] = MappingProxyType({
+    EventType.UNDERLYING_QUOTE: 1,
+    EventType.OPTION_QUOTE: 1,
+    EventType.CANDLE: 1,
+    EventType.FEATURE_SNAPSHOT: 1,
+    EventType.ACCOUNT_STATE: 1,
+})
+EVENT_PAYLOAD_TYPES: Mapping[EventType, type[ImmutableModel]] = MappingProxyType({
+    EventType.UNDERLYING_QUOTE: UnderlyingQuote,
+    EventType.OPTION_QUOTE: OptionQuote,
+    EventType.CANDLE: Candle,
+    EventType.FEATURE_SNAPSHOT: FeatureSnapshot,
+    EventType.ACCOUNT_STATE: AccountState,
+})
+
+
+def _validate_event_contract(
+    event_type: EventType,
+    schema_version: int,
+    payload: ImmutableModel,
+    *,
+    revalidate_payload: bool = False,
+) -> None:
+    """Enforce the v1 event registry at validation and serialization edges.
+
+    A new event version must add an explicit supported-version entry and a
+    migration/compatibility test before it is accepted. Unknown versions are
+    never interpreted as the current schema.
+    """
+    supported_version = EVENT_SCHEMA_VERSIONS.get(event_type)
+    if supported_version is None or schema_version != supported_version:
+        raise ValueError("unsupported event schema version")
+    expected_payload = EVENT_PAYLOAD_TYPES[event_type]
+    if not isinstance(payload, expected_payload):
+        raise ValueError(
+            f"event type {event_type.value} requires {expected_payload.__name__} payload"
+        )
+    if revalidate_payload:
+        # Revalidate a mapping snapshot rather than the model instance. Pydantic
+        # otherwise trusts model_construct() objects at serialization boundaries.
+        expected_payload.model_validate(payload.model_dump(mode="python"))
+
+
 class EventEnvelope(ImmutableModel, Generic[PayloadT]):
     event_id: UUID
     event_type: EventType
@@ -228,3 +280,18 @@ class EventEnvelope(ImmutableModel, Generic[PayloadT]):
     received_timestamp_ns: TimestampNs
     sequence_number: NonNegativeInt | None = None
     payload: PayloadT
+
+    @model_validator(mode="after")
+    def validate_event_contract(self) -> EventEnvelope[PayloadT]:
+        _validate_event_contract(self.event_type, self.schema_version, self.payload)
+        return self
+
+    @model_serializer(mode="wrap")
+    def validate_before_serialization(self, handler):
+        _validate_event_contract(
+            self.event_type,
+            self.schema_version,
+            self.payload,
+            revalidate_payload=True,
+        )
+        return handler(self)

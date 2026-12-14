@@ -14,6 +14,8 @@ Use CPython 3.12.13 from `.python-version`; `uv` will select or install that int
 
 `config/system.yaml` defaults to offline replay and a mock broker. The mock quote fixture is synthetic and is not an observed market record. The Webull adapter is a read-only transport boundary tested with a fake client; no authentication, account access, network call, order method, fill, forecast or strategy is implemented.
 
+Replay processes one event at a time: consumers must acknowledge an event only after its handler finishes, and replay will not advance its shared clock until all subscribers acknowledge. Webull snapshot batches that omit requested symbols raise `IncompleteSnapshotBatchError`; the adapter never fills gaps from cached quotes.
+
 The Phase 0 API and dependency findings, unresolved assumptions, and documented Webull option-data limitations are in [PHASE0_AUDIT.md](PHASE0_AUDIT.md). In particular, the reviewed Webull market stream does not document options, and its option history does not include historical bid/ask quotes.
 
 ## Development and review
