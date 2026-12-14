@@ -80,10 +80,63 @@ def _clients(
     return WebullHTTP(client), MQTT(factory, {stock: category}, capacity=32, admit=admit)
 
 
+def history_shape(body: object, option: str, expected_id: str | None) -> dict:
+    """Only emit counts and known field/type checks, never provider keys or values."""
+    info = {}
+
+    def describe(value: object, level: int) -> None:
+        if level > 5:
+            return
+        if isinstance(value, list):
+            info[f"count_{level}"] = len(value)
+            if value:
+                describe(value[0], level + 1)
+        elif isinstance(value, dict):
+            fields = (
+                "result",
+                "symbol",
+                "instrument_id",
+                "time",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "data",
+                "bars",
+                "timestamp",
+            )
+            info[f"fields_{level}"] = [key for key in fields if key in value]
+            if "symbol" in value:
+                info["symbol_matches"] = value["symbol"] == option
+            if "instrument_id" in value:
+                info["identity_matches"] = value["instrument_id"] == expected_id
+            if "time" in value:
+                stamp = value["time"]
+                info["time_kind"] = "integer" if type(stamp) is int else "other"
+                if isinstance(stamp, str):
+                    info["time_kind"] = "digits" if stamp.isdigit() else "text"
+                if isinstance(stamp, (str, int)) and str(stamp).isdigit():
+                    info["digits"] = len(str(stamp))
+                try:
+                    info["aware_iso"] = datetime.fromisoformat(stamp).tzinfo is not None
+                except (TypeError, ValueError):
+                    info["aware_iso"] = False
+            if level < 5:
+                nested = next((v for v in value.values() if isinstance(v, (list, dict))), None)
+                if nested is not None:
+                    describe(nested, level + 1)
+
+    describe(body, 0)
+    return info
+
+
 def history_coverage(body: object, option: str, expected_id: str | None) -> dict[str, int]:
-    if not isinstance(body, dict) or not isinstance(body.get("result"), list):
+    # The 2026-12-14 production response was a bare array of symbol groups.
+    # The published v3 reference also specifies an outer result object.
+    records = body.get("result") if isinstance(body, dict) else body
+    if not isinstance(records, list):
         raise ProviderError(Failure.MALFORMED)
-    records = body["result"]
     if not records:
         return {"bars": 0}
     if len(records) != 1 or not isinstance(records[0], dict):
@@ -94,7 +147,8 @@ def history_coverage(body: object, option: str, expected_id: str | None) -> dict
         not isinstance(bars, list)
         or len(bars) > 200
         or group.get("symbol") != option
-        or not group.get("instrument_id")
+        or not isinstance(group.get("instrument_id"), str)
+        or not group["instrument_id"].strip()
         or (expected_id and group["instrument_id"] != expected_id)
     ):
         raise ProviderError(Failure.MALFORMED)
@@ -105,7 +159,19 @@ def history_coverage(body: object, option: str, expected_id: str | None) -> dict
             or not {"time", "open", "high", "low", "close", "volume"} <= bar.keys()
         ):
             raise ProviderError(Failure.MALFORMED)
-        stamp = datetime.fromisoformat(bar["time"])
+        try:
+            stamp = datetime.fromisoformat(bar["time"])
+            fields = [bar[k] for k in ("open", "high", "low", "close", "volume")]
+            if any(isinstance(v, (bool, float)) for v in fields):
+                raise ValueError
+            values = tuple(Decimal(v) for v in fields)
+        except (ValueError, TypeError, InvalidOperation):
+            raise ProviderError(Failure.MALFORMED) from None
+        if any(not v.is_finite() or v < 0 for v in values):
+            raise ProviderError(Failure.MALFORMED)
+        opening, high, low, close, _ = values
+        if low > min(opening, close) or high < max(opening, close):
+            raise ProviderError(Failure.MALFORMED)
         if stamp.tzinfo is None or stamp in times:
             raise ProviderError(Failure.MALFORMED)
         times.add(stamp.astimezone(timezone.utc))
@@ -237,6 +303,7 @@ async def diagnose(
         if not option:
             raise ProviderError(Failure.INCOMPLETE)
         body = await budgets.call(Endpoint.BARS, lambda: http.history(option))
+        result["bar_schema"] = history_shape(body, option, option_id)
         result.update(history_coverage(body, option, option_id))
 
     async def mqtt():
@@ -246,10 +313,14 @@ async def diagnose(
                 await stream.subscribe((stock,))
                 result["subscription_ack"] = True
                 item = await stream.receive()
+                result["mqtt_symbol_matches"] = item.quote.symbol == stock
+                result["mqtt_id_matches"] = item.provider_id == ids.get(stock)
                 if item.quote.symbol != stock or item.provider_id != ids.get(stock):
                     raise ProviderError(Failure.MALFORMED)
                 result["mqtt_age_ns"] = clock.utc_now_ns() - item.quote.timestamp_ns
         finally:
+            if isinstance(stream, MQTT):
+                result["stream_diagnostics"] = stream.diagnostics()
             await stream.close()
 
     try:

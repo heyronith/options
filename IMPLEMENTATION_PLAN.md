@@ -29,7 +29,7 @@ The offline implementation is available on `phase-02-market-data`. The following
 | 2F | Opt-in, aggregate-only read-only validation with local credentials | `test_probe.py` |
 | 2G | Supervised ingestion and deterministic repeatable snapshots across replacement and reconnect | `test_runtime.py` |
 
-Before closing Phase 2, record the authorized connectivity findings and unresolved access, data rights, market coverage or contract terms. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started.
+The production probes verified login, stock depth, MQTT quote decoding, contract pagination and option snapshot access. Before closing Phase 2, recheck the corrected historical bar parser and regular-session freshness, and resolve data rights and contract terms. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

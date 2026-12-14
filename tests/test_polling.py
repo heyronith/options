@@ -153,3 +153,22 @@ def test_replace_during_request_and_busy_backpressure():
         assert (await p.step()).usable == ("L",)
 
     asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_transient_failure_blocks_books_during_retry_backoff():
+    async def run():
+        poller, broker, clock = await setup("P")
+        assert (await poller.step()).usable == ("P",)
+        broker.mode = "timeout"
+
+        async def retry_wait(delay):
+            assert poller.failed == {"P"}
+            assert poller.state.latest("P", clock.utc_now_ns(), SECOND) is None
+            await clock.sleep(delay)
+            broker.mode = "normal"
+
+        poller.budgets.sleep = retry_wait
+        report = await poller.step()
+        assert report.attempts == 2 and report.usable == ("P",) and not poller.failed
+
+    asyncio.run(run())

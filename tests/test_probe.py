@@ -193,3 +193,46 @@ def test_pending_login_is_bounded_and_never_reissued(capsys):
         assert "synthetic-private" not in str(capsys.readouterr()) + str(result)
 
     asyncio.run(run())
+
+
+def test_diagnostics_exclude_payloads_and_unrecognized_field_names():
+    from optionsbeta.market_data.probe import history_shape
+
+    hidden = "synthetic-private"
+    body = {
+        "result": [
+            {
+                "symbol": hidden,
+                "instrument_id": hidden,
+                "result": [{"time": "2026-12-14T16:01:00+0000", hidden: hidden}],
+            }
+        ]
+    }
+    diagnosis = history_shape(body, "SIM", "id")
+    assert hidden not in json.dumps(diagnosis)
+    assert not diagnosis["identity_matches"] and diagnosis["aware_iso"]
+
+
+def test_synthetic_bare_history_array_matches_documented_wrapper():
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+    rows = [
+        dict(
+            time=(start + timedelta(minutes=i)).isoformat(),
+            open="1.00",
+            low="0.98",
+            high="1.10",
+            close="1.05",
+            volume="2",
+        )
+        for i in range(200)
+    ]
+    body = [dict(symbol="SIM", instrument_id="id", result=rows)]
+    assert history_coverage(body, "SIM", "id") == {"bars": 200, "span_seconds": 199 * 60}
+    assert history_coverage({"result": body}, "SIM", "id") == history_coverage(body, "SIM", "id")
+    with pytest.raises(ProviderError):
+        history_coverage(body, "SIM", "wrong")
+    rows[-1]["high"] = "0.01"
+    with pytest.raises(ProviderError):
+        history_coverage(body, "SIM", "id")

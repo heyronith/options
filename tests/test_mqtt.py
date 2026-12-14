@@ -97,3 +97,22 @@ def test_bounded_callbacks_disconnect_and_late_generation():
         assert transport.overflows == transport.peak == 1
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_status_notice_is_not_a_book_and_preemption_or_drop_fails_closed():
+    from optionsbeta.market_data.mqtt import _Bridge
+
+    async def run():
+        bridge = _Bridge(2, lambda: 10_000_000)
+        bridge.message(None, "notice", {"type": "1001", "drop": 0})
+        assert bridge.notices == 1 and not bridge.inbox and bridge.failure is None
+        bridge.message(None, "notice", {"type": "1002", "content": "synthetic-private"})
+        with pytest.raises(ProviderError, match="denied"):
+            await bridge.wait()
+        assert bridge.reason == "preemption"
+        bridge = _Bridge(2, lambda: 10_000_000)
+        bridge.message(None, "notice", {"type": "1001", "drop": 1})
+        with pytest.raises(ProviderError, match="malformed"):
+            await bridge.wait()
+
+    asyncio.run(run())

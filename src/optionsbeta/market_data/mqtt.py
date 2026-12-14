@@ -38,6 +38,8 @@ class _Bridge:
         self.pending = self.connected = self.ack = self.closed = False
         self.failure: Failure | None = None
         self.peak = 0
+        self.reason: str | None = None
+        self.notices = 0
 
     def _notify(self) -> None:
         with self.lock:
@@ -66,12 +68,39 @@ class _Bridge:
             self.ack = True
             self._signal()
 
-    def message(self, client: StreamingClient, topic: str, payload: QuoteResult) -> None:
+    def message(self, client: StreamingClient, topic: str, payload: QuoteResult | dict) -> None:
         try:
-            if topic != "quote":
-                raise ValueError("unexpected message")
+            if topic == "notice" and isinstance(payload, dict):
+                # 3.1.3 NoticeDecoder distinguishes status (1001) and preemption (1002).
+                self.notices += 1
+                kind = str(payload.get("type"))
+                if kind == "1002":
+                    self.reason = "preemption"
+                    self.fail(Failure.DENIED)
+                    return
+                if kind == "1001" and str(payload.get("drop")) == "0":
+                    return
+                self.reason = "drop_or_unknown_notice"
+                self.fail(Failure.MALFORMED)
+                return
+            if topic != "quote" or not isinstance(payload, QuoteResult):
+                self.reason = "unexpected_topic"
+                self.fail(Failure.MALFORMED)
+                return
             item = decode_quote(payload, self.now())
         except Exception:
+            self.reason = "decode"
+            if isinstance(payload, QuoteResult):
+                if not payload.basic.instrument_id or not payload.basic.symbol:
+                    self.reason = "identity"
+                elif not payload.bids or not payload.asks:
+                    self.reason = "one_sided"
+                elif payload.basic.timestamp * 1_000_000 > self.now():
+                    self.reason = "future"
+                elif any(not x.size.isdigit() for x in (*payload.bids, *payload.asks)):
+                    self.reason = "size_format"
+                else:
+                    self.reason = "invalid_levels"
             self.fail(Failure.MALFORMED)
             return
         with self.lock:
@@ -124,6 +153,10 @@ class MQTT:
         self._thread: threading.Thread | None = None
         self._operation: asyncio.Task | None = None
         self.peak = self.overflows = 0
+
+    def diagnostics(self) -> dict:
+        b = self._bridge
+        return {"notices": b.notices, "peak": b.peak, "reason": b.reason} if b else {}
 
     @property
     def healthy(self) -> bool:

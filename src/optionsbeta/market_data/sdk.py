@@ -1,4 +1,4 @@
-"""Webull 3.1.3. Only typed market queries can reach ApiClient.get_response."""
+"""Webull 3.1.3. Typed authentication and market-data requests only."""
 
 import asyncio
 import math

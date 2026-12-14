@@ -156,6 +156,11 @@ class Poller:
                 failure = Failure.INCOMPLETE
                 break
             except ProviderError as exc:
+                if current() and exc.kind != Failure.OBSOLETE:
+                    # No healthy window between a failed call and a delayed retry.
+                    self.failed.update(symbols)
+                    for symbol in symbols:
+                        self.state.suppress(self.contracts[symbol].instrument_id)
                 if (
                     attempts <= self.policy.retries
                     and current()
