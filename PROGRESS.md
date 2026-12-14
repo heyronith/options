@@ -1,5 +1,12 @@
 # Project progress
 
+## Phase 2 start — 2026-12-14
+
+- Independent review accepted Phase 0/1 at `da63945a0239be8f689dd4a3b47b7696230928af`. The owner authorized merge; PR #1 merged as `40d63488f51a348510e690c3e4f77c3a331459c9`. Phase 2 branch: `phase-02-market-data`.
+- Owner approved Webull exclusively: equity MQTT and prioritized option HTTP snapshots, no alternative providers or new paid subscriptions. No permission was given to access credentials or send authenticated requests.
+- Current official [streaming guide](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) lists equities but not options. The [SDK guide](https://developer.webull.com/apis/docs/market-data-api/getting-started/) documents `DataStreamingClient`, callbacks, `subscribe` and `connect_and_loop_forever`. The [FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/) says reconnect requires resubscription and missed messages are not replayed. Option [snapshot documentation](https://developer.webull.com/apis/docs/reference/option-snapshot/) defines `quote_time` as the bid/ask update time, distinct from response latency, and limits batches to 20 symbols. [Permissions](https://developer.webull.com/apis/docs/market-data-api/overview/) list OpenAPI equity and OPRA non-display permissions; the owner reports existing access, but exact entitlements, rights and retention remain unverified.
+- Phase 2 implementation, SDK compatibility, authenticated connectivity, historical coverage and latency measurements are not complete. No real data, credentials or orders were accessed. Resume by verifying exact SDK methods and response schemas and implementing the approved components with deterministic fixtures; do not claim completion before acceptance tests and independent review.
+
 Status: Phase 0 audit complete; Phase 1 scaffold complete. No brokerage account access, credentials, real market data, model benchmark, historical performance evaluation, order submission, or live trading has occurred.
 
 ## Phase 0 audit

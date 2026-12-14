@@ -6,6 +6,10 @@ Status: proposed design, not implemented or empirically validated. Objective: ev
 Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorch, official Webull SDK, Kronos-mini/small, Chronos-2, OpenGreeks, QuantLib, SQLite, PyArrow/Parquet, DuckDB, pytest. Verify versions, weight licenses, dependencies, ARM64/MPS/CPU compatibility and actual APIs. Repositories: https://github.com/shiyu-coder/Kronos ; https://github.com/amazon-science/chronos-forecasting ; https://huggingface.co/amazon/chronos-2 ; https://github.com/marketcalls/opengreeks ; https://www.quantlib.org/ ; https://developer.webull.com/ . These are candidate integrations, not guaranteed interoperable or profitable. Use free local components; broker data entitlements, storage permissions and trading fees are separate. NautilusTrader deferred; custom order management is a significant engineering burden.
 
 ## 2. Architecture and runtime flow
+
+### Phase 2 approved provider decision
+
+The owner approved Webull as the exclusive market-data and intended execution provider, using supported underlying MQTT data and prioritized HTTP option snapshots. No alternative data provider or new paid subscription is authorized. Actual account permissions, retention and usage rights remain to be verified without accessing credentials. Implement polling with centrally managed limits and configurable headroom; prioritize active positions, then eligible contracts by relevance and liquidity. Compare provider quote time with decision time separately from HTTP request latency. Reconnection must resubscribe and record a gap: Webull does not replay missed MQTT messages. Reject unsupported or insufficient contract metadata rather than assume deliverables. All connectivity remains read-only and disabled by default.
 ```mermaid
 flowchart TD
   C[Validated configuration] --> B[Webull adapter]
