@@ -66,9 +66,28 @@ def test_incomplete_conflicting_or_unverified_chain_never_published():
                   (page(dict(row, underlying="XYZ")),), ({"rows": []},)]:
         with pytest.raises(ProviderError, match="malformed"):
             refresh(*pages)
-    with pytest.raises(ProviderError, match="unsupported"):
+    with pytest.raises(ProviderError, match="malformed"):
         refresh(page(row), synthetic=False)
     with pytest.raises(ProviderError, match="overload"):
         refresh(more, max_pages=1)
     with pytest.raises(ProviderError, match="overload"):
         refresh(page(row, row), max_records=1)
+
+
+def test_documented_shape_requires_independent_expiry_and_tick():
+    from optionsbeta.market_data.webull_contracts import Terms
+    row = dict(instrument_id="id", symbol="SIM-OPT", status="LISTING", tradable_status="OC",
+               expiration_date="2026-12-14", root_symbol="SIM", underlying_symbol="SIM",
+               underlying_instrument_id="stock", underlying_type="EQUITY_CALL_OPTION",
+               option_type="CALL", style="AMERICAN", strike_price="1", multiplier="100",
+               settlement_method="PHYSICAL", currency="USD", def_type="STANDARD",
+               deliverables=[dict(asset_type="EQUITY", symbol="SIM", instrument_id="stock",
+                                  amount="100", allocation_percentage="100", settlement_type="T_1",
+                                  settlement_method="PHYSICAL", settlement_status="REGULAR")])
+    def check(**kwargs):
+        return refresh({"data": [row]}, synthetic=False, **kwargs)
+    assert check().rejected == 1
+    terms = {"id": Terms(NOW + 1000, Decimal(".01"), "stock")}
+    assert len(check(terms=terms).contracts) == 1
+    row["deliverables"][0]["amount"] = "99"
+    assert check(terms=terms).rejected == 1

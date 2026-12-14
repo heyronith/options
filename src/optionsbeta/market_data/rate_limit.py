@@ -44,6 +44,7 @@ class RollingRateLimit:
 
 
 class Endpoint(StrEnum):
+    DEPTH = "depth"
     STOCKS = "stocks"
     OPTIONS = "options"
     CONTRACTS = "contracts"

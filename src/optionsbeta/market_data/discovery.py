@@ -1,6 +1,6 @@
 """Bounded, atomic chain refresh. No inferred production response fields."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -10,7 +10,7 @@ from optionsbeta.config import UniverseConfig
 from optionsbeta.core.schemas import OptionContract
 from .sdk import Failure, ProviderError
 from .state import identity, standard
-from .webull_contracts import ContractRequest
+from .webull_contracts import ContractRequest, Terms, documented_row
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -70,19 +70,23 @@ def synthetic_page(body: object) -> Page:
     return Page(tuple(body["rows"]), body["terminal"], body["token"])
 
 
-def unverified_webull_page(body: object) -> Page:
-    raise ProviderError(Failure.UNSUPPORTED)
+def webull_page(body: object) -> Page:
+    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+        raise ProviderError(Failure.MALFORMED)
+    return Page(tuple(body["data"]), "pagination_key" not in body, body.get("pagination_key"))
 
 
 class Discovery:
     def __init__(self, config: UniverseConfig, fetch: Callable[[ContractRequest], Awaitable[object]],
-                 *, synthetic: bool = False, max_pages: int = 100, max_records: int = 25000):
+                 *, synthetic: bool = False, terms: Mapping[str, Terms] | None = None,
+                 max_pages: int = 100, max_records: int = 25000):
         if (min(max_pages, max_records) <= 0 or not all(map(identity, config.tickers))
                 or len(config.tickers) > max_pages):
             raise ValueError("invalid discovery limits")
         self.config, self.fetch = config, fetch
         self.synthetic = synthetic
-        self.decode = synthetic_page if synthetic else unverified_webull_page
+        self.decode = synthetic_page if synthetic else webull_page
+        self.terms = terms or {}
         self.max_pages, self.max_records = max_pages, max_records
 
     async def refresh(self, now_ns: int) -> Universe:
@@ -106,10 +110,10 @@ class Discovery:
                     if not isinstance(row, dict):
                         rejected += 1
                         continue
-                    key, symbol = row.get("instrument_id"), row.get("option_symbol")
+                    key, symbol = row.get("instrument_id"), row.get("option_symbol" if self.synthetic else "symbol")
                     if identity(key):
                         if key in identities:
-                            if identities[key] != row or row.get("underlying") != stock:
+                            if identities[key] != row or row.get("underlying" if self.synthetic else "underlying_symbol") != stock:
                                 raise ProviderError(Failure.MALFORMED)
                             duplicates += 1
                             continue
@@ -119,9 +123,10 @@ class Discovery:
                             raise ProviderError(Failure.MALFORMED)
                         symbols[symbol] = key
                     try:
-                        c = OptionContract.model_validate(row)
+                        values = row if self.synthetic else documented_row(row, self.terms)
+                        c = OptionContract.model_validate(values)
                         dte = (market_date(c.expiration_timestamp_ns) - today).days
-                    except (ValueError, OverflowError, OSError):
+                    except (ValueError, OverflowError, OSError, KeyError, TypeError):
                         rejected += 1
                         continue
                     if c.underlying != stock:

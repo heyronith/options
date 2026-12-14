@@ -10,6 +10,8 @@ from typing import Protocol
 
 from webull.core.exception.exceptions import ClientException, ServerException
 from webull.core.request import ApiRequest
+from webull.core.http.initializer.config.bean.query_config_request import GetConfigRequest
+from webull.data.request.get_quotes_request import GetQuotesRequest
 from webull.data.request.get_option_bars_request import GetOptionBarsRequest
 from webull.data.request.get_option_contracts_request_v2 import GetOptionContractsRequestV2
 from webull.data.request.get_option_snapshot_request import GetOptionSnapshotRequest
@@ -162,6 +164,20 @@ class WebullHTTP:
         request = GetSnapshotRequest()
         request.set_symbols(list(symbols))
         request.set_category(category)
+        return await self._send(request)
+
+    async def check_config(self) -> None:
+        body = await self._send(GetConfigRequest())
+        if not isinstance(body, dict) or body.get("token_check_enabled") is not False:
+            raise ProviderError(Failure.UNSUPPORTED)
+
+    async def depth(self, symbol: str, category: str) -> object:
+        stock_symbols((symbol,), category)
+        request = GetQuotesRequest()
+        request.set_symbol(symbol)
+        request.set_category(category)
+        request.set_depth("1")
+        request.set_overnight_required("false")
         return await self._send(request)
 
     async def history(self, symbol: str) -> object:
