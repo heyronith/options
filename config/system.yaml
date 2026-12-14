@@ -1,0 +1,39 @@
+system:
+  mode: offline_replay
+  timezone: America/New_York
+  currency: USD
+  starting_capital: "100.00"
+
+broker:
+  provider: mock
+  environment: sandbox
+
+universe:
+  tickers: [SPY, QQQ, NVDA, AAPL, TSLA]
+  directions: [CALL, PUT]
+  min_dte: 0
+  max_dte: 30
+  allow_short_options: false
+  allow_overnight: false
+
+forecasting:
+  horizons_seconds: [60, 180, 300, 600, 900]
+  candle_interval_seconds: 60
+  context_bars: 256
+  kronos_model: Kronos-mini
+  chronos_model: chronos-2
+  inference_device: auto
+
+risk:
+  max_trade_risk_pct: "5.00"
+  max_daily_loss_pct: "5.00"
+  max_open_positions: 1
+  require_settled_cash: true
+  allow_leverage: false
+
+execution:
+  max_holding_seconds: 900
+  order_timeout_seconds: 5
+  entry_order_type: LIMIT
+  order_submission_enabled: false
+  live_trading_enabled: false

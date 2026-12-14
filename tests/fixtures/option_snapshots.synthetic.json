@@ -1,0 +1,29 @@
+{
+  "fixture_metadata": {
+    "origin": "synthetic",
+    "simulated": true,
+    "description": "Invented test values for schema and replay tests; not market observations."
+  },
+  "snapshots": [
+    {
+      "instrument_id": "SIM-INSTRUMENT-0001",
+      "symbol": "SIM-20261214-C-100",
+      "timestamp_ns": 1797260400000000000,
+      "bid": "1.00",
+      "ask": "1.10",
+      "last": "1.05",
+      "bid_size": 1,
+      "ask_size": 2,
+      "volume": 4,
+      "open_interest": 12,
+      "implied_volatility": null,
+      "delta": null,
+      "gamma": null,
+      "theta": null,
+      "vega": null,
+      "rho": null,
+      "last_trade_timestamp_ns": 1797260399000000000,
+      "data_quality": "synthetic"
+    }
+  ]
+}

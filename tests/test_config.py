@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from optionsbeta.config import ConfigurationError, OperatingMode, load_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_default_config_is_offline_and_never_submits_orders() -> None:
+    config = load_config(ROOT / "config" / "system.yaml")
+
+    assert config.system.mode is OperatingMode.OFFLINE_REPLAY
+    assert config.broker.provider.value == "mock"
+    assert config.execution.order_submission_enabled is False
+    assert config.execution.live_trading_enabled is False
+    assert config.risk.max_trade_risk_pct == 5
+
+
+@pytest.mark.parametrize(
+    "unsafe_fragment",
+    [
+        "  mode: live\n",
+        "  allow_short_options: true\n",
+        "  allow_overnight: true\n",
+        "  allow_leverage: true\n",
+        "  max_trade_risk_pct: '5.01'\n",
+        "  max_daily_loss_pct: '6.00'\n",
+        "  order_submission_enabled: true\n",
+        "  live_trading_enabled: true\n",
+    ],
+)
+def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) -> None:
+    valid = (ROOT / "config" / "system.yaml").read_text(encoding="utf-8")
+    if unsafe_fragment.startswith("  mode:"):
+        valid = valid.replace("  mode: offline_replay", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  allow_short_options"):
+        valid = valid.replace("  allow_short_options: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  allow_overnight"):
+        valid = valid.replace("  allow_overnight: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  allow_leverage"):
+        valid = valid.replace("  allow_leverage: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  max_trade"):
+        valid = valid.replace('  max_trade_risk_pct: "5.00"', unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  max_daily"):
+        valid = valid.replace('  max_daily_loss_pct: "5.00"', unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  order_submission"):
+        valid = valid.replace("  order_submission_enabled: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  live_trading"):
+        valid = valid.replace("  live_trading_enabled: false", unsafe_fragment.rstrip())
+
+    path = tmp_path / "unsafe.yaml"
+    path.write_text(valid, encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        load_config(path)
+
+
+def test_yaml_python_object_tags_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "unsafe.yaml"
+    path.write_text("!!python/object/apply:os.system ['true']\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError):
+        load_config(path)
+
+
+def test_unknown_configuration_fields_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "unknown.yaml"
+    path.write_text("system:\n  mode: offline_replay\n  secret: should-not-be-accepted\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="failed schema validation") as error:
+        load_config(path)
+    assert "should-not-be-accepted" not in str(error.value)
