@@ -30,6 +30,8 @@ id_ed25519*
 data/
 datasets/
 market_data/
+!src/optionsbeta/market_data/
+!src/optionsbeta/market_data/*.py
 *.csv
 *.parquet
 *.feather

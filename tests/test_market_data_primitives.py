@@ -1,0 +1,56 @@
+from decimal import Decimal
+
+import pytest
+
+from optionsbeta.core.schemas import Candle, OptionQuote, UnderlyingQuote
+from optionsbeta.market_data.rate_limit import RollingRateLimit
+from optionsbeta.market_data.scheduler import Candidate, PollScheduler, Priority
+from optionsbeta.market_data.state import MarketState, Observation, Update
+
+
+def test_rate_limit_counts_attempts_and_waits_after_restart() -> None:
+    limiter = RollingRateLimit(5, 100, Decimal("0.2"), start_ns=10)
+    assert limiter.capacity == 4
+    assert limiter.reserve(109) == 1
+    assert [limiter.reserve(110) for _ in range(5)] == [0, 0, 0, 0, 100]
+    with pytest.raises(ValueError):
+        limiter.reserve(109)
+    assert limiter.reserve(210) == 0
+
+
+def test_scheduler_prioritizes_positions_and_does_not_retry_failure_early() -> None:
+    scheduler = PollScheduler(3)
+    scheduler.replace((Candidate("B", Priority.LIQUID, 20), Candidate("A", Priority.POSITION, 10)))
+    assert scheduler.due(0, batch_size=1) == ("A",)
+    scheduler.mark_attempt(("A",), 0)
+    assert scheduler.due(5) == ("B",)
+    scheduler.mark_attempt(("B",), 5)
+    assert scheduler.due(9) == ()
+    assert scheduler.due(10) == ("A",)
+
+
+def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() -> None:
+    state = MarketState(max_instruments=2, candles_per_instrument=2)
+    stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")
+    option = OptionQuote(instrument_id="id", symbol="SIM-OPT", timestamp_ns=102, bid="1", ask="2")
+    assert state.put_quote("SIM", Observation(stock, 103, "synthetic")) is Update.ACCEPTED
+    assert state.put_quote("id", Observation(option, 104, "synthetic")) is Update.ACCEPTED
+    assert state.put_quote("id", Observation(option, 999, "synthetic")) is Update.DUPLICATE
+    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=9, max_skew_ns=2) is None
+    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
+    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=2) is not None
+    older = option.model_copy(update={"timestamp_ns": 99})
+    assert state.put_quote("id", Observation(older, 110, "synthetic")) is Update.OUT_OF_ORDER
+    future = option.model_copy(update={"timestamp_ns": 200})
+    assert state.put_quote("id", Observation(future, 110, "synthetic")) is Update.FUTURE
+
+
+def test_candle_buffer_bounded_and_rejects_overlap() -> None:
+    state = MarketState(max_instruments=1, candles_per_instrument=2)
+    def candle(start: int, end: int) -> Candle:
+        return Candle(instrument_id="SIM", start_ns=start, end_ns=end, open="1", high="1", low="1", close="1", volume="0", is_complete=True, data_quality="synthetic")
+    assert state.put_candle(candle(1, 3)) is Update.ACCEPTED
+    assert state.put_candle(candle(2, 4)) is Update.CONFLICT
+    assert state.put_candle(candle(3, 5)) is Update.ACCEPTED
+    assert state.put_candle(candle(5, 7)) is Update.ACCEPTED
+    assert [c.start_ns for c in state.candles("SIM")] == [3, 5]
