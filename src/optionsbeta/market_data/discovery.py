@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.schemas import OptionContract
+
 from .sdk import Failure, ProviderError
 from .state import identity, standard
 from .webull_contracts import ContractRequest, Terms, documented_row
@@ -34,8 +35,9 @@ class Universe:
     pages: int
     synthetic: bool
 
-    def shortlist(self, spots: dict[str, Decimal], capacity: int,
-                  position: str | None = None) -> tuple[OptionContract, ...]:
+    def shortlist(
+        self, spots: dict[str, Decimal], capacity: int, position: str | None = None
+    ) -> tuple[OptionContract, ...]:
         """Reserve the position first, then interleave nearest strikes by stock."""
         if capacity < 1:
             raise ValueError("invalid shortlist capacity")
@@ -49,8 +51,14 @@ class Universe:
         if position is not None and not result:
             raise ProviderError(Failure.UNSUPPORTED)
         for stock, group in groups.items():
-            group.sort(key=lambda c: (abs(c.strike - spots[stock]), c.expiration_timestamp_ns,
-                                      c.option_symbol), reverse=True)
+            group.sort(
+                key=lambda c: (
+                    abs(c.strike - spots[stock]),
+                    c.expiration_timestamp_ns,
+                    c.option_symbol,
+                ),
+                reverse=True,
+            )
         while groups and len(result) < capacity:
             for key in sorted(groups):
                 result.append(groups[key].pop())
@@ -63,9 +71,13 @@ class Universe:
 
 def synthetic_page(body: object) -> Page:
     """Local fixture schema only. Every page must explicitly declare termination."""
-    if (not isinstance(body, dict) or set(body) != {"synthetic", "rows", "terminal", "token"}
-            or body["synthetic"] is not True or type(body["terminal"]) is not bool
-            or not isinstance(body["rows"], list)):
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"synthetic", "rows", "terminal", "token"}
+        or body["synthetic"] is not True
+        or type(body["terminal"]) is not bool
+        or not isinstance(body["rows"], list)
+    ):
         raise ProviderError(Failure.MALFORMED)
     return Page(tuple(body["rows"]), body["terminal"], body["token"])
 
@@ -77,11 +89,21 @@ def webull_page(body: object) -> Page:
 
 
 class Discovery:
-    def __init__(self, config: UniverseConfig, fetch: Callable[[ContractRequest], Awaitable[object]],
-                 *, synthetic: bool = False, terms: Mapping[str, Terms] | None = None,
-                 max_pages: int = 100, max_records: int = 25000):
-        if (min(max_pages, max_records) <= 0 or not all(map(identity, config.tickers))
-                or len(config.tickers) > max_pages):
+    def __init__(
+        self,
+        config: UniverseConfig,
+        fetch: Callable[[ContractRequest], Awaitable[object]],
+        *,
+        synthetic: bool = False,
+        terms: Mapping[str, Terms] | None = None,
+        max_pages: int = 100,
+        max_records: int = 25000,
+    ):
+        if (
+            min(max_pages, max_records) <= 0
+            or not all(map(identity, config.tickers))
+            or len(config.tickers) > max_pages
+        ):
             raise ValueError("invalid discovery limits")
         self.config, self.fetch = config, fetch
         self.synthetic = synthetic
@@ -110,10 +132,17 @@ class Discovery:
                     if not isinstance(row, dict):
                         rejected += 1
                         continue
-                    key, symbol = row.get("instrument_id"), row.get("option_symbol" if self.synthetic else "symbol")
+                    key, symbol = (
+                        row.get("instrument_id"),
+                        row.get("option_symbol" if self.synthetic else "symbol"),
+                    )
                     if identity(key):
                         if key in identities:
-                            if identities[key] != row or row.get("underlying" if self.synthetic else "underlying_symbol") != stock:
+                            if (
+                                identities[key] != row
+                                or row.get("underlying" if self.synthetic else "underlying_symbol")
+                                != stock
+                            ):
                                 raise ProviderError(Failure.MALFORMED)
                             duplicates += 1
                             continue
@@ -131,9 +160,12 @@ class Discovery:
                         continue
                     if c.underlying != stock:
                         raise ProviderError(Failure.MALFORMED)
-                    if (not standard(c) or c.expiration_timestamp_ns <= now_ns
-                            or c.right not in self.config.directions
-                            or not self.config.min_dte <= dte <= self.config.max_dte):
+                    if (
+                        not standard(c)
+                        or c.expiration_timestamp_ns <= now_ns
+                        or c.right not in self.config.directions
+                        or not self.config.min_dte <= dte <= self.config.max_dte
+                    ):
                         rejected += 1
                         continue
                     found[key] = c
@@ -142,8 +174,13 @@ class Discovery:
                     if token is not None:
                         raise ProviderError(Failure.MALFORMED)
                     break
-                if (not isinstance(token, str) or not token.strip() or len(token) > 1024
-                        or token in seen or not page.rows):
+                if (
+                    not isinstance(token, str)
+                    or not token.strip()
+                    or len(token) > 1024
+                    or token in seen
+                    or not page.rows
+                ):
                     raise ProviderError(Failure.MALFORMED)
                 seen.add(token)
         return Universe(tuple(found.values()), rejected, duplicates, pages, self.synthetic)

@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import Protocol
 
 from webull.data.quotes.subscribe.quote_result import QuoteResult
@@ -19,6 +20,7 @@ class StreamingClient(Protocol):
     on_subscribe_success: Callable
     on_quotes_message: Callable
     on_disconnect: Callable
+
     def connect_and_loop_forever(self, *, logger_enable: bool) -> None: ...
     def subscribe(self, symbols: list[str], category: str, sub_types: list[str]) -> None: ...
     def disconnect(self) -> object: ...
@@ -103,9 +105,16 @@ type Admission = Callable[[SubscribeCall], Awaitable[None]]
 
 
 class MQTT:
-    def __init__(self, factory: Callable[[], StreamingClient], categories: dict[str, str],
-                 *, capacity: int, admit: Admission, now: Callable[[], int] = time.time_ns,
-                 timeout: float = 20):
+    def __init__(
+        self,
+        factory: Callable[[], StreamingClient],
+        categories: dict[str, str],
+        *,
+        capacity: int,
+        admit: Admission,
+        now: Callable[[], int] = time.time_ns,
+        timeout: float = 20,
+    ):
         if capacity <= 0 or timeout <= 0 or not categories:
             raise ValueError("invalid MQTT limits")
         self.factory, self.categories = factory, dict(categories)
@@ -154,7 +163,8 @@ class MQTT:
         b.check()
         b.ack = False
         self._operation = asyncio.create_task(
-            asyncio.to_thread(client.subscribe, symbols, category, ["QUOTE"]))
+            asyncio.to_thread(client.subscribe, symbols, category, ["QUOTE"])
+        )
         try:
             async with asyncio.timeout(self.timeout):
                 await asyncio.shield(self._operation)
@@ -168,9 +178,9 @@ class MQTT:
         for category in sorted({self.categories[s] for s in symbols}):
             group = [s for s in symbols if self.categories[s] == category]
             for start in range(0, len(group), 20):
-                batch = group[start:start + 20]
+                batch = group[start : start + 20]
                 stock_symbols(tuple(batch), category)
-                await self.admit(lambda: self._subscribe(batch, category))
+                await self.admit(partial(self._subscribe, batch, category))
 
     async def receive(self) -> Observation:
         if self._bridge is None:

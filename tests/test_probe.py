@@ -1,22 +1,24 @@
 """Synthetic diagnostics. Never read the user's environment."""
+
 import asyncio
 import json
 import logging
 
 import pytest
-
 from conftest import synthetic
 from test_polling import Time
-from optionsbeta.market_data.probe import diagnose, probe, history_coverage
+
+from optionsbeta.market_data.probe import diagnose, history_coverage, probe
 from optionsbeta.market_data.rate_limit import Budgets
-from optionsbeta.market_data.state import Observation
 from optionsbeta.market_data.sdk import ProviderError
+from optionsbeta.market_data.state import Observation
 
 
 def test_disabled_and_invalid_never_load_and_failures_are_redacted(capsys, caplog):
     def reject(name):
         logging.critical("synthetic-sensitive")
         raise RuntimeError("synthetic-sensitive")
+
     assert probe(getenv=reject) == {"status": "disabled"}
     assert probe(authorized=True, getenv=reject)["status"] == "invalid_arguments"
     result = probe(authorized=True, stock="SIM", option="SIM261214C00100000", getenv=reject)
@@ -28,37 +30,68 @@ def test_probe_coverage_latency_and_isolated_failure():
     async def run():
         t = Time(1_000_000_000)
         b = Budgets(t, sleep=t.sleep)
+
         class HTTP:
-            async def check_config(self): pass
+            async def check_config(self):
+                pass
+
             async def stocks(self, symbols, category):
                 return [dict(symbol="SIM", price="1", instrument_id="stock")]
+
             async def depth(self, symbol, category):
-                return dict(symbol="SIM", instrument_id="stock", quote_time="60999",
-                            bids=[dict(price="1", size="1")], asks=[dict(price="2", size="2")])
+                return dict(
+                    symbol="SIM",
+                    instrument_id="stock",
+                    quote_time="60999",
+                    bids=[dict(price="1", size="1")],
+                    asks=[dict(price="2", size="2")],
+                )
+
             async def contracts(self, page):
                 return {"data": [{"instrument_id": "hidden-id"}]}
+
             async def get_json(self, *args):
                 t.advance(1000)
-                return [dict(instrument_id="hidden-id", symbol="OPT", quote_time=61000,
-                             bid="1", ask="2", bid_size="1", ask_size="2")]
+                return [
+                    dict(
+                        instrument_id="hidden-id",
+                        symbol="OPT",
+                        quote_time=61000,
+                        bid="1",
+                        ask="2",
+                        bid_size="1",
+                        ask_size="2",
+                    )
+                ]
+
             async def history(self, option):
                 raise ValueError("hidden-id")
+
             async def close(self):
                 self.closed = True
+
         class Stream:
-            async def connect(self): pass
-            async def subscribe(self, symbols): pass
+            async def connect(self):
+                pass
+
+            async def subscribe(self, symbols):
+                pass
+
             async def receive(self):
-                return Observation(synthetic(timestamp_ns=t.utc_now_ns()), t.utc_now_ns(),
-                                   "synthetic", "stock")
+                return Observation(
+                    synthetic(timestamp_ns=t.utc_now_ns()), t.utc_now_ns(), "synthetic", "stock"
+                )
+
             async def close(self):
                 self.closed = True
+
         http, stream = HTTP(), Stream()
         result = await diagnose(http, stream, b, "SIM", "US_STOCK", "OPT", 2)
         assert http.closed and stream.closed and result["subscription_ack"]
         assert result["history"] == "malformed" and result["excluded"] == 1
         assert result["option_age_ns"] == [1000, 2000] and result["depth_age_ns"] == 1_000_000
         assert "hidden-id" not in json.dumps(result)
+
     asyncio.run(run())
 
 
@@ -70,3 +103,55 @@ def test_historical_bar_coverage_counts_only_aware_unique_times():
     bars.append(bars[0])
     with pytest.raises(ProviderError):
         history_coverage(body, "SIM", "id")
+
+
+def test_local_file_requires_owner_only_and_does_not_interpret_shell(tmp_path):
+    from optionsbeta.market_data.local_config import NAMES, local_values
+
+    path = tmp_path / "synthetic.env"
+    path.write_text("\n".join(f"{name}=$(synthetic)" for name in NAMES))
+    path.chmod(0o644)
+    with pytest.raises(ProviderError, match="denied"):
+        local_values(path)
+    path.chmod(0o600)
+    assert list(local_values(path).values()) == ["$(synthetic)"] * 2
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(ProviderError):
+        local_values(link)
+    path.write_text(path.read_text() + "\n" + path.read_text())
+    with pytest.raises(ProviderError):
+        local_values(path)
+
+
+def test_disabled_probe_cannot_construct_clients(monkeypatch):
+    import optionsbeta.market_data.probe as module
+
+    monkeypatch.setattr(module, "_clients", lambda *args: pytest.fail("unexpected access"))
+    assert probe(authorized=False, environment="production", stock="SIM")["status"] == "disabled"
+    assert (
+        probe(authorized=True, environment="untrusted", stock="SIM")["status"]
+        == "invalid_arguments"
+    )
+
+
+def test_required_verification_does_not_trigger_login_without_opt_in():
+    async def run():
+        class Locked:
+            async def check_config(self):
+                return True
+
+            async def close(self):
+                self.closed = True
+
+            async def verify_session(self):
+                pytest.fail("unexpected login challenge")
+
+        clock = Time(1)
+        http = Locked()
+        result = await diagnose(
+            http, None, Budgets(clock, sleep=clock.sleep), "SIM", "US_STOCK", "", 1
+        )
+        assert result == {"status": "app_verification_required"} and http.closed
+
+    asyncio.run(run())

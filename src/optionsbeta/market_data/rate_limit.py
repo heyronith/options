@@ -4,12 +4,13 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import ROUND_FLOOR, Decimal
 from enum import StrEnum
 
 from optionsbeta.broker.webull_read_only import IncompleteSnapshotBatchError
 from optionsbeta.core.clock import Clock
+
 from .sdk import Failure, ProviderError, classify
-from decimal import Decimal, ROUND_FLOOR
 
 
 class RollingRateLimit:
@@ -23,7 +24,9 @@ class RollingRateLimit:
     def __init__(self, limit: int, window_ns: int, headroom: Decimal, *, start_ns: int):
         if limit <= 0 or window_ns <= 0 or not Decimal(0) <= headroom < Decimal(1):
             raise ValueError("invalid rate limit")
-        self.capacity = int((Decimal(limit) * (1 - headroom)).to_integral_value(rounding=ROUND_FLOOR))
+        self.capacity = int(
+            (Decimal(limit) * (1 - headroom)).to_integral_value(rounding=ROUND_FLOOR)
+        )
         if self.capacity < 1:
             raise ValueError("headroom leaves no capacity")
         self.window_ns = window_ns
@@ -51,6 +54,8 @@ class Endpoint(StrEnum):
     BARS = "bars"
     SUBSCRIBE = "subscribe"
     CONFIG = "config"
+    LOGIN = "login"
+    VERIFY = "verify"
 
 
 SECOND = 1_000_000_000
@@ -71,9 +76,16 @@ class Budgets:
     Each attempt spends a slot. No implicit retries. Start the stream only after
     warmup, so the initial conservative window cannot expire its handshake.
     """
-    def __init__(self, clock: Clock, *, environment: str = "sandbox",
-                 headroom: Decimal = Decimal("0.2"), timeout: float = 6,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep):
+
+    def __init__(
+        self,
+        clock: Clock,
+        *,
+        environment: str = "sandbox",
+        headroom: Decimal = Decimal("0.2"),
+        timeout: float = 6,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
         if environment not in {"sandbox", "production"} or not 0 < timeout <= 60:
             raise ValueError("invalid endpoint policy")
         self.clock, self.sleep, self.timeout = clock, sleep, timeout
@@ -88,7 +100,10 @@ class Budgets:
                 limit = min(limit, 60)
             if endpoint == Endpoint.CONFIG:
                 limit = 6
-            self.limits[endpoint] = RollingRateLimit(limit, WINDOW, headroom, start_ns=start)
+            window = WINDOW
+            if endpoint in (Endpoint.LOGIN, Endpoint.VERIFY):
+                limit, window = 10, 10 * SECOND
+            self.limits[endpoint] = RollingRateLimit(limit, window, headroom, start_ns=start)
         self.blocked: dict[Endpoint, int] = {}
         self.history: deque[Attempt] = deque(maxlen=512)
         self.waits = 0

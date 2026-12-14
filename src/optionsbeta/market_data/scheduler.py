@@ -48,7 +48,12 @@ class PollScheduler:
             raise ValueError("invalid time or batch size")
         if any(now_ns < value for value in self._attempted.values()):
             raise ValueError("monotonic time moved backwards")
-        due = [c for c in self._candidates.values() if c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns]
+        due = [
+            c
+            for c in self._candidates.values()
+            if c.symbol not in self._attempted
+            or now_ns - self._attempted[c.symbol] >= c.interval_ns
+        ]
         due.sort(key=lambda c: (c.priority, self._attempted.get(c.symbol, -1), c.symbol))
         # Reserve one slot every fourth nonempty batch for the oldest due
         # waiting candidate. New entrants join the tail, even under churn.
@@ -76,9 +81,19 @@ class PollScheduler:
                 self._priority_turns += 1
 
     def delay_ns(self, now_ns: int) -> int | None:
-        return min((max(0, self._attempted.get(c.symbol, now_ns - c.interval_ns)
-                        + c.interval_ns - now_ns) for c in self._candidates.values()), default=None)
+        return min(
+            (
+                max(
+                    0,
+                    self._attempted.get(c.symbol, now_ns - c.interval_ns) + c.interval_ns - now_ns,
+                )
+                for c in self._candidates.values()
+            ),
+            default=None,
+        )
 
     def backlog(self, now_ns: int) -> int:
-        return sum(c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns
-                   for c in self._candidates.values())
+        return sum(
+            c.symbol not in self._attempted or now_ns - self._attempted[c.symbol] >= c.interval_ns
+            for c in self._candidates.values()
+        )

@@ -1,4 +1,5 @@
 """Synthetic protobufs through Webull's installed QuoteDecoder, no client credentials."""
+
 import asyncio
 import threading
 
@@ -61,10 +62,13 @@ def test_bounded_callbacks_disconnect_and_late_generation():
     async def run():
         async def admit(send):
             await send()
+
         clients = []
+
         def factory():
             clients.append(Fake())
             return clients[-1]
+
         transport = MQTT(factory, {"SIM": "US_ETF"}, capacity=1, admit=admit)
         for i in range(3):
             await transport.connect()
@@ -91,4 +95,5 @@ def test_bounded_callbacks_disconnect_and_late_generation():
             await transport.close()
             assert client.stop.is_set()
         assert transport.overflows == transport.peak == 1
+
     asyncio.run(asyncio.wait_for(run(), 3))

@@ -9,15 +9,26 @@ from enum import StrEnum
 from typing import Protocol
 
 from webull.core.exception.exceptions import ClientException, ServerException
+from webull.core.http.initializer.config.bean.query_config_request import (
+    GetConfigRequest,
+)
+from webull.core.http.initializer.token.bean.check_token_request import (
+    CheckTokenRequest,
+)
+from webull.core.http.initializer.token.bean.create_token_request import (
+    CreateTokenRequest,
+)
 from webull.core.request import ApiRequest
-from webull.core.http.initializer.config.bean.query_config_request import GetConfigRequest
-from webull.data.request.get_quotes_request import GetQuotesRequest
 from webull.data.request.get_option_bars_request import GetOptionBarsRequest
-from webull.data.request.get_option_contracts_request_v2 import GetOptionContractsRequestV2
+from webull.data.request.get_option_contracts_request_v2 import (
+    GetOptionContractsRequestV2,
+)
 from webull.data.request.get_option_snapshot_request import GetOptionSnapshotRequest
+from webull.data.request.get_quotes_request import GetQuotesRequest
 from webull.data.request.get_snapshot_request import GetSnapshotRequest
 
 from optionsbeta.broker.webull_read_only import OPTIONS_SNAPSHOT_PATH
+
 from .state import identity
 from .webull_contracts import ContractRequest
 
@@ -26,6 +37,8 @@ class Failure(StrEnum):
     TIMEOUT = "timeout"
     NETWORK = "network"
     DENIED = "denied"
+    AUTHENTICATION = "authentication_failed"
+    ENTITLEMENT = "not_subscribed"
     THROTTLED = "throttled"
     UNAVAILABLE = "unavailable"
     MALFORMED = "malformed"
@@ -46,7 +59,9 @@ class ProviderError(Exception):
 def status_failure(status: int) -> Failure:
     if status == 429:
         return Failure.THROTTLED
-    if status in (401, 403):
+    if status == 401:
+        return Failure.AUTHENTICATION
+    if status == 403:
         return Failure.DENIED
     if status in (408, 504):
         return Failure.TIMEOUT
@@ -57,6 +72,11 @@ def classify(error: Exception) -> Failure:
     if isinstance(error, ProviderError):
         return error.kind
     if isinstance(error, ServerException):
+        if (
+            error.get_http_status() == 403
+            and error.get_error_code() == "MARKET_DATA_NOT_SUBSCRIBED"
+        ):
+            return Failure.ENTITLEMENT
         return status_failure(error.get_http_status() or 0)
     if isinstance(error, TimeoutError):
         return Failure.TIMEOUT
@@ -69,11 +89,13 @@ def classify(error: Exception) -> Failure:
 
 class Response(Protocol):
     status_code: int
+
     def json(self, *, parse_float: type[Decimal]) -> object: ...
     def close(self) -> None: ...
 
 
 class Client(Protocol):
+    def set_token(self, token: str) -> None: ...
     def get_response(self, api_request: ApiRequest) -> Response: ...
 
 
@@ -92,8 +114,12 @@ def _read(client: Client, request: ApiRequest) -> object:
 
 
 def stock_symbols(symbols: tuple[str, ...], category: str) -> None:
-    if (category not in ("US_STOCK", "US_ETF") or not 1 <= len(symbols) <= 20
-            or len(symbols) != len(set(symbols)) or not all(map(identity, symbols))):
+    if (
+        category not in ("US_STOCK", "US_ETF")
+        or not 1 <= len(symbols) <= 20
+        or len(symbols) != len(set(symbols))
+        or not all(map(identity, symbols))
+    ):
         raise ValueError("invalid stock request")
 
 
@@ -120,7 +146,9 @@ class WebullHTTP:
             raise ProviderError(Failure.OVERLOAD)
         request.set_connect_timeout(self._timeout)
         request.set_read_timeout(self._timeout)
-        future = asyncio.get_running_loop().run_in_executor(self._pool, _read, self._client, request)
+        future = asyncio.get_running_loop().run_in_executor(
+            self._pool, _read, self._client, request
+        )
         self._pending.add(future)
         future.add_done_callback(self._done)
         try:
@@ -138,11 +166,18 @@ class WebullHTTP:
                 raise ProviderError(Failure.TIMEOUT)
 
     async def get_json(self, path: str, params: Mapping[str, str]) -> object:
-        if (path != OPTIONS_SNAPSHOT_PATH or set(params) != {"symbols", "category"}
-                or params["category"] != "US_OPTION"):
+        if (
+            path != OPTIONS_SNAPSHOT_PATH
+            or set(params) != {"symbols", "category"}
+            or params["category"] != "US_OPTION"
+        ):
             raise ValueError("unsupported query")
         symbols = params["symbols"].split(",")
-        if len(set(symbols)) != len(symbols) or len(symbols) > 20 or not all(map(identity, symbols)):
+        if (
+            len(set(symbols)) != len(symbols)
+            or len(symbols) > 20
+            or not all(map(identity, symbols))
+        ):
             raise ValueError("invalid options")
         request = GetOptionSnapshotRequest()
         request.set_symbols(symbols)
@@ -166,10 +201,32 @@ class WebullHTTP:
         request.set_category(category)
         return await self._send(request)
 
-    async def check_config(self) -> None:
+    async def check_config(self) -> bool:
         body = await self._send(GetConfigRequest())
-        if not isinstance(body, dict) or body.get("token_check_enabled") is not False:
+        if not isinstance(body, dict) or type(body.get("token_check_enabled")) is not bool:
             raise ProviderError(Failure.UNSUPPORTED)
+        return body["token_check_enabled"]
+
+    async def verify_session(self, pending: str | None = None) -> str | None:
+        """SDK authentication only. Return a pending challenge to the probe in memory."""
+        if pending is None:
+            request = CreateTokenRequest()
+        else:
+            request = CheckTokenRequest()
+            request.set_token(pending)
+        body = await self._send(request)
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("token"), str)
+            or not body["token"]
+        ):
+            raise ProviderError(Failure.MALFORMED)
+        if body.get("status") == "PENDING":
+            return body["token"]
+        if body.get("status") != "NORMAL":
+            raise ProviderError(Failure.AUTHENTICATION)
+        self._client.set_token(body["token"])
+        return None
 
     async def depth(self, symbol: str, category: str) -> object:
         stock_symbols((symbol,), category)

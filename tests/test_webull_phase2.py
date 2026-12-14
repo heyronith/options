@@ -14,5 +14,7 @@ def test_sdk_timestamp_is_exact_integer_epoch_milliseconds() -> None:
 def test_contract_request_includes_sdk_category_and_pagination() -> None:
     assert CONTRACTS_PATH == "/trading/instruments/options/contracts/list"
     assert ContractRequest("SPY", "next").params() == {
-        "category": "US_OPTION", "underlying_symbols": "SPY", "pagination_key": "next"
+        "category": "US_OPTION",
+        "underlying_symbols": "SPY",
+        "pagination_key": "next",
     }

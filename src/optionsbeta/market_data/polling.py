@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from optionsbeta.broker.base import ReadOnlyMarketDataBroker
 from optionsbeta.broker.webull_read_only import IncompleteSnapshotBatchError
 from optionsbeta.core.schemas import OptionContract, OptionQuote
-from .rate_limit import Budgets, Endpoint, SECOND
+
+from .rate_limit import SECOND, Budgets, Endpoint
 from .scheduler import Candidate, PollScheduler, Priority
 from .sdk import Failure, ProviderError
 from .state import MarketState, Observation, Update
@@ -16,16 +17,20 @@ from .state import MarketState, Observation, Update
 class Policy:
     position_ns: int = SECOND // 2
     liquid_ns: int = SECOND
-    other_ns: int = 3 * SECOND
+    other_ns: int = 3 * SECOND // 2
     max_age_ns: int = 2 * SECOND
     max_skew_ns: int = SECOND
     batch: int = 20
     retries: int = 1
 
     def __post_init__(self) -> None:
-        if (not 0 < self.position_ns <= self.liquid_ns <= self.other_ns
-                or not 1 <= self.batch <= 20 or not 0 <= self.retries <= 3
-                or self.max_age_ns <= 0 or self.max_skew_ns < 0):
+        if (
+            not 0 < self.position_ns <= self.liquid_ns <= self.other_ns
+            or not 1 <= self.batch <= 20
+            or not 0 <= self.retries <= 3
+            or self.max_age_ns <= 0
+            or self.max_skew_ns < 0
+        ):
             raise ValueError("invalid polling policy")
 
 
@@ -44,9 +49,17 @@ class Coverage:
         return tuple(s for s in self.requested if s not in self.received)
 
 
+DEFAULT_POLICY = Policy()
+
+
 class Poller:
-    def __init__(self, broker: ReadOnlyMarketDataBroker, budgets: Budgets,
-                 state: MarketState, policy: Policy = Policy()):
+    def __init__(
+        self,
+        broker: ReadOnlyMarketDataBroker,
+        budgets: Budgets,
+        state: MarketState,
+        policy: Policy = DEFAULT_POLICY,
+    ):
         self.broker, self.budgets, self.state, self.policy = broker, budgets, state, policy
         self.clock = budgets.clock
         self.scheduler = PollScheduler(state.capacity)
@@ -66,8 +79,11 @@ class Poller:
         # Sampling heuristics only. A narrow spread with displayed depth or
         # proximity to spot warrants a higher update frequency.
         near = stock and abs(c.strike - stock.quote.bid) * 20 <= stock.quote.bid
-        deep = (opt and min(opt.quote.bid_size, opt.quote.ask_size) >= 5
-                and (opt.quote.ask - opt.quote.bid) * 10 <= opt.quote.ask)
+        deep = (
+            opt
+            and min(opt.quote.bid_size, opt.quote.ask_size) >= 5
+            and (opt.quote.ask - opt.quote.bid) * 10 <= opt.quote.ask
+        )
         if near or deep:
             return Candidate(c.option_symbol, Priority.LIQUID, p.liquid_ns)
         return Candidate(c.option_symbol, Priority.OTHER, p.other_ns)
@@ -88,10 +104,14 @@ class Poller:
         now = self.clock.utc_now_ns()
         self.scheduler.replace(tuple(self._candidate(c, now) for c in self.contracts.values()))
 
-    def pair(self, c: OptionContract, now: int):
-        return self.state.synchronized(c.underlying, c.instrument_id, now_ns=now,
-                                       max_age_ns=self.policy.max_age_ns,
-                                       max_skew_ns=self.policy.max_skew_ns)
+    def pair(self, c: OptionContract, now: int) -> tuple[Observation, Observation] | None:
+        return self.state.synchronized(
+            c.underlying,
+            c.instrument_id,
+            now_ns=now,
+            max_age_ns=self.policy.max_age_ns,
+            max_skew_ns=self.policy.max_skew_ns,
+        )
 
     async def step(self) -> Coverage | None:
         if self._busy:
@@ -107,6 +127,7 @@ class Poller:
         if not symbols:
             return None
         tag = self.state.generation, self.revision
+
         def current() -> bool:
             return tag == (self.state.generation, self.revision)
 
@@ -116,7 +137,9 @@ class Poller:
             # Budget waits may change priorities. Reselect before the first attempt.
             nonlocal symbols
             if attempts == 1:
-                symbols = self.scheduler.due(self.clock.monotonic_ns(), batch_size=self.policy.batch)
+                symbols = self.scheduler.due(
+                    self.clock.monotonic_ns(), batch_size=self.policy.batch
+                )
                 if not symbols:
                     raise ProviderError(Failure.OBSOLETE)
                 self.scheduler.mark_attempt(symbols, self.clock.monotonic_ns())
@@ -133,9 +156,12 @@ class Poller:
                 failure = Failure.INCOMPLETE
                 break
             except ProviderError as exc:
-                if (attempts <= self.policy.retries and current()
-                        and exc.kind in (Failure.TIMEOUT, Failure.NETWORK, Failure.UNAVAILABLE)):
-                    await self.budgets.sleep(0.1 * 2**(attempts-1))
+                if (
+                    attempts <= self.policy.retries
+                    and current()
+                    and exc.kind in (Failure.TIMEOUT, Failure.NETWORK, Failure.UNAVAILABLE)
+                ):
+                    await self.budgets.sleep(0.1 * 2 ** (attempts - 1))
                     continue
                 failure = exc.kind
                 break
@@ -146,9 +172,12 @@ class Poller:
             failure = Failure.OBSOLETE
         else:
             for row in rows:
-                if (not isinstance(row, OptionQuote) or row.symbol not in symbols
-                        or row.symbol in received
-                        or row.instrument_id != self.contracts[row.symbol].instrument_id):
+                if (
+                    not isinstance(row, OptionQuote)
+                    or row.symbol not in symbols
+                    or row.symbol in received
+                    or row.instrument_id != self.contracts[row.symbol].instrument_id
+                ):
                     failure = Failure.MALFORMED
                     break
                 received.append(row.symbol)
@@ -156,8 +185,11 @@ class Poller:
                 for row in rows:
                     c = self.contracts[row.symbol]
                     source = "synthetic" if self.state.synthetic else "webull.http"
-                    outcome = self.state.put_quote(c.instrument_id, Observation(row, now, source),
-                                                   max_age_ns=self.policy.max_age_ns)
+                    outcome = self.state.put_quote(
+                        c.instrument_id,
+                        Observation(row, now, source),
+                        max_age_ns=self.policy.max_age_ns,
+                    )
                     if outcome in (Update.ACCEPTED, Update.DUPLICATE):
                         if self.pair(c, now):
                             usable.append(row.symbol)
@@ -173,7 +205,14 @@ class Poller:
                     failure = failure or Failure.INCOMPLETE
             self.adapt()
         end = self.clock.monotonic_ns()
-        report = Coverage(symbols, tuple(received), tuple(usable), failure, attempts,
-                          end-start, self.scheduler.backlog(end))
+        report = Coverage(
+            symbols,
+            tuple(received),
+            tuple(usable),
+            failure,
+            attempts,
+            end - start,
+            self.scheduler.backlog(end),
+        )
         self.history.append(report)
         return report

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import Protocol
 
 from optionsbeta.broker.base import ReadOnlyMarketDataBroker
@@ -14,12 +15,11 @@ from optionsbeta.core.schemas import OptionContract
 from .discovery import Discovery, Universe
 from .equity_stream import EquityStream, EquityTransport
 from .mqtt import MQTT, StreamingClient
-from .polling import Policy, Poller
-from .rate_limit import Budgets, Endpoint, SECOND
+from .polling import DEFAULT_POLICY, Policy, Poller
+from .rate_limit import SECOND, Budgets, Endpoint
 from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
 from .state import MarketState, Observation, Update
 from .stream_lifecycle import StreamStatus
-
 from .webull_contracts import ContractRequest, Terms
 from .webull_stream import depth_observation, snapshot_ids
 
@@ -52,29 +52,53 @@ class Snapshot:
 class MarketRuntime:
     """Single-use owner. Synthetic mode requires explicit injected offline transports."""
 
-    def __init__(self, config: UniverseConfig, categories: Mapping[str, str],
-                 budgets: Budgets, queries: Queries, transport: EquityTransport,
-                 broker: ReadOnlyMarketDataBroker, *, synthetic: bool,
-                 terms: Mapping[str, Terms] | None = None, policy: Policy = Policy(),
-                 shortlist: int = 100, capacity: int = 256, refresh_seconds: float = 300):
-        if (set(categories) != set(config.tickers) or not 1 <= shortlist <= 25000
-                or not 1 <= refresh_seconds <= 86400):
+    def __init__(
+        self,
+        config: UniverseConfig,
+        categories: Mapping[str, str],
+        budgets: Budgets,
+        queries: Queries,
+        transport: EquityTransport,
+        broker: ReadOnlyMarketDataBroker,
+        *,
+        synthetic: bool,
+        terms: Mapping[str, Terms] | None = None,
+        policy: Policy = DEFAULT_POLICY,
+        shortlist: int = 100,
+        capacity: int = 256,
+        refresh_seconds: float = 300,
+    ):
+        if (
+            set(categories) != set(config.tickers)
+            or not 1 <= shortlist <= 25000
+            or not 1 <= refresh_seconds <= 86400
+        ):
             raise ValueError("invalid runtime configuration")
         for symbol, category in categories.items():
             stock_symbols((symbol,), category)
         self.config, self.categories = config, dict(categories)
         self.budgets, self.queries, self.clock = budgets, queries, budgets.clock
         self.shortlist, self.refresh_seconds = shortlist, refresh_seconds
-        self.state = MarketState(max_instruments=len(categories)+shortlist,
-                                 candles_per_instrument=256, synthetic=synthetic)
+        self.state = MarketState(
+            max_instruments=len(categories) + shortlist,
+            candles_per_instrument=256,
+            synthetic=synthetic,
+        )
         self.state.replace(config.tickers, ())
         self.poller = Poller(broker, budgets, self.state, policy)
         self.discovery = Discovery(config, self._page, synthetic=synthetic, terms=terms)
-        self.stream = EquityStream(transport, config.tickers, capacity=capacity,
-                                   recover=self._recover, invalidate=self._invalidate,
-                                   now_ns=self.clock.utc_now_ns, consume=self._consume,
-                                   max_age_ns=policy.max_age_ns, sleep=budgets.sleep,
-                                   monotonic=lambda: self.clock.monotonic_ns()/SECOND)
+        self.stream = EquityStream(
+            transport,
+            config.tickers,
+            capacity=capacity,
+            recover=self._recover,
+            invalidate=self._invalidate,
+            now_ns=self.clock.utc_now_ns,
+            consume=self._consume,
+            max_age_ns=policy.max_age_ns,
+            sleep=budgets.sleep,
+            monotonic=lambda: self.clock.monotonic_ns() / SECOND,
+        )
         self.universe: Universe | None = None
         self.position: str | None = None
         self.discovery_failure: Failure | None = None
@@ -92,17 +116,38 @@ class MarketRuntime:
         self._by_symbol: dict[str, str] = {}
 
     @classmethod
-    def webull(cls, config: UniverseConfig, categories: dict[str, str], budgets: Budgets,
-               http: WebullHTTP, factory: Callable[[], StreamingClient],
-               terms: Mapping[str, Terms], *, policy: Policy = Policy(),
-               capacity: int = 256) -> "MarketRuntime":
+    def webull(
+        cls,
+        config: UniverseConfig,
+        categories: dict[str, str],
+        budgets: Budgets,
+        http: WebullHTTP,
+        factory: Callable[[], StreamingClient],
+        terms: Mapping[str, Terms],
+        *,
+        policy: Policy = DEFAULT_POLICY,
+        capacity: int = 256,
+    ) -> "MarketRuntime":
         """Caller supplies authorized, same-environment clients with SDK retries disabled."""
+
         async def admit(send):
             await budgets.call(Endpoint.SUBSCRIBE, send)
-        transport = MQTT(factory, categories, capacity=capacity, admit=admit,
-                         now=budgets.clock.utc_now_ns)
-        return cls(config, categories, budgets, http, transport, WebullReadOnlyAdapter(http),
-                   synthetic=False, terms=terms, policy=policy, capacity=capacity)
+
+        transport = MQTT(
+            factory, categories, capacity=capacity, admit=admit, now=budgets.clock.utc_now_ns
+        )
+        return cls(
+            config,
+            categories,
+            budgets,
+            http,
+            transport,
+            WebullReadOnlyAdapter(http),
+            synthetic=False,
+            terms=terms,
+            policy=policy,
+            capacity=capacity,
+        )
 
     async def _page(self, page: ContractRequest) -> object:
         return await self.budgets.call(Endpoint.CONTRACTS, lambda: self.queries.contracts(page))
@@ -114,20 +159,24 @@ class MarketRuntime:
             for category in sorted(set(self.categories.values())):
                 group = tuple(s for s in symbols if self.categories[s] == category)
                 for i in range(0, len(group), 20):
-                    batch = group[i:i+20]
-                    rows = await self.budgets.call(Endpoint.STOCKS,
-                                                   lambda: self.queries.stocks(batch, category))
+                    batch = group[i : i + 20]
+                    rows = await self.budgets.call(
+                        Endpoint.STOCKS, partial(self.queries.stocks, batch, category)
+                    )
                     ids.update(snapshot_ids(batch, rows))
             for s, pid in ids.items():
                 if self._identities.get(s, pid) != pid:
                     raise ProviderError(Failure.MALFORMED)
-                body = await self.budgets.call(Endpoint.DEPTH,
-                                               lambda: self.queries.depth(s, self.categories[s]))
+                body = await self.budgets.call(
+                    Endpoint.DEPTH, partial(self.queries.depth, s, self.categories[s])
+                )
                 books[s] = depth_observation(s, pid, body, self.clock.utc_now_ns())
         except (ValueError, TypeError):
             raise ProviderError(Failure.MALFORMED) from None
         now = self.clock.utc_now_ns()
-        if any(now - item.quote.timestamp_ns > self.poller.policy.max_age_ns for item in books.values()):
+        if any(
+            now - item.quote.timestamp_ns > self.poller.policy.max_age_ns for item in books.values()
+        ):
             raise ProviderError(Failure.INCOMPLETE)
         self._identities, self._recovered = ids, books
         return ids
@@ -139,7 +188,9 @@ class MarketRuntime:
             a, b = recovered.quote, item.quote
             if b.timestamp_ns < a.timestamp_ns:
                 return False  # queued before HTTP recovery
-            if b.timestamp_ns == a.timestamp_ns and a.model_dump(exclude={"data_quality"}) != b.model_dump(exclude={"data_quality"}):
+            if b.timestamp_ns == a.timestamp_ns and a.model_dump(
+                exclude={"data_quality"}
+            ) != b.model_dump(exclude={"data_quality"}):
                 raise ProviderError(Failure.MALFORMED)
             del self._recovered[symbol]
         try:
@@ -161,28 +212,47 @@ class MarketRuntime:
         self.changed.set()
 
     def _complete_books(self, now: int) -> bool:
-        return (self.stream.ready and not self._recovered and all(
-            self.state.latest(s, now, self.poller.policy.max_age_ns) for s in self.config.tickers))
+        return (
+            self.stream.ready
+            and not self._recovered
+            and all(
+                self.state.latest(s, now, self.poller.policy.max_age_ns)
+                for s in self.config.tickers
+            )
+        )
 
     @property
     def status(self) -> Status:
         if self._phase != Status.STARTING:
             return self._phase
-        if (self._halt.is_set() or self.discovery_failure or self.stream.failure
-                or self.stream.lifecycle.status == StreamStatus.READY and not self.stream.ready):
+        if (
+            self._halt.is_set()
+            or self.discovery_failure
+            or self.stream.failure
+            or self.stream.lifecycle.status == StreamStatus.READY
+            and not self.stream.ready
+        ):
             return Status.DEGRADED
         if not self.stream.ready or self.universe is None:
             return Status.STARTING
         now = self.clock.utc_now_ns()
-        if (not self._complete_books(now) or self._needs_selection or not self.poller.contracts or self.poller.failed
-                or not all(self.poller.pair(c, now) for c in self.poller.contracts.values())):
+        if (
+            not self._complete_books(now)
+            or self._needs_selection
+            or not self.poller.contracts
+            or self.poller.failed
+            or not all(self.poller.pair(c, now) for c in self.poller.contracts.values())
+        ):
             return Status.DEGRADED
         return Status.READY
 
     def snapshot(self, symbol: str, cutoff_ns: int) -> Snapshot | None:
         c = self.poller.contracts.get(symbol)
-        if (self.status != Status.READY or not c
-                or not self._admitted_ns <= cutoff_ns <= self.clock.utc_now_ns()):
+        if (
+            self.status != Status.READY
+            or not c
+            or not self._admitted_ns <= cutoff_ns <= self.clock.utc_now_ns()
+        ):
             return None
         pair = self.poller.pair(c, cutoff_ns)
         if not pair:
@@ -191,8 +261,10 @@ class MarketRuntime:
 
     def monitor(self, position: str | None) -> None:
         """One existing position by instrument ID. Never create an order."""
-        if position is not None and (not self.universe or not any(
-                c.instrument_id == position for c in self.universe.contracts)):
+        if position is not None and (
+            not self.universe
+            or not any(c.instrument_id == position for c in self.universe.contracts)
+        ):
             raise ValueError("unknown position")
         self.position = position
         self._needs_selection = True
@@ -200,7 +272,7 @@ class MarketRuntime:
         self._poll.set()
 
     def _select(self) -> None:
-        if not self.universe:
+        if not self.universe or not self._complete_books(self.clock.utc_now_ns()):
             return
         now = self.clock.utc_now_ns()
         spots = {}
@@ -213,7 +285,10 @@ class MarketRuntime:
         contracts = self.universe.shortlist(spots, self.shortlist, self.position)
         if not self.state.synthetic:
             for c in contracts:
-                if self.discovery.terms[c.instrument_id].underlying_id != self._identities[c.underlying]:
+                if (
+                    self.discovery.terms[c.instrument_id].underlying_id
+                    != self._identities[c.underlying]
+                ):
                     raise ProviderError(Failure.MALFORMED)
         generation = self.state.generation
         self.state.replace(self.config.tickers, contracts)
@@ -228,23 +303,28 @@ class MarketRuntime:
             try:
                 result = await self.discovery.refresh(self.clock.utc_now_ns())
                 for c in result.contracts:
-                    if (self._known.get(c.instrument_id, c) != c
-                            or self._by_symbol.get(c.option_symbol, c.instrument_id) != c.instrument_id):
+                    if (
+                        self._known.get(c.instrument_id, c) != c
+                        or self._by_symbol.get(c.option_symbol, c.instrument_id) != c.instrument_id
+                    ):
                         raise ProviderError(Failure.MALFORMED)
                 if len(self._known.keys() | {c.instrument_id for c in result.contracts}) > 25000:
                     raise ProviderError(Failure.OVERLOAD)
                 for c in result.contracts:
                     self._known[c.instrument_id] = c
                     self._by_symbol[c.option_symbol] = c.instrument_id
-                if self.position and not any(c.instrument_id == self.position for c in result.contracts):
+                if self.position and not any(
+                    c.instrument_id == self.position for c in result.contracts
+                ):
                     raise ProviderError(Failure.UNSUPPORTED)
                 self.universe = result
                 self._needs_selection = True
                 self.discovery_failure = None
-                self._admitted_ns = self.clock.utc_now_ns()
                 self._select()
             except (ProviderError, ValueError) as exc:
-                self.discovery_failure = exc.kind if isinstance(exc, ProviderError) else Failure.MALFORMED
+                self.discovery_failure = (
+                    exc.kind if isinstance(exc, ProviderError) else Failure.MALFORMED
+                )
                 self.universe = None
                 for c in self.poller.contracts.values():
                     self.state.suppress(c.instrument_id)
@@ -266,7 +346,11 @@ class MarketRuntime:
             if not self.stream.ready or self._recovered:
                 await self._poll.wait()
                 continue
-            if self._needs_selection and self.universe and self._complete_books(self.clock.utc_now_ns()):
+            if (
+                self._needs_selection
+                and self.universe
+                and self._complete_books(self.clock.utc_now_ns())
+            ):
                 self._select()
             if self.universe is None and not self.position:
                 await self._poll.wait()
@@ -299,8 +383,11 @@ class MarketRuntime:
                 if self._halt.is_set():
                     warm.cancel()
                     return
-                workers = (group.create_task(self.stream.run()), group.create_task(self._discover()),
-                           group.create_task(self._poll_loop()))
+                workers = (
+                    group.create_task(self.stream.run()),
+                    group.create_task(self._discover()),
+                    group.create_task(self._poll_loop()),
+                )
                 await stop
                 for worker in workers:
                     worker.cancel()

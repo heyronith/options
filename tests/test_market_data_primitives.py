@@ -1,9 +1,9 @@
 from decimal import Decimal
 
 import pytest
+from conftest import contract, synthetic
 
 from optionsbeta.core.schemas import Candle
-from conftest import contract, synthetic
 from optionsbeta.market_data.rate_limit import RollingRateLimit
 from optionsbeta.market_data.scheduler import Candidate, PollScheduler, Priority
 from optionsbeta.market_data.state import MarketState, Observation, Update
@@ -41,7 +41,16 @@ def test_scheduler_reserves_capacity_for_lower_priority() -> None:
 
 def test_fairness_includes_all_tiers_under_sustained_load() -> None:
     scheduler = PollScheduler(3)
-    scheduler.replace(tuple(Candidate(name, tier, 1) for name, tier in (("P", Priority.POSITION), ("L", Priority.LIQUID), ("O", Priority.OTHER))))
+    scheduler.replace(
+        tuple(
+            Candidate(name, tier, 1)
+            for name, tier in (
+                ("P", Priority.POSITION),
+                ("L", Priority.LIQUID),
+                ("O", Priority.OTHER),
+            )
+        )
+    )
     selected = []
     for now in range(12):
         batch = scheduler.due(now, batch_size=1)
@@ -66,23 +75,51 @@ def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() ->
     state.replace(("SIM",), (contract(),))
     stock = synthetic()
     option = synthetic("SIM-OPT", 102, "id")
-    assert state.put_quote("SIM", Observation(stock, 103, "synthetic"), max_age_ns=1000) is Update.ACCEPTED
-    assert state.put_quote("id", Observation(option, 104, "synthetic"), max_age_ns=1000) is Update.ACCEPTED
-    assert state.put_quote("id", Observation(option, 999, "synthetic"), max_age_ns=1000) is Update.DUPLICATE
+    assert (
+        state.put_quote("SIM", Observation(stock, 103, "synthetic"), max_age_ns=1000)
+        is Update.ACCEPTED
+    )
+    assert (
+        state.put_quote("id", Observation(option, 104, "synthetic"), max_age_ns=1000)
+        is Update.ACCEPTED
+    )
+    assert (
+        state.put_quote("id", Observation(option, 999, "synthetic"), max_age_ns=1000)
+        is Update.DUPLICATE
+    )
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=9, max_skew_ns=2) is None
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=2) is not None
     older = option.model_copy(update={"timestamp_ns": 99})
-    assert state.put_quote("id", Observation(older, 110, "synthetic"), max_age_ns=1000) is Update.OUT_OF_ORDER
+    assert (
+        state.put_quote("id", Observation(older, 110, "synthetic"), max_age_ns=1000)
+        is Update.OUT_OF_ORDER
+    )
     future = option.model_copy(update={"timestamp_ns": 200})
-    assert state.put_quote("id", Observation(future, 110, "synthetic"), max_age_ns=1000) is Update.FUTURE
+    assert (
+        state.put_quote("id", Observation(future, 110, "synthetic"), max_age_ns=1000)
+        is Update.FUTURE
+    )
 
 
 def test_candle_buffer_bounded_and_rejects_overlap() -> None:
     state = MarketState(max_instruments=1, candles_per_instrument=2, synthetic=True)
     state.replace(("SIM",), ())
+
     def candle(start: int, end: int) -> Candle:
-        return Candle(instrument_id="SIM", start_ns=start, end_ns=end, open="1", high="1", low="1", close="1", volume="0", is_complete=True, data_quality="synthetic")
+        return Candle(
+            instrument_id="SIM",
+            start_ns=start,
+            end_ns=end,
+            open="1",
+            high="1",
+            low="1",
+            close="1",
+            volume="0",
+            is_complete=True,
+            data_quality="synthetic",
+        )
+
     assert state.put_candle(candle(1, 3), received_ns=3) is Update.ACCEPTED
     assert state.put_candle(candle(2, 4), received_ns=4) is Update.CONFLICT
     assert state.put_candle(candle(3, 5), received_ns=5) is Update.ACCEPTED
@@ -99,9 +136,12 @@ def test_candle_buffer_bounded_and_rejects_overlap() -> None:
 def test_admission_cutoff_conflicts_quality_and_gap():
     s = MarketState(max_instruments=3, candles_per_instrument=1, synthetic=True)
     s.replace(("SIM", "XYZ"), (contract(),))
+
     def put(q, t=110):
-        return s.put_quote(getattr(q, "instrument_id", q.symbol), Observation(q, t, "synthetic"),
-                           max_age_ns=10)
+        return s.put_quote(
+            getattr(q, "instrument_id", q.symbol), Observation(q, t, "synthetic"), max_age_ns=10
+        )
+
     with pytest.raises(ValueError):
         put(synthetic("WRONG", 100, "id"))
     assert put(synthetic(timestamp_ns=99)) == Update.STALE

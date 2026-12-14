@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from optionsbeta.core.schemas import (
-    Candle, DataQuality, ExerciseStyle, OptionContract, OptionQuote, SettlementType,
+    Candle,
+    DataQuality,
+    ExerciseStyle,
+    OptionContract,
+    OptionQuote,
+    SettlementType,
     UnderlyingQuote,
 )
 
@@ -21,8 +26,14 @@ class Update(StrEnum):
 
 
 def identity(value: str) -> bool:
-    return (isinstance(value, str) and 0 < len(value) <= 128 and value.isascii()
-            and value.isprintable() and value == value.strip() and "," not in value)
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 128
+        and value.isascii()
+        and value.isprintable()
+        and value == value.strip()
+        and "," not in value
+    )
 
 
 def standard(contract: OptionContract) -> bool:
@@ -33,7 +44,8 @@ def standard(contract: OptionContract) -> bool:
         and contract.settlement_type is SettlementType.PHYSICAL
         and contract.contract_multiplier == 100
         and contract.deliverable == f"100 shares {contract.underlying}"
-        and contract.tick_size is not None and contract.tradable is True
+        and contract.tick_size is not None
+        and contract.tradable is True
     )
 
 
@@ -53,8 +65,14 @@ class Observation:
 
 
 class MarketState:
-    def __init__(self, *, max_instruments: int, candles_per_instrument: int,
-                 quotes_per_instrument: int = 8, synthetic: bool = False):
+    def __init__(
+        self,
+        *,
+        max_instruments: int,
+        candles_per_instrument: int,
+        quotes_per_instrument: int = 8,
+        synthetic: bool = False,
+    ):
         if min(max_instruments, candles_per_instrument, quotes_per_instrument) < 1:
             raise ValueError("capacities must be positive")
         self.capacity = max_instruments
@@ -74,14 +92,22 @@ class MarketState:
         options = {c.instrument_id: c for c in contracts}
         if len(symbols) + len(contracts) > self.capacity:
             raise OverflowError("instrument capacity exceeded")
-        if (len(stocks) != len(symbols) or not all(map(identity, stocks))
-                or len(options) != len(contracts) or stocks.intersection(options)
-                or len({c.option_symbol for c in contracts}) != len(contracts)):
+        if (
+            len(stocks) != len(symbols)
+            or not all(map(identity, stocks))
+            or len(options) != len(contracts)
+            or stocks.intersection(options)
+            or len({c.option_symbol for c in contracts}) != len(contracts)
+        ):
             raise ValueError("ambiguous universe")
         prior = {c.option_symbol: c.instrument_id for c in self._contracts.values()}
         for key, c in options.items():
-            if (not standard(c) or c.underlying not in stocks
-                    or self._contracts.get(key, c) != c or prior.get(c.option_symbol, key) != key):
+            if (
+                not standard(c)
+                or c.underlying not in stocks
+                or self._contracts.get(key, c) != c
+                or prior.get(c.option_symbol, key) != key
+            ):
                 raise ValueError("unsupported or conflicting contract")
         if stocks == self._stocks and options == self._contracts:
             return
@@ -103,6 +129,12 @@ class MarketState:
         q, received = observation.quote, observation.received_ns
         if max_age_ns < 0:
             raise ValueError("negative freshness budget")
+        if not self.synthetic:
+            if isinstance(q, OptionQuote):
+                if observation.source != "webull.http":
+                    raise ValueError("unverified option source")
+            elif observation.source != "webull.mqtt" or not observation.provider_id:
+                raise ValueError("unverified stock source")
         if isinstance(q, OptionQuote):
             c = self._contracts.get(key)
             if not c or q.instrument_id != key or q.symbol != c.option_symbol:
@@ -115,7 +147,9 @@ class MarketState:
             raise ValueError("unexpected underlying")
         elif observation.provider_id:
             pid = observation.provider_id
-            if self._ids.get(key, pid) != pid or (key not in self._ids and pid in self._ids.values()):
+            if self._ids.get(key, pid) != pid or (
+                key not in self._ids and pid in self._ids.values()
+            ):
                 raise ValueError("conflicting stock id")
             self._ids[key] = pid
         if q.timestamp_ns > received:
@@ -133,8 +167,7 @@ class MarketState:
                 self._blocked[key] = q.timestamp_ns
                 return Update.CONFLICT
         expected = DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
-        if (q.data_quality != expected or not q.ask or not q.bid
-                or not q.bid_size or not q.ask_size):
+        if q.data_quality != expected or not q.ask or not q.bid or not q.bid_size or not q.ask_size:
             self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
             return Update.INCOMPLETE
         if self._blocked.get(key, 0) >= q.timestamp_ns:
@@ -154,14 +187,17 @@ class MarketState:
             return None
         for item in reversed(self._quotes.get(key, ())):
             if item.received_ns <= now_ns:
-                if (item.quote.timestamp_ns > self._blocked.get(key, 0)
-                        and now_ns - item.quote.timestamp_ns <= max_age_ns):
+                if (
+                    item.quote.timestamp_ns > self._blocked.get(key, 0)
+                    and now_ns - item.quote.timestamp_ns <= max_age_ns
+                ):
                     return item
                 break
         return None
 
-    def synchronized(self, underlying: str, option: str, *, now_ns: int, max_age_ns: int,
-                     max_skew_ns: int) -> tuple[Observation, Observation] | None:
+    def synchronized(
+        self, underlying: str, option: str, *, now_ns: int, max_age_ns: int, max_skew_ns: int
+    ) -> tuple[Observation, Observation] | None:
         if min(max_age_ns, max_skew_ns) < 0:
             raise ValueError("limits must be non-negative")
         c = self._contracts.get(option)
@@ -195,4 +231,6 @@ class MarketState:
         return Update.ACCEPTED
 
     def candles(self, instrument_id: str, *, now_ns: int) -> tuple[Candle, ...]:
-        return tuple(c for received, c in self._candles.get(instrument_id, ()) if received <= now_ns)
+        return tuple(
+            c for received, c in self._candles.get(instrument_id, ()) if received <= now_ns
+        )

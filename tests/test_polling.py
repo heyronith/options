@@ -1,14 +1,15 @@
 """Synthetic books and a monotonic virtual network."""
+
 import asyncio
 from decimal import Decimal
 
 import pytest
-
 from conftest import contract, synthetic
+
 from optionsbeta.broker.webull_read_only import IncompleteSnapshotBatchError
 from optionsbeta.core.clock import ReplayClock
 from optionsbeta.market_data.polling import Policy, Poller
-from optionsbeta.market_data.rate_limit import Budgets, Endpoint, SECOND, WINDOW
+from optionsbeta.market_data.rate_limit import SECOND, WINDOW, Budgets, Endpoint
 from optionsbeta.market_data.sdk import Failure, ProviderError
 from optionsbeta.market_data.state import MarketState, Observation
 
@@ -25,22 +26,27 @@ def test_shared_limits_429_cooldown_and_headroom():
     async def run():
         t = Time(1)
         b = Budgets(t, headroom=Decimal("0.8"), sleep=t.sleep)
+
         async def read():
             return 1
+
         for _ in range(6):
             await b.call(Endpoint.OPTIONS, read)
         assert t.monotonic_ns() == WINDOW
         await b.call(Endpoint.STOCKS, read)
         await b.call(Endpoint.OPTIONS, read)
         assert t.monotonic_ns() == WINDOW * 2
+
         async def throttle():
             raise ProviderError(Failure.THROTTLED)
+
         with pytest.raises(ProviderError, match="throttled"):
             await b.call(Endpoint.OPTIONS, throttle)
         await b.call(Endpoint.STOCKS, read)
         assert t.monotonic_ns() == WINDOW * 2
         await b.call(Endpoint.OPTIONS, read)
         assert b.history[-1].wait_ns == WINDOW
+
     asyncio.run(run())
 
 
@@ -61,7 +67,7 @@ class Broker:
         if self.mode == "duplicate":
             return rows + rows
         if self.mode == "stale":
-            return (synthetic(symbols[0], now - 10*SECOND, symbols[0]),)
+            return (synthetic(symbols[0], now - 10 * SECOND, symbols[0]),)
         if self.mode == "gap":
             self.state.invalidate()
         return rows
@@ -76,7 +82,9 @@ async def setup(names, **kw):
     contracts = tuple(contract(s, s, strike="1" if s == "L" else "100") for s in names)
     state.replace(("SIM",), contracts)
     now = t.utc_now_ns()
-    state.put_quote("SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=20)
+    state.put_quote(
+        "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=20
+    )
     poller = Poller(broker, budgets, state, Policy(position_ns=1, liquid_ns=2, other_ns=3, **kw))
     poller.replace(contracts, names[0])
     return poller, broker, t
@@ -94,6 +102,7 @@ def test_position_priority_fairness_and_coverage_under_overload():
         p, broker, t = await setup([f"SIM{i}" for i in range(35)])
         assert len((await p.step()).usable) == 20
         assert len(set((await p.step()).usable) - set(broker.calls[0])) == 15
+
     asyncio.run(run())
 
 
@@ -118,6 +127,7 @@ def test_partial_missing_conflict_stale_and_timeout():
         broker.mode = "gap"
         assert (await p.step()).failure == Failure.OBSOLETE
         assert p.state.latest("P", t.utc_now_ns(), SECOND) is None
+
     asyncio.run(run())
 
 
@@ -126,10 +136,12 @@ def test_replace_during_request_and_busy_backpressure():
         p, broker, t = await setup("PL")
         begin, finish = asyncio.Event(), asyncio.Event()
         original = broker.get_option_snapshots
+
         async def stalled(symbols):
             begin.set()
             await finish.wait()
             return await original(symbols)
+
         broker.get_option_snapshots = stalled
         task = asyncio.create_task(p.step())
         await begin.wait()
@@ -139,4 +151,5 @@ def test_replace_during_request_and_busy_backpressure():
         finish.set()
         assert (await task).failure == Failure.OBSOLETE
         assert (await p.step()).usable == ("L",)
+
     asyncio.run(asyncio.wait_for(run(), 2))

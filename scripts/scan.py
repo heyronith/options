@@ -1,4 +1,5 @@
 """Local pre-publication checks. Scan the index and every reachable historical blob."""
+
 import re
 import subprocess
 
@@ -16,7 +17,8 @@ secret = re.compile(
 )
 artifact = re.compile(
     r"(^|/)(\.env(?!\.example$)|\.aws/|credentials/|secrets/|datasets?/|logs/)"
-    r"|\.(pem|key|p12|pfx|log|csv|parquet|feather|arrow|db|duckdb|sqlite3?|pyc)$", re.I
+    r"|\.(pem|key|p12|pfx|log|csv|parquet|feather|arrow|db|duckdb|sqlite3?|pyc)$",
+    re.I,
 )
 objects = {}
 for line in git("rev-list", "--objects", "--all", "--reflog").decode().splitlines():

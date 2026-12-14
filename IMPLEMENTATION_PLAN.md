@@ -15,16 +15,21 @@ Start with Phase 0; no live trading. Work in order, commit or document checkpoin
 | 8 | Integrate complete paper execution loop, shadow trading with read-only market stream, operational monitoring. | End-to-end paper replay; reliable state reconciliation; no real orders; measured latency and costs; risk and data-quality report. |
 | 9 | Independent review and decision on whether the project merits further development. | Document net expectancy and uncertainty, drawdown, realistic fills, model limitations, account constraints and all outstanding blockers. Live activation remains outside V1 and requires separate owner approval. |
 
-## First task
+## Phase 2 acceptance gates
 
-### Phase 2 subphases
+The offline implementation is available on `phase-02-market-data`. The following tests use synthetic observations, including those that exercise real SDK request types and protobuf parsing. Authenticated evidence is tracked separately in [PROGRESS.md](PROGRESS.md).
 
-- **2C — MQTT ingestion:** normalize verified equity messages; bounded delivery, reconnect and resubscribe, gap tracking, deterministic disconnect/reconnect and failure tests.
-- **2D — Contract discovery:** paginated discovery with loop and truncation detection; validate identity and metadata; reject unknown deliverables; test synthetic pages.
-- **2E — Polling:** adaptive fair scheduling, centralized endpoint budgets and headroom, timeout and incomplete-batch handling; deterministic rate and failure tests.
-- **2F — Read-only connectivity:** explicit opt-in credential handling and read-only entitlement probe, redacted output and safe failure tests; no authenticated development requests.
-- **2G — Integration:** deterministic synthetic end-to-end replay, gaps, stale and synchronized quotes, bounded queues and recovery; locked suite and documented acceptance evidence. No real-data or performance claims without separately authorized access.
-Read AGENTS.md and ARCHITECTURE.md. Audit Phase 0, then create the minimal Phase 1 scaffold only after reporting the dependency/API findings. Do not install unnecessary packages or commit secrets. Record decisions and actual test results. If current documentation or account permissions cannot be checked, make a clearly labeled mock/read-only integration and specify what must be verified before using real data. No orders may be sent to a live account.
+| Subphase | Implemented boundary | Offline evidence |
+|---|---|---|
+| 2A | Bounded state, provenance, complete candles, membership, receipt cutoff and synchrony | `test_market_data_primitives.py` |
+| 2B | Locked Webull SDK 3.1.3, read-only calls, failure classification and bounded workers | `test_sdk.py`, `test_broker.py` |
+| 2C | MQTT generation isolation, acknowledgement, HTTP recovery, gap and backpressure handling | `test_mqtt.py`, `test_stream_lifecycle.py`, `test_equity_stream.py`, `test_webull_phase2.py` |
+| 2D | Paged contract validation, fail-closed terms and position-aware shortlist | `test_discovery.py` |
+| 2E | Adaptive priority, rolling quotas, cooldown, bounded retries and batch coverage | `test_polling.py` |
+| 2F | Opt-in, aggregate-only read-only validation with local credentials | `test_probe.py` |
+| 2G | Supervised ingestion and deterministic repeatable snapshots across replacement and reconnect | `test_runtime.py` |
+
+Before closing Phase 2, record the authorized connectivity findings and unresolved access, data rights, market coverage or contract terms. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

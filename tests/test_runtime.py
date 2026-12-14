@@ -3,12 +3,12 @@
 import asyncio
 
 import pytest
-
 from conftest import contract, synthetic
 from test_discovery import NOW, page
 from test_polling import Time
+
 from optionsbeta.config import UniverseConfig
-from optionsbeta.market_data.rate_limit import Budgets, SECOND
+from optionsbeta.market_data.rate_limit import SECOND, Budgets
 from optionsbeta.market_data.runtime import MarketRuntime, Status
 from optionsbeta.market_data.state import Observation
 from optionsbeta.market_data.stream_lifecycle import StreamStatus
@@ -52,9 +52,13 @@ class Feed:
         return [dict(symbol="SIM", price="1", instrument_id="stock")]
 
     async def depth(self, symbol, category):
-        return dict(symbol="SIM", instrument_id="stock",
-                    quote_time=str(self.t.utc_now_ns() // 1_000_000),
-                    bids=[dict(price="1", size="1")], asks=[dict(price="2", size="1")])
+        return dict(
+            symbol="SIM",
+            instrument_id="stock",
+            quote_time=str(self.t.utc_now_ns() // 1_000_000),
+            bids=[dict(price="1", size="1")],
+            asks=[dict(price="2", size="1")],
+        )
 
     async def contracts(self, request):
         self.pages += 1
@@ -85,8 +89,16 @@ class HTTP:
 
 def runtime(feed):
     b = Budgets(feed.t, sleep=feed.t.sleep)
-    return MarketRuntime(UniverseConfig(tickers=("SIM",)), {"SIM": "US_STOCK"},
-                         b, HTTP(feed), feed, feed, synthetic=True, shortlist=1)
+    return MarketRuntime(
+        UniverseConfig(tickers=("SIM",)),
+        {"SIM": "US_STOCK"},
+        b,
+        HTTP(feed),
+        feed,
+        feed,
+        synthetic=True,
+        shortlist=1,
+    )
 
 
 async def until(engine, predicate):
@@ -108,8 +120,8 @@ def test_replay_recovery_shortlist_refresh_and_shutdown():
         now = feed.t.utc_now_ns()
         snapshot = engine.snapshot(feed.symbol, now)
         assert snapshot and snapshot.synthetic and snapshot.option.quote.symbol == feed.symbol
-        assert engine.snapshot(feed.symbol, now-1) is None
-        assert engine.snapshot(feed.symbol, now+1) is None
+        assert engine.snapshot(feed.symbol, now - 1) is None
+        assert engine.snapshot(feed.symbol, now + 1) is None
         assert feed.pages == 2
         feed.t.advance(4 * SECOND)
         assert engine.status == Status.DEGRADED
@@ -135,6 +147,7 @@ def test_replay_recovery_shortlist_refresh_and_shutdown():
         assert feed.http_closed and feed.closed == 2 and engine.status == Status.STOPPED
         assert asyncio.all_tasks() == {asyncio.current_task()}
         return snapshot
+
     assert asyncio.run(asyncio.wait_for(run(), 3)) == asyncio.run(asyncio.wait_for(run(), 3))
 
 
@@ -157,11 +170,15 @@ def test_in_flight_poll_never_repopulates_recovered_state():
         feed.t.advance(3 * SECOND)
         feed.push()
         await until(engine, lambda: engine.status == Status.READY)
-        assert engine.snapshot(feed.symbol, feed.t.utc_now_ns()).option.received_ns == feed.t.utc_now_ns()
+        assert (
+            engine.snapshot(feed.symbol, feed.t.utc_now_ns()).option.received_ns
+            == feed.t.utc_now_ns()
+        )
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert engine.status == Status.STOPPED and feed.http_closed
+
     asyncio.run(asyncio.wait_for(run(), 3))
 
 
@@ -183,4 +200,93 @@ def test_failed_recovery_and_unexpected_shutdown():
             await task
         assert engine.status == Status.FAILED and feed.http_closed
         assert engine.stream.lifecycle.status == StreamStatus.DISCONNECTED
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_sdk_requests_to_decision_view_through_concrete_adapters():
+    """Synthetic HTTP and SDK message input. No socket, account or provider data."""
+    from decimal import Decimal
+
+    from test_discovery import synthetic_row
+    from test_mqtt import Fake
+
+    from optionsbeta.market_data.sdk import WebullHTTP
+    from optionsbeta.market_data.webull_contracts import Terms
+
+    async def run():
+        clock = Time(NOW)
+        budgets = Budgets(clock, sleep=clock.sleep)
+        row = synthetic_row()
+        symbol = row["symbol"]
+
+        class Response:
+            status_code = 200
+
+            def __init__(self, body):
+                self.body = body
+
+            def json(self, **kwargs):
+                return self.body
+
+            def close(self):
+                pass
+
+        class HTTPClient:
+            def get_response(self, request):
+                name = request.get_action_name()
+                ms = clock.utc_now_ns() // 1_000_000
+                if name.endswith("/contracts/list"):
+                    return Response({"data": [row]})
+                if name.endswith("/stocks/snapshots/list"):
+                    return Response([dict(symbol="SIM", price="1", instrument_id="stock")])
+                if name.endswith("/depths/list"):
+                    return Response(
+                        dict(
+                            symbol="SIM",
+                            instrument_id="stock",
+                            quote_time=str(ms),
+                            bids=[dict(price="1", size="2")],
+                            asks=[dict(price="2", size="3")],
+                        )
+                    )
+                assert name.endswith("/options/snapshots/list")
+                return Response(
+                    [
+                        dict(
+                            instrument_id="id",
+                            symbol=symbol,
+                            quote_time=ms,
+                            bid="1",
+                            ask="2",
+                            bid_size="2",
+                            ask_size="3",
+                        )
+                    ]
+                )
+
+        class StreamClient(Fake):
+            def subscribe(self, *args):
+                super().subscribe(*args)
+                self.send(str(clock.utc_now_ns() // 1_000_000))
+
+        service = MarketRuntime.webull(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            budgets,
+            WebullHTTP(HTTPClient()),
+            StreamClient,
+            {"id": Terms(NOW + 3600 * SECOND, Decimal(".01"), "stock")},
+        )
+        task = asyncio.create_task(service.run())
+        try:
+            await until(service, lambda: service.status == Status.READY)
+            view = service.snapshot(symbol, clock.utc_now_ns())
+            assert view.stock.source == "webull.mqtt" and view.option.source == "webull.http"
+            assert view.option.quote.instrument_id == view.contract.instrument_id
+            assert len(budgets.history) == 5
+        finally:
+            service.stop()
+            await task
+
     asyncio.run(asyncio.wait_for(run(), 3))
