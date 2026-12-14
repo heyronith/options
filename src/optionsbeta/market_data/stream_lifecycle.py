@@ -7,6 +7,8 @@ from enum import StrEnum
 class StreamStatus(StrEnum):
     DISCONNECTED = "disconnected"
     SUBSCRIBING = "subscribing"
+    RECOVERING = "recovering"
+    WARMING = "warming"
     READY = "ready"
 
 
@@ -35,8 +37,18 @@ class StreamLifecycle:
             raise RuntimeError("unexpected connection")
         self.status = StreamStatus.SUBSCRIBING
 
+    def acknowledged(self) -> None:
+        if self.status is not StreamStatus.SUBSCRIBING:
+            raise RuntimeError("unexpected acknowledgement")
+        self.status = StreamStatus.RECOVERING
+
+    def snapshot_received(self) -> None:
+        if self.status is not StreamStatus.RECOVERING:
+            raise RuntimeError("unexpected recovery")
+        self.status = StreamStatus.WARMING
+
     def recovered(self, now_ns: int) -> None:
-        if self.status is not StreamStatus.SUBSCRIBING or now_ns <= 0:
+        if self.status is not StreamStatus.WARMING or now_ns <= 0:
             raise RuntimeError("subscription recovery required")
         if self.gap is not None:
             if now_ns < self.gap.start_ns:
