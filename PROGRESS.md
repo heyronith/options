@@ -9,6 +9,8 @@
 
 ### Offline primitives checkpoint
 
+- Added an injected async equity transport protocol and a preliminary session loop with bounded queue, explicit overflow, disconnect invalidation, resubscription, recovery callback and capped backoff. A synthetic fake exercises disconnect/recovery; locked suite 58 passed. An initial test run had a non-yielding fake and was interrupted, then fixed. **Phase 2C remains incomplete:** no Webull SDK transport adapter or equity message decoder, no complete lifecycle/overflow/backoff integration coverage, and no verified snapshot recovery implementation. Do not use this scaffold as a live integration.
+
 - Phase 2C–2G acceptance criteria are recorded in IMPLEMENTATION_PLAN.md. A preliminary stream lifecycle tracks disconnected, subscribing and recovered states and an open/closed gap; synthetic regression passed. **2C remains incomplete:** MQTT transport, message normalization, bounded ingestion and automatic reconnect/resubscription are not yet implemented. Full locked test suite at this checkpoint: 57 passed. Do not treat the lifecycle helper as an integration.
 
 - Subsequent guidance verified `Basic.timestamp` as epoch milliseconds and the contract request parameters in the published 3.1.3 wheel. Added exact integer conversion and a request parameter boundary. Installed and locked `webull-openapi-python-sdk==3.1.3` and dependencies on macOS ARM64 / Python 3.12; imports of `DataStreamingClient`, `Instrument`, and `GetOptionContractsRequestV2` passed, and the documented method signatures were inspected without credentials or client initialization. This is not an authenticated connectivity test.
