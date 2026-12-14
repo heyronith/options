@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "phase-*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.15"
+
+      - name: Install locked dependencies
+        run: uv sync --extra dev --locked
+
+      - name: Validate dependency lock
+        run: uv lock --check --python 3.12.13
+
+      - name: Check offline and risk safety defaults
+        run: |
+          uv run --locked python - <<'PY'
+          from decimal import Decimal
+          from optionsbeta.config import BrokerProvider, OperatingMode, load_config
+
+          config = load_config("config/system.yaml")
+          assert config.system.mode is OperatingMode.OFFLINE_REPLAY
+          assert config.broker.provider is BrokerProvider.MOCK
+          assert config.execution.order_submission_enabled is False
+          assert config.execution.live_trading_enabled is False
+          assert config.universe.allow_short_options is False
+          assert config.universe.allow_overnight is False
+          assert config.risk.allow_leverage is False
+          assert config.risk.max_trade_risk_pct <= Decimal("5")
+          assert config.risk.max_daily_loss_pct <= Decimal("5")
+          print("offline mock defaults and risk limits are safe")
+          PY
+
+      - name: Run tests
+        run: uv run --locked pytest -q
