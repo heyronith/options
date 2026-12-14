@@ -2,7 +2,8 @@ from decimal import Decimal
 
 import pytest
 
-from optionsbeta.core.schemas import Candle, OptionQuote, UnderlyingQuote
+from optionsbeta.core.schemas import Candle
+from conftest import contract, synthetic
 from optionsbeta.market_data.rate_limit import RollingRateLimit
 from optionsbeta.market_data.scheduler import Candidate, PollScheduler, Priority
 from optionsbeta.market_data.state import MarketState, Observation, Update
@@ -50,37 +51,71 @@ def test_fairness_includes_all_tiers_under_sustained_load() -> None:
 
 
 def test_as_of_time_excludes_later_received_quotes() -> None:
-    state = MarketState(max_instruments=2, candles_per_instrument=1)
-    stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")
-    option = OptionQuote(instrument_id="id", symbol="SIM-OPT", timestamp_ns=100, bid="1", ask="2")
-    state.put_quote("SIM", Observation(stock, 101, "synthetic"))
-    state.put_quote("id", Observation(option, 110, "synthetic"))
+    state = MarketState(max_instruments=2, candles_per_instrument=1, synthetic=True)
+    state.replace(("SIM",), (contract(),))
+    stock = synthetic()
+    option = synthetic("SIM-OPT", 100, "id")
+    state.put_quote("SIM", Observation(stock, 101, "synthetic"), max_age_ns=1000)
+    state.put_quote("id", Observation(option, 110, "synthetic"), max_age_ns=1000)
     assert state.synchronized("SIM", "id", now_ns=105, max_age_ns=10, max_skew_ns=0) is None
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=0) is not None
 
 
 def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() -> None:
-    state = MarketState(max_instruments=2, candles_per_instrument=2)
-    stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")
-    option = OptionQuote(instrument_id="id", symbol="SIM-OPT", timestamp_ns=102, bid="1", ask="2")
-    assert state.put_quote("SIM", Observation(stock, 103, "synthetic")) is Update.ACCEPTED
-    assert state.put_quote("id", Observation(option, 104, "synthetic")) is Update.ACCEPTED
-    assert state.put_quote("id", Observation(option, 999, "synthetic")) is Update.DUPLICATE
+    state = MarketState(max_instruments=2, candles_per_instrument=2, synthetic=True)
+    state.replace(("SIM",), (contract(),))
+    stock = synthetic()
+    option = synthetic("SIM-OPT", 102, "id")
+    assert state.put_quote("SIM", Observation(stock, 103, "synthetic"), max_age_ns=1000) is Update.ACCEPTED
+    assert state.put_quote("id", Observation(option, 104, "synthetic"), max_age_ns=1000) is Update.ACCEPTED
+    assert state.put_quote("id", Observation(option, 999, "synthetic"), max_age_ns=1000) is Update.DUPLICATE
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=9, max_skew_ns=2) is None
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
     assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=2) is not None
     older = option.model_copy(update={"timestamp_ns": 99})
-    assert state.put_quote("id", Observation(older, 110, "synthetic")) is Update.OUT_OF_ORDER
+    assert state.put_quote("id", Observation(older, 110, "synthetic"), max_age_ns=1000) is Update.OUT_OF_ORDER
     future = option.model_copy(update={"timestamp_ns": 200})
-    assert state.put_quote("id", Observation(future, 110, "synthetic")) is Update.FUTURE
+    assert state.put_quote("id", Observation(future, 110, "synthetic"), max_age_ns=1000) is Update.FUTURE
 
 
 def test_candle_buffer_bounded_and_rejects_overlap() -> None:
-    state = MarketState(max_instruments=1, candles_per_instrument=2)
+    state = MarketState(max_instruments=1, candles_per_instrument=2, synthetic=True)
+    state.replace(("SIM",), ())
     def candle(start: int, end: int) -> Candle:
         return Candle(instrument_id="SIM", start_ns=start, end_ns=end, open="1", high="1", low="1", close="1", volume="0", is_complete=True, data_quality="synthetic")
-    assert state.put_candle(candle(1, 3)) is Update.ACCEPTED
-    assert state.put_candle(candle(2, 4)) is Update.CONFLICT
-    assert state.put_candle(candle(3, 5)) is Update.ACCEPTED
-    assert state.put_candle(candle(5, 7)) is Update.ACCEPTED
-    assert [c.start_ns for c in state.candles("SIM")] == [3, 5]
+    assert state.put_candle(candle(1, 3), received_ns=3) is Update.ACCEPTED
+    assert state.put_candle(candle(2, 4), received_ns=4) is Update.CONFLICT
+    assert state.put_candle(candle(3, 5), received_ns=5) is Update.ACCEPTED
+    assert state.put_candle(candle(5, 7), received_ns=7) is Update.ACCEPTED
+    assert [c.start_ns for c in state.candles("SIM", now_ns=7)] == [3, 5]
+    assert state.candles("SIM", now_ns=6) == (candle(3, 5),)
+    assert state.put_candle(candle(7, 9), received_ns=8) == Update.FUTURE
+    incomplete = candle(7, 9).model_copy(update={"is_complete": False})
+    assert state.put_candle(incomplete, received_ns=9) == Update.INCOMPLETE
+    state.invalidate()
+    assert not state.candles("SIM", now_ns=10)
+
+
+def test_admission_cutoff_conflicts_quality_and_gap():
+    s = MarketState(max_instruments=3, candles_per_instrument=1, synthetic=True)
+    s.replace(("SIM", "XYZ"), (contract(),))
+    def put(q, t=110):
+        return s.put_quote(getattr(q, "instrument_id", q.symbol), Observation(q, t, "synthetic"),
+                           max_age_ns=10)
+    with pytest.raises(ValueError):
+        put(synthetic("WRONG", 100, "id"))
+    assert put(synthetic(timestamp_ns=99)) == Update.STALE
+    assert put(synthetic()) == put(synthetic("XYZ")) == Update.ACCEPTED
+    assert put(synthetic("SIM-OPT", 100, "id")) == Update.ACCEPTED
+    assert s.synchronized("XYZ", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
+    assert put(synthetic(timestamp_ns=110), 111) == Update.ACCEPTED
+    assert s.latest("SIM", 110, 10).quote.timestamp_ns == 100
+    assert put(synthetic(timestamp_ns=110, ask="3"), 111) == Update.CONFLICT
+    assert s.latest("SIM", 111, 10) is None
+    assert put(synthetic(timestamp_ns=111, ask_size=None), 111) == Update.INCOMPLETE
+    assert put(synthetic(timestamp_ns=112, data_quality="partial"), 112) == Update.INCOMPLETE
+    s.replace(("SIM",), ())
+    assert s.latest("id", 110, 10) is None
+    assert put(synthetic(timestamp_ns=113), 113) == Update.ACCEPTED
+    s.invalidate()
+    assert s.latest("SIM", 113, 10) is None

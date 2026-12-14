@@ -1,10 +1,13 @@
-"""Bounded timestamped state with explicit ordering and freshness checks."""
+"""Single event-loop owner. Times are integer UTC ns, including receipt cutoffs."""
 
 from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
 
-from optionsbeta.core.schemas import Candle, OptionQuote, UnderlyingQuote
+from optionsbeta.core.schemas import (
+    Candle, DataQuality, ExerciseStyle, OptionContract, OptionQuote, SettlementType,
+    UnderlyingQuote,
+)
 
 
 class Update(StrEnum):
@@ -13,81 +16,178 @@ class Update(StrEnum):
     OUT_OF_ORDER = "out_of_order"
     CONFLICT = "conflict"
     FUTURE = "future"
+    STALE = "stale"
+    INCOMPLETE = "incomplete"
 
 
-Quote = OptionQuote | UnderlyingQuote
+def identity(value: str) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 128 and value.isascii()
+            and value.isprintable() and value == value.strip() and "," not in value)
+
+
+def standard(contract: OptionContract) -> bool:
+    """Internal normalized deliverable convention, never inferred from a ticker."""
+    return (
+        all(map(identity, (contract.instrument_id, contract.option_symbol, contract.underlying)))
+        and contract.exercise_style is ExerciseStyle.AMERICAN
+        and contract.settlement_type is SettlementType.PHYSICAL
+        and contract.contract_multiplier == 100
+        and contract.deliverable == f"100 shares {contract.underlying}"
+        and contract.tick_size is not None and contract.tradable is True
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class Observation:
-    quote: Quote
+    quote: OptionQuote | UnderlyingQuote
     received_ns: int
     source: str
+    provider_id: str | None = None
+    session: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.received_ns) is not int or self.received_ns <= 0 or not identity(self.source):
+            raise ValueError("invalid provenance")
+        if self.provider_id is not None and not identity(self.provider_id):
+            raise ValueError("invalid provider id")
 
 
 class MarketState:
-    def __init__(self, *, max_instruments: int, candles_per_instrument: int):
-        if max_instruments < 1 or candles_per_instrument < 1:
+    def __init__(self, *, max_instruments: int, candles_per_instrument: int,
+                 quotes_per_instrument: int = 8, synthetic: bool = False):
+        if min(max_instruments, candles_per_instrument, quotes_per_instrument) < 1:
             raise ValueError("capacities must be positive")
-        self._max_instruments = max_instruments
+        self.capacity = max_instruments
+        self.synthetic = synthetic
+        self._depth = quotes_per_instrument
         self._candle_capacity = candles_per_instrument
-        self._quotes: dict[str, Observation] = {}
-        self._candles: dict[str, deque[Candle]] = {}
+        self._quotes: dict[str, deque[Observation]] = {}
+        self._candles: dict[str, deque[tuple[int, Candle]]] = {}
+        self._stocks: set[str] = set()
+        self._contracts: dict[str, OptionContract] = {}
+        self._ids: dict[str, str] = {}
+        self._blocked: dict[str, int] = {}
+        self.generation = 0
 
-    def put_quote(self, key: str, observation: Observation) -> Update:
-        if not key or not observation.source or observation.received_ns <= 0:
-            raise ValueError("identity, provenance and receive time required")
-        quote = observation.quote
-        expected = quote.instrument_id if isinstance(quote, OptionQuote) else quote.symbol
-        if key != expected:
-            raise ValueError("quote identity mismatch")
-        if quote.timestamp_ns > observation.received_ns:
+    def replace(self, symbols: tuple[str, ...], contracts: tuple[OptionContract, ...]) -> None:
+        stocks = set(symbols)
+        options = {c.instrument_id: c for c in contracts}
+        if len(symbols) + len(contracts) > self.capacity:
+            raise OverflowError("instrument capacity exceeded")
+        if (len(stocks) != len(symbols) or not all(map(identity, stocks))
+                or len(options) != len(contracts) or stocks.intersection(options)
+                or len({c.option_symbol for c in contracts}) != len(contracts)):
+            raise ValueError("ambiguous universe")
+        prior = {c.option_symbol: c.instrument_id for c in self._contracts.values()}
+        for key, c in options.items():
+            if (not standard(c) or c.underlying not in stocks
+                    or self._contracts.get(key, c) != c or prior.get(c.option_symbol, key) != key):
+                raise ValueError("unsupported or conflicting contract")
+        if stocks == self._stocks and options == self._contracts:
+            return
+        for key in (self._stocks - stocks) | (self._contracts.keys() - options.keys()):
+            self._quotes.pop(key, None)
+            self._candles.pop(key, None)
+            self._ids.pop(key, None)
+            self._blocked.pop(key, None)
+        self._stocks, self._contracts = stocks, options
+        self.generation += 1
+
+    def invalidate(self) -> None:
+        self.generation += 1
+        self._quotes.clear()
+        self._candles.clear()
+        self._blocked.clear()
+
+    def put_quote(self, key: str, observation: Observation, *, max_age_ns: int) -> Update:
+        q, received = observation.quote, observation.received_ns
+        if max_age_ns < 0:
+            raise ValueError("negative freshness budget")
+        if isinstance(q, OptionQuote):
+            c = self._contracts.get(key)
+            if not c or q.instrument_id != key or q.symbol != c.option_symbol:
+                raise ValueError("option identity mismatch")
+            if (q.last_trade_timestamp_ns or 0) > received:
+                return Update.FUTURE
+            if received >= c.expiration_timestamp_ns:
+                return Update.STALE
+        elif not isinstance(q, UnderlyingQuote) or key != q.symbol or key not in self._stocks:
+            raise ValueError("unexpected underlying")
+        elif observation.provider_id:
+            pid = observation.provider_id
+            if self._ids.get(key, pid) != pid or (key not in self._ids and pid in self._ids.values()):
+                raise ValueError("conflicting stock id")
+            self._ids[key] = pid
+        if q.timestamp_ns > received:
             return Update.FUTURE
-        old = self._quotes.get(key)
-        if old is not None:
-            if quote.timestamp_ns < old.quote.timestamp_ns:
+        if received - q.timestamp_ns > max_age_ns:
+            return Update.STALE
+        history = self._quotes.setdefault(key, deque(maxlen=self._depth))
+        if history:
+            old = history[-1]
+            if q.timestamp_ns < old.quote.timestamp_ns or received < old.received_ns:
                 return Update.OUT_OF_ORDER
-            if quote.timestamp_ns == old.quote.timestamp_ns:
-                return Update.DUPLICATE if quote == old.quote else Update.CONFLICT
-        elif len(self._quotes) >= self._max_instruments:
-            raise OverflowError("quote capacity exceeded")
-        self._quotes[key] = observation
+            if q.timestamp_ns == old.quote.timestamp_ns:
+                if q == old.quote and observation.session == old.session:
+                    return Update.DUPLICATE
+                self._blocked[key] = q.timestamp_ns
+                return Update.CONFLICT
+        expected = DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
+        if (q.data_quality != expected or not q.ask or not q.bid
+                or not q.bid_size or not q.ask_size):
+            self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
+            return Update.INCOMPLETE
+        if self._blocked.get(key, 0) >= q.timestamp_ns:
+            return Update.CONFLICT
+        history.append(observation)
         return Update.ACCEPTED
 
-    def synchronized(self, underlying: str, option: str, *, now_ns: int, max_age_ns: int, max_skew_ns: int) -> tuple[Observation, Observation] | None:
-        if max_age_ns < 0 or max_skew_ns < 0:
-            raise ValueError("limits must be non-negative")
-        a, b = self._quotes.get(underlying), self._quotes.get(option)
-        if a is None or b is None:
+    def latest(self, key: str, now_ns: int, max_age_ns: int) -> Observation | None:
+        if max_age_ns < 0:
+            raise ValueError("negative freshness budget")
+        if key in self._contracts and self._contracts[key].expiration_timestamp_ns <= now_ns:
             return None
-        if not isinstance(a.quote, UnderlyingQuote) or not isinstance(b.quote, OptionQuote):
-            return None
-        if a.received_ns > now_ns or b.received_ns > now_ns:
-            return None
-        if any(not 0 <= now_ns - item.quote.timestamp_ns <= max_age_ns for item in (a, b)):
-            return None
-        if abs(a.quote.timestamp_ns - b.quote.timestamp_ns) > max_skew_ns:
-            return None
-        if any(item.quote.bid is None or item.quote.ask is None for item in (a, b)):
-            return None
-        return a, b
+        for item in reversed(self._quotes.get(key, ())):
+            if item.received_ns <= now_ns:
+                if (item.quote.timestamp_ns > self._blocked.get(key, 0)
+                        and now_ns - item.quote.timestamp_ns <= max_age_ns):
+                    return item
+                break
+        return None
 
-    def put_candle(self, candle: Candle) -> Update:
-        existing = self._candles.get(candle.instrument_id)
-        if existing is None:
-            if len(self._candles) >= self._max_instruments:
-                raise OverflowError("candle capacity exceeded")
-            existing = self._candles[candle.instrument_id] = deque(maxlen=self._candle_capacity)
-        if existing:
-            last = existing[-1]
-            if candle.start_ns < last.start_ns:
+    def synchronized(self, underlying: str, option: str, *, now_ns: int, max_age_ns: int,
+                     max_skew_ns: int) -> tuple[Observation, Observation] | None:
+        if min(max_age_ns, max_skew_ns) < 0:
+            raise ValueError("limits must be non-negative")
+        c = self._contracts.get(option)
+        if not c or c.underlying != underlying:
+            return None
+        a = self.latest(underlying, now_ns, max_age_ns)
+        b = self.latest(option, now_ns, max_age_ns)
+        if a and b and abs(a.quote.timestamp_ns - b.quote.timestamp_ns) <= max_skew_ns:
+            return a, b
+        return None
+
+    def put_candle(self, candle: Candle, *, received_ns: int) -> Update:
+        key = candle.instrument_id
+        if key not in self._stocks and key not in self._contracts:
+            raise ValueError("unadmitted candle")
+        if candle.end_ns > received_ns:
+            return Update.FUTURE
+        expected = DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
+        if not candle.is_complete or candle.data_quality != expected:
+            return Update.INCOMPLETE
+        history = self._candles.setdefault(key, deque(maxlen=self._candle_capacity))
+        if history:
+            received, last = history[-1]
+            if candle.start_ns < last.start_ns or received_ns < received:
                 return Update.OUT_OF_ORDER
-            if candle.start_ns == last.start_ns:
-                return Update.DUPLICATE if candle == last else Update.CONFLICT
+            if candle == last:
+                return Update.DUPLICATE
             if candle.start_ns < last.end_ns:
                 return Update.CONFLICT
-        existing.append(candle)
+        history.append((received_ns, candle))
         return Update.ACCEPTED
 
-    def candles(self, instrument_id: str) -> tuple[Candle, ...]:
-        return tuple(self._candles.get(instrument_id, ()))
+    def candles(self, instrument_id: str, *, now_ns: int) -> tuple[Candle, ...]:
+        return tuple(c for received, c in self._candles.get(instrument_id, ()) if received <= now_ns)

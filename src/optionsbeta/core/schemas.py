@@ -107,7 +107,7 @@ class OptionContract(ImmutableModel):
     contract_multiplier: int | None = Field(default=None, strict=True, gt=0)
     deliverable: str | None = None
     tick_size: PositiveDecimal | None = None
-    tradable: bool | None = None
+    tradable: bool | None = Field(default=None, strict=True)
 
 
 class OptionQuote(ImmutableModel):
@@ -166,7 +166,7 @@ class Candle(ImmutableModel):
     close: NonNegativeDecimal
     volume: NonNegativeDecimal
     amount: NonNegativeDecimal | None = None
-    is_complete: bool
+    is_complete: bool = Field(strict=True)
     data_quality: DataQuality = DataQuality.PARTIAL
 
     @model_validator(mode="after")
