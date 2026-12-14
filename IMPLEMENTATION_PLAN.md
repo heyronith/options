@@ -16,6 +16,14 @@ Start with Phase 0; no live trading. Work in order, commit or document checkpoin
 | 9 | Independent review and decision on whether the project merits further development. | Document net expectancy and uncertainty, drawdown, realistic fills, model limitations, account constraints and all outstanding blockers. Live activation remains outside V1 and requires separate owner approval. |
 
 ## First task
+
+### Phase 2 subphases
+
+- **2C — MQTT ingestion:** normalize verified equity messages; bounded delivery, reconnect and resubscribe, gap tracking, deterministic disconnect/reconnect and failure tests.
+- **2D — Contract discovery:** paginated discovery with loop and truncation detection; validate identity and metadata; reject unknown deliverables; test synthetic pages.
+- **2E — Polling:** adaptive fair scheduling, centralized endpoint budgets and headroom, timeout and incomplete-batch handling; deterministic rate and failure tests.
+- **2F — Read-only connectivity:** explicit opt-in credential handling and read-only entitlement probe, redacted output and safe failure tests; no authenticated development requests.
+- **2G — Integration:** deterministic synthetic end-to-end replay, gaps, stale and synchronized quotes, bounded queues and recovery; locked suite and documented acceptance evidence. No real-data or performance claims without separately authorized access.
 Read AGENTS.md and ARCHITECTURE.md. Audit Phase 0, then create the minimal Phase 1 scaffold only after reporting the dependency/API findings. Do not install unnecessary packages or commit secrets. Record decisions and actual test results. If current documentation or account permissions cannot be checked, make a clearly labeled mock/read-only integration and specify what must be verified before using real data. No orders may be sent to a live account.
 
 ## Validation requirements

@@ -9,6 +9,8 @@
 
 ### Offline primitives checkpoint
 
+- Phase 2C–2G acceptance criteria are recorded in IMPLEMENTATION_PLAN.md. A preliminary stream lifecycle tracks disconnected, subscribing and recovered states and an open/closed gap; synthetic regression passed. **2C remains incomplete:** MQTT transport, message normalization, bounded ingestion and automatic reconnect/resubscription are not yet implemented. Full locked test suite at this checkpoint: 57 passed. Do not treat the lifecycle helper as an integration.
+
 - Subsequent guidance verified `Basic.timestamp` as epoch milliseconds and the contract request parameters in the published 3.1.3 wheel. Added exact integer conversion and a request parameter boundary. Installed and locked `webull-openapi-python-sdk==3.1.3` and dependencies on macOS ARM64 / Python 3.12; imports of `DataStreamingClient`, `Instrument`, and `GetOptionContractsRequestV2` passed, and the documented method signatures were inspected without credentials or client initialization. This is not an authenticated connectivity test.
 - Fixed as-of selection to reject observations received after the decision cutoff and changed the scheduler's reserved slot to choose the oldest due candidate across all tiers. Seven targeted tests passed, including sustained load across position, liquid and other tiers. These changes are still in progress; actual end-to-end polling, ingestion, reconnection, metadata and connectivity utility are not complete.
 
