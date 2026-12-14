@@ -1,0 +1,319 @@
+"""Supervised, read-only ingestion. Decisions use immutable as-of views on the owner loop."""
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+from optionsbeta.broker.base import ReadOnlyMarketDataBroker
+from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
+from optionsbeta.config import UniverseConfig
+from optionsbeta.core.schemas import OptionContract
+
+from .discovery import Discovery, Universe
+from .equity_stream import EquityStream, EquityTransport
+from .mqtt import MQTT, StreamingClient
+from .polling import Policy, Poller
+from .rate_limit import Budgets, Endpoint, SECOND
+from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
+from .state import MarketState, Observation, Update
+from .stream_lifecycle import StreamStatus
+
+from .webull_contracts import ContractRequest, Terms
+from .webull_stream import depth_observation, snapshot_ids
+
+
+class Queries(Protocol):
+    async def stocks(self, symbols: tuple[str, ...], category: str) -> object: ...
+    async def depth(self, symbol: str, category: str) -> object: ...
+    async def contracts(self, page: ContractRequest) -> object: ...
+    async def close(self) -> None: ...
+
+
+class Status(StrEnum):
+    STARTING = "starting"
+    READY = "ready"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    cutoff_ns: int
+    generation: int
+    contract: OptionContract
+    stock: Observation
+    option: Observation
+    synthetic: bool
+
+
+class MarketRuntime:
+    """Single-use owner. Synthetic mode requires explicit injected offline transports."""
+
+    def __init__(self, config: UniverseConfig, categories: Mapping[str, str],
+                 budgets: Budgets, queries: Queries, transport: EquityTransport,
+                 broker: ReadOnlyMarketDataBroker, *, synthetic: bool,
+                 terms: Mapping[str, Terms] | None = None, policy: Policy = Policy(),
+                 shortlist: int = 100, capacity: int = 256, refresh_seconds: float = 300):
+        if (set(categories) != set(config.tickers) or not 1 <= shortlist <= 25000
+                or not 1 <= refresh_seconds <= 86400):
+            raise ValueError("invalid runtime configuration")
+        for symbol, category in categories.items():
+            stock_symbols((symbol,), category)
+        self.config, self.categories = config, dict(categories)
+        self.budgets, self.queries, self.clock = budgets, queries, budgets.clock
+        self.shortlist, self.refresh_seconds = shortlist, refresh_seconds
+        self.state = MarketState(max_instruments=len(categories)+shortlist,
+                                 candles_per_instrument=256, synthetic=synthetic)
+        self.state.replace(config.tickers, ())
+        self.poller = Poller(broker, budgets, self.state, policy)
+        self.discovery = Discovery(config, self._page, synthetic=synthetic, terms=terms)
+        self.stream = EquityStream(transport, config.tickers, capacity=capacity,
+                                   recover=self._recover, invalidate=self._invalidate,
+                                   now_ns=self.clock.utc_now_ns, consume=self._consume,
+                                   max_age_ns=policy.max_age_ns, sleep=budgets.sleep,
+                                   monotonic=lambda: self.clock.monotonic_ns()/SECOND)
+        self.universe: Universe | None = None
+        self.position: str | None = None
+        self.discovery_failure: Failure | None = None
+        self._phase = Status.STOPPED
+        self._used = False
+        self._halt = asyncio.Event()
+        self._poll = asyncio.Event()
+        self._refresh = asyncio.Event()
+        self.changed = asyncio.Event()
+        self._admitted_ns = 0
+        self._needs_selection = True
+        self._identities: dict[str, str] = {}
+        self._recovered: dict[str, Observation] = {}
+        self._known: dict[str, OptionContract] = {}
+        self._by_symbol: dict[str, str] = {}
+
+    @classmethod
+    def webull(cls, config: UniverseConfig, categories: dict[str, str], budgets: Budgets,
+               http: WebullHTTP, factory: Callable[[], StreamingClient],
+               terms: Mapping[str, Terms], *, policy: Policy = Policy(),
+               capacity: int = 256) -> "MarketRuntime":
+        """Caller supplies authorized, same-environment clients with SDK retries disabled."""
+        async def admit(send):
+            await budgets.call(Endpoint.SUBSCRIBE, send)
+        transport = MQTT(factory, categories, capacity=capacity, admit=admit,
+                         now=budgets.clock.utc_now_ns)
+        return cls(config, categories, budgets, http, transport, WebullReadOnlyAdapter(http),
+                   synthetic=False, terms=terms, policy=policy, capacity=capacity)
+
+    async def _page(self, page: ContractRequest) -> object:
+        return await self.budgets.call(Endpoint.CONTRACTS, lambda: self.queries.contracts(page))
+
+    async def _recover(self, symbols: Sequence[str]) -> dict[str, str]:
+        ids: dict[str, str] = {}
+        books = {}
+        try:
+            for category in sorted(set(self.categories.values())):
+                group = tuple(s for s in symbols if self.categories[s] == category)
+                for i in range(0, len(group), 20):
+                    batch = group[i:i+20]
+                    rows = await self.budgets.call(Endpoint.STOCKS,
+                                                   lambda: self.queries.stocks(batch, category))
+                    ids.update(snapshot_ids(batch, rows))
+            for s, pid in ids.items():
+                if self._identities.get(s, pid) != pid:
+                    raise ProviderError(Failure.MALFORMED)
+                body = await self.budgets.call(Endpoint.DEPTH,
+                                               lambda: self.queries.depth(s, self.categories[s]))
+                books[s] = depth_observation(s, pid, body, self.clock.utc_now_ns())
+        except (ValueError, TypeError):
+            raise ProviderError(Failure.MALFORMED) from None
+        now = self.clock.utc_now_ns()
+        if any(now - item.quote.timestamp_ns > self.poller.policy.max_age_ns for item in books.values()):
+            raise ProviderError(Failure.INCOMPLETE)
+        self._identities, self._recovered = ids, books
+        return ids
+
+    def _consume(self, item: Observation) -> bool:
+        symbol = item.quote.symbol
+        recovered = self._recovered.get(symbol)
+        if recovered:
+            a, b = recovered.quote, item.quote
+            if b.timestamp_ns < a.timestamp_ns:
+                return False  # queued before HTTP recovery
+            if b.timestamp_ns == a.timestamp_ns and a.model_dump(exclude={"data_quality"}) != b.model_dump(exclude={"data_quality"}):
+                raise ProviderError(Failure.MALFORMED)
+            del self._recovered[symbol]
+        try:
+            outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
+        except ValueError:
+            raise ProviderError(Failure.MALFORMED) from None
+        if outcome not in (Update.ACCEPTED, Update.DUPLICATE, Update.OUT_OF_ORDER):
+            raise ProviderError(Failure.MALFORMED)
+        if not self._recovered:
+            self._poll.set()
+        self.changed.set()
+        return True
+
+    def _invalidate(self) -> None:
+        self.state.invalidate()
+        self._recovered.clear()
+        self._needs_selection = True
+        self._poll.set()
+        self.changed.set()
+
+    def _complete_books(self, now: int) -> bool:
+        return (self.stream.ready and not self._recovered and all(
+            self.state.latest(s, now, self.poller.policy.max_age_ns) for s in self.config.tickers))
+
+    @property
+    def status(self) -> Status:
+        if self._phase != Status.STARTING:
+            return self._phase
+        if (self._halt.is_set() or self.discovery_failure or self.stream.failure
+                or self.stream.lifecycle.status == StreamStatus.READY and not self.stream.ready):
+            return Status.DEGRADED
+        if not self.stream.ready or self.universe is None:
+            return Status.STARTING
+        now = self.clock.utc_now_ns()
+        if (not self._complete_books(now) or self._needs_selection or not self.poller.contracts or self.poller.failed
+                or not all(self.poller.pair(c, now) for c in self.poller.contracts.values())):
+            return Status.DEGRADED
+        return Status.READY
+
+    def snapshot(self, symbol: str, cutoff_ns: int) -> Snapshot | None:
+        c = self.poller.contracts.get(symbol)
+        if (self.status != Status.READY or not c
+                or not self._admitted_ns <= cutoff_ns <= self.clock.utc_now_ns()):
+            return None
+        pair = self.poller.pair(c, cutoff_ns)
+        if not pair:
+            return None
+        return Snapshot(cutoff_ns, self.state.generation, c, *pair, self.state.synthetic)
+
+    def monitor(self, position: str | None) -> None:
+        """One existing position by instrument ID. Never create an order."""
+        if position is not None and (not self.universe or not any(
+                c.instrument_id == position for c in self.universe.contracts)):
+            raise ValueError("unknown position")
+        self.position = position
+        self._needs_selection = True
+        self._select()
+        self._poll.set()
+
+    def _select(self) -> None:
+        if not self.universe:
+            return
+        now = self.clock.utc_now_ns()
+        spots = {}
+        for s in self.config.tickers:
+            item = self.state.latest(s, now, self.poller.policy.max_age_ns)
+            if item:
+                spots[s] = item.quote.bid
+        if len(spots) != len(self.config.tickers):
+            return
+        contracts = self.universe.shortlist(spots, self.shortlist, self.position)
+        if not self.state.synthetic:
+            for c in contracts:
+                if self.discovery.terms[c.instrument_id].underlying_id != self._identities[c.underlying]:
+                    raise ProviderError(Failure.MALFORMED)
+        generation = self.state.generation
+        self.state.replace(self.config.tickers, contracts)
+        self.poller.replace(contracts, self.position)
+        self._needs_selection = False
+        if generation != self.state.generation:
+            self._admitted_ns = now
+
+    async def _discover(self) -> None:
+        while True:
+            self._refresh.clear()
+            try:
+                result = await self.discovery.refresh(self.clock.utc_now_ns())
+                for c in result.contracts:
+                    if (self._known.get(c.instrument_id, c) != c
+                            or self._by_symbol.get(c.option_symbol, c.instrument_id) != c.instrument_id):
+                        raise ProviderError(Failure.MALFORMED)
+                if len(self._known.keys() | {c.instrument_id for c in result.contracts}) > 25000:
+                    raise ProviderError(Failure.OVERLOAD)
+                for c in result.contracts:
+                    self._known[c.instrument_id] = c
+                    self._by_symbol[c.option_symbol] = c.instrument_id
+                if self.position and not any(c.instrument_id == self.position for c in result.contracts):
+                    raise ProviderError(Failure.UNSUPPORTED)
+                self.universe = result
+                self._needs_selection = True
+                self.discovery_failure = None
+                self._admitted_ns = self.clock.utc_now_ns()
+                self._select()
+            except (ProviderError, ValueError) as exc:
+                self.discovery_failure = exc.kind if isinstance(exc, ProviderError) else Failure.MALFORMED
+                self.universe = None
+                for c in self.poller.contracts.values():
+                    self.state.suppress(c.instrument_id)
+            self.changed.set()
+            self._poll.set()
+            await self._wait(self._refresh, self.refresh_seconds)
+
+    @staticmethod
+    async def _wait(event: asyncio.Event, seconds: float | None) -> None:
+        try:
+            async with asyncio.timeout(seconds):
+                await event.wait()
+        except TimeoutError:
+            return  # scheduled refresh or next polling deadline
+
+    async def _poll_loop(self) -> None:
+        while True:
+            self._poll.clear()
+            if not self.stream.ready or self._recovered:
+                await self._poll.wait()
+                continue
+            if self._needs_selection and self.universe and self._complete_books(self.clock.utc_now_ns()):
+                self._select()
+            if self.universe is None and not self.position:
+                await self._poll.wait()
+                continue
+            report = await self.poller.step()
+            if report:
+                self.changed.set()
+            delay = self.poller.scheduler.delay_ns(self.clock.monotonic_ns())
+            if delay == 0:
+                await asyncio.sleep(0)  # yield between nonempty batches
+            else:
+                await self._wait(self._poll, None if delay is None else delay / SECOND)
+
+    def refresh(self) -> None:
+        self._refresh.set()
+
+    def stop(self) -> None:
+        self._halt.set()
+
+    async def run(self) -> None:
+        if self._used:
+            raise RuntimeError("construct a fresh runtime")
+        self._used = True
+        self._phase = Status.STARTING
+        try:
+            async with asyncio.TaskGroup() as group:
+                warm = group.create_task(self.budgets.warmup())
+                stop = group.create_task(self._halt.wait())
+                await asyncio.wait((warm, stop), return_when=asyncio.FIRST_COMPLETED)
+                if self._halt.is_set():
+                    warm.cancel()
+                    return
+                workers = (group.create_task(self.stream.run()), group.create_task(self._discover()),
+                           group.create_task(self._poll_loop()))
+                await stop
+                for worker in workers:
+                    worker.cancel()
+        except Exception:
+            self._phase = Status.FAILED
+            raise
+        finally:
+            self._invalidate()
+            if self._phase != Status.FAILED:
+                self._phase = Status.STOPPED
+            try:
+                async with asyncio.timeout(10):
+                    await self.queries.close()
+            except Exception:
+                self._phase = Status.FAILED
+                raise

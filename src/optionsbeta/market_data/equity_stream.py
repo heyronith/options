@@ -23,7 +23,7 @@ class EquityStream:
     def __init__(self, transport: EquityTransport, symbols: Sequence[str], *, capacity: int,
                  recover: Callable[[Sequence[str]], Awaitable[dict[str, str]]],
                  invalidate: Callable[[], None], now_ns: Callable[[], int],
-                 consume: Callable[[Observation], None] | None = None,
+                 consume: Callable[[Observation], bool] | None = None,
                  max_age_ns: int = 2_000_000_000, timeout: float = 20,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  backoff_initial: float = 1, backoff_max: float = 30,
@@ -78,7 +78,8 @@ class EquityStream:
                             or not all((q.ask, q.bid, q.ask_size, q.bid_size))):
                         raise ProviderError(Failure.MALFORMED)
                     if self.consume:
-                        self.consume(item)
+                        if not self.consume(item):
+                            continue
                     else:
                         try:
                             self.queue.put_nowait(item)

@@ -1,0 +1,186 @@
+"""End-to-end synthetic books, paged chains, recovery and lifecycle failures."""
+
+import asyncio
+
+import pytest
+
+from conftest import contract, synthetic
+from test_discovery import NOW, page
+from test_polling import Time
+from optionsbeta.config import UniverseConfig
+from optionsbeta.market_data.rate_limit import Budgets, SECOND
+from optionsbeta.market_data.runtime import MarketRuntime, Status
+from optionsbeta.market_data.state import Observation
+from optionsbeta.market_data.stream_lifecycle import StreamStatus
+
+
+class Feed:
+    def __init__(self):
+        self.t = Time(NOW)
+        self.inbox = asyncio.Queue(maxsize=4)
+        self.acks = asyncio.Queue(maxsize=4)
+        self.subscriptions = self.closed = 0
+        self.http_closed = False
+        self.symbol = "SIM-OPT"
+        self.poll_entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.omit = False
+        self.recovery_failure = False
+        self.pages = 0
+
+    async def connect(self):
+        self.inbox = asyncio.Queue(maxsize=4)
+
+    async def subscribe(self, symbols):
+        self.subscriptions += 1
+        self.acks.put_nowait(self.subscriptions)
+
+    async def receive(self):
+        value = await self.inbox.get()
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def push(self):
+        now = self.t.utc_now_ns()
+        self.inbox.put_nowait(Observation(synthetic(timestamp_ns=now), now, "synthetic", "stock"))
+
+    async def stocks(self, symbols, category):
+        if self.recovery_failure:
+            return []
+        return [dict(symbol="SIM", price="1", instrument_id="stock")]
+
+    async def depth(self, symbol, category):
+        return dict(symbol="SIM", instrument_id="stock",
+                    quote_time=str(self.t.utc_now_ns() // 1_000_000),
+                    bids=[dict(price="1", size="1")], asks=[dict(price="2", size="1")])
+
+    async def contracts(self, request):
+        self.pages += 1
+        if request.pagination_key:
+            return page(contract(self.symbol, self.symbol).model_dump())
+        return page(contract("FAR", "FAR", strike=200).model_dump(), token="next", terminal=False)
+
+    async def get_option_snapshots(self, symbols):
+        self.poll_entered.set()
+        now = self.t.utc_now_ns()
+        await self.release.wait()
+        if self.omit:
+            return ()
+        return tuple(synthetic(s, now, s) for s in symbols)
+
+    async def close(self):
+        self.closed += 1
+
+
+class HTTP:
+    def __init__(self, feed):
+        self.feed = feed
+        self.contracts, self.depth, self.stocks = feed.contracts, feed.depth, feed.stocks
+
+    async def close(self):
+        self.feed.http_closed = True
+
+
+def runtime(feed):
+    b = Budgets(feed.t, sleep=feed.t.sleep)
+    return MarketRuntime(UniverseConfig(tickers=("SIM",)), {"SIM": "US_STOCK"},
+                         b, HTTP(feed), feed, feed, synthetic=True, shortlist=1)
+
+
+async def until(engine, predicate):
+    while not predicate():
+        engine.changed.clear()
+        await engine.changed.wait()
+
+
+def test_replay_recovery_shortlist_refresh_and_shutdown():
+    async def run():
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        assert await feed.acks.get() == 1
+        assert engine.stream.lifecycle.status == StreamStatus.WARMING
+        assert engine.status == Status.STARTING
+        feed.push()
+        await until(engine, lambda: engine.status == Status.READY)
+        now = feed.t.utc_now_ns()
+        snapshot = engine.snapshot(feed.symbol, now)
+        assert snapshot and snapshot.synthetic and snapshot.option.quote.symbol == feed.symbol
+        assert engine.snapshot(feed.symbol, now-1) is None
+        assert engine.snapshot(feed.symbol, now+1) is None
+        assert feed.pages == 2
+        feed.t.advance(4 * SECOND)
+        assert engine.status == Status.DEGRADED
+        assert engine.snapshot(feed.symbol, now) is None
+        feed.inbox.put_nowait(ConnectionError())
+        assert await feed.acks.get() == 2
+        assert engine.status != Status.READY
+        assert engine.stream.lifecycle.gap.end_ns is None
+        assert engine.state.latest(feed.symbol, now, SECOND) is None
+        feed.push()
+        await until(engine, lambda: engine.status == Status.READY)
+        assert engine.stream.gaps[-1].end_ns == feed.t.utc_now_ns()
+        engine.monitor("FAR")
+        await until(engine, lambda: engine.snapshot("FAR", feed.t.utc_now_ns()))
+        assert engine.poller.position == "FAR"
+        engine.monitor(None)
+        feed.symbol = "NEW"
+        engine.refresh()
+        await until(engine, lambda: engine.snapshot("NEW", feed.t.utc_now_ns()))
+        assert engine.snapshot("SIM-OPT", feed.t.utc_now_ns()) is None
+        engine.stop()
+        await task
+        assert feed.http_closed and feed.closed == 2 and engine.status == Status.STOPPED
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+        return snapshot
+    assert asyncio.run(asyncio.wait_for(run(), 3)) == asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_in_flight_poll_never_repopulates_recovered_state():
+    async def run():
+        feed = Feed()
+        feed.release.clear()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        await feed.acks.get()
+        feed.push()
+        await feed.poll_entered.wait()
+        feed.inbox.put_nowait(ConnectionError())
+        await feed.acks.get()
+        feed.push()
+        feed.release.set()
+        await until(engine, lambda: len(engine.poller.history) > 0)
+        assert engine.poller.history[0].failure == "obsolete"
+        assert engine.status != Status.READY
+        feed.t.advance(3 * SECOND)
+        feed.push()
+        await until(engine, lambda: engine.status == Status.READY)
+        assert engine.snapshot(feed.symbol, feed.t.utc_now_ns()).option.received_ns == feed.t.utc_now_ns()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert engine.status == Status.STOPPED and feed.http_closed
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_failed_recovery_and_unexpected_shutdown():
+    async def run():
+        feed = Feed()
+        engine = runtime(feed)
+        feed.recovery_failure = True
+        resume = asyncio.Event()
+        engine.stream.sleep = lambda delay: resume.wait()
+        task = asyncio.create_task(engine.run())
+        await feed.acks.get()
+        assert engine.stream.failure == "malformed" and engine.status == Status.DEGRADED
+        feed.recovery_failure = False
+        resume.set()
+        await feed.acks.get()
+        feed.inbox.put_nowait(RuntimeError("synthetic crash"))
+        with pytest.raises(ExceptionGroup):
+            await task
+        assert engine.status == Status.FAILED and feed.http_closed
+        assert engine.stream.lifecycle.status == StreamStatus.DISCONNECTED
+    asyncio.run(asyncio.wait_for(run(), 3))
