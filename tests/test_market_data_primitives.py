@@ -38,6 +38,27 @@ def test_scheduler_reserves_capacity_for_lower_priority() -> None:
     assert scheduler.due(3, batch_size=1) == ("L",)
 
 
+def test_fairness_includes_all_tiers_under_sustained_load() -> None:
+    scheduler = PollScheduler(3)
+    scheduler.replace(tuple(Candidate(name, tier, 1) for name, tier in (("P", Priority.POSITION), ("L", Priority.LIQUID), ("O", Priority.OTHER))))
+    selected = []
+    for now in range(12):
+        batch = scheduler.due(now, batch_size=1)
+        selected.extend(batch)
+        scheduler.mark_attempt(batch, now)
+    assert set(selected) == {"P", "L", "O"}
+
+
+def test_as_of_time_excludes_later_received_quotes() -> None:
+    state = MarketState(max_instruments=2, candles_per_instrument=1)
+    stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")
+    option = OptionQuote(instrument_id="id", symbol="SIM-OPT", timestamp_ns=100, bid="1", ask="2")
+    state.put_quote("SIM", Observation(stock, 101, "synthetic"))
+    state.put_quote("id", Observation(option, 110, "synthetic"))
+    assert state.synchronized("SIM", "id", now_ns=105, max_age_ns=10, max_skew_ns=0) is None
+    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=0) is not None
+
+
 def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() -> None:
     state = MarketState(max_instruments=2, candles_per_instrument=2)
     stock = UnderlyingQuote(symbol="SIM", timestamp_ns=100, bid="1", ask="2")

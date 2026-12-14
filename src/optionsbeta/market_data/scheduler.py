@@ -49,9 +49,8 @@ class PollScheduler:
         # Reserve one slot every fourth nonempty batch for the oldest due
         # lower-priority candidate, avoiding indefinite starvation.
         if self._priority_turns >= 3:
-            lower = [c for c in due if c.priority is not Priority.POSITION]
-            if lower:
-                oldest = min(lower, key=lambda c: (self._attempted.get(c.symbol, -1), c.symbol))
+            if due:
+                oldest = min(due, key=lambda c: (self._attempted.get(c.symbol, -1), c.symbol))
                 due.remove(oldest)
                 due.insert(0, oldest)
         return tuple(c.symbol for c in due[:batch_size])
@@ -63,7 +62,7 @@ class PollScheduler:
             raise ValueError("monotonic time moved backwards")
         self._attempted.update({symbol: now_ns for symbol in symbols})
         if symbols:
-            if any(self._candidates[s].priority is not Priority.POSITION for s in symbols):
+            if self._priority_turns >= 3:
                 self._priority_turns = 0
             else:
                 self._priority_turns += 1

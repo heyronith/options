@@ -62,6 +62,8 @@ class MarketState:
             return None
         if not isinstance(a.quote, UnderlyingQuote) or not isinstance(b.quote, OptionQuote):
             return None
+        if a.received_ns > now_ns or b.received_ns > now_ns:
+            return None
         if any(not 0 <= now_ns - item.quote.timestamp_ns <= max_age_ns for item in (a, b)):
             return None
         if abs(a.quote.timestamp_ns - b.quote.timestamp_ns) > max_skew_ns:
