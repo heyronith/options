@@ -31,3 +31,32 @@ def test_disconnect_resubscribes_and_recovers_before_delivery() -> None:
         assert calls[:8] == ["connect", "subscribe", "recover", "invalidate", "close", ("sleep", 1), "connect", "subscribe"]
         assert calls[8] == "recover"
     asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_unstable_reconnect_increases_backoff_and_cancellation_invalidates() -> None:
+    async def scenario() -> None:
+        delays = []
+        invalidations = []
+        stopped = asyncio.Event()
+        class Fake:
+            async def connect(self): pass
+            async def subscribe(self, symbols): pass
+            async def receive(self): raise ConnectionError()
+            async def close(self): pass
+        async def recover(symbols): pass
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays) == 3:
+                stopped.set()
+                await asyncio.Event().wait()
+        stream = EquityStream(Fake(), ["SIM"], capacity=1, recover=recover,
+                              invalidate=lambda: invalidations.append(True), now_ns=lambda: 10,
+                              monotonic=lambda: 0, sleep=sleep, backoff_max=3)
+        task = asyncio.create_task(stream.run())
+        await asyncio.wait_for(stopped.wait(), 1)
+        task.cancel()
+        try: await task
+        except asyncio.CancelledError: pass
+        assert delays == [1, 2, 3]
+        assert len(invalidations) >= 3
+    asyncio.run(asyncio.wait_for(scenario(), 2))

@@ -9,6 +9,8 @@
 
 ### Offline primitives checkpoint
 
+- Follow-up: cancellation now invalidates state and clears buffered quotes, including cancellation during backoff; exponential backoff resets only after a configurable stable period. A deterministic unstable-connection regression was added. `uv run --locked pytest -q`: 59 passed; `uv lock --check --python 3.12.13`: passed. **2C remains incomplete:** SDK transport adapter, decoded equity ingestion, concrete snapshot recovery, connection-generation isolation and comprehensive lifecycle tests remain outstanding. No authenticated requests were made.
+
 - Added an injected async equity transport protocol and a preliminary session loop with bounded queue, explicit overflow, disconnect invalidation, resubscription, recovery callback and capped backoff. A synthetic fake exercises disconnect/recovery; locked suite 58 passed. An initial test run had a non-yielding fake and was interrupted, then fixed. **Phase 2C remains incomplete:** no Webull SDK transport adapter or equity message decoder, no complete lifecycle/overflow/backoff integration coverage, and no verified snapshot recovery implementation. Do not use this scaffold as a live integration.
 
 - Phase 2C–2G acceptance criteria are recorded in IMPLEMENTATION_PLAN.md. A preliminary stream lifecycle tracks disconnected, subscribing and recovered states and an open/closed gap; synthetic regression passed. **2C remains incomplete:** MQTT transport, message normalization, bounded ingestion and automatic reconnect/resubscription are not yet implemented. Full locked test suite at this checkpoint: 57 passed. Do not treat the lifecycle helper as an integration.
