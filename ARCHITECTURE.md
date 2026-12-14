@@ -1,0 +1,164 @@
+# Quantitative Options Scalping Engine — V1 architecture
+
+Status: proposed design, not implemented or empirically validated. Objective: evaluate short-lived, cost-adjusted statistical opportunities in options across configurable tickers and expirations, while adapting to capital and preserving strict risk controls. Initial $100 is a paper/research starting balance, not a performance target. No obligation to trade. No overnight exposure intended; liquidation cannot be guaranteed. Runtime is deterministic software and statistical models, not agents.
+
+## 1. Stack and boundaries
+Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorch, official Webull SDK, Kronos-mini/small, Chronos-2, OpenGreeks, QuantLib, SQLite, PyArrow/Parquet, DuckDB, pytest. Verify versions, weight licenses, dependencies, ARM64/MPS/CPU compatibility and actual APIs. Repositories: https://github.com/shiyu-coder/Kronos ; https://github.com/amazon-science/chronos-forecasting ; https://huggingface.co/amazon/chronos-2 ; https://github.com/marketcalls/opengreeks ; https://www.quantlib.org/ ; https://developer.webull.com/ . These are candidate integrations, not guaranteed interoperable or profitable. Use free local components; broker data entitlements, storage permissions and trading fees are separate. NautilusTrader deferred; custom order management is a significant engineering burden.
+
+## 2. Architecture and runtime flow
+```mermaid
+flowchart TD
+  C[Validated configuration] --> B[Webull adapter]
+  B --> M[In-memory market state and feature buffers]
+  M --> U[Contract universe and shortlist]
+  M --> K[Kronos underlying forecasts]
+  U --> H[Chronos-2 IV and premium forecasts]
+  K --> J[Joint scenario generator]
+  H --> J
+  J --> P[OpenGreeks / QuantLib pricing]
+  P --> O[Opportunity discovery]
+  H --> O
+  U --> O
+  O --> R[Capital-adaptive risk gate]
+  R --> E[Paper execution / order state machine]
+  E --> X[Position management and exit policy]
+  X --> R
+  B --> E
+  M --> X
+  B --> R
+  E --> S[(SQLite operational journal)]
+  R --> S
+  M --> D[(Parquet historical events)]
+  O --> D
+  D --> A[DuckDB research / replay]
+  V[Independent safety supervisor] --> R
+  V --> E
+```
+Four schedules: hot path normalizes events, updates state and checks risk/orders/positions; pricing/ranking uses current valid forecasts on relevant changes; model workers run batched inference on new complete candles or validated intervals; analytics writer buffers observations asynchronously. Never block risk/order handling on model inference or analytical queries. Prioritize order events; discard/coalesce obsolete quote work only with explicit gap tracking. Every decision references exact as-of snapshot, model version, quote ages and forecast expiration. Use monotonic time for timeouts and UTC for persisted timestamps. Reprice on fresh quotes; invalidate forecasts when materially stale or incompatible. No assumption of HFT: measure actual Webull push/REST limits and network delay.
+
+Phase 1 replay uses a deterministic processing barrier: the replay producer publishes one event and does not advance the shared `ReplayClock` until every active subscriber acknowledges that its handler finished. Consumers must call `Subscription.acknowledge(event_id)` after processing. A stalled subscriber intentionally stalls replay rather than letting handlers observe a future as-of time. Queue-full or no-subscriber failures happen before delivery, leave the clock at the attempted event timestamp, and may be retried with the same event after the cause is cleared. A subscriber that closes after enqueue or a cancelled replay producer invalidates the session; recover from a reconciled checkpoint with a fresh bus and clock. Ordinary publishing is blocked while replay delivery is pending and after failure. The live `publish` path remains non-blocking and reports queue overflow explicitly.
+
+## 3. Proposed configuration (experimental, not optimized)
+```yaml
+system:
+  mode: paper
+  timezone: America/New_York
+  currency: USD
+  starting_capital: 100
+  broker: webull
+universe:
+  tickers: [SPY, QQQ, NVDA, AAPL, TSLA]
+  directions: [CALL, PUT]
+  min_dte: 0
+  max_dte: 30
+  allow_short_options: false
+  allow_overnight: false
+forecasting:
+  horizons_seconds: [60, 180, 300, 600, 900]
+  candle_interval_seconds: 60
+  context_bars: 256
+  kronos_model: Kronos-mini
+  chronos_model: chronos-2
+  inference_device: auto
+risk:
+  max_trade_risk_pct: 5
+  max_daily_loss_pct: 5
+  max_open_positions: 1
+  require_settled_cash: true
+  allow_leverage: false
+execution:
+  entry_order_type: LIMIT
+  max_holding_seconds: 900
+  order_timeout_seconds: 5
+  live_trading_enabled: false
+```
+The 5% full-premium cap allows at most $5 exposure before fees on $100; it may exclude virtually all viable contracts. Do not relax without explicit review. Verify cash settlement, broker restrictions, market calendars, option exercise/expiration and account permissions; do not assume broker API access implies OPRA data or order eligibility. Use broker-reconciled equity, buying power, settlement and position state rather than static starting capital. V1 paper execution only.
+
+## 4. Internal schemas and components
+These are internal normalized contracts, not claims about Webull response fields. Version schemas. Prices per share in USD unless noted; monetary/account fields Decimal or integer ticks/cents. Float for models, annualized IV/rates in decimal, Greek units explicitly standardized (theta per day or second, vega per 1 vol point or unit, rho convention). UTC nanoseconds for persisted times; nullable fields must never be filled with fabricated values. Validate bid/ask, timestamp, units, corporate actions, session, contract multipliers and deliverables.
+
+The current event registry supports schema version 1 only and binds each `EventType` to exactly one payload model. Unknown versions and mismatched payloads fail at model validation and serialization; adding a version requires an explicit migration/compatibility policy. Configured forecast horizons must be integer multiples of the configured candle interval so future inference workers cannot silently consume misaligned horizons.
+
+### 01 Configuration
+Pydantic typed YAML, validated at startup; disallow incompatible operating modes and unsafe settings. Config revision included in decisions.
+
+### 02 Broker adapter
+HTTP queries/trade interface, market-data stream and order event stream as supported by the verified official SDK. Separate read-only/paper path from any future live path. Interfaces: connect, account, positions, open orders, option chain/snapshots, historical bars, subscribe quotes/order events, reconcile; order preview/submit/cancel/replace only through paper/mock in V1. Validate exact method availability and error semantics. Rate-limit, reconnect, backfill gaps and reconcile before resuming. Stable broker instrument IDs and client order IDs.
+- EventEnvelope: event_id UUID, event_type enum, schema_version int, source str, source_timestamp_ns int?, received_timestamp_ns int, sequence_number int?, payload typed object.
+
+### 03 Market state
+In-memory quote cache, complete candles, rolling features and volatility context; snapshots immutable. Use actual source timestamps and track quote freshness, spreads, underlying/option synchronization. No future leakage.
+- UnderlyingQuote: symbol, timestamp_ns, bid, ask, last, bid_size?, ask_size?, cumulative_volume?, data_quality.
+- OptionContract: instrument_id, underlying, option_symbol, strike, expiration_timestamp_ns, last_trade_timestamp_ns, right CALL/PUT, exercise_style, settlement_type, multiplier, deliverable, tick_size, tradable.
+- OptionQuote: instrument_id, timestamp_ns, bid, ask, last?, bid_size?, ask_size?, volume?, open_interest?, implied_volatility?, delta?, gamma?, theta?, vega?, rho?, spread, midpoint, quote_age_ms, data_quality.
+- Candle: instrument_id, start_ns, end_ns, open/high/low/close, volume, amount?, is_complete, data_quality.
+- FeatureSnapshot: snapshot_id, instrument_id, as_of_ns, feature_version, prices/returns/momentum/realized volatility/IV changes/spread/quote imbalance/Greek changes/moneyness/time remaining, missingness flags.
+
+### 04 Contract universe
+Discover chains periodically, shortlist tradable supported contracts across expirations based on liquidity, freshness, realistic affordability and risk; reserve subscription capacity for positions. Avoid survivorship bias in historical discovery. V1 supports standard single-leg long options; reject unsupported deliverables.
+- ContractCandidate: instrument_id, underlying, dte, seconds_to_expiration, log_moneyness, estimated_entry_cost, maximum_possible_loss, spread_pct, liquidity_score, eligible, rejection_reasons[].
+
+### 05 Forecasting
+Kronos: batched underlying OHLCV/amount forecasting. Chronos-2: multivariate IV and direct premium forecasts; past covariates can include underlying/option quotes, IV, Greeks, volume and spreads. Only genuinely known-in-advance covariates may be supplied in the future. Test missing history, session boundaries, stale quotes and model input assumptions. Benchmark CPU/MPS; no model training required to start, but statistical calibration requires real historical data. Model outputs are hypotheses, not validated signals.
+- KronosInput: symbol, timestamps[T], ohlcv_amount[T,6], future_timestamps, prediction_length, sample_count. Verify actual library-required fields and sampling output.
+- ChronosInput: instrument_id, timestamps, targets dict[array], past_covariates dict[array], known_future_covariates dict[array], prediction_length, quantile_levels[].
+- Forecast: forecast_id, model_name/version, instrument_id, target_variable, generated_timestamp_ns, input_cutoff_timestamp_ns, horizon_seconds, predicted_mean?, predicted_median, quantile_levels[], quantile_values[], calibration_version?, inference_latency_ms, valid_until_ns.
+- JointScenario: scenario_id, forecast_ids[], as_of_ns, horizon_seconds, future_spot, future_iv, probability_weight, dependence_model_version.
+Joint spot/IV scenarios require empirically estimated dependence (paired residuals or validated copula), not independent multiplication of quantile probabilities. If insufficient data, use clearly labeled scenario sensitivity only; no calibrated trade probabilities. Direct Chronos premium forecast is a comparison path, not automatically averaged with structural forecasts. Avoid unsupported interpolations or seconds-level predictions from minute data.
+
+### 06 Pricing
+OpenGreeks candidate for fast European pricing and Greek calculations; QuantLib for appropriate American-style models/dividends when supported. Verify exact APIs, units, early exercise, intraday 0DTE time handling and numerical convergence. Use reference cases, finite differences and quote calibration. Theoretical mid is not executable; baseline price discrepancy must be handled explicitly. Reject invalid IV or unsupported contract inputs.
+- PricingInput: instrument_id, exercise_style, option_type, spot_price, strike, implied_volatility, time_to_expiry_years, risk_free_rate, dividend_yield, dividend_schedule, valuation_timestamp_ns.
+- PricingResult: instrument_id, theoretical_price, intrinsic_value, extrinsic_value, delta/gamma/theta/vega/rho, vanna?/charm?/vomma?/speed?/color?, pricing_model, computation_latency_ms, valid.
+- ScenarioPrice: scenario_id, instrument_id, theoretical_premium, estimated_future_bid?, estimated_future_ask?, assumptions_version.
+Use V(t+h)=f(S(t+h),K,IV(t+h),T-h,r,q). QuantLib may use date-level evaluation conventions; do not claim intraday fidelity until tested.
+
+### 07 Opportunity discovery
+Compare forecast distributions with executable quotes, costs and risk. Hypothetical long-option P&L = multiplier * (future executable bid - entry executable ask) - additional costs; do not double-count spread. Estimate fill uncertainty conservatively. Rank by validated risk-adjusted net expectancy and capital use; use abstention when missing evidence. No arbitrary model weights described as proven; compare no-change, drift, current-IV repricing and direct vs structural forecasts.
+- Opportunity: opportunity_id, instrument_id, forecast_ids[], snapshot_id, created_timestamp_ns, horizon_seconds, estimated_entry_price, expected_exit_price, expected_net_pnl, expected_net_return, probability_of_profit?, pnl_quantile_05/50/95?, expected_shortfall?, estimated_fill_probability?, forecast_disagreement, model_calibration_score?, liquidity_score, ranking_score?, valid_until_ns, decision, rejection_reasons[].
+
+### 08 Capital and risk
+Deterministic independent veto; atomic capital reservations; whole-contract sizing. For fully paid long options, maximum exposure includes the full premium and costs, not assumed stop execution. Consider available settled cash, buying power, reserved cash, remaining daily loss capacity, aggregate exposure, existing/pending positions and broker restrictions. Reject stale inputs and expired decisions. No force trades; no leverage. Cash-account proceeds are not assumed instantly reusable.
+- AccountState: account_id, account_type, equity, settled_cash?, unsettled_cash?, options_buying_power?, reserved_capital, realized_daily_pnl, unrealized_pnl, open_position_count, last_reconciled_ns, trading_enabled.
+- RiskDecision: risk_decision_id, opportunity_id, approved, approved_quantity, maximum_entry_price, capital_to_reserve, maximum_possible_loss, daily_risk_remaining, rejection_reasons[], valid_until_ns.
+Position size = floor(min(available cash, remaining trade risk budget, remaining daily risk capacity) / all-in max cost per contract). Reject if any mandatory cash/risk data unknown. Use transactional check-and-reserve; never release funds solely because of a timeout.
+
+### 09 Order management (paper/mock first)
+Persist order intent and reservation before simulated/external side effects; stable IDs, deduplication and reconciliation. States CREATED, RISK_APPROVED, SUBMITTING, ACKNOWLEDGED, WORKING, PARTIALLY_FILLED, FILLED, CANCEL_PENDING, CANCELED, REJECTED, UNKNOWN. Cancel/fill races and unknown status must be reconciled before releasing residual reservations. Do not assume a timeout means failure or that a limit order fills. Never route to live broker in V1.
+- OrderIntent: client_order_id, opportunity_id, instrument_id, side BUY_TO_OPEN/SELL_TO_CLOSE, quantity, order_type, limit_price, time_in_force, created_timestamp_ns, expires_timestamp_ns, risk_decision_id.
+- ExecutionReport: client_order_id, broker_order_id, execution_id?, status, requested_quantity, filled_quantity, remaining_quantity, average_fill_price?, fees?, timestamp_ns, rejection_reason?.
+- CapitalReservation: reservation_id, client_order_id, amount, status, created_ns, updated_ns.
+
+### 10 Position management
+Track actual simulated fills rather than intents. Evaluate continuation value versus immediate liquidation at executable bid, accounting for costs and uncertainty; compare risk breach, time limit and session/expiry cutoffs. No guarantee of exit price or fill. Exit state must be reconciled; closing actions cannot increase exposure. Handle session end, market halts and exercise/assignment risk.
+- PositionState: position_id, instrument_id, quantity, average_entry_price, current_bid, current_ask, unrealized_net_pnl, opened_timestamp_ns, holding_time_seconds, original_opportunity_id, latest_forecast_id?, expected_remaining_pnl?, downside_risk?, peak_liquidation_value, exit_deadline_ns, status.
+- ExitDecision: position_id, reason EDGE_DECAY/RISK_LIMIT/FORECAST_REVERSAL/TIME_LIMIT/SESSION_CLOSE/EMERGENCY, timestamp_ns, snapshot_id, continuation_value?, decision.
+- TradeOutcome: position_id, entry/exit fill IDs, gross/net_pnl, fees, holding_seconds, modeled_vs_realized_slippage, exit_reason, forecast IDs.
+
+### 11 Storage
+SQLite transactional single writer (WAL and tested durability policy): accounts, orders, executions, positions, capital_reservations, risk_decisions, system_state, event_journal. Unique keys, transactions, migrations, restart/replay tests. Parquet via PyArrow: underlying_quotes, option_quotes, candles, option_chains, feature_snapshots, forecasts, pricing_scenarios, opportunities, trade_outcomes; partition by session date and dataset, atomic file writes and schema versions. DuckDB queries Parquet for walk-forward evaluation and diagnostics, outside execution hot path. Verify broker data storage/usage rights; retention and disk capacity configurable. No secrets in data.
+
+### 12 Validation and safety
+Historical replay uses injected clock and exact as-of events; same strategy interfaces for replay and shadow modes. Conservative fill model based on contemporaneous bid/ask and size; no optimistic mid fills, no future data, no random train/test splits. Evaluate MAE/RMSE, pinball loss, calibration, directional accuracy, net expectancy after costs, drawdown, profit factor, fill rate, latency and uncertainty. Compare simple baselines and ablations. Assess trade selection bias, regime variation, multiple testing and sample size; hold out untouched sessions. A model that predicts price accurately may still have no tradable edge.
+Safety supervisor states STARTING, WARMING_UP, READY, TRADING (paper), DEGRADED, HALTED, RECONCILING. Disable entries on stale data, disconnect, unknown orders, model errors, clock skew, queue overflow or risk breach; do not blindly liquidate using stale quotes. Test restart, reconciliation, duplicate events, partial fills, cancel/fill races and emergency stop.
+
+## 5. Repository layout
+```text
+config/        system.yaml, risk.yaml, universe.yaml
+core/          schemas.py, events.py, event_bus.py, scheduler.py, clock.py
+broker/        base.py, webull_adapter.py, market_stream.py, order_stream.py, rate_limiter.py, reconciliation.py
+market/        state_engine.py, candle_builder.py, option_chain.py, feature_engine.py, volatility_surface.py, contract_filter.py
+intelligence/  kronos_engine.py, chronos_engine.py, scenario_generator.py, forecast_calibration.py, forecast_registry.py
+pricing/       opengreeks_engine.py, quantlib_engine.py, scenario_pricing.py, pricing_router.py
+strategy/      opportunity_engine.py, opportunity_ranker.py, entry_policy.py, exit_policy.py
+risk/          risk_engine.py, position_sizer.py, capital_ledger.py, exposure_limits.py
+execution/     order_manager.py, order_state_machine.py, position_manager.py, execution_policy.py
+storage/       sqlite_store.py, parquet_writer.py, duckdb_analytics.py
+research/      historical_replay.py, backtester.py, fill_simulator.py, walk_forward.py, model_evaluation.py
+monitoring/    health_monitor.py, safety_supervisor.py, latency_monitor.py, kill_switch.py
+tests/         unit/, integration/, replay/, fault_injection/
+data/          ignored local data
+models/        ignored downloaded weights
+main.py, pyproject.toml, .env.example, .gitignore, PROGRESS.md
+```
+Proposed internal latency targets only: normalization/state update <1 ms each, filtering <5 ms, batch pricing <10 ms, risk <5 ms, ranking <10 ms; inference and external latency must be measured. Report p50/p95/p99 under realistic load; no microsecond/HFT claims.

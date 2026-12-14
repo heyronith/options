@@ -1,0 +1,248 @@
+"""Strict, fail-closed system configuration loading."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+from yaml.constructor import ConstructorError
+from yaml.nodes import MappingNode
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from optionsbeta.core.schemas import NonNegativeDecimal
+
+
+class ConfigurationError(ValueError):
+    """Configuration could not be loaded safely or validated."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate keys at every mapping level."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader, node: MappingNode, deep: bool = False
+) -> dict[object, object]:
+    loader.flatten_mapping(node)
+    mapping: dict[object, object] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError:
+            raise ConstructorError(
+                "while constructing configuration mapping",
+                node.start_mark,
+                "mapping keys must be hashable",
+                key_node.start_mark,
+            ) from None
+        if duplicate:
+            raise ConstructorError(
+                "while constructing configuration mapping",
+                node.start_mark,
+                "duplicate YAML mapping key",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+class OperatingMode(StrEnum):
+    OFFLINE_REPLAY = "offline_replay"
+    PAPER = "paper"
+    SHADOW = "shadow"
+
+
+class BrokerProvider(StrEnum):
+    MOCK = "mock"
+    WEBULL_READ_ONLY = "webull_read_only"
+
+
+class InferenceDevice(StrEnum):
+    AUTO = "auto"
+    CPU = "cpu"
+    MPS = "mps"
+
+
+class OrderType(StrEnum):
+    LIMIT = "LIMIT"
+
+
+class StrictConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True)
+
+
+class SystemConfig(StrictConfig):
+    mode: OperatingMode = OperatingMode.OFFLINE_REPLAY
+    timezone: str = "America/New_York"
+    currency: str = "USD"
+    starting_capital: NonNegativeDecimal = "100.00"
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("timezone must name an installed IANA timezone") from exc
+        return value
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, value: str) -> str:
+        if value != "USD":
+            raise ValueError("V1 currently supports USD only")
+        return value
+
+    @field_validator("starting_capital")
+    @classmethod
+    def positive_starting_capital(cls, value):
+        if value <= 0:
+            raise ValueError("starting_capital must be positive")
+        return value
+
+
+class BrokerConfig(StrictConfig):
+    provider: BrokerProvider = BrokerProvider.MOCK
+    environment: str = "sandbox"
+
+    @field_validator("environment")
+    @classmethod
+    def validate_environment(cls, value: str) -> str:
+        if value not in {"sandbox", "production"}:
+            raise ValueError("environment must be sandbox or production")
+        return value
+
+
+class UniverseConfig(StrictConfig):
+    tickers: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "AAPL", "TSLA")
+    directions: tuple[str, ...] = ("CALL", "PUT")
+    min_dte: int = Field(default=0, ge=0)
+    max_dte: int = Field(default=30, ge=0)
+    allow_short_options: bool = False
+    allow_overnight: bool = False
+
+    @field_validator("tickers")
+    @classmethod
+    def validate_tickers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or any(not ticker or ticker != ticker.strip() for ticker in value):
+            raise ValueError("tickers must be non-empty symbols without surrounding whitespace")
+        normalized = tuple(ticker.upper() for ticker in value)
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("tickers must not contain duplicates")
+        return normalized
+
+    @field_validator("directions")
+    @classmethod
+    def long_calls_and_puts_only(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        normalized = tuple(direction.upper() for direction in value)
+        if not normalized or set(normalized) - {"CALL", "PUT"}:
+            raise ValueError("directions may contain CALL and/or PUT only")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_dte_range(self) -> UniverseConfig:
+        if self.max_dte < self.min_dte:
+            raise ValueError("max_dte must be greater than or equal to min_dte")
+        if self.allow_short_options or self.allow_overnight:
+            raise ValueError("short options and overnight exposure are disabled in V1")
+        return self
+
+
+class ForecastingConfig(StrictConfig):
+    horizons_seconds: tuple[int, ...] = (60, 180, 300, 600, 900)
+    candle_interval_seconds: int = Field(default=60, gt=0)
+    context_bars: int = Field(default=256, gt=0)
+    kronos_model: str = "Kronos-mini"
+    chronos_model: str = "chronos-2"
+    inference_device: InferenceDevice = InferenceDevice.AUTO
+
+    @field_validator("horizons_seconds")
+    @classmethod
+    def positive_horizons(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if not value or any(horizon <= 0 for horizon in value):
+            raise ValueError("horizons_seconds must contain positive values")
+        if tuple(sorted(set(value))) != value:
+            raise ValueError("horizons_seconds must be strictly increasing")
+        return value
+
+    @model_validator(mode="after")
+    def horizons_align_to_candle_interval(self) -> ForecastingConfig:
+        if any(horizon % self.candle_interval_seconds for horizon in self.horizons_seconds):
+            raise ValueError("forecast horizons must align to candle_interval_seconds")
+        return self
+
+
+class RiskConfig(StrictConfig):
+    max_trade_risk_pct: NonNegativeDecimal = "5.00"
+    max_daily_loss_pct: NonNegativeDecimal = "5.00"
+    max_open_positions: int = Field(default=1, ge=1, le=1)
+    require_settled_cash: bool = True
+    allow_leverage: bool = False
+
+    @model_validator(mode="after")
+    def validate_risk_limits(self) -> RiskConfig:
+        if self.max_trade_risk_pct > 5 or self.max_daily_loss_pct > 5:
+            raise ValueError("V1 trade and daily risk limits may not exceed 5 percent")
+        if not self.require_settled_cash or self.allow_leverage:
+            raise ValueError("V1 requires settled cash and disallows leverage")
+        return self
+
+
+class ExecutionConfig(StrictConfig):
+    max_holding_seconds: int = Field(default=900, gt=0)
+    order_timeout_seconds: int = Field(default=5, gt=0)
+    entry_order_type: OrderType = OrderType.LIMIT
+    order_submission_enabled: bool = False
+    live_trading_enabled: bool = False
+
+    @model_validator(mode="after")
+    def submission_must_remain_disabled(self) -> ExecutionConfig:
+        if self.order_submission_enabled or self.live_trading_enabled:
+            raise ValueError("order submission and live trading are disabled in Phase 1")
+        return self
+
+
+class AppConfig(StrictConfig):
+    system: SystemConfig = SystemConfig()
+    broker: BrokerConfig = BrokerConfig()
+    universe: UniverseConfig = UniverseConfig()
+    forecasting: ForecastingConfig = ForecastingConfig()
+    risk: RiskConfig = RiskConfig()
+    execution: ExecutionConfig = ExecutionConfig()
+
+    @model_validator(mode="after")
+    def offline_replay_uses_mock(self) -> AppConfig:
+        if self.system.mode is OperatingMode.OFFLINE_REPLAY and self.broker.provider is not BrokerProvider.MOCK:
+            raise ValueError("offline_replay requires the mock broker")
+        return self
+
+
+def load_config(path: str | Path) -> AppConfig:
+    """Load YAML with safe constructors and reject unknown or unsafe settings."""
+    config_path = Path(path)
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigurationError(f"could not read configuration file: {config_path}") from exc
+
+    try:
+        document = yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except yaml.YAMLError as exc:
+        raise ConfigurationError(f"configuration is not valid safe YAML: {config_path}") from exc
+
+    if not isinstance(document, dict):
+        raise ConfigurationError("configuration root must be a mapping")
+
+    try:
+        return AppConfig.model_validate(document)
+    except ValidationError:
+        # Avoid echoing rejected values in command output or structured logs.
+        raise ConfigurationError("configuration failed schema validation") from None

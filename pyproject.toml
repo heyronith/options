@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "optionsbeta"
+version = "0.1.0"
+description = "Offline-first quantitative options research scaffold"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic==2.14.4",
+    "PyYAML==6.0.4",
+]
+
+[project.optional-dependencies]
+dev = ["hatchling==1.33.0", "pytest==9.2.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/optionsbeta"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
