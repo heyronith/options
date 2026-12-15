@@ -5,6 +5,8 @@ from collections import Counter
 from collections.abc import Callable
 from itertools import groupby, pairwise
 
+from .diagnostics import distribution
+from .pilot import equity, prepare
 from .rate_limit import WINDOW, Endpoint
 from .runtime import MarketRuntime, Status
 from .sessions import MINUTE, SECOND, market_date, regular_session
@@ -13,18 +15,6 @@ from .sessions import MINUTE, SECOND, market_date, regular_session
 def session_window(now: int, minutes: int = 10) -> bool:
     session = regular_session(market_date(now))
     return bool(session and session.contains(now) and now + minutes * MINUTE < session.close_ns)
-
-
-def distribution(values: list[int]) -> dict[str, int]:
-    """Nearest-rank empirical quantiles, without interpolation."""
-    if not values:
-        return {"n": 0}
-    ordered = sorted(values)
-    return {
-        "n": len(values),
-        **{f"p{p}": ordered[(len(values) * p - 1) // 100] for p in (50, 95, 99)},
-        "max": ordered[-1],
-    }
 
 
 def peak_window(starts: list[int]) -> int:
@@ -59,7 +49,7 @@ def coverage(views: list[int], slots: list[int], tails: list[int]) -> dict:
 async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict:
     """Use one already-authorized, warmed budget. No recording or order interfaces."""
     b = engine.budgets
-    if not session_window(b.clock.utc_now_ns(), 3):
+    if not session_window(b.clock.utc_now_ns(), 6 if engine.staged else 3):
         return {"status": "outside_validation_window"}
     result = {}
     started = b.clock.monotonic_ns()
@@ -76,6 +66,10 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     tails = []
     recovery_ns = None
     watch = None
+    pilot_start = started
+    connected = fresh = 0
+    misses = Counter()
+    recovery_slots = 0
 
     async def observe_recovery(start: int, generation: int) -> None:
         nonlocal recovery_ns
@@ -90,12 +84,24 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     async with asyncio.TaskGroup() as group:
         group.create_task(engine.run())
         try:
+            if engine.staged:
+                async with asyncio.timeout(110):
+                    prepared = await prepare(engine, stock, result)
+                pilot_start = b.clock.monotonic_ns()
+                if not prepared:
+                    result.update(
+                        status="incomplete",
+                        sample_count=0,
+                        elapsed_ns=pilot_start - started,
+                        stream_failure=engine.stream.failure,
+                    )
+                    return result
             # Periodic observation is independent of the engine's dispatch loop.
             for i in range(130):
                 await b.sleep(1)
                 if (
                     not session_window(b.clock.utc_now_ns(), 0)
-                    or b.clock.monotonic_ns() - started > 140 * SECOND
+                    or b.clock.monotonic_ns() - pilot_start > 140 * SECOND
                 ):
                     break
                 if engine.universe:
@@ -109,16 +115,41 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 )
                 if book and book.session == "RTH":
                     rth_session_seen = True
+                connected += int(engine.stream.connected)
+                fresh += int(equity(engine, stock) is not None)
+                if controlled and recovery_ns is None:
+                    recovery_slots += 1
                 views = 0
+                available = set()
                 if engine.status == Status.READY:
                     for symbol in engine.poller.contracts:
                         view = engine.snapshot(symbol)
                         if view:
                             views += 1
+                            available.add(symbol)
                             if not controlled:
                                 before += 1
                             elif view.stream_generation > prior:
                                 after += 1
+                now = b.clock.utc_now_ns()
+                for c in engine.poller.contracts.values():
+                    if c.option_symbol in available:
+                        continue
+                    opt = engine.state.latest(c.instrument_id, now, engine.poller.policy.max_age_ns)
+                    if not engine.stream.connected:
+                        misses["disconnected"] += 1
+                    elif not equity(engine, stock):
+                        misses["no_stock"] += 1
+                    elif not opt:
+                        misses["no_current_option"] += 1
+                    elif (
+                        book
+                        and abs(opt.quote.timestamp_ns - book.quote.timestamp_ns)
+                        > engine.poller.policy.max_skew_ns
+                    ):
+                        misses["skew"] += 1
+                    else:
+                        misses["other_gate"] += 1
                 sampled.append(views)
                 if i == 64 and engine.stream.ready:
                     prior = engine.stream.generation
@@ -141,8 +172,12 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
             if watch:
                 watch.cancel()
             engine.stop()
-    calls = [a for a in b.history if a.endpoint == Endpoint.OPTIONS and a.started_ns >= started]
-    starts = [a.started_ns for a in calls]
+    starts = [
+        a.started_ns
+        for a in b.history
+        if a.endpoint == Endpoint.OPTIONS and a.started_ns >= started
+    ]
+    calls = [a for a in b.history if a.endpoint == Endpoint.OPTIONS and a.started_ns >= pilot_start]
     reports = list(engine.poller.history)
     peak = peak_window(starts)
     cap = b.limits[Endpoint.OPTIONS].capacity
@@ -163,12 +198,37 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         and len(reports) < engine.poller.history.maxlen
     )
     requested = sum(len(r.requested) for r in reports)
+    returned = sum(r.returned for r in reports)
+    steady = coverage(
+        sampled[5:65] + sampled[65 + recovery_slots :],
+        slots[5:65] + slots[65 + recovery_slots :],
+        tails[5:65] + tails[65 + recovery_slots :],
+    )
     result.update(
+        post_warmup_excluding_recovery=steady,
+        during_recovery=coverage(
+            sampled[65 : 65 + recovery_slots],
+            slots[65 : 65 + recovery_slots],
+            tails[65 : 65 + recovery_slots],
+        ),
+        connected_samples=connected,
+        fresh_equity_samples=fresh,
+        sampled_misses=dict(misses),
+        pilot_elapsed_ns=b.clock.monotonic_ns() - pilot_start,
+        returned=returned,
+        returned_fraction=fraction(returned, requested),
+        obsolete_rows=sum(r.returned for r in reports if r.failure == "obsolete"),
+        outcomes=dict(Counter(k for r in reports for k in r.outcomes)),
+        absolute_skew_ns=distribution([n for r in reports for n in r.skews_ns]),
+        all_option_calls=len(starts),
         first_65=coverage(sampled[:65], slots[:65], tails[:65]),
         last_65=coverage(sampled[65:], slots[65:], tails[65:]),
         overall=coverage(sampled, slots, tails),
         reconnect_to_first_pair_ns=recovery_ns,
         received_fraction=fraction(sum(len(r.received) for r in reports), requested),
+        stale_fraction=fraction(
+            sum(r.outcomes.count("stale") for r in reports), sum(len(r.received) for r in reports)
+        ),
         usable_fraction=fraction(sum(len(r.usable) for r in reports), requested),
         status="exercise_observed" if complete else "incomplete",
         elapsed_ns=elapsed,

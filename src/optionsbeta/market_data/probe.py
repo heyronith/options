@@ -459,8 +459,14 @@ async def diagnose(
                 stream,
                 WebullReadOnlyAdapter(http),
                 synthetic=False,
+                staged=True,
+                shortlist=5,
             )
-            result["runtime"] = await exercise(engine, stream.request_reconnect)
+            try:
+                result["runtime"] = await exercise(engine, stream.request_reconnect)
+            except Exception as exc:
+                result["runtime"] = {"status": "aborted", "failure": classify(exc).value}
+            result["stream"] = engine.stream.journal.report()
             return result
         for name, check in (
             ("stock", stocks),

@@ -47,6 +47,9 @@ class Coverage:
     ages_ns: tuple[int, ...]
     stock_ages_ns: tuple[int, ...]
     service_ns: int
+    returned: int
+    outcomes: tuple[str, ...]
+    skews_ns: tuple[int, ...]
 
     @property
     def missing(self) -> tuple[str, ...]:
@@ -233,6 +236,8 @@ class Poller:
         usable: list[str] = []
         ages = []
         stock_ages = []
+        outcomes = []
+        skews = []
         if not current() or failure == Failure.OBSOLETE:
             failure = Failure.OBSOLETE
         else:
@@ -256,11 +261,24 @@ class Poller:
                         Observation(row, now, source, available_ns=self.clock.utc_now_ns()),
                         max_age_ns=self.policy.max_age_ns,
                     )
+                    outcomes.append(outcome.value)
+                    stock = self.state.latest(c.underlying, now, self.policy.max_age_ns)
+                    if stock:
+                        skews.append(abs(stock.quote.timestamp_ns - row.timestamp_ns))
                     if outcome in (Update.ACCEPTED, Update.DUPLICATE):
                         instant = self.clock.utc_now_ns()
                         if pair := self.pair(c, instant):
                             usable.append(row.symbol)
                             stock_ages.append(instant - pair[0].quote.timestamp_ns)
+                        elif not stock or self.blocked(c.underlying):
+                            outcomes.append("no_stock")
+                        elif (
+                            abs(stock.quote.timestamp_ns - row.timestamp_ns)
+                            > self.policy.max_skew_ns
+                        ):
+                            outcomes.append("skew")
+                        else:
+                            outcomes.append("unavailable")
                     else:
                         self.state.suppress(c.instrument_id)
             for symbol in symbols:
@@ -288,6 +306,9 @@ class Poller:
             tuple(ages),
             tuple(stock_ages),
             service,
+            len(rows),
+            tuple(outcomes),
+            tuple(skews),
         )
         self.history.append(report)
         return report

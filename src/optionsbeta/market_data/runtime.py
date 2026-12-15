@@ -71,6 +71,7 @@ class MarketRuntime:
         shortlist: int = 100,
         capacity: int = 256,
         refresh_seconds: float = 300,
+        staged: bool = False,
     ):
         if (
             set(categories) != set(config.tickers)
@@ -115,6 +116,7 @@ class MarketRuntime:
         self.discovery_failure: Failure | None = None
         self._phase = Status.STOPPED
         self._used = False
+        self.staged = staged
         self._halt = asyncio.Event()
         self._poll = asyncio.Event()
         self._refresh = asyncio.Event()
@@ -539,7 +541,7 @@ class MarketRuntime:
                     return
                 workers = (
                     group.create_task(self.stream.run()),
-                    group.create_task(self._discover()),
+                    *(() if self.staged else (group.create_task(self._discover()),)),
                     group.create_task(self._poll_loop()),
                     group.create_task(self._bar_loop()),
                 )

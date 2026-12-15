@@ -128,7 +128,9 @@ def test_partial_missing_conflict_stale_and_timeout():
         broker.mode = "normal"
         assert (await p.step()).failure is None and not p.failed
         broker.mode = "gap"
-        assert (await p.step()).failure == Failure.OBSOLETE
+        obsolete = await p.step()
+        assert obsolete.failure == Failure.OBSOLETE and obsolete.returned == 2
+        assert not obsolete.received and not obsolete.usable
         assert p.state.latest("P", t.utc_now_ns(), SECOND) is None
 
     asyncio.run(run())

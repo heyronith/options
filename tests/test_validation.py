@@ -116,3 +116,105 @@ def test_sparse_coverage_distinguishes_admission_from_temporal_availability():
     assert result["longest_empty_samples"] == result["longest_available_samples"] == 2
     assert result["candle_samples"] == 4
     assert coverage([0], [0], [0])["synchronized_fraction"] is None
+
+
+def test_staged_pilot_equity_first_fixed_liquidity_and_obsolete_screen():
+    from decimal import Decimal
+
+    from conftest import synthetic
+    from test_discovery import NOW, synthetic_row
+    from test_polling import Time
+
+    from optionsbeta.core.schemas import OptionContract
+    from optionsbeta.market_data.discovery import Universe
+    from optionsbeta.market_data.pilot import prepare
+    from optionsbeta.market_data.state import Observation
+    from optionsbeta.market_data.webull_contracts import documented_row
+
+    async def run(mode):
+        feed = Feed()
+        t = Time(NOW)
+        b = Budgets(t, environment="production", sleep=t.sleep)
+        await b.warmup()
+        e = MarketRuntime(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            b,
+            HTTP(feed),
+            feed,
+            feed,
+            synthetic=True,
+            staged=True,
+            shortlist=5,
+        )
+        lifecycle = e.stream.lifecycle
+        lifecycle.connected()
+        lifecycle.acknowledged()
+        lifecycle.snapshot_received()
+        lifecycle.recovered(t.utc_now_ns())
+
+        def update():
+            now = t.utc_now_ns()
+            e._consume(Observation(synthetic(timestamp_ns=now), now, "synthetic", "stock"))
+
+        update()
+        start = t.monotonic_ns()
+        terms = OptionContract.model_validate(documented_row(synthetic_row(), NOW))
+        universe = tuple(
+            terms.model_copy(
+                update=dict(
+                    underlying="SIM",
+                    strike=Decimal(i + 1),
+                    deliverable="100 shares SIM",
+                    instrument_id=str(i),
+                    option_symbol=str(i),
+                )
+            )
+            for i in range(12)
+        )
+
+        async def discover(now):
+            assert t.monotonic_ns() - start == 35 * SECOND
+            return Universe(universe, 0, 0, 1, True)
+
+        e.discovery.refresh = discover
+
+        async def tick(delay):
+            await t.sleep(delay)
+            update()
+
+        b.sleep = tick
+
+        async def quotes(symbols):
+            assert len(symbols) == 10 and not e.poller.contracts
+            if mode == "gap":
+                e.stream.generation += 1
+            return tuple(
+                synthetic(
+                    s,
+                    t.utc_now_ns() - 3 * SECOND,
+                    s,
+                    bid=".99",
+                    ask="1",
+                    bid_size=1 if mode == "thin" else 10 + int(s),
+                    ask_size=20,
+                )
+                for s in symbols
+            )
+
+        feed.get_option_snapshots = quotes
+        result = {}
+        ok = await prepare(e, "SIM", result)
+        assert result["equity_only"]["fresh"] == 35
+        if mode == "ok":
+            assert ok and result["screen"]["liquid"] == 10
+            assert set(e.poller.contracts) == set("56789")
+            assert all(e.state.latest(s, t.utc_now_ns(), 10 * SECOND) is None for s in "56789")
+        else:
+            assert not ok and not e.poller.contracts
+            assert result["stage_failure"] == (
+                "obsolete" if mode == "gap" else "insufficient_liquidity_or_stock"
+            )
+
+    for mode in ("ok", "thin", "gap"):
+        asyncio.run(run(mode))
