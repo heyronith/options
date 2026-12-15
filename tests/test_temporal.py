@@ -226,15 +226,35 @@ def test_mqtt_provider_event_lag_still_stale_and_future_rejected() -> None:
     )
     state = MarketState(max_instruments=2, candles_per_instrument=1, synthetic=True)
     state.replace(("SIM",), (contract(),))
-    future = synthetic("SIM-OPT", 200, "id")
+    # Within 150ms uncertainty: accepted. Beyond bound: FUTURE.
+    near = synthetic("SIM-OPT", 150 + 100_000_000, "id")
+    assert (
+        state.put_quote(
+            "id",
+            Observation(near, 150, "synthetic", requested_ns=140),
+            max_provider_event_lag_ns=1_000,
+            max_clock_uncertainty_ns=150_000_000,
+        )
+        is Update.ACCEPTED
+    )
+    future = synthetic("SIM-OPT", 150 + 150_000_001, "id")
     assert (
         state.put_quote(
             "id",
             Observation(future, 150, "synthetic", requested_ns=140),
             max_provider_event_lag_ns=1_000,
+            max_clock_uncertainty_ns=150_000_000,
         )
         is Update.FUTURE
     )
+
+
+def test_clock_uncertainty_helper_bounds_future_stamps() -> None:
+    from optionsbeta.market_data.temporal import not_future_beyond_uncertainty
+
+    assert not_future_beyond_uncertainty(1_000, 1_000, max_clock_uncertainty_ns=150)
+    assert not_future_beyond_uncertainty(1_150, 1_000, max_clock_uncertainty_ns=150)
+    assert not not_future_beyond_uncertainty(1_151, 1_000, max_clock_uncertainty_ns=150)
 
 
 def test_suppression_blocks_reobservation_until_newer_quote_change() -> None:

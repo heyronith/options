@@ -17,6 +17,7 @@ from optionsbeta.core.schemas import (
 
 from .temporal import (
     event_time_baseline,
+    not_future_beyond_uncertainty,
     observation_fresh,
     observation_skew_ns,
     quote_change_skew_ns,
@@ -190,11 +191,18 @@ class MarketState:
         self._blocked.clear()
 
     def put_quote(
-        self, key: str, observation: Observation, *, max_provider_event_lag_ns: int
+        self,
+        key: str,
+        observation: Observation,
+        *,
+        max_provider_event_lag_ns: int,
+        max_clock_uncertainty_ns: int = 0,
     ) -> Update:
         q, received = observation.quote, observation.received_ns
         if max_provider_event_lag_ns < 0:
             raise ValueError("negative provider event lag budget")
+        if max_clock_uncertainty_ns < 0:
+            raise ValueError("negative clock uncertainty")
         if not self.synthetic:
             if isinstance(q, OptionQuote):
                 if observation.source != "webull.http":
@@ -211,7 +219,11 @@ class MarketState:
             c = self._contracts.get(key)
             if not c or q.instrument_id != key or q.symbol != c.option_symbol:
                 raise ValueError("option identity mismatch")
-            if (q.last_trade_timestamp_ns or 0) > received:
+            if (q.last_trade_timestamp_ns or 0) and not not_future_beyond_uncertainty(
+                q.last_trade_timestamp_ns,
+                received,
+                max_clock_uncertainty_ns=max_clock_uncertainty_ns,
+            ):
                 return Update.FUTURE
             # Webull quote_time timestamps only the BBO. Auxiliary values have
             # independent or unknown clocks and stay at the adapter boundary.
@@ -240,7 +252,9 @@ class MarketState:
             ):
                 raise ValueError("conflicting stock id")
             self._ids[key] = pid
-        if q.timestamp_ns > received:
+        if not not_future_beyond_uncertainty(
+            q.timestamp_ns, received, max_clock_uncertainty_ns=max_clock_uncertainty_ns
+        ):
             return Update.FUTURE
         available = observation.available_ns or received
         # Stream provider-event lag only. HTTP quote_time age is not ingest STALE.

@@ -48,11 +48,42 @@ def coverage(views: list[int], slots: list[int], tails: list[int]) -> dict:
 
 
 def pilot_gates(report: dict) -> dict[str, bool]:
-    """Owner-approved thresholds on strict event-time baseline coverage.
+    """Candidate observational acceptance targets (not provider-confirmed as-of).
 
-    Observational coverage is reported separately and is not production acceptance.
-    Do not expect quiet-book sessions to pass unchanged 2s/1s event-time gates.
+    Quote-change / strict event-time metrics remain diagnostic via
+    ``strict_diagnostic_gates`` and dual-coverage fields.
     """
+    observed = report.get("observational_post_warmup_excluding_recovery", {})
+    samples = observed.get("samples", 0)
+    slots = observed.get("admitted_count", 0)
+    recovery = report.get("reconnect_to_first_observed_pair_ns")
+    return dict(
+        full_run=report.get("sample_count") == 130 and samples >= 105 and slots == 5 * samples,
+        availability=samples > 0 and 100 * observed.get("with_pairs", 0) >= 95 * samples,
+        synchronized=slots > 0 and 100 * observed.get("pair_count", 0) >= 80 * slots,
+        candles=samples > 0 and 100 * observed.get("candle_samples", 0) >= 95 * samples,
+        recovery=bool(
+            report.get("recovered")
+            and report.get("gap_blocked")
+            and recovery is not None
+            and 0 <= recovery <= 20 * SECOND
+        ),
+        connections=bool(
+            report.get("forced_reconnect")
+            and report.get("generations") == 2
+            and report.get("gaps") == 1
+            and report.get("overflows") == 0
+        ),
+        budget=bool(
+            report.get("paced")
+            and report.get("remaining_slots_at_peak", -1) >= 0
+            and not report.get("failures", {}).get("throttled")
+        ),
+    )
+
+
+def strict_diagnostic_gates(report: dict) -> dict[str, bool]:
+    """Original strict quote-change baseline — diagnostic comparison only."""
     observed = report.get("post_warmup_excluding_recovery", {})
     samples = observed.get("samples", 0)
     slots = observed.get("admitted_count", 0)
@@ -85,8 +116,8 @@ def pilot_gates(report: dict) -> dict[str, bool]:
 async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict:
     """Use one already-authorized, warmed budget. No recording or order interfaces.
 
-    Measures observational and strict event-time coverage independently at the
-    same atomic sample cutoff, including separate recovery durations.
+    Measures candidate observational coverage and retained strict quote-change
+    diagnostics independently at the same atomic sample cutoff.
     """
     b = engine.budgets
     if not session_window(b.clock.utc_now_ns(), 6 if engine.staged else 3):
@@ -123,12 +154,8 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 sample = engine.measure()
                 if observational_recovery_ns is None and sample.clock_ok and sample.observational:
                     observational_recovery_ns = b.clock.monotonic_ns() - start
-                if (
-                    recovery_ns is None
-                    and sample.clock_ok
-                    and sample.event_time
-                    and engine._status_at(sample.cutoff_ns) == Status.READY
-                ):
+                # Strict diagnostic recovery: first quote-change baseline pair.
+                if recovery_ns is None and sample.clock_ok and sample.event_time:
                     recovery_ns = b.clock.monotonic_ns() - start
                 if recovery_ns is not None and observational_recovery_ns is not None:
                     return
@@ -181,7 +208,8 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 views = len(sample.event_time)
                 observed_views = len(sample.observational)
                 if sample.clock_ok:
-                    for view in sample.event_time:
+                    # Candidate recovery evidence uses observational pairs after reconnect.
+                    for view in sample.observational:
                         if not controlled:
                             before += 1
                         elif view.stream_generation > prior:
@@ -428,6 +456,26 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         stock_age_at_pair_ns=distribution([v for r in reports for v in r.stock_ages_ns]),
         provider_valid_as_of="unavailable",
         event_time_baseline_is_heuristic=True,
+        event_time_baseline_is_decision_gate=False,
+        candidate_policy="observational_freshness_skew",
+        provider_confirmed_as_of=False,
+        max_clock_uncertainty_ns=policy.max_clock_uncertainty_ns,
         clock_discontinuity_breaks=engine.poller.continuity.breaks,
+        strict_diagnostic_gates=strict_diagnostic_gates(
+            dict(
+                post_warmup_excluding_recovery=steady,
+                sample_count=len(sampled),
+                recovered=completed,
+                gap_blocked=gap_blocked,
+                reconnect_to_first_pair_ns=recovery_ns,
+                forced_reconnect=controlled,
+                generations=engine.stream.generation,
+                gaps=len(engine.stream.gaps),
+                overflows=getattr(engine.stream.transport, "overflows", 0),
+                paced=paced,
+                remaining_slots_at_peak=cap - peak,
+                failures=dict(Counter(x.failure.value for x in calls if x.failure)),
+            )
+        ),
     )
     return result

@@ -347,12 +347,11 @@ def test_observational_view_shares_transport_guards_and_splits_event_time():
             sample = engine.measure()
             assert sample.clock_ok and sample.event_time and sample.observational
             assert len(sample.event_time) <= len(sample.observational)
-            decision = sample.event_time[0]
+            decision = engine.snapshot(feed.symbol)
             observed = sample.observational[0]
-            assert decision.event_time_baseline and not observed.event_time_baseline
-            assert decision.option.quote.timestamp_ns == observed.option.quote.timestamp_ns
-            assert decision.cutoff_ns == observed.cutoff_ns == sample.cutoff_ns
-            # Quiet option: advance past quote-change budget while reobserving same BBO.
+            assert decision is not None and not decision.event_time_baseline
+            assert observed.option.quote.timestamp_ns == decision.option.quote.timestamp_ns
+            # Quiet option: quote-change baseline fails; candidate observational still decides.
             quiet = feed.t.utc_now_ns()
 
             async def quiet_books(symbols):
@@ -367,7 +366,9 @@ def test_observational_view_shares_transport_guards_and_splits_event_time():
                 and s.observational
                 and not s.event_time,
             )
-            assert engine.status == Status.DEGRADED
+            assert engine.status == Status.READY
+            assert engine.snapshot(feed.symbol) is not None
+            assert engine.strict_event_time_view(feed.symbol) is None
             assert engine.transport_status == Status.READY
             # Revoked transport fences both modes at the same atomic cutoff.
             engine.poller.transport_failure = Failure.NETWORK

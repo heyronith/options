@@ -8,6 +8,7 @@ from webull.data.quotes.subscribe.quote_result import QuoteResult
 from optionsbeta.core.schemas import DataQuality, UnderlyingQuote
 
 from .state import Observation, identity
+from .temporal import DEFAULT_TEMPORAL, not_future_beyond_uncertainty
 
 
 def timestamp_ns(raw: str | int) -> int:
@@ -24,7 +25,11 @@ def timestamp_ns(raw: str | int) -> int:
 
 
 def decode_quote(
-    payload: QuoteResult, received_ns: int, *, received_mono_ns: int | None = None
+    payload: QuoteResult,
+    received_ns: int,
+    *,
+    received_mono_ns: int | None = None,
+    max_clock_uncertainty_ns: int = DEFAULT_TEMPORAL.max_clock_uncertainty_ns,
 ) -> Observation:
     """Use the best displayed levels, irrespective of payload order."""
     basic = payload.basic
@@ -57,7 +62,9 @@ def decode_quote(
         ask_size=int(ask.size),
         data_quality=DataQuality.COMPLETE_FIELDS,
     )
-    if quote.timestamp_ns > received_ns:
+    if not not_future_beyond_uncertainty(
+        quote.timestamp_ns, received_ns, max_clock_uncertainty_ns=max_clock_uncertainty_ns
+    ):
         raise ValueError("future quote")
     return Observation(
         quote,
@@ -93,7 +100,14 @@ def snapshot_ids(symbols: tuple[str, ...], body: object) -> dict[str, str]:
     return ids
 
 
-def depth_observation(symbol: str, pid: str, body: object, received_ns: int) -> Observation:
+def depth_observation(
+    symbol: str,
+    pid: str,
+    body: object,
+    received_ns: int,
+    *,
+    max_clock_uncertainty_ns: int = DEFAULT_TEMPORAL.max_clock_uncertainty_ns,
+) -> Observation:
     """GET stock depth=1 has its own documented UTC epoch-ms quote_time."""
     if (
         not isinstance(body, dict)
@@ -125,6 +139,12 @@ def depth_observation(symbol: str, pid: str, body: object, received_ns: int) -> 
         ask_size=levels[1][1],
         data_quality=DataQuality.COMPLETE_FIELDS,
     )
-    if not q.bid or not q.ask or q.timestamp_ns > received_ns:
+    if (
+        not q.bid
+        or not q.ask
+        or not not_future_beyond_uncertainty(
+            q.timestamp_ns, received_ns, max_clock_uncertainty_ns=max_clock_uncertainty_ns
+        )
+    ):
         raise ValueError("invalid depth time or market")
     return Observation(q, received_ns, "webull.depth", pid)

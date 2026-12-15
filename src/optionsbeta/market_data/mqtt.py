@@ -13,6 +13,7 @@ from webull.data.quotes.subscribe.quote_result import QuoteResult
 from .diagnostics import Generation, Journal, RejectedBook
 from .sdk import Failure, ProviderError, classify, stock_symbols
 from .state import Observation, identity
+from .temporal import DEFAULT_TEMPORAL
 from .webull_stream import decode_quote, timestamp_ns
 
 
@@ -36,6 +37,8 @@ class _Bridge:
         now: Callable[[], int],
         mono: Callable[[], int],
         trace: Generation | None = None,
+        *,
+        max_clock_uncertainty_ns: int = DEFAULT_TEMPORAL.max_clock_uncertainty_ns,
     ):
         self.trace = trace or Journal().current
         self.pending_bad: dict[str, RejectedBook] = {}
@@ -43,6 +46,7 @@ class _Bridge:
         self.lock = threading.Lock()
         self.now = now
         self.mono = mono
+        self.max_clock_uncertainty_ns = max_clock_uncertainty_ns
         self.inbox: deque[Observation | RejectedBook] = deque(maxlen=capacity)
         self.changed = asyncio.Event()
         self.pending = self.connected = self.ack = self.closed = False
@@ -119,10 +123,15 @@ class _Bridge:
                 self.fail(Failure.MALFORMED, "invalid_timestamp")
                 return
             try:
-                item = decode_quote(payload, now, received_mono_ns=mono)
+                item = decode_quote(
+                    payload,
+                    now,
+                    received_mono_ns=mono,
+                    max_clock_uncertainty_ns=self.max_clock_uncertainty_ns,
+                )
             except ValueError:
                 levels = (*payload.bids, *payload.asks)
-                if stamp > now:
+                if stamp > now + self.max_clock_uncertainty_ns:
                     reason = "future"
                 elif not payload.bids or not payload.asks:
                     reason = "one_sided"
@@ -185,10 +194,14 @@ class MQTT:
         now: Callable[[], int] = time.time_ns,
         mono: Callable[[], int] = time.monotonic_ns,
         timeout: float = 20,
+        max_clock_uncertainty_ns: int = DEFAULT_TEMPORAL.max_clock_uncertainty_ns,
     ):
         if capacity <= 0 or timeout <= 0 or not categories:
             raise ValueError("invalid MQTT limits")
+        if max_clock_uncertainty_ns < 0:
+            raise ValueError("negative clock uncertainty")
         self.factory, self.categories = factory, dict(categories)
+        self.max_clock_uncertainty_ns = max_clock_uncertainty_ns
         self.capacity, self.admit, self.now, self.mono, self.timeout = (
             capacity,
             admit,
@@ -256,7 +269,13 @@ class MQTT:
     async def connect(self) -> None:
         if self._bridge is not None:
             raise RuntimeError("previous MQTT loop not closed")
-        b = self._bridge = _Bridge(self.capacity, self.now, self.mono, self.journal.current)
+        b = self._bridge = _Bridge(
+            self.capacity,
+            self.now,
+            self.mono,
+            self.journal.current,
+            max_clock_uncertainty_ns=self.max_clock_uncertainty_ns,
+        )
         self._thread = threading.Thread(target=self._run, args=(b,), daemon=True)
         self._thread.start()
         async with asyncio.timeout(self.timeout):

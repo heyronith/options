@@ -41,7 +41,12 @@ class ClockSample:
 
 @dataclass(frozen=True, slots=True)
 class TemporalPolicy:
-    """Numeric budgets keep prior magnitudes; semantics are not interchangeable."""
+    """Candidate observational budgets vs retained strict quote-change diagnostics.
+
+    Observation age/skew gate decision validity. Quote-change age/skew remain
+    diagnostic only and are not provider-confirmed as-of. ``max_clock_uncertainty_ns``
+    bounds how far a source stamp may lead local receipt/now before FUTURE reject.
+    """
 
     max_observation_age_ns: int = 2 * SECOND
     max_observation_skew_ns: int = SECOND
@@ -49,6 +54,7 @@ class TemporalPolicy:
     max_quote_change_skew_ns: int = SECOND
     max_provider_event_lag_ns: int = 2 * SECOND
     max_clock_discontinuity_ns: int = 100 * MILLISECOND
+    max_clock_uncertainty_ns: int = 150 * MILLISECOND
 
     def __post_init__(self) -> None:
         if (
@@ -58,11 +64,23 @@ class TemporalPolicy:
             or self.max_quote_change_skew_ns < 0
             or self.max_provider_event_lag_ns <= 0
             or self.max_clock_discontinuity_ns <= 0
+            or self.max_clock_uncertainty_ns < 0
         ):
             raise ValueError("invalid temporal policy")
 
 
 DEFAULT_TEMPORAL = TemporalPolicy()
+
+
+def not_future_beyond_uncertainty(
+    stamp_ns: int, reference_ns: int, *, max_clock_uncertainty_ns: int
+) -> bool:
+    """True when stamp is not after reference beyond the justified uncertainty bound."""
+    if max_clock_uncertainty_ns < 0:
+        raise ValueError("negative clock uncertainty")
+    if type(stamp_ns) is not int or type(reference_ns) is not int:
+        raise ValueError("invalid timestamps")
+    return stamp_ns <= reference_ns + max_clock_uncertainty_ns
 
 
 def retrieval_ns(*, requested_ns: int | None, received_ns: int) -> int:

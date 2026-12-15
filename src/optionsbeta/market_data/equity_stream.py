@@ -34,6 +34,7 @@ class EquityStream:
         consume: Callable[[Observation], bool] | None = None,
         reject: Callable[[str, int, str], None] | None = None,
         max_age_ns: int = 2_000_000_000,
+        max_clock_uncertainty_ns: int = 150_000_000,
         timeout: float = 20,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         backoff_initial: float = 1,
@@ -46,6 +47,7 @@ class EquityStream:
         if (
             min(max_age_ns, timeout, stable_seconds, backoff_initial) <= 0
             or backoff_max < backoff_initial
+            or max_clock_uncertainty_ns < 0
         ):
             raise ValueError("invalid backoff or deadline")
         self.transport, self.symbols = transport, tuple(symbols)
@@ -54,6 +56,7 @@ class EquityStream:
         self.initial, self.maximum = backoff_initial, backoff_max
         self.monotonic, self.stable_seconds = monotonic, stable_seconds
         self.consume, self.max_age_ns, self.timeout = consume, max_age_ns, timeout
+        self.max_clock_uncertainty_ns = max_clock_uncertainty_ns
         self.lifecycle = StreamLifecycle()
         self.gaps: deque[Gap] = deque(maxlen=128)
         self.generation = 0
@@ -132,7 +135,7 @@ class EquityStream:
                     trace.observe(item.received_ns - stamp, now - item.received_ns)
                     if item.received_ns > now:
                         issue = "receipt_clock"
-                    elif stamp > item.received_ns:
+                    elif stamp > item.received_ns + self.max_clock_uncertainty_ns:
                         issue = "future"
                     elif now - stamp > self.max_age_ns:
                         issue = "stale"

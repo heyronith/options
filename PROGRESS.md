@@ -1,5 +1,41 @@
 # Project progress
 
+## December 15, 2026 — candidate observational decision policy
+
+**Owner-authorized simplified temporal policy revision.** No comprehensive calibration framework. Initial thresholds taken from existing production measurements (host lag ~80 ms with NTP uncertainty tens of ms → 150 ms clock-uncertainty bound; observation age/skew remain 2 s / 1 s). Quote-change age/skew demoted to diagnostic-only. No authenticated pilot in this commit — **owner approval requested** after independent offline/CI review.
+
+### Candidate policy
+
+| Parameter | Value | Role |
+|---|---|---|
+| Clock uncertainty tolerance | 150 ms | FUTURE reject only beyond this lead vs receipt/now |
+| Observation freshness | 2 s | Candidate decision gate |
+| Observation synchronization | 1 s | Candidate decision gate |
+| Quote-change age | 2 s magnitudes retained | Diagnostic only |
+| Quote-change skew | 1 s magnitudes retained | Diagnostic only |
+
+Preserved: original source timestamps, monotonic provenance, ContinuityGuard owner-loop samples, receipt/HTTP paired-elapsed checks, transport/risk/credential safeguards. Explicit: observational validity ≠ provider-confirmed market freshness / as-of (still unavailable).
+
+### Code changes
+
+- `snapshot()` / READY status use observational gates; `strict_event_time_view` / `measure().event_time` retain original strict baseline for comparison.
+- `pilot_gates` accept on observational post-warmup + observational recovery; `strict_diagnostic_gates` reported separately.
+- Ingest FUTURE uses `max_clock_uncertainty_ns` (default 150 ms) across MQTT decode, depth, equity stream, and `put_quote`.
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+```
+
+Observed: lock and pip check passed; **156 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed.
+
+### Requested next step (not executed here)
+
+One owner-authorized read-only regular-session five-contract pilot under this candidate policy. Acceptance targets: observational availability ≥95%, synchronized slots ≥80%, candles ≥95%, recovery ≤20 s, zero unexplained reconnects / 429s. Report results, remaining uncertainties (as-of, cache, rights), and suitability for subsequent development. No merge, orders, expansion, or Phase 3 without further authorization.
+
 ## December 15, 2026 — dual-metric regular-session diagnostic (`bd09b6d` / `04a23ea`)
 
 **One owner-authorized read-only production diagnostic only.** Independent review [comment 7743347141](https://github.com/heyronith/options/pull/2#issuecomment-7743347141) accepted offline corrections for this limited pilot and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3. Aggregate redacted results only; no raw books, tokens or credentials retained in Git.

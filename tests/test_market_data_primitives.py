@@ -154,10 +154,13 @@ def test_quote_ordering_does_not_refresh_stream_duplicate_and_observation_skew()
         )
         is Update.OUT_OF_ORDER
     )
-    future = option.model_copy(update={"timestamp_ns": 200})
+    future = option.model_copy(update={"timestamp_ns": 110 + 150_000_001})
     assert (
         state.put_quote(
-            "id", Observation(future, 110, "synthetic"), max_provider_event_lag_ns=1000
+            "id",
+            Observation(future, 110, "synthetic"),
+            max_provider_event_lag_ns=1000,
+            max_clock_uncertainty_ns=150_000_000,
         )
         is Update.FUTURE
     )

@@ -22,8 +22,9 @@ def test_decoded_defects_are_local_but_losses_and_unknown_identity_are_fatal():
         g = log.begin(1, 1)
         b = _Bridge(8, lambda: 10_000_000, lambda: 0, g)
         for reason in ("one_sided", "zero_size", "size_format", "crossed", "future"):
+            # now=10ms; future must exceed 150ms clock-uncertainty bound → 161ms.
             q = message(
-                "11" if reason == "future" else "10",
+                "161" if reason == "future" else "10",
                 ask=".5" if reason == "crossed" else "2",
                 size={"zero_size": "0", "size_format": "bad"}.get(reason, "1"),
             )
@@ -72,7 +73,9 @@ def test_instrument_suppression_without_reconnect_and_identity_gap():
                 if issue == "stale":
                     item = replace(item, quote=synthetic(timestamp_ns=now - 3 * SECOND))
                 if issue == "future":
-                    item = replace(item, quote=synthetic(timestamp_ns=now + 1))
+                    item = replace(
+                        item, quote=synthetic(timestamp_ns=now + 150_000_001)
+                    )
                 if issue == "receipt_clock":
                     item = Observation(synthetic(timestamp_ns=now), now + 1, "synthetic", "stock")
                 f.inbox.put_nowait(item)
@@ -80,7 +83,8 @@ def test_instrument_suppression_without_reconnect_and_identity_gap():
                 assert e.stream.ready and e.stream.connected and e.state.generation == generation
                 assert e.candles("SIM")
                 f.push()
-                f.t.advance(2)
+                # Advance past any future-suppression stamp (uncertainty bound + epsilon).
+                f.t.advance(SECOND)
                 f.push()
                 await until(e, lambda: e.snapshot(f.symbol))
                 assert e.snapshot(f.symbol).stock.quote.timestamp_ns == f.t.utc_now_ns()

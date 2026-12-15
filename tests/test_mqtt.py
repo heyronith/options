@@ -27,7 +27,10 @@ def test_sdk_book_and_recovery():
     assert item.quote.timestamp_ns == 10_000_000 and item.quote.bid == 1
     assert item.quote.bid_size == 2 and item.quote.ask_size == 3
     assert item.provider_id == "stock" and item.session == "synthetic"
-    for q in [message("11"), message(ask=".5"), message(size="0"), message(size="1.1")]:
+    # 11ms stamp vs ~10ms receipt is within 150ms uncertainty; still a valid book.
+    assert decode_quote(message("11"), 10_000_001).quote.timestamp_ns == 11_000_000
+    # Beyond uncertainty (161ms vs 10ms) and other defects remain rejected.
+    for q in [message("161"), message(ask=".5"), message(size="0"), message(size="1.1")]:
         with pytest.raises(ValueError):
             decode_quote(q, 10_000_001)
     row = dict(symbol="SIM", price="1.2", instrument_id="stock")

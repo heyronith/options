@@ -468,6 +468,7 @@ async def diagnose(
                 result["runtime"] = {"status": "aborted", "failure": classify(exc).value}
             result["stream"] = engine.stream.journal.report()
             result["gates"] = pilot_gates(result["runtime"])
+            result["strict_diagnostic_gates"] = result["runtime"].get("strict_diagnostic_gates")
             return result
         for name, check in (
             ("stock", stocks),

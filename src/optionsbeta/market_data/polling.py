@@ -34,6 +34,7 @@ class Policy:
     max_quote_change_skew_ns: int = SECOND
     max_provider_event_lag_ns: int = 2 * SECOND
     max_clock_discontinuity_ns: int = TemporalPolicy().max_clock_discontinuity_ns
+    max_clock_uncertainty_ns: int = TemporalPolicy().max_clock_uncertainty_ns
     batch: int = 20
     retries: int = 1
 
@@ -51,6 +52,7 @@ class Policy:
             max_quote_change_skew_ns=self.max_quote_change_skew_ns,
             max_provider_event_lag_ns=self.max_provider_event_lag_ns,
             max_clock_discontinuity_ns=self.max_clock_discontinuity_ns,
+            max_clock_uncertainty_ns=self.max_clock_uncertainty_ns,
         )
 
 
@@ -187,7 +189,7 @@ class Poller:
         c: OptionContract,
         now: int,
         *,
-        require_event_time_baseline: bool = True,
+        require_event_time_baseline: bool = False,
         now_mono_ns: int | None = None,
     ) -> tuple[Observation, Observation] | None:
         if self.blocked(c.underlying):
@@ -350,6 +352,7 @@ class Poller:
                             received_mono_ns=receipt.mono_ns,
                         ),
                         max_provider_event_lag_ns=self.policy.max_provider_event_lag_ns,
+                        max_clock_uncertainty_ns=self.policy.max_clock_uncertainty_ns,
                     )
                     outcomes.append(outcome.value)
                     stock = self.state.latest(

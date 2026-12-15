@@ -81,7 +81,10 @@ async def screen(engine: MarketRuntime, stock: str, result: dict) -> bool:
             if q.symbol not in contracts or q.instrument_id != contracts[q.symbol].instrument_id:
                 raise ProviderError(Failure.MALFORMED)
             ages.append(now - q.timestamp_ns)
-            if q.timestamp_ns > now or (q.last_trade_timestamp_ns or 0) > now:
+            uncertainty = engine.poller.policy.max_clock_uncertainty_ns
+            if q.timestamp_ns > now + uncertainty or (
+                q.last_trade_timestamp_ns or 0
+            ) > now + uncertainty:
                 counts["future"] += 1
             elif not all((q.bid, q.ask, q.bid_size, q.ask_size)):
                 counts["incomplete"] += 1

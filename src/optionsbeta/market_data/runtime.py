@@ -121,6 +121,7 @@ class MarketRuntime:
             consume=self._consume,
             reject=self._reject,
             max_age_ns=policy.max_provider_event_lag_ns,
+            max_clock_uncertainty_ns=policy.max_clock_uncertainty_ns,
             sleep=budgets.sleep,
             monotonic=lambda: self.clock.monotonic_ns() / SECOND,
         )
@@ -167,6 +168,7 @@ class MarketRuntime:
             admit=admit,
             now=budgets.clock.utc_now_ns,
             mono=budgets.clock.monotonic_ns,
+            max_clock_uncertainty_ns=policy.max_clock_uncertainty_ns,
         )
         return cls(
             config,
@@ -221,7 +223,13 @@ class MarketRuntime:
                     raise ProviderError(Failure.MALFORMED)
                 now = self.clock.utc_now_ns()
                 try:
-                    item = depth_observation(s, pid, body, now)
+                    item = depth_observation(
+                        s,
+                        pid,
+                        body,
+                        now,
+                        max_clock_uncertainty_ns=self.poller.policy.max_clock_uncertainty_ns,
+                    )
                 except (ValueError, TypeError):
                     reason = "depth_invalid"
                     if not body.get("bids") or not body.get("asks"):
@@ -230,7 +238,8 @@ class MarketRuntime:
                         str(body.get("quote_time")).isascii()
                         and str(body.get("quote_time")).isdigit()
                         and len(str(body["quote_time"])) <= 16
-                        and int(body["quote_time"]) * 1_000_000 > now
+                        and int(body["quote_time"]) * 1_000_000
+                        > now + self.poller.policy.max_clock_uncertainty_ns
                     ):
                         reason = "depth_future"
                     trace.hit(reason)
@@ -299,6 +308,7 @@ class MarketRuntime:
                 symbol,
                 item,
                 max_provider_event_lag_ns=self.poller.policy.max_provider_event_lag_ns,
+                max_clock_uncertainty_ns=self.poller.policy.max_clock_uncertainty_ns,
             )
         except ValueError:
             trace.hit("state_error")
@@ -353,8 +363,9 @@ class MarketRuntime:
 
     def _status_at(self, now: int) -> Status:
         status = self.transport_status
+        # Candidate decision readiness uses observational validity, not quote-change.
         if status == Status.READY and not any(
-            self.poller.pair(c, now, require_event_time_baseline=True)
+            self.poller.pair(c, now, require_event_time_baseline=False)
             for c in self.poller.contracts.values()
         ):
             return Status.DEGRADED
@@ -441,9 +452,10 @@ class MarketRuntime:
             observed = self._view_at(symbol, sample, event_time_baseline=False)
             if observed:
                 observational.append(observed)
-            decision = self._view_at(symbol, sample, event_time_baseline=True)
-            if decision:
-                event_time.append(decision)
+            # Strict quote-change baseline retained for diagnostic comparison only.
+            strict = self._view_at(symbol, sample, event_time_baseline=True)
+            if strict:
+                event_time.append(strict)
         return DualCoverage(
             sample.utc_ns,
             sample.mono_ns,
@@ -453,12 +465,16 @@ class MarketRuntime:
         )
 
     def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
-        """Decision view: strict event-time baseline (heuristic, not confirmed as-of)."""
-        return self._view(symbol, cutoff_ns, event_time_baseline=True)
+        """Candidate decision view: observational freshness/skew. Not provider-confirmed as-of."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=False)
 
     def observational_view(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
-        """Research observation view: retrieval freshness/skew only. Not execution currency."""
+        """Alias of candidate observational validity. Explicit name for dual-metric reports."""
         return self._view(symbol, cutoff_ns, event_time_baseline=False)
+
+    def strict_event_time_view(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Diagnostic-only original quote-change baseline. Not decision authority."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=True)
 
     def _clock_fault(self) -> None:
         """Host discontinuity: invalidate, fence in-flight work, force stream recovery."""
