@@ -182,6 +182,18 @@ def test_mqtt_rejects_request_timestamp_and_production_http_requires_it() -> Non
             Observation(option, 200, "webull.http", available_ns=201),
             max_provider_event_lag_ns=1_000,
         )
+    with pytest.raises(ValueError, match="monotonic provenance"):
+        state.put_quote(
+            "id",
+            Observation(option, 200, "webull.http", available_ns=201, requested_ns=180),
+            max_provider_event_lag_ns=1_000,
+        )
+    with pytest.raises(ValueError, match="monotonic provenance"):
+        state.put_quote(
+            "SIM",
+            Observation(quote, 200, "webull.mqtt", provider_id="1", available_ns=201),
+            max_provider_event_lag_ns=1_000,
+        )
     assert (
         state.put_quote(
             "id",

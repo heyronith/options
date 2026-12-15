@@ -106,6 +106,9 @@ def test_controller_drives_two_live_generations_of_synthetic_runtime():
         assert report["provider_valid_as_of"] == "unavailable"
         assert "post_warmup_excluding_recovery" in report
         assert "observational_post_warmup_excluding_recovery" in report
+        assert "observational_post_warmup_common_recovery_window" in report
+        assert report["recovery_slots_excluded"] == report["observational_recovery_slots_excluded"]
+        assert "source_change_accepted" in report and "unchanged_reobservations" in report
         assert report["sample_count"] == 130 and report["paced"]
         assert report["latency_ns"]["n"] == report["requests"]
         assert engine.status == Status.STOPPED and feed.closed == 2

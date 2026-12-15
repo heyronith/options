@@ -22,7 +22,7 @@ from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
 from .sessions import MINUTE, in_session
 from .state import CandleObservation, MarketState, Observation, Update
 from .stream_lifecycle import StreamStatus
-from .temporal import ClockSample
+from .temporal import ClockSample, paired_elapsed_ok
 from .webull_contracts import ContractRequest
 from .webull_stream import depth_observation, snapshot_ids
 
@@ -54,6 +54,17 @@ class Snapshot:
     option: Observation
     synthetic: bool
     event_time_baseline: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DualCoverage:
+    """One owner-loop cutoff for both modes. Strict event-time is a subset of observational."""
+
+    cutoff_ns: int
+    mono_ns: int
+    observational: tuple[Snapshot, ...]
+    event_time: tuple[Snapshot, ...]
+    clock_ok: bool
 
 
 class MarketRuntime:
@@ -267,17 +278,23 @@ class MarketRuntime:
             trace.hit("off_session")
             self._reject(symbol, stamp, "off_session")
             return False
-        mono = (
-            item.received_mono_ns
-            if item.received_mono_ns is not None
-            else self.clock.monotonic_ns()
-        )
-        if not self.poller.continuity.observe(ClockSample(item.received_ns, mono)):
+        if not self.state.synthetic and item.received_mono_ns is None:
+            trace.hit("state_error")
+            raise ProviderError(Failure.MALFORMED)
+        # Owner-loop current sample only. Receipt stamps are not chronological peers.
+        processing = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(processing):
             self._clock_fault()
             return False
-        now = self.clock.utc_now_ns()
+        if item.received_mono_ns is not None and not paired_elapsed_ok(
+            ClockSample(item.received_ns, item.received_mono_ns),
+            processing,
+            max_discontinuity_ns=self.poller.policy.max_clock_discontinuity_ns,
+        ):
+            self._clock_fault()
+            return False
         try:
-            item = replace(item, available_ns=now)
+            item = replace(item, available_ns=processing.utc_ns)
             outcome = self.state.put_quote(
                 symbol,
                 item,
@@ -291,7 +308,7 @@ class MarketRuntime:
             if outcome not in (Update.DUPLICATE, Update.OUT_OF_ORDER, Update.REOBSERVED):
                 self._reject(symbol, stamp, outcome.value)
             return False
-        trace.accepted(now)
+        trace.accepted(processing.utc_ns)
         if symbol in self._bad:
             self._bad.remove(symbol)
             trace.hit("quality_recovered")
@@ -366,31 +383,27 @@ class MarketRuntime:
             return Status.DEGRADED
         return Status.READY
 
-    def _view(
+    def _view_at(
         self,
         symbol: str,
-        cutoff_ns: int | None,
+        cutoff: ClockSample,
         *,
         event_time_baseline: bool,
     ) -> Snapshot | None:
-        """Atomic current view. Shares transport/admission/generation guards."""
-        now = self.clock.utc_now_ns()
-        if cutoff_ns is not None and (type(cutoff_ns) is not int or cutoff_ns != now):
-            return None
-        cutoff_ns = now
+        """Evaluate one symbol at an already-captured owner-loop cutoff."""
         c = self.poller.contracts.get(symbol)
-        if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff_ns:
+        if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff.utc_ns:
             return None
         pair = self.poller.pair(
             c,
-            cutoff_ns,
+            cutoff.utc_ns,
             require_event_time_baseline=event_time_baseline,
-            now_mono_ns=self.clock.monotonic_ns(),
+            now_mono_ns=cutoff.mono_ns,
         )
         if not pair:
             return None
         return Snapshot(
-            cutoff_ns,
+            cutoff.utc_ns,
             self.state.generation,
             self.stream.generation,
             self.poller.revision,
@@ -398,6 +411,45 @@ class MarketRuntime:
             *pair,
             self.state.synthetic,
             event_time_baseline,
+        )
+
+    def _view(
+        self,
+        symbol: str,
+        cutoff_ns: int | None,
+        *,
+        event_time_baseline: bool,
+    ) -> Snapshot | None:
+        """Current-only public view. External cutoffs must match a fresh clock read."""
+        sample = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(sample):
+            self._clock_fault()
+            return None
+        if cutoff_ns is not None and (type(cutoff_ns) is not int or cutoff_ns != sample.utc_ns):
+            return None
+        return self._view_at(symbol, sample, event_time_baseline=event_time_baseline)
+
+    def measure(self) -> DualCoverage:
+        """Atomic dual-mode sample: one paired cutoff, no external equality gate."""
+        sample = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(sample):
+            self._clock_fault()
+            return DualCoverage(sample.utc_ns, sample.mono_ns, (), (), False)
+        observational = []
+        event_time = []
+        for symbol in self.poller.contracts:
+            observed = self._view_at(symbol, sample, event_time_baseline=False)
+            if observed:
+                observational.append(observed)
+            decision = self._view_at(symbol, sample, event_time_baseline=True)
+            if decision:
+                event_time.append(decision)
+        return DualCoverage(
+            sample.utc_ns,
+            sample.mono_ns,
+            tuple(observational),
+            tuple(event_time),
+            True,
         )
 
     def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
@@ -409,11 +461,22 @@ class MarketRuntime:
         return self._view(symbol, cutoff_ns, event_time_baseline=False)
 
     def _clock_fault(self) -> None:
-        """Host UTC/monotonic discontinuity: invalidate and require recovery."""
+        """Host discontinuity: invalidate, fence in-flight work, force stream recovery."""
         self.stream.journal.current.hit("clock_discontinuity")
         self._invalidate()
         self.poller.continuity.reset()
         self.poller.transport_failure = Failure.UNAVAILABLE
+        self.poller.revoke()
+        reconnect = getattr(self.stream.transport, "request_reconnect", None)
+        if reconnect is None:
+            reconnect = getattr(self.stream.transport, "reconnect", None)
+        if reconnect is not None:
+            try:
+                reconnect()
+            except ProviderError:
+                self.stream.failure = Failure.UNAVAILABLE
+        else:
+            self.stream.failure = Failure.UNAVAILABLE
         self.changed.set()
 
     def monitor(self, position: str | None) -> None:

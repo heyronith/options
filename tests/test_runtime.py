@@ -344,12 +344,14 @@ def test_observational_view_shares_transport_guards_and_splits_event_time():
             await feed.acks.get()
             feed.push()
             await until(engine, lambda: engine.status == Status.READY)
-            now = feed.t.utc_now_ns()
-            decision = engine.snapshot(feed.symbol, now)
-            observed = engine.observational_view(feed.symbol, now)
-            assert decision is not None and observed is not None
+            sample = engine.measure()
+            assert sample.clock_ok and sample.event_time and sample.observational
+            assert len(sample.event_time) <= len(sample.observational)
+            decision = sample.event_time[0]
+            observed = sample.observational[0]
             assert decision.event_time_baseline and not observed.event_time_baseline
             assert decision.option.quote.timestamp_ns == observed.option.quote.timestamp_ns
+            assert decision.cutoff_ns == observed.cutoff_ns == sample.cutoff_ns
             # Quiet option: advance past quote-change budget while reobserving same BBO.
             quiet = feed.t.utc_now_ns()
 
@@ -361,17 +363,173 @@ def test_observational_view_shares_transport_guards_and_splits_event_time():
             feed.push()
             await until(
                 engine,
-                lambda: engine.observational_view(feed.symbol) is not None
-                and engine.snapshot(feed.symbol) is None,
+                lambda: (s := engine.measure()).clock_ok
+                and s.observational
+                and not s.event_time,
             )
             assert engine.status == Status.DEGRADED
             assert engine.transport_status == Status.READY
             # Revoked transport fences both modes at the same atomic cutoff.
-            cutoff = feed.t.utc_now_ns()
             engine.poller.transport_failure = Failure.NETWORK
             assert engine.transport_status == Status.DEGRADED
-            assert engine.snapshot(feed.symbol, cutoff) is None
-            assert engine.observational_view(feed.symbol, cutoff) is None
+            fenced = engine.measure()
+            assert fenced.clock_ok and not fenced.observational and not fenced.event_time
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+class AdvancingClock:
+    """Advances UTC and mono together on every utc read (masks equality gates)."""
+
+    def __init__(self, start_utc_ns: int):
+        self._utc = start_utc_ns
+        self._mono = 0
+
+    def utc_now_ns(self) -> int:
+        self._utc += 1
+        self._mono += 1
+        return self._utc
+
+    def monotonic_ns(self) -> int:
+        return self._mono
+
+    def advance(self, ns: int = 1) -> None:
+        self._utc += ns
+        self._mono += ns
+
+    async def sleep(self, seconds: float) -> None:
+        self.advance(round(seconds * SECOND))
+
+
+class JumpClock(AdvancingClock):
+    """Allows UTC to move independently of mono for discontinuity regressions."""
+
+    def jump_utc(self, delta_ns: int) -> None:
+        self._utc += delta_ns
+
+
+def test_measure_survives_advancing_clock_where_external_cutoff_fails():
+    """SystemClock-like progress must not zero diagnostic coverage via equality gates."""
+
+    async def run():
+        clock = AdvancingClock(NOW)
+        feed = Feed()
+        feed.t = clock
+        budgets = Budgets(clock, environment="production", sleep=clock.sleep)
+        engine = MarketRuntime(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            budgets,
+            HTTP(feed),
+            feed,
+            feed,
+            synthetic=True,
+            shortlist=1,
+        )
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            feed.push()
+            await until(engine, lambda: engine.measure().event_time)
+            captured = clock.utc_now_ns()
+            assert engine.snapshot(feed.symbol, captured) is None
+            assert engine.observational_view(feed.symbol, captured) is None
+            sample = engine.measure()
+            assert sample.clock_ok
+            assert sample.observational and sample.event_time
+            assert {v.cutoff_ns for v in (*sample.observational, *sample.event_time)} == {
+                sample.cutoff_ns
+            }
+            assert len(sample.event_time) <= len(sample.observational)
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_queued_receipt_before_owner_sample_is_not_clock_reversal():
+    """Older MQTT receipt processed after a later HTTP/owner sample must not invalidate."""
+
+    async def run():
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            feed.push()
+            await until(engine, lambda: engine.status == Status.READY)
+            from optionsbeta.market_data.temporal import ClockSample
+
+            breaks = engine.poller.continuity.breaks
+            # Owner-loop sample moves ahead of a queued receipt stamp.
+            feed.t.advance(50)
+            assert engine.poller.continuity.observe(
+                ClockSample(feed.t.utc_now_ns(), feed.t.monotonic_ns())
+            )
+            earlier = feed.t.utc_now_ns() - 40
+            earlier_mono = feed.t.monotonic_ns() - 40
+            queued = Observation(
+                synthetic(timestamp_ns=earlier),
+                earlier,
+                "synthetic",
+                "stock",
+                received_mono_ns=earlier_mono,
+            )
+            assert engine._consume(queued) is True
+            assert engine.poller.continuity.breaks == breaks
+            assert engine.measure().event_time
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_wall_clock_jump_faults_fences_views_and_requires_reconnect():
+    """Discontinuity must not resurrect pre-fault books without stream recovery."""
+
+    async def run():
+        clock = JumpClock(NOW)
+        feed = Feed()
+        feed.t = clock
+        reconnects = []
+
+        def reconnect():
+            reconnects.append(1)
+            feed.inbox.put_nowait(ConnectionError())
+
+        feed.reconnect = reconnect
+        budgets = Budgets(clock, environment="production", sleep=clock.sleep)
+        engine = MarketRuntime(
+            UniverseConfig(tickers=("SIM",)),
+            {"SIM": "US_STOCK"},
+            budgets,
+            HTTP(feed),
+            feed,
+            feed,
+            synthetic=True,
+            shortlist=1,
+        )
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            feed.push()
+            await until(engine, lambda: engine.measure().event_time)
+            generation = engine.state.generation
+            clock.jump_utc(-(SECOND))
+            sample = engine.measure()
+            assert not sample.clock_ok
+            assert not sample.observational and not sample.event_time
+            assert engine.poller.transport_failure is not None
+            assert reconnects
+            assert engine.state.generation > generation
+            # Pre-fault book must not become a decision view without recovery.
+            clock.advance(SECOND)
+            assert not engine.measure().event_time
         finally:
             engine.stop()
             await task

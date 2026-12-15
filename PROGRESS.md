@@ -1,5 +1,29 @@
 # Project progress
 
+## December 15, 2026 — targeted measurement/continuity corrections (comment 7742907933)
+
+**HOLD diagnostic launch.** Fixed production-critical defects from [comment 7742907933](https://github.com/heyronith/options/pull/2#issuecomment-7742907933) without architectural redesign. No authenticated retest, merge, orders, or Phase 3.
+
+### Corrections
+
+| Defect | Fix |
+|---|---|
+| Atomic sampling | `MarketRuntime.measure()` captures one paired UTC/mono cutoff and evaluates both modes for all symbols without external equality gates. Public `snapshot`/`observational_view` keep current-only cutoff contract. Validation and reconnect watcher use `measure()`. |
+| Continuity misuse | ContinuityGuard observes owner-loop current samples only. MQTT receipt→processing uses independent `paired_elapsed_ok`. Queued older receipts no longer look like wall reversal. |
+| Clock fault fencing | Fault invalidates state, resets continuity, sets transport failure, revokes in-flight polls, and forces controlled reconnect (or fail-closed). Pre-fault books cannot resurrect without recovery. |
+| Mono provenance | Real `webull.http` / `webull.mqtt` observations require paired monotonic stamps; no silent UTC-only fallback. |
+| Recovery windows | Common/strict recovery window retained for comparable dual metrics; independent observational recovery slots/window also reported with documented denominators. Source-change vs reobservation aggregates included. |
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+```
+
+Observed: lock and pip check passed; **155 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Regressions: advancing-on-every-read clock (external cutoff fails, `measure` works; strict ⊆ observational), interleaved older receipt after owner sample, wall jump fault + no pre-fault resurrection.
+
 ## December 15, 2026 — temporal review corrections (comment 7742303027)
 
 **HOLD for independent re-review on PR #2.** Implemented the five findings from [comment 7742303027](https://github.com/heyronith/options/pull/2#issuecomment-7742303027) against head `d234c21` plus this correction commit. No authenticated retest, merge, orders, or Phase 3.

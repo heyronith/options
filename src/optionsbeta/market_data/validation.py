@@ -112,6 +112,7 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     connected = fresh = 0
     misses = Counter()
     recovery_slots = 0
+    observational_recovery_slots = 0
     policy = engine.poller.policy
 
     async def observe_recovery(start: int, generation: int) -> None:
@@ -119,14 +120,16 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         while True:
             engine.changed.clear()
             if engine.stream.generation > generation and engine.transport_status == Status.READY:
-                now = b.clock.utc_now_ns()
-                if observational_recovery_ns is None and any(
-                    engine.observational_view(s, now) for s in engine.poller.contracts
-                ):
+                sample = engine.measure()
+                if observational_recovery_ns is None and sample.clock_ok and sample.observational:
                     observational_recovery_ns = b.clock.monotonic_ns() - start
-                if recovery_ns is None and engine.status == Status.READY:
-                    if any(engine.snapshot(s, now) for s in engine.poller.contracts):
-                        recovery_ns = b.clock.monotonic_ns() - start
+                if (
+                    recovery_ns is None
+                    and sample.clock_ok
+                    and sample.event_time
+                    and engine._status_at(sample.cutoff_ns) == Status.READY
+                ):
+                    recovery_ns = b.clock.monotonic_ns() - start
                 if recovery_ns is not None and observational_recovery_ns is not None:
                     return
             await engine.changed.wait()
@@ -159,9 +162,11 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 tails.append(len(engine.candles(stock)))
                 slots.append(len(engine.poller.contracts))
                 bars = max(bars, tails[-1])
-                now = b.clock.utc_now_ns()
+                # Runtime-owned atomic cutoff for both modes (no external equality gate).
+                sample = engine.measure()
+                now = sample.cutoff_ns
                 book = engine.state.latest(
-                    stock, now, policy.max_observation_age_ns, now_mono_ns=b.clock.monotonic_ns()
+                    stock, now, policy.max_observation_age_ns, now_mono_ns=sample.mono_ns
                 )
                 if book and book.session == "RTH":
                     rth_session_seen = True
@@ -169,20 +174,14 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 fresh += int(equity(engine, stock) is not None)
                 if controlled and recovery_ns is None:
                     recovery_slots += 1
-                views = 0
-                observed_views = 0
-                available = set()
-                observed_available = set()
-                # Same atomic cutoff for both modes; runtime guards shared.
-                for symbol in engine.poller.contracts:
-                    observed = engine.observational_view(symbol, now)
-                    if observed:
-                        observed_views += 1
-                        observed_available.add(symbol)
-                    view = engine.snapshot(symbol, now)
-                    if view:
-                        views += 1
-                        available.add(symbol)
+                if controlled and observational_recovery_ns is None:
+                    observational_recovery_slots += 1
+                available = {v.contract.option_symbol for v in sample.event_time}
+                observed_available = {v.contract.option_symbol for v in sample.observational}
+                views = len(sample.event_time)
+                observed_views = len(sample.observational)
+                if sample.clock_ok:
+                    for view in sample.event_time:
                         if not controlled:
                             before += 1
                         elif view.stream_generation > prior:
@@ -194,9 +193,11 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                         c.instrument_id,
                         now,
                         policy.max_observation_age_ns,
-                        now_mono_ns=b.clock.monotonic_ns(),
+                        now_mono_ns=sample.mono_ns,
                     )
-                    if not engine.stream.connected:
+                    if not sample.clock_ok:
+                        misses["clock_fault"] += 1
+                    elif not engine.stream.connected:
                         misses["disconnected"] += 1
                     elif engine.transport_status != Status.READY:
                         misses["transport_not_ready"] += 1
@@ -277,37 +278,71 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     requested = sum(len(r.requested) for r in reports)
     returned = sum(r.returned for r in reports)
 
+    # Common downtime window (strict recovery) keeps observational vs event-time comparable.
+    # Independent observational window is reported separately with its own denominator.
     steady = coverage(
         sampled[5:65] + sampled[65 + recovery_slots :],
         slots[5:65] + slots[65 + recovery_slots :],
         tails[5:65] + tails[65 + recovery_slots :],
     )
-    observational_steady = coverage(
+    observational_steady_common = coverage(
         observed_sampled[5:65] + observed_sampled[65 + recovery_slots :],
         slots[5:65] + slots[65 + recovery_slots :],
         tails[5:65] + tails[65 + recovery_slots :],
+    )
+    observational_steady = coverage(
+        observed_sampled[5:65] + observed_sampled[65 + observational_recovery_slots :],
+        slots[5:65] + slots[65 + observational_recovery_slots :],
+        tails[5:65] + tails[65 + observational_recovery_slots :],
     )
     if recovery_slots:
         segments = [
             coverage(sampled[sl], slots[sl], tails[sl])
             for sl in (slice(5, 65), slice(65 + recovery_slots, None))
         ]
-        obs_segments = [
+        obs_common_segments = [
             coverage(observed_sampled[sl], slots[sl], tails[sl])
             for sl in (slice(5, 65), slice(65 + recovery_slots, None))
         ]
         for key in ("longest_available_samples", "longest_empty_samples"):
             steady[key] = max(part[key] for part in segments)
+            observational_steady_common[key] = max(part[key] for part in obs_common_segments)
+    if observational_recovery_slots:
+        obs_segments = [
+            coverage(observed_sampled[sl], slots[sl], tails[sl])
+            for sl in (slice(5, 65), slice(65 + observational_recovery_slots, None))
+        ]
+        for key in ("longest_available_samples", "longest_empty_samples"):
             observational_steady[key] = max(part[key] for part in obs_segments)
+    outcome_counts = dict(Counter(k for r in reports for k in r.outcomes))
     result.update(
         post_warmup_excluding_recovery=steady,
         observational_post_warmup_excluding_recovery=observational_steady,
+        observational_post_warmup_common_recovery_window=observational_steady_common,
+        recovery_slots_excluded=recovery_slots,
+        observational_recovery_slots_excluded=observational_recovery_slots,
+        recovery_window_notes=dict(
+            common_excludes_until="reconnect_to_first_pair_ns",
+            observational_independent_excludes_until="reconnect_to_first_observed_pair_ns",
+            post_warmup_excluding_recovery_denominator="samples after warmup excluding common/strict recovery slots",
+            observational_post_warmup_excluding_recovery_denominator=(
+                "samples after warmup excluding observational recovery slots"
+            ),
+            observational_post_warmup_common_recovery_window_denominator=(
+                "observational coverage on the common/strict recovery exclusion window"
+            ),
+        ),
         during_recovery=coverage(
             sampled[65 : 65 + recovery_slots],
             slots[65 : 65 + recovery_slots],
             tails[65 : 65 + recovery_slots],
         ),
         observational_during_recovery=coverage(
+            observed_sampled[65 : 65 + observational_recovery_slots],
+            slots[65 : 65 + observational_recovery_slots],
+            tails[65 : 65 + observational_recovery_slots],
+        ),
+        observational_during_common_recovery=coverage(
             observed_sampled[65 : 65 + recovery_slots],
             slots[65 : 65 + recovery_slots],
             tails[65 : 65 + recovery_slots],
@@ -319,7 +354,10 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         returned=returned,
         returned_fraction=fraction(returned, requested),
         obsolete_rows=sum(r.returned for r in reports if r.failure == "obsolete"),
-        outcomes=dict(Counter(k for r in reports for k in r.outcomes)),
+        outcomes=outcome_counts,
+        source_change_accepted=outcome_counts.get("accepted", 0),
+        unchanged_reobservations=outcome_counts.get("reobserved", 0),
+        duplicate_receipts=outcome_counts.get("duplicate", 0),
         absolute_skew_ns=distribution([n for r in reports for n in r.skews_ns]),
         observation_skew_ns=distribution(
             [n for r in reports for n in r.observation_skews_ns]

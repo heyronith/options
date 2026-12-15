@@ -201,8 +201,12 @@ class MarketState:
                     raise ValueError("unverified option source")
                 if observation.requested_ns is None:
                     raise ValueError("http option observation requires request timestamp")
+                if observation.requested_mono_ns is None or observation.received_mono_ns is None:
+                    raise ValueError("http option observation requires monotonic provenance")
             elif observation.source != "webull.mqtt" or not observation.provider_id:
                 raise ValueError("unverified stock source")
+            elif observation.received_mono_ns is None:
+                raise ValueError("mqtt observation requires monotonic provenance")
         if isinstance(q, OptionQuote):
             c = self._contracts.get(key)
             if not c or q.instrument_id != key or q.symbol != c.option_symbol:
