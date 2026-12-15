@@ -1,12 +1,28 @@
 # Project progress
 
+## December 15, 2026 — Phase 3 plan amended for review findings 1–5
+
+**Plan only — no Phase 3 implementation or cloud provisioning.** Independent review [comment 7744351599](https://github.com/heyronith/options/pull/3#issuecomment-7744351599) accepted the architecture in principle and required targeted amendments. [PHASE3_PLAN.md](PHASE3_PLAN.md) revised on `phase-03-storage-plan` (`dd78baa`+).
+
+| # | Finding | Plan response |
+|---|---|---|
+| 1 | EventBus fanout / hot-path coupling | Owner-loop nonblocking `AnalyticsTap` with independent queue + gap accounting; storage not a critical bus subscriber; separate operational journal lane (durable ack, fail-closed, never drop critical); isolation fault tests |
+| 2 | Replay / provenance schema | Versioned source/request/receipt/available/cutoff, nullable provider as-of, session/generation/run/clock-domain, exact decimals, terms as-of, candle revision/availability; reobservation retained or loss encoded; replay by `available_ns` + stable tie-break |
+| 3 | R2 non-atomic publish | Immutable keys, checksums, schema/footer verify, idempotent commit manifests (no raw globs), single publisher, orphan/duplicate recovery; local `fsync` + atomic rename |
+| 4 | Disk / cost pressure | Byte caps for queues/batches/staging/cache/DuckDB spill/SQLite+WAL; free-space reserve; bounded drain; latency baselines; batching + official R2 price estimate before G2; ~$2/mo not a guarantee |
+| 5 | Rights fence timing | Default-deny fence from **3A** on all sinks; trusted-synthetic fixture path; G1 docs may proceed now; G2-only synthetic R2 test separated from G1+G2 real persistence; dual completion bars |
+
+Owner priorities recorded: minimal local storage, reliable historical replay, efficient cloud storage, complete isolation from the real-time trading pipeline. Cloudflare status: **account signup only** — no bucket, no API credentials; signup ≠ G2.
+
+Await independent re-review. No implementation, bucket/credential creation, real persistence, orders, or merge until acceptance and explicit owner authorization.
+
 ## December 15, 2026 — Phase 3 plan submitted for independent review
 
-**Plan only — no Phase 3 implementation.** After scoped Phase 2 merge (`3bcb4b3`, PR #2), published [PHASE3_PLAN.md](PHASE3_PLAN.md) on branch `phase-03-storage-plan` for independent review.
+**Plan only — no Phase 3 implementation.** After scoped Phase 2 merge (`3bcb4b3`, PR #2), published [PHASE3_PLAN.md](PHASE3_PLAN.md) on branch `phase-03-storage-plan` for independent review. Historical first draft; see amended section above for current plan.
 
 ### Plan contents (summary)
 
-- Hybrid architecture: minimal local SQLite (operational) · compressed Parquet · private Cloudflare R2 · DuckDB research queries · async `StorageDispatcher` off the EventBus / MarketRuntime hot path.
+- Hybrid architecture: minimal local SQLite (operational) · compressed Parquet · private Cloudflare R2 · DuckDB research queries · async storage off the MarketRuntime hot path (later amended to analytics tap, not EventBus subscriber).
 - Cumulative integration testing with Phase 0–2 core engine and Webull observational ingestion required on every Phase 3 PR.
 - Subphases 3A–3D synthetic-only; 3E–3F rights- and subscription-gated (G1 retention/usage rights; G2 owner-approved R2/cost).
 - ~$2/month cloud budget remains a planning estimate, not a guarantee.
