@@ -1,5 +1,82 @@
 # Project progress
 
+## December 15, 2026 — dual-metric regular-session diagnostic (`bd09b6d` / `04a23ea`)
+
+**One owner-authorized read-only production diagnostic only.** Independent review [comment 7743347141](https://github.com/heyronith/options/pull/2#issuecomment-7743347141) accepted offline corrections for this limited pilot and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3. Aggregate redacted results only; no raw books, tokens or credentials retained in Git.
+
+### Preconditions
+
+- Exact head before run: `bd09b6db2f7c7ae3bc4da09f31e1214cec709bf8` (implementation `04a23ea`). Draft PR #2 unmerged.
+- Host clock vs public NTP immediately before launch (offset ≈ server−host convention via client NTP math; practical estimate only): Google about +81 ms (RTT ~22 ms, unc ±16 ms), Apple +78 ms, Cloudflare +84 ms. Session window open. Timestamps not rewritten; no future-tolerance change.
+- Command (owner present for one in-app approval):
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe \
+  --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app
+```
+
+- Authentication: one `verification_pending` line, then `session_verified`. No second login attempt. Wall time ~254 s process; exercise elapsed 178.521 s including 130.207 s pilot.
+
+### Protocol (unchanged scope)
+
+35 isolated equity samples → screen 10 nearby Dec 18 AAPL monthly contracts → freeze five → 130 one-second pilot samples → controlled reconnect after sample 65. `measure()` dual-mode sampling. Provider-confirmed as-of unavailable; event-time baseline remains heuristic.
+
+### Dual-metric results (post-warmup excluding recovery; n=124 samples, 620 admitted slots)
+
+| Metric | Observational | Strict event-time baseline | Target |
+|---|---:|---:|---|
+| Samples with any pair | 74/124 (**59.68%**) | 36/124 (**29.03%**) | ≥95% |
+| Synchronized slots | 363/620 (**58.55%**) | 61/620 (**9.84%**) | ≥80% |
+| Current candle samples | 122/124 (**98.39%**) | same candles | ≥95% |
+
+Common and independent recovery exclusions both dropped **1** sample (`recovery_slots_excluded` = `observational_recovery_slots_excluded` = 1). Observational steady on the common window matched the independent observational window at these counts.
+
+| Recovery | Observational | Strict |
+|---|---:|---:|
+| Reconnect → first pair (ns) | 1_638_329_083 (~1.638 s) | 1_638_374_333 (~1.638 s) |
+
+Full-run observational availability 77/130 (59.23%), slots 378/650 (58.15%); strict 36/130 (27.69%), slots 61/650 (9.38%). Longest empty observational run 4 samples; strict 8 (steady) / 10 (full).
+
+### Gates (strict production acceptance still uses event-time baseline)
+
+`full_run` True · `availability` False · `synchronized` False · `candles` True · `recovery` True · `connections` True · `budget` True. Runtime `status=incomplete`, `final_state=degraded`. RTH session seen. Sustainable admission; qualified metadata 232; staged admitted 5; excluded_capacity 0. Generations 2, gaps 1, overflows 0, paced True. Peak 162/240 option requests per rolling minute. `clock_discontinuity_breaks=0`. `provider_valid_as_of=unavailable`, `event_time_baseline_is_heuristic=True`.
+
+### Source-change vs quiet reobservation and ages
+
+| Batch outcomes (option HTTP) | Count |
+|---|---:|
+| Accepted (source-change / new ingest) | 449 |
+| Unchanged reobservations | 186 |
+| Duplicate receipts | 0 |
+| Usable observational pairs at batch | 384/635 (60.47%) |
+| Event-time baseline at batch | 156/635 (24.57%) |
+| `no_stock` at batch | 251 |
+| `not_event_time_baseline` after observational OK | 228 |
+| Incomplete batches | 133 |
+| Stale ingest fraction | 0 |
+
+| Distribution | n | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Observation age (ns) | 635 | 104 ms | 130 ms | 146 ms | 212 ms |
+| Quote-change age (ns) | 635 | 1.495 s | 3.092 s | 4.605 s | 6.173 s |
+| Observation skew (ns) | 384 | 92 ms | 318 ms | 384 ms | 508 ms |
+| Quote-change skew (ns) | 384 | 1.169 s | 2.760 s | 4.172 s | 5.266 s |
+| HTTP latency (ns) | 322 | 104 ms | 130 ms | 146 ms | 213 ms |
+
+Sampled misses (decision slots lacking strict view): `no_stock` 260, `not_event_time_baseline` 317, `observation_skew` 7, `disconnected` 5. Stream journal aggregates: accepted 287, future 174, quality_block/recovered 97, controlled reconnect 1, status notices 3. Equity-only stage: connected 35/35, fresh 23/35 (19/30 post-warmup); screen returned 30/30, liquid 9/10, wide_or_thin 4.
+
+### Isolation (both diagnostic targets failed — no automatic repeat)
+
+1. **Observational shortfall** is dominated by missing fresh stock at sample time (`no_stock`), not observation skew. Fresh equity samples were only 77/130. MQTT `future` rejects (174) remain material with an ~80 ms host lag estimate; delivery lag p50 ~0.26 ms.
+2. **Strict shortfall** is largely quiet/unchanged books: 186 reobservations, quote-change age p50 already ~1.5 s and p95 ~3.1 s against a 2 s heuristic, and quote-change skew p50 ~1.17 s against a 1 s heuristic. After observational OK, 228 batch rows still failed event-time baseline.
+3. Observational coverage (~60%) exceeds strict (~29% / ~10% slots) but **does not** meet the 95%/80% diagnostic targets. HTTP success and observational pairs are **not** validated executable currency; as-of remains unknown.
+4. Recovery, candles, pacing/quota and controlled reconnect behaved as designed. Failure is coverage currency under the revised clocks, not reconnect plumbing.
+5. **No further authenticated session** without a new explicit owner authorization. If a follow-up is authorized, prioritize host-clock tighter sync and stock-stream continuity analysis before any policy change. An owner-approved execution-validity policy discussion is only warranted after observational targets are credible; they are not, on this evidence.
+
+### Safeguards unchanged
+
+Offline/mock defaults, both 5% caps, settled cash, no leverage, single long call/put, no overnight, disabled order submission/live mode. Webull exclusive. PR #2 remains draft.
+
 ## December 15, 2026 — targeted measurement/continuity corrections (comment 7742907933)
 
 **HOLD diagnostic launch.** Fixed production-critical defects from [comment 7742907933](https://github.com/heyronith/options/pull/2#issuecomment-7742907933) without architectural redesign. No authenticated retest, merge, orders, or Phase 3.
