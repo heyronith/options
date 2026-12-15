@@ -15,7 +15,11 @@ from optionsbeta.storage.budgets import (
     StorageBudgets,
     ensure_free_space,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.operational_seal import (
+    operational_journal_material,
+    operational_state_material,
+)
+from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink, content_seal
 
 _MIGRATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -229,9 +233,14 @@ class SqliteOperationalStore:
         Reconciles by exact identity (key + kind + payload). Conflicting reuse
         fail-closes. Never downgrades a COMMITTED row to FAILED.
         """
-        self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
         if len(payload_json) > 4096:
             raise ValueError("operational payload too large")
+        material = operational_journal_material(
+            kind=kind, payload_json=payload_json, provenance=provenance
+        )
+        if trust_token is None or content_seal(material) != trust_token:
+            raise RightsDenied("operational journal seal does not match kind/payload")
+        self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
         conn = self._require()
         existing = self.get_event(event_key)
         if existing is not None:
@@ -398,7 +407,6 @@ class SqliteOperationalStore:
         trust_token: str | None,
     ) -> None:
         """Typed bounded operational metadata only — never market payloads."""
-        self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
         if not isinstance(key, OperationalStateKey):
             raise ValueError("system_state key must be OperationalStateKey")
         if not isinstance(value, str) or not value or len(value) > 64 or not value.isascii():
@@ -410,6 +418,12 @@ class SqliteOperationalStore:
             raise ValueError("generation must be digits")
         if any(token in value.lower() for token in ("bid", "ask", "quote", "strike", "option")):
             raise ValueError("system_state must not contain market-shaped tokens")
+        material = operational_state_material(
+            key=key.value, value=value, provenance=provenance
+        )
+        if trust_token is None or content_seal(material) != trust_token:
+            raise RightsDenied("operational state seal does not match key/value")
+        self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
         self._reserve_write(len(value) + 128)
         conn = self._require()
         conn.execute("BEGIN IMMEDIATE")

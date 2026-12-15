@@ -56,8 +56,12 @@ class RightsDenied(PermissionError):
 
 
 def content_seal(payload: Mapping[str, object]) -> str:
-    """Immutable content-bound seal over canonical JSON (sorted keys)."""
-    material = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    """Immutable content-bound seal over canonical JSON (sorted keys).
+
+    Always materializes via ``dict(...)`` so MappingProxyType and other mappings
+    seal identically to plain dicts (json.dumps does not treat proxies as objects).
+    """
+    material = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
     return f"seal:sha256:{digest}"
 

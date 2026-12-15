@@ -1,5 +1,28 @@
 # Project progress
 
+## December 15, 2026 — Phase 3A–3D focused correctness (comment 7747913011)
+
+**HOLD merge addressed on PR #4.** Independent re-review [comment 7747913011](https://github.com/heyronith/options/pull/4#issuecomment-7747913011) required focused correctness fixes (not another broad refactor).
+
+| # | Defect | Fix |
+|---|---|---|
+| 1 | Partial-overlap rewrite of B; identity index after manifest crash | Dedup novel rows only; rebuild identity from committed manifests on open/retry; crash-between test |
+| 2 | Decision-frame / snapshot-equivalence replay incomplete | **Deferred acceptance gate:** current replay is event-envelope export + `ProvenanceAwareEvent` reconstruction; full MarketRuntime snapshot equivalence before Phase 4. Bridge: candle revision/completeness, no history resend, gap_id on reconnect/clock fault |
+| 3 | Relabelable PendingCapture; SQLite unbound payload | Frozen `MappingProxyType` material; reject non-synthetic labels; operational journal/state seals bound to kind/payload; catalog flush budgeted before Parquet; per-partition commit/fail counts |
+
+### Deferred synthetic acceptance gate (explicit)
+
+**Not claimed complete for Phase 3 synthetic foundation bar:** MarketRuntime decision-frame replay with identical synthetic snapshot results across no-pair/reconnect/changed-candle. Current acceptance covers provenance-aware event-envelope reconstruction and availability-ordered bus replay. Owner/reviewer must accept this gate or require decision-frame work before marking 3A–3D complete.
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **194 passed**; scan passed. G1 open. No R2/real/auth/orders/merge/Phase 4.
+
 ## December 15, 2026 — Phase 3A–3D re-review corrections (comment 7746973637)
 
 **HOLD merge addressed on PR #4.** Independent re-review [comment 7746973637](https://github.com/heyronith/options/pull/4#issuecomment-7746973637) required remaining concrete defects within the existing architecture. Corrections pushed for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.

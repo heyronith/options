@@ -175,7 +175,8 @@ class LocalParquetPublisher:
         self._budgets = budgets or StorageBudgets()
         self._manifests = ManifestStore(self._root)
         self._root.mkdir(parents=True, exist_ok=True)
-        self._identity_index = self._load_identity_index()
+        # Manifests are authoritative; rebuild identity from committed parts on every open.
+        self._identity_index = self._rebuild_identity_index()
 
     @property
     def root(self) -> Path:
@@ -185,35 +186,34 @@ class LocalParquetPublisher:
     def manifests(self) -> ManifestStore:
         return self._manifests
 
-    def _identity_path(self) -> Path:
-        return self._root / "identity_index.json"
-
-    def _load_identity_index(self) -> dict[str, str]:
-        path = self._identity_path()
-        if not path.exists():
-            return {}
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("identity index corrupt")
-        return {str(k): str(v) for k, v in raw.items()}
-
-    def _persist_identity_index(self) -> None:
-        path = self._identity_path()
-        data = json.dumps(self._identity_index, sort_keys=True, indent=2).encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(prefix=".identity.", suffix=".tmp", dir=str(self._root))
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, path)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+    @property
+    def budgets(self) -> StorageBudgets:
+        return self._budgets
 
     @staticmethod
     def _identity_key(identity: RowIdentity) -> str:
         return "|".join(str(part) for part in identity)
+
+    def _rebuild_identity_index(self) -> dict[str, str]:
+        """Derive row identities from committed manifest parts only."""
+        index: dict[str, str] = {}
+        from optionsbeta.storage.replay_loader import (
+            _row_to_candle,
+            _row_to_option,
+            _row_to_underlying,
+        )
+
+        builders = {
+            "underlying_quotes": _row_to_underlying,
+            "option_quotes": _row_to_option,
+            "candles": _row_to_candle,
+        }
+        for dataset, builder in builders.items():
+            for path in self.verified_paths(dataset=dataset):
+                for row in pq.ParquetFile(path).read().to_pylist():
+                    record = builder(row)
+                    index[self._identity_key(row_identity(record))] = row_content_digest(record)
+        return index
 
     def cleanup_orphans(self) -> int:
         """Remove temp/partial parts not listed in the committed manifest."""
@@ -259,6 +259,7 @@ class LocalParquetPublisher:
             raise ValueError("inconsistent dataset/session/run/version in batch")
 
         seen_seq: set[tuple[str, int]] = set()
+        new_records: list[StoredRecord] = []
         for item in records:
             key = (item.symbol, item.sequence)
             if key in seen_seq:
@@ -276,6 +277,9 @@ class LocalParquetPublisher:
             prior = self._identity_index.get(self._identity_key(identity))
             if prior is not None and prior != digest:
                 raise ValueError(f"conflicting committed identity: {identity}")
+            if prior is None:
+                new_records.append(item)
+            # prior == digest: exact duplicate already committed — dedup, do not rewrite.
 
         content_hash = batch_content_hash(records)
         object_key = (
@@ -290,19 +294,28 @@ class LocalParquetPublisher:
             digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
             if digest != existing.checksum_sha256:
                 raise ValueError("committed object checksum mismatch")
+            # Repair identity from manifests if a prior crash skipped index update.
+            self._identity_index = self._rebuild_identity_index()
             return existing
 
-        # Identical overlapping rows already committed under another batch: no-op dedup.
-        if all(
-            self._identity_index.get(self._identity_key(row_identity(item)))
-            == row_content_digest(item)
-            for item in records
-        ) and all(self._identity_key(row_identity(item)) in self._identity_index for item in records):
-            # All rows already durable; synthesize return from first matching entry if any.
+        if not new_records:
+            # Entire batch already durable under prior parts — idempotent no-op.
             for entry in self._manifests.load().entries if self._manifests.load() else ():
                 if entry.dataset == dataset and entry.producer_run_id == run_id:
                     return entry
             raise ValueError("identity index claims rows committed but manifest missing")
+
+        # Publish only novel rows (partial-overlap dedup). Batch key uses novel content.
+        records = tuple(new_records)
+        content_hash = batch_content_hash(records)
+        object_key = (
+            f"datasets/{dataset}/session_date={session_date}/"
+            f"run={run_id}/batch-{content_hash}.parquet"
+        )
+        existing = self._manifests.find(object_key)
+        if existing is not None:
+            self._identity_index = self._rebuild_identity_index()
+            return existing
 
         catalog_bytes = self._fence.catalog.projected_persist_bytes()
         projected = self._budgets.batch_max_bytes + catalog_bytes + 65_536
@@ -397,9 +410,6 @@ class LocalParquetPublisher:
                 entries=(entry,),
             )
         )
-        for item in records:
-            self._identity_index[self._identity_key(row_identity(item))] = row_content_digest(item)
-        self._persist_identity_index()
         (final_path.with_suffix(final_path.suffix + ".sha256")).write_text(
             json.dumps(
                 {"sha256": file_digest, "rows": len(records), "content_hash": content_hash},
@@ -408,8 +418,11 @@ class LocalParquetPublisher:
             encoding="utf-8",
         )
 
+        # Crash between durable manifest and identity refresh (tests).
         if getattr(self, "_crash_after_manifest", False):
-            raise RuntimeError("injected crash after manifest")
+            raise RuntimeError("injected crash after manifest before identity rebuild")
+
+        self._identity_index = self._rebuild_identity_index()
 
         if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             raise DurableCommitPressure(

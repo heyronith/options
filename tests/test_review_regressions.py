@@ -55,35 +55,54 @@ def test_seal_and_register_rejects_non_synthetic_payload(tmp_path: Path) -> None
         producer.seal_and_register({"provenance": "real", "x": 1})
 
 
+def _op_token(fence, *, kind: str, payload_json: str) -> str:
+    from optionsbeta.storage.operational_seal import (
+        operational_journal_material,
+        register_operational_seal,
+    )
+
+    return register_operational_seal(
+        fence,
+        operational_journal_material(
+            kind=kind,
+            payload_json=payload_json,
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+        ),
+    )
+
+
 def test_journal_conflict_on_same_key_different_payload(tmp_path: Path) -> None:
     fence = make_fence(tmp_path / "catalog.json")
-    token = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000).trust_token
+    payload_ok = '{"ok":true}'
+    token = _op_token(fence, kind="checkpoint", payload_json=payload_ok)
     with SqliteOperationalStore(tmp_path / "ops.sqlite", fence=fence) as store:
         store.durable_append(
             event_key="k1",
             kind="checkpoint",
-            payload_json='{"ok":true}',
+            payload_json=payload_ok,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=token,
         )
+        other = _op_token(fence, kind="checkpoint", payload_json='{"ok":false}')
         with pytest.raises(JournalConflict):
             store.durable_append(
                 event_key="k1",
                 kind="checkpoint",
                 payload_json='{"ok":false}',
                 provenance=Provenance.TRUSTED_SYNTHETIC,
-                trust_token=token,
+                trust_token=other,
             )
 
 
 def test_journal_never_downgrades_committed(tmp_path: Path) -> None:
     fence = make_fence(tmp_path / "catalog.json")
-    token = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000).trust_token
+    payload = '{"ok":true}'
+    token = _op_token(fence, kind="checkpoint", payload_json=payload)
     with SqliteOperationalStore(tmp_path / "ops.sqlite", fence=fence) as store:
         ack = store.durable_append(
             event_key="k1",
             kind="checkpoint",
-            payload_json='{"ok":true}',
+            payload_json=payload,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=token,
         )
@@ -91,7 +110,7 @@ def test_journal_never_downgrades_committed(tmp_path: Path) -> None:
         store._record_failed_if_safe(
             event_key="k1",
             kind="checkpoint",
-            payload_json='{"ok":true}',
+            payload_json=payload,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=token,
             created_ns=1,
@@ -181,7 +200,35 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
     # Do not start worker yet — only enqueue captures.
     from optionsbeta.storage.pending import PendingCapture
 
-    capture = PendingCapture(
+    material = {
+        "schema_version": 1,
+        "producer_version": "phase3-synthetic-1",
+        "dataset": "underlying_quotes",
+        "run_id": "r",
+        "clock_domain_id": "d",
+        "sequence": 1,
+        "session_date": "2026-12-15",
+        "symbol": "SIM",
+        "instrument_id": "SIM",
+        "source_ns": 100,
+        "request_ns": 90,
+        "receipt_ns": 95,
+        "available_ns": 100,
+        "cutoff_ns": 100,
+        "provider_as_of_ns": None,
+        "stream_generation": 1,
+        "state_generation": 1,
+        "polling_revision": 0,
+        "bid": "1.00",
+        "ask": "1.05",
+        "bid_size": 1,
+        "ask_size": 1,
+        "observation_kind": "source_change",
+        "provenance": "trusted_synthetic",
+        "mono_delta_ns": None,
+        "gap_id": None,
+    }
+    capture = PendingCapture.trusted(
         dataset="underlying_quotes",
         sequence=1,
         symbol="SIM",
@@ -189,34 +236,7 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         run_id="r",
         schema_version=1,
         producer_version="phase3-synthetic-1",
-        material={
-            "schema_version": 1,
-            "producer_version": "phase3-synthetic-1",
-            "dataset": "underlying_quotes",
-            "run_id": "r",
-            "clock_domain_id": "d",
-            "sequence": 1,
-            "session_date": "2026-12-15",
-            "symbol": "SIM",
-            "instrument_id": "SIM",
-            "source_ns": 100,
-            "request_ns": 90,
-            "receipt_ns": 95,
-            "available_ns": 100,
-            "cutoff_ns": 100,
-            "provider_as_of_ns": None,
-            "stream_generation": 1,
-            "state_generation": 1,
-            "polling_revision": 0,
-            "bid": "1.00",
-            "ask": "1.05",
-            "bid_size": 1,
-            "ask_size": 1,
-            "observation_kind": "source_change",
-            "provenance": "trusted_synthetic",
-            "mono_delta_ns": None,
-            "gap_id": None,
-        },
+        material=material,
     )
     assert tap.try_enqueue(capture) is TapResult.ACCEPTED
     after = catalog_path.read_bytes() if catalog_path.exists() else b""
@@ -362,3 +382,117 @@ def test_integrated_runtime_persists_rows_and_isolation(tmp_path: Path) -> None:
         await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(scenario())
+
+
+def test_partial_overlap_batch_dedups_without_rewriting_b(tmp_path: Path) -> None:
+    """publish([A,B]) then publish([B,C]) must not rewrite B."""
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    a = make_trusted_underlying(fence, sequence=1, available_ns=1000)
+    b = make_trusted_underlying(fence, sequence=2, available_ns=2000)
+    c = make_trusted_underlying(fence, sequence=3, available_ns=3000)
+    publisher.publish([a, b])
+    publisher.publish([b, c])
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    identities = {(item.record.symbol, item.record.sequence) for item in loaded}
+    assert identities == {("SIM", 1), ("SIM", 2), ("SIM", 3)}
+    assert len(loaded) == 3
+
+
+def test_crash_after_manifest_index_rebuilt_on_fresh_publisher(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    rows = [make_trusted_underlying(fence, sequence=1, available_ns=1000)]
+    publisher._crash_after_manifest = True
+    with pytest.raises(RuntimeError, match="before identity rebuild"):
+        publisher.publish(rows)
+    # Fresh process: manifests authoritative; identity rebuilt; exact retry idempotent.
+    fresh = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    assert len(fresh.verified_paths()) == 1
+    entry = fresh.publish(rows)
+    assert entry.row_count == 1
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    assert len(loaded) == 1
+    assert loaded[0].record.sequence == 1
+
+
+def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
+    from optionsbeta.storage.pending import PendingCapture
+
+    with pytest.raises(RightsDenied, match="trusted_synthetic"):
+        PendingCapture.trusted(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="SIM",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "SIM",
+                "provenance": "real",
+            },
+        )
+
+
+def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
+    from optionsbeta.storage.pending import PendingCapture
+
+    material = {
+        "dataset": "underlying_quotes",
+        "sequence": 1,
+        "symbol": "SIM",
+        "provenance": "trusted_synthetic",
+        "bid": "1.00",
+    }
+    capture = PendingCapture.trusted(
+        dataset="underlying_quotes",
+        sequence=1,
+        symbol="SIM",
+        session_date="2026-12-15",
+        run_id="r",
+        schema_version=1,
+        producer_version="phase3-synthetic-1",
+        material=material,
+    )
+    with pytest.raises(TypeError):
+        capture.material["bid"] = "9.99"  # type: ignore[index]
+    material["bid"] = "9.99"
+    assert capture.material["bid"] == "1.00"
+
+
+def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:
+    """Event-envelope export preserves receipt≠availability via ProvenanceAwareEvent.
+
+    Full MarketRuntime decision-frame / snapshot-equivalence replay is an
+    explicit deferred acceptance gate (documented in PROGRESS.md) — not claimed here.
+    """
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    producer = TrustedSyntheticProducer(fence)
+    u = producer.underlying(sequence=1, available_ns=1000)
+    o = producer.option(sequence=1, available_ns=1500)
+    c = producer.candle(sequence=1, available_ns=5000, start_ns=1000, end_ns=4000, revision=2)
+    publisher.publish([u])
+    publisher.publish([o])
+    publisher.publish([c])
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    events = to_provenance_events(loaded)
+    assert len(events) == 3
+    by_ds = {e.observation.record.dataset: e for e in events}
+    assert by_ds["underlying_quotes"].receipt_ns == u.receipt_ns
+    assert by_ds["underlying_quotes"].envelope.received_timestamp_ns == u.available_ns
+    assert by_ds["option_quotes"].request_ns == o.request_ns
+    assert by_ds["candles"].observation.replay_available_ns >= c.end_ns
+    assert by_ds["candles"].observation.record.revision == 2
+
