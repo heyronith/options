@@ -197,3 +197,46 @@ def test_revoked_discovery_fences_late_batch_even_with_same_contracts():
         assert (await p.step()).usable == ("P", "L")
 
     asyncio.run(run())
+
+
+def test_auxiliary_change_does_not_refresh_or_reinstate_omitted_book():
+    async def run():
+        p, broker, t = await setup("P")
+        stamp = t.utc_now_ns()
+
+        async def snapshots(symbols):
+            now = t.utc_now_ns()
+            broker.state.put_quote(
+                "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=SECOND
+            )
+            if broker.mode == "omit":
+                return ()
+            return (
+                synthetic(
+                    "P",
+                    stamp,
+                    "P",
+                    last_trade_timestamp_ns=now,
+                    last="1" if now == stamp else "1.5",
+                    volume=now - stamp,
+                    implied_volatility=".3" if now == stamp else ".4",
+                ),
+            )
+
+        broker.get_option_snapshots = snapshots
+        assert (await p.step()).usable == ("P",)
+        first = p.state.latest("P", stamp, SECOND)
+        t.advance(1)
+        assert (await p.step()).usable == ("P",)
+        assert first is p.state.latest("P", t.utc_now_ns(), SECOND)
+        broker.mode = "omit"
+        t.advance(1)
+        assert (await p.step()).missing == ("P",)
+        broker.mode = "normal"
+        t.advance(1)
+        assert not (await p.step()).usable
+        stamp = t.utc_now_ns() + SECOND // 4
+        t.advance(1)
+        assert (await p.step()).usable == ("P",)
+
+    asyncio.run(run())

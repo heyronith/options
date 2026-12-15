@@ -1,7 +1,7 @@
 """Single event-loop owner. Times are integer UTC ns, including receipt cutoffs."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 
@@ -162,6 +162,19 @@ class MarketState:
                 raise ValueError("option identity mismatch")
             if (q.last_trade_timestamp_ns or 0) > received:
                 return Update.FUTURE
+            # Webull quote_time timestamps only the BBO. Auxiliary values have
+            # independent or unknown clocks and stay at the adapter boundary.
+            q = OptionQuote(
+                instrument_id=q.instrument_id,
+                symbol=q.symbol,
+                timestamp_ns=q.timestamp_ns,
+                bid=q.bid,
+                ask=q.ask,
+                bid_size=q.bid_size,
+                ask_size=q.ask_size,
+                data_quality=q.data_quality,
+            )
+            observation = replace(observation, quote=q)
             if received >= c.decision_end_ns:
                 return Update.STALE
         elif not isinstance(q, UnderlyingQuote) or key != q.symbol or key not in self._stocks:
@@ -190,7 +203,7 @@ class MarketState:
             if q.timestamp_ns == old.quote.timestamp_ns:
                 if q == old.quote and observation.session == old.session:
                     return Update.DUPLICATE
-                self._blocked[key] = q.timestamp_ns
+                self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
                 return Update.CONFLICT
         expected = DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
         if q.data_quality != expected or not q.ask or not q.bid or not q.bid_size or not q.ask_size:

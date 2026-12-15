@@ -3,7 +3,7 @@
 import asyncio
 from collections import Counter
 from collections.abc import Callable
-from itertools import pairwise
+from itertools import groupby, pairwise
 
 from .rate_limit import WINDOW, Endpoint
 from .runtime import MarketRuntime, Status
@@ -36,6 +36,26 @@ def peak_window(starts: list[int]) -> int:
     return peak
 
 
+def fraction(n: int, total: int) -> float | None:
+    return n / total if total else None
+
+
+def coverage(views: list[int], slots: list[int], tails: list[int]) -> dict:
+    runs = [(present, len(list(rows))) for present, rows in groupby(map(bool, views))]
+    return dict(
+        samples=len(views),
+        with_pairs=sum(map(bool, views)),
+        available_fraction=fraction(sum(map(bool, views)), len(views)),
+        synchronized_fraction=fraction(sum(views), sum(slots)),
+        pair_count=sum(views),
+        admitted_count=sum(slots),
+        longest_available_samples=max((n for present, n in runs if present), default=0),
+        longest_empty_samples=max((n for present, n in runs if not present), default=0),
+        candle_samples=sum(map(bool, tails)),
+        candle_tail=distribution(tails),
+    )
+
+
 async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict:
     """Use one already-authorized, warmed budget. No recording or order interfaces."""
     b = engine.budgets
@@ -52,6 +72,21 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     max_admitted = max_qualified = 0
     rth_session_seen = False
     sampled = []
+    slots = []
+    tails = []
+    recovery_ns = None
+    watch = None
+
+    async def observe_recovery(start: int, generation: int) -> None:
+        nonlocal recovery_ns
+        while True:
+            engine.changed.clear()
+            if engine.stream.generation > generation and engine.status == Status.READY:
+                if any(engine.snapshot(s) for s in engine.poller.contracts):
+                    recovery_ns = b.clock.monotonic_ns() - start
+                    return
+            await engine.changed.wait()
+
     async with asyncio.TaskGroup() as group:
         group.create_task(engine.run())
         try:
@@ -66,7 +101,9 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 if engine.universe:
                     max_qualified = max(max_qualified, len(engine.universe.contracts))
                 max_admitted = max(max_admitted, len(engine.poller.contracts))
-                bars = max(bars, len(engine.candles(stock)))
+                tails.append(len(engine.candles(stock)))
+                slots.append(len(engine.poller.contracts))
+                bars = max(bars, tails[-1])
                 book = engine.state.latest(
                     stock, b.clock.utc_now_ns(), engine.poller.policy.max_age_ns
                 )
@@ -85,7 +122,9 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 sampled.append(views)
                 if i == 64 and engine.stream.ready:
                     prior = engine.stream.generation
+                    trigger = b.clock.monotonic_ns()
                     reconnect()
+                    watch = group.create_task(observe_recovery(trigger, prior))
                     controlled = True
                     gap_blocked = not engine.stream.ready and engine.status != Status.READY
             result.update(
@@ -99,6 +138,8 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 excluded_capacity=engine.excluded_capacity,
             )
         finally:
+            if watch:
+                watch.cancel()
             engine.stop()
     calls = [a for a in b.history if a.endpoint == Endpoint.OPTIONS and a.started_ns >= started]
     starts = [a.started_ns for a in calls]
@@ -121,7 +162,14 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         and len(calls) < b.history.maxlen
         and len(reports) < engine.poller.history.maxlen
     )
+    requested = sum(len(r.requested) for r in reports)
     result.update(
+        first_65=coverage(sampled[:65], slots[:65], tails[:65]),
+        last_65=coverage(sampled[65:], slots[65:], tails[65:]),
+        overall=coverage(sampled, slots, tails),
+        reconnect_to_first_pair_ns=recovery_ns,
+        received_fraction=fraction(sum(len(r.received) for r in reports), requested),
+        usable_fraction=fraction(sum(len(r.usable) for r in reports), requested),
         status="exercise_observed" if complete else "incomplete",
         elapsed_ns=elapsed,
         sample_count=len(sampled),
@@ -152,7 +200,7 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         wait_ns=distribution([x.wait_ns for x in calls]),
         processing_ns=distribution([r.processing_ns for r in reports]),
         backlog=distribution([r.backlog for r in reports]),
-        requested=sum(len(r.requested) for r in reports),
+        requested=requested,
         received=sum(len(r.received) for r in reports),
         usable=sum(len(r.usable) for r in reports),
         option_age_at_receipt_ns=distribution([v for r in reports for v in r.ages_ns]),

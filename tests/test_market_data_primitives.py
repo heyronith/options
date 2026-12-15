@@ -159,3 +159,57 @@ def test_admission_cutoff_conflicts_quality_and_gap():
     assert put(synthetic(timestamp_ns=113), 113) == Update.ACCEPTED
     s.invalidate()
     assert s.latest("SIM", 113, 10) is None
+
+
+@pytest.mark.parametrize(
+    "conflict", [{"bid": "1.1"}, {"ask": "2.1"}, {"bid_size": 2}, {"ask_size": 3}, None]
+)
+def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(conflict):
+    state = MarketState(max_instruments=2, candles_per_instrument=1, synthetic=True)
+    state.replace(("SIM",), (contract(),))
+    original = synthetic(
+        "SIM-OPT",
+        100,
+        "id",
+        last="1.2",
+        last_trade_timestamp_ns=99,
+        volume=1,
+        open_interest=12,
+        delta="0.5",
+        implied_volatility=".25",
+    )
+    changed = original.model_copy(
+        update=dict(
+            last=Decimal("1.4"),
+            last_trade_timestamp_ns=108,
+            volume=4,
+            open_interest=14,
+            delta=Decimal(".6"),
+            implied_volatility=Decimal(".3"),
+        )
+    )
+
+    def put(q, t):
+        return state.put_quote(
+            "id", Observation(q, t, "synthetic", available_ns=t + 1), max_age_ns=20
+        )
+
+    assert put(original, 102) == Update.ACCEPTED
+    first = state.latest("id", 103, 20)
+    assert first.quote == synthetic("SIM-OPT", 100, "id")
+    assert put(changed, 110) == Update.DUPLICATE
+    assert state.latest("id", 111, 20) is first
+    assert (first.received_ns, first.available_ns) == (102, 103)
+    if conflict:
+        assert put(synthetic("SIM-OPT", 100, "id", **conflict), 112) == Update.CONFLICT
+    else:
+        state.suppress("id")
+    assert put(changed, 113) == Update.DUPLICATE
+    assert state.latest("id", 114, 20) is None
+    assert put(synthetic("SIM-OPT", 115, "id"), 116) == Update.ACCEPTED
+    assert state.latest("id", 117, 20).quote.timestamp_ns == 115
+    assert (
+        put(changed.model_copy(update={"timestamp_ns": 115, "last_trade_timestamp_ns": 136}), 136)
+        == Update.STALE
+    )
+    assert state.latest("id", 137, 20) is None
