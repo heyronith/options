@@ -1,5 +1,34 @@
 # Project progress
 
+## December 15, 2026 — Phase 2 scoped completion and merge
+
+**Scoped Phase 2 ACCEPT and owner-authorized merge.** Independent review [comment 7744231223](https://github.com/heyronith/options/pull/2#issuecomment-7744231223) accepted the observational ingestion foundation at `09df7ee83cecf139bd7dfb4e387e78ef8d239f40` (documentation delta only since approved `380b862`). Owner authorized scoped Phase 2 closure and merging PR #2. This is **not** live execution certification, broad-universe readiness, executable-fill validation, or order authorization.
+
+### Scoped acceptance (what Phase 2 closes)
+
+- Offline Webull-exclusive market-data ingestion (HTTP option snapshots, equity MQTT, discovery, candles, pacing/admission).
+- Candidate observational decision policy: 2 s observation freshness, 1 s observation skew, ≤150 ms clock-uncertainty FUTURE bound; quote-change age/skew diagnostic-only.
+- One authorized five-contract AAPL regular-session pilot meeting observational targets (124/124 availability, 620/620 slots, 122/124 candles, ~1.63 s recovery, zero unexplained reconnects/429s/clock faults).
+- Strict quote-change baseline remains diagnostic and failing (~41% / ~11%); as-of/cache currency unresolved.
+
+### Mandatory carry-forward gates (unresolved; block later claims)
+
+These are **not** resolved by Phase 2 merge. They are mandatory gates for subsequent phases and any production-like use beyond the scoped observational foundation:
+
+| Gate | Requirement |
+|---|---|
+| Data permissions / retention / derived use | Verify Webull (and any OPRA/non-display) storage, retention, and derived-use rights before any real market-data persistence (including private R2). Rights are deferred to a Phase 3 precondition — **not** marked resolved. |
+| Historical BBO / as-of chain | No quote-based fill claims or executable historical evaluation without point-in-time bid/ask and as-of evidence. |
+| Provider currency uncertainty | Observational pairs ≠ provider-confirmed market freshness; as-of remains unavailable. |
+| Wider metadata / calendar / admission | December 18 AAPL monthly scope must be renewed; broader symbols/expirations need independent terms and admission validation. |
+| Sustained market-data reliability | Single five-contract pilot is not sustained multi-session or multi-symbol production reliability. |
+| Live risk monitoring | Production risk/monitoring remains gated; no live order path. |
+| Cloud subscription | No Cloudflare/R2 (or other) subscription without explicit owner approval and cost verification (~$2/mo estimate is planning only). |
+
+### Merge and next step
+
+PR #2 merged under owner authorization after this documentation update. Default remains offline/mock; order submission and live mode stay disabled. Phase 3 implementation must not start until a comprehensive Phase 3 plan passes independent review. Synthetic-only storage/replay design may be planned; real market-data persistence remains blocked until retention rights are established.
+
 ## December 15, 2026 — candidate-policy production pilot + owner architecture decisions
 
 **One owner-authorized read-only production pilot** under the candidate observational decision policy (`380b862` / implementation `480489f`). Independent review [comment 7744013959](https://github.com/heyronith/options/pull/2#issuecomment-7744013959) accepted offline work for this limited diagnostic and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3, no cloud subscription setup. Aggregate redacted results only; no raw books, tokens, credentials, or contract identifiers retained in Git.

@@ -29,11 +29,31 @@ The offline implementation is available on `phase-02-market-data`. The following
 | 2F | Opt-in read-only AAPL isolation and a fixed five-contract pilot with aggregate metrics and session guard | `test_probe.py`, `test_validation.py` |
 | 2G | Supervised ingestion and deterministic repeatable snapshots across replacement and controlled reconnect | `test_runtime.py`, `test_validation.py` |
 
-Production probes verified login, stock depth, MQTT decoding, contract pagination, option snapshots and the corrected trade-bar parsers. Owner-authorized evidence established a candidate observational decision policy (2 s freshness, 1 s sync, ≤150 ms clock uncertainty) with quote-change age/skew retained as diagnostics. One owner-authorized regular-session five-contract pilot under those gates is recorded in [PROGRESS.md](PROGRESS.md). Phase 2 remains on hold for independent review of that pilot evidence and resolution of usage rights. The December 18 AAPL scope requires renewed product and calendar checks before broader use. Do not expand until reliability passes and the owner authorizes expansion. Do not treat HTTP success or observational coverage as provider-confirmed executable currency. Keep quote-based fill evaluation blocked without point-in-time chain and bid/ask data. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started; no R2/DuckDB subscription or implementation yet.
+### Phase 2 scoped completion (December 15, 2026)
+
+Independent review [comment 7744231223](https://github.com/heyronith/options/pull/2#issuecomment-7744231223) and owner authorization closed Phase 2 as a **scoped observational ingestion foundation** at `09df7ee` / merged PR #2. Production probes verified login, stock depth, MQTT decoding, contract pagination, option snapshots and trade-bar parsers. Candidate observational policy (2 s freshness, 1 s sync, ≤150 ms clock uncertainty) with quote-change diagnostics and one five-contract AAPL pilot meeting observational targets are recorded in [PROGRESS.md](PROGRESS.md).
+
+**Not certified by Phase 2:** live execution, broad universe, provider-confirmed as-of/cache currency, executable fills, order submission, or resolved data-storage rights.
+
+### Mandatory carry-forward gates (from Phase 2 into later phases)
+
+| Gate | Blocks until |
+|---|---|
+| Retention / usage / derived-use rights | Any real market-data persistence (local or R2) |
+| Historical BBO / as-of chain evidence | Quote-based fill claims or executable historical PnL |
+| Provider currency uncertainty acknowledged | Claims of executable market freshness from observational pairs |
+| Wider contract metadata / calendar / admission | Expansion beyond dated AAPL monthly scope |
+| Sustained multi-session reliability | Production-readiness / continuous monitoring claims |
+| Live risk monitoring + disabled live orders | Any live trading path |
+| Explicit cloud subscription approval | R2 or other paid cloud enablement |
 
 ## Cross-phase validation (owner-approved)
 
-Later phases require **cumulative** offline and, when authorized, production-like integration validation — not offline-only phase gates. Each phase must preserve prior acceptance evidence, fail closed on regressions, and document any new production-like checks in PROGRESS.md before requesting independent review.
+Later phases require **cumulative** offline and, when authorized, production-like integration validation — not offline-only phase gates. Each phase must preserve prior Phase 0–2 acceptance evidence (core event bus/replay, risk defaults, Webull ingestion observational gates), fail closed on regressions, and document any new production-like checks in PROGRESS.md before requesting independent review.
+
+## Phase 3 status
+
+Phase 3 **implementation has not started**. A comprehensive plan will be published on a dedicated Phase 3 planning branch/PR for independent review before any implementation. Synthetic-only storage and replay design may proceed only after that plan is accepted. Real market-data persistence remains blocked until retention rights are established.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

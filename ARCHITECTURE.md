@@ -1,6 +1,6 @@
 # Quantitative Options Scalping Engine — V1 architecture
 
-Phases 0–1 are reviewed. Phase 2 has an offline implementation and limited read-only production checks pending independent review. Later phases remain proposals. Objective: evaluate short-lived, cost-adjusted statistical opportunities in options across configurable tickers and expirations, while adapting to capital and preserving strict risk controls. Initial $100 is a paper/research starting balance, not a performance target. No obligation to trade. No overnight exposure intended; liquidation cannot be guaranteed. Runtime is deterministic software and statistical models, not agents.
+Phases 0–1 are reviewed. Phase 2 is closed as a **scoped observational Webull ingestion foundation** (merged PR #2; not live-execution or fill certification). Later phases remain proposals pending gated plans and review. Unresolved data permissions, retention/derived use, historical BBO/as-of, provider currency uncertainty, wider contract scope, sustained reliability and live risk monitoring remain mandatory carry-forward gates — see [PROGRESS.md](PROGRESS.md) and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Objective: evaluate short-lived, cost-adjusted statistical opportunities in options across configurable tickers and expirations, while adapting to capital and preserving strict risk controls. Initial $100 is a paper/research starting balance, not a performance target. No obligation to trade. No overnight exposure intended; liquidation cannot be guaranteed. Runtime is deterministic software and statistical models, not agents.
 
 ## 1. Stack and boundaries
 Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorch, official Webull SDK, Kronos-mini/small, Chronos-2, OpenGreeks, QuantLib, SQLite, PyArrow/Parquet, DuckDB, pytest. Verify versions, weight licenses, dependencies, ARM64/MPS/CPU compatibility and actual APIs. Repositories: https://github.com/shiyu-coder/Kronos ; https://github.com/amazon-science/chronos-forecasting ; https://huggingface.co/amazon/chronos-2 ; https://github.com/marketcalls/opengreeks ; https://www.quantlib.org/ ; https://developer.webull.com/ . These are candidate integrations, not guaranteed interoperable or profitable. Use free local components; broker data entitlements, storage permissions and trading fees are separate. NautilusTrader deferred; custom order management is a significant engineering burden.
@@ -9,7 +9,7 @@ Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorc
 
 ### Phase 2 approved provider decision
 
-Webull is the exclusive provider. The owner authorized authenticated read-only validation on December 14, 2026. No trading, paid subscriptions, account mutations or persistent collection are authorized. The default configuration remains offline with the mock broker. See [PROGRESS.md](PROGRESS.md) for what has actually been validated.
+Webull is the exclusive provider. Authenticated read-only validation established a scoped observational foundation (December 14–15, 2026). No trading, paid subscriptions, account mutations or persistent real market-data collection are authorized. The default configuration remains offline with the mock broker. See [PROGRESS.md](PROGRESS.md) for what has actually been validated and which gates remain open.
 
 #### Phase 2 data flow
 
