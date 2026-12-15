@@ -1,5 +1,72 @@
 # Project progress
 
+## December 15, 2026 — corrected-clock repeat and suitability decision
+
+**Stop the pilot. The tested Webull equity MQTT and option snapshot configuration is unsuitable for the intended short-horizon system under the approved limits.** Equity availability recovered. Option availability and pair synchronization failed again. No further repetitive runs, scaling, trading, merge or Phase 3. See the [independent diagnostic review](https://github.com/heyronith/options/pull/2#issuecomment-7739885497).
+
+### Time verification
+
+The owner refreshed macOS automatic time. The Mac still lagged roughly 58 ms (Google +58.91 ms, RTT 18.99 ms, uncertainty ±9.59 ms, NIST +57.74 ms, RTT 34.77 ms, ±18.00 ms). The owner then ran a one-time system synchronization. No application time corrections, timestamp rewriting or future tolerance. Offsets below are server minus host, in ms. These are unauthenticated public NTP checks. Each round checked reply mode, synchronization, stratum, origin and server timestamps, and local clock continuity. Estimated uncertainty includes half network delay, upstream root distance and local timing allowance. These practical estimates cannot certify UTC accuracy. Path asymmetry can dominate higher-RTT readings.
+
+| Chicago time | Server | Offset ms | RTT ms | Estimated uncertainty ms |
+|---|---|---:|---:|---:|
+| 09:25:24 | Google | −0.16 | 17.96 | ±9.07 |
+| 09:25:31 | Google | +0.10 | 18.58 | ±9.37 |
+| 09:25:37 | Google | +0.12 | 19.05 | ±9.65 |
+| 09:25:48 | Google | −0.05 | 18.81 | ±9.50 |
+| 09:25:48 | Apple | −0.18 | 47.75 | ±24.11 |
+| 09:25:48 | Cloudflare | −1.04 | 7.02 | ±16.22 |
+| 09:25:48 | NIST | +0.84 | 52.00 | ±26.05 |
+| 09:26:16 | Google, warmup | −0.58 | 18.44 | ±9.30 |
+| 09:27:56 | Google, in run | −2.25 | 18.22 | ±9.25 |
+| 09:30:06 | Google, in run | −3.61 | 19.36 | ±9.78 |
+| 09:30:06 | NIST, in run | −4.76 | 33.45 | ±17.34 |
+| 09:30:06 | Cloudflare, in run | −4.73 | 7.11 | ±16.15 |
+
+Multiple low-delay intervals fit within ±10 ms before the pilot. Other individual checks were less precise, including round trips above one second. Near the end, all four point estimates (including Meta at −3.61 ms) were within 5 ms of zero but uncertainties no longer proved a strict 10 ms bound. The last check was approximately 11 seconds before shutdown. Automatic approval review declined a separate post-run NTP check under the instruction to stop testing after failure. No workaround or further attempt.
+
+### Identical protocol, one verified session
+
+Ran the same regular-session command documented below on clean, independently inspected `f9a6710dd9ffbd3f831f7ed1b19920d6ef3a8ad3`, from 09:27:19 to 09:30:16 Chicago. No retry. Unchanged 2 s book age, 1 s source skew, zero future tolerance, 35 isolated stock samples, three screens of ten nearby December 18 AAPL monthly contracts, five frozen selections, 130 pilot samples, one controlled reconnect after sample 65. Same selection procedure, with no retained identifiers to prove identical individual contracts across runs. The stages took 177.092 s including 130.190 s in the pilot. All 30 screening rows returned and ten of 232 qualified contracts passed the screen. No expansion. The exercise completed and ended momentarily ready. That status does not imply reliable coverage.
+
+| Approved gate | Previous | Corrected clock | Result |
+|---|---:|---:|---|
+| ≥95% evaluated samples with a fresh pair | 35.48% | 48/121 (39.67%) | Fail |
+| ≥80% synchronized slots | 11.13% | 71/605 (11.74%) | Fail |
+| ≥95% current candle availability | 97.58% | 119/121 (98.35%) | Pass |
+| Recovery ≤20 s | 1.679 s | 4.655 s | Pass |
+| No unexplained reconnects | 0 | 0 | Pass |
+| Pacing and quota | 156/240 | 62/240 peak per rolling minute | Pass |
+
+| Samples | Any usable pair | Fresh slots | Current candles | Longest available / empty runs |
+|---|---:|---:|---:|---:|
+| First 65 | 17/65 | 21/325 | 64/65 | 3 / 12 |
+| Last 65 | 31/65 | 50/325 | 63/65 | 4 / 7 |
+| Full | 48/130 (36.92%) | 71/650 (10.92%) | 127/130 (97.69%) | 4 / 12 |
+| Recovery only | 0/4 | 0/20 | 3/4 | 0 / 4 |
+| Excluding first five and recovery | 48/121 | 71/605 | 119/121 | 4 / 12 |
+
+- Isolated stock was fresh and connected with candles on 35/35 samples, including 30/30 after warmup. Accepted all 91 messages. Candle tail was 57. Across the session, 465 accepted (293 then 172), zero future rejections versus 180/483 previously. Three zero-drop notices, one controlled interruption, one shutdown cancellation and two lifecycle invalidations. No quality blocks, overflow, unexplained reconnect or other stream rejection. MQTT queue peak one. Signed age ranged from +51.222 to +529.114 ms, with median +105.374 ms versus +13.799 ms previously. Fresh equity and connectivity on 129/130 option samples. Reconnect immediately blocked state. Two generations, one closed gap, first new equity book 526 ms after second generation start. Recovery was measured to the first synchronized pair. Full pilot candle tail p50/p95/p99/max 59/60/60/60 and usable pair count 0/2/4/4.
+- Of 650 sampled slots, 372 lacked a current option, 202 exceeded source skew and five were disconnected. No missing-stock misses while connected. All 645 requested pilot rows returned with no obsolete discards. Of those, 166 (25.74%) were stale, 431 accepted and 48 duplicates. A further 233 failed skew, leaving 246 (38.14%) usable at response processing. A pair can age out before a one-second sample. Of 129 five-symbol batches, 127 had incomplete usable coverage. Zero option request errors or throttles. There were 132 calls including screening, with 178 slots of local headroom at peak. No reported discovery, candle or stream failure.
+
+| Distribution, ms | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| MQTT signed age | 465 | 105.374 | 388.579 | 500.499 | 529.114 |
+| Callback delivery | 465 | 0.362 | 0.479 | 0.761 | 17.587 |
+| Screen option age | 30 | 1882.925 | 3233.017 | 3266.017 | 3266.017 |
+| Pilot HTTP | 129 | 112.639 | 170.650 | 369.645 | 387.365 |
+| Quota wait | 129 | 0.000417 | 0.000541 | 0.000667 | 141.524 |
+| Processing | 129 | 0.400 | 0.576 | 0.669 | 1.112 |
+| Option age at receipt | 645 | 1576.327 | 3086.453 | 3986.569 | 5524.480 |
+| Equity age at usable pair | 246 | 372.171 | 671.365 | 779.723 | 780.506 |
+| Absolute source skew | 645 | 1232 | 2730 | 3607 | 5208 |
+
+### Implications
+
+Clock correction coincided with removal of the equity rejection problem. It did not fix the decision-data gap. The local clock cancels in a comparison of two source timestamps. [Webull quote_time](https://developer.webull.com/apis/docs/reference/option-snapshot/) records the last bid/ask update. HTTP latency measures a separate interval. Repeated polling cannot force a new book. A current snapshot can legitimately describe an unchanged older quote. These aggregates cannot distinguish that case from caching or delivery delay. No backlog was observed at batch completion. Even counting every skew-only miss as usable would yield only 273/650 full-run slots (42%) with the observed books. This diagnostic upper bound leaves the original gate unchanged.
+
+Do not rely on this path for short-horizon decisions, continuous position monitoring or fill simulation. The evidence supports the narrow equity/candle research path and limited option observation, subject to permissions. It does not prove universal Webull infeasibility or represent all series and sessions. [OpenAPI entitlement requirements](https://developer.webull.com/apis/docs/market-data-api/faq/) and the account's actual product, cache behavior, retention rights, historical executable quotes and as-of chain coverage remain separate questions. Before any redesign, obtain written provider clarification and independent review. Narrowing the research objective or evaluating an entitled streaming option feed and costs requires owner direction. Any future multi-symbol proposal also needs per-symbol liveness checks and bounded handling of implausibly future rejection watermarks. No provider change, purchase, persistence of raw data, orders, merge or Phase 3.
+
 ## December 15, 2026 — isolated AAPL and fixed five-contract production pilot
 
 **HOLD. No expansion.** Read the [production failure review](https://github.com/heyronith/options/pull/2#issuecomment-7739187215). Changes in `1743801` separate instrument defects from socket failure. `6771dbe3ff9d8df7435f0584cd4050fc2f0f5653` was the clean production test head. Both [push](https://github.com/heyronith/options/actions/runs/49571082003) and [PR](https://github.com/heyronith/options/actions/runs/49571097531) CI passed. The owner approved these pilot thresholds before the run. No trading, subscription, credential storage, raw capture or Phase 3 actions.
