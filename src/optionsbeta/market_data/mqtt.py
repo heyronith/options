@@ -154,6 +154,13 @@ class MQTT:
         self._operation: asyncio.Task | None = None
         self.peak = self.overflows = 0
 
+    def request_reconnect(self) -> None:
+        """Revoke the current generation and wake its owner to close the socket."""
+        bridge = self._bridge
+        if not self.healthy or not bridge:
+            raise ProviderError(Failure.NETWORK)
+        bridge.fail(Failure.NETWORK)
+
     def diagnostics(self) -> dict:
         b = self._bridge
         return {"notices": b.notices, "peak": b.peak, "reason": b.reason} if b else {}

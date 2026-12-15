@@ -180,6 +180,10 @@ def test_dated_equity_terms_and_signed_price_bands():
             assert result.contracts[0].equity_terms.clearing_method == code
         else:
             assert result.rejected == 1
+    for price in ("0001.0000000000000000000", Decimal("1.00"), 1):
+        assert check(dict(strike_price=price)).contracts == (contract,)
+    for price in ("1.000000000000000000000000000000001", True, 1.0, "1.001", "1e0", "1.1", None):
+        assert check(dict(strike_price=price)).rejected == 1
     for cutoff in (terms.effective_ns - 1, terms.last_regular_ns, terms.expiration_ns):
         with pytest.raises(ValueError):
             documented_row(row, cutoff)

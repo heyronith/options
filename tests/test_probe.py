@@ -238,3 +238,67 @@ def test_synthetic_bare_history_array_matches_documented_wrapper():
     rows[-1]["high"] = "0.01"
     with pytest.raises(ProviderError):
         history_coverage(body, "SIM", "id")
+
+
+def test_static_check_requires_three_matching_identities_without_stream():
+    from test_discovery import NOW, synthetic_row
+
+    async def run(change):
+        t = Time(NOW)
+        b = Budgets(t, environment="production", sleep=t.sleep)
+        row = synthetic_row()
+        row["deliverables"][0]["settlement_method"] = "CCC"
+
+        class Http:
+            async def check_config(self):
+                return False
+
+            async def stocks(self, *args):
+                return [dict(symbol="AAPL", instrument_id="stock", price="1")]
+
+            async def depth(self, *args):
+                return dict(
+                    symbol="AAPL",
+                    instrument_id="stock",
+                    quote_time=t.utc_now_ns() // 1000000,
+                    bids=[dict(price="1", size="1")],
+                    asks=[dict(price="2", size="1")],
+                )
+
+            async def contracts(self, *args):
+                return dict(data=[row])
+
+            async def get_json(self, *args):
+                return [
+                    dict(
+                        symbol=row["symbol"],
+                        instrument_id="different" if change else "id",
+                        quote_time=t.utc_now_ns() // 1000000,
+                        bid="1",
+                        ask="2",
+                        bid_size="1",
+                        ask_size="2",
+                    )
+                ]
+
+            async def history(self, option):
+                return []
+
+            async def stock_bars(self, *args):
+                return []
+
+            async def close(self):
+                pass
+
+        report = await diagnose(
+            Http(), None, b, "AAPL", "US_STOCK", "", 1, "production", static_check=True
+        )
+        assert report["metadata_qualified"] == 1
+        assert report["term_checks"]["standard"] and report["term_checks"]["clearing_CCC"]
+        assert report["qualified_identity_match"] is not change
+        assert report["diagnostic_identity_match"] is not change
+        assert report["option"] == ("malformed" if change else "response_validated")
+        assert row["symbol"] not in json.dumps(report) and "mqtt" not in report
+
+    asyncio.run(run(False))
+    asyncio.run(run(True))

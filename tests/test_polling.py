@@ -178,3 +178,22 @@ def test_transient_failure_blocks_books_during_retry_backoff():
         assert report.attempts == 2 and report.usable == ("P",) and not poller.failed
 
     asyncio.run(run())
+
+
+def test_revoked_discovery_fences_late_batch_even_with_same_contracts():
+    async def run():
+        p, broker, t = await setup("PL")
+        original = broker.get_option_snapshots
+
+        async def stale(symbols):
+            p.revoke()
+            p.replace(tuple(p.contracts.values()), "P")
+            return await original(symbols)
+
+        broker.get_option_snapshots = stale
+        assert (await p.step()).failure == Failure.OBSOLETE
+        assert not p.state.latest("P", t.utc_now_ns(), SECOND)
+        broker.get_option_snapshots = original
+        assert (await p.step()).usable == ("P", "L")
+
+    asyncio.run(run())

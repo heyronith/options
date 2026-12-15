@@ -238,6 +238,15 @@ class MarketRuntime:
         return self._status_at(self.clock.utc_now_ns())
 
     def _status_at(self, now: int) -> Status:
+        status = self.transport_status
+        if status == Status.READY and not any(
+            self.poller.pair(c, now) for c in self.poller.contracts.values()
+        ):
+            return Status.DEGRADED
+        return status
+
+    @property
+    def transport_status(self) -> Status:
         if self._phase != Status.STARTING:
             return self._phase
         if (
@@ -253,10 +262,8 @@ class MarketRuntime:
         if (
             self._recovered
             or self._needs_selection
-            or not self.poller.contracts
             or self.poller.transport_failure
             or not self.admission.sustainable
-            or not any(self.poller.pair(c, now) for c in self.poller.contracts.values())
         ):
             return Status.DEGRADED
         return Status.READY
@@ -268,7 +275,7 @@ class MarketRuntime:
             return None
         cutoff_ns = now
         c = self.poller.contracts.get(symbol)
-        if self._status_at(now) != Status.READY or not c or self._admitted_ns > cutoff_ns:
+        if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff_ns:
             return None
         pair = self.poller.pair(c, cutoff_ns)
         if not pair:
@@ -352,8 +359,15 @@ class MarketRuntime:
                     exc.kind if isinstance(exc, ProviderError) else Failure.MALFORMED
                 )
                 self.universe = None
-                for c in self.poller.contracts.values():
-                    self.state.suppress(c.instrument_id)
+                self.poller.revoke()
+                if self.position:
+                    monitored = tuple(
+                        c
+                        for c in self.poller.contracts.values()
+                        if c.instrument_id == self.position
+                    )
+                    if monitored:
+                        self.poller.replace(monitored, self.position)
             self.changed.set()
             self._poll.set()
             await self._wait(self._refresh, self.refresh_seconds)

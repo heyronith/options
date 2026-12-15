@@ -116,3 +116,25 @@ def test_status_notice_is_not_a_book_and_preemption_or_drop_fails_closed():
             await bridge.wait()
 
     asyncio.run(run())
+
+
+def test_requested_reconnect_immediately_revokes_and_closes_real_bridge():
+    async def run():
+        async def admit(send):
+            await send()
+
+        client = Fake()
+        transport = MQTT(lambda: client, {"SIM": "US_STOCK"}, capacity=2, admit=admit)
+        with pytest.raises(ProviderError):
+            transport.request_reconnect()
+        await transport.connect()
+        await transport.subscribe(("SIM",))
+        client.send()
+        transport.request_reconnect()
+        assert not transport.healthy
+        with pytest.raises(ProviderError, match="network"):
+            await transport.receive()
+        await transport.close()
+        assert client.stop.is_set()
+
+    asyncio.run(asyncio.wait_for(run(), 3))

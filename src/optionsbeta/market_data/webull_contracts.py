@@ -105,17 +105,30 @@ def documented_row(row: object, now_ns: int) -> dict:
         or local.date() != expiry
         or row["settlement_method"] != "PHYSICAL"
         or row["style"] != "AMERICAN"
-        or not isinstance(row["strike_price"], str)
     ):
         raise ValueError("ambiguous terms")
-    if right not in ("CALL", "PUT") or not re.fullmatch(
-        r"[0-9]{1,5}(?:\.[0-9]{1,9})?", row["strike_price"]
-    ):
-        raise ValueError("invalid contract economics")
-    mills = Decimal(row["strike_price"]) * 1000
-    expected = f"{stock}{expiry:%y%m%d}{right[0]}{int(mills):08d}"
-    if mills != int(mills) or row["symbol"] != expected:
+    # Compare against the independently encoded eight OCC strike digits.
+    # A long decimal tail must never be rounded into agreement.
+    if right not in ("CALL", "PUT"):
+        raise ValueError("invalid option type")
+    prefix = f"{stock}{expiry:%y%m%d}{right[0]}"
+    symbol = row["symbol"]
+    if not isinstance(symbol, str) or not re.fullmatch(re.escape(prefix) + r"[0-9]{8}", symbol):
         raise ValueError("OCC identity mismatch")
+    price = row["strike_price"]
+    if isinstance(price, str):
+        if not re.fullmatch(r"[0-9]{1,16}(?:[.][0-9]{1,48})?", price):
+            raise ValueError("invalid strike string")
+        price = Decimal(price)
+    elif type(price) is int:
+        price = Decimal(price)
+    if (
+        not isinstance(price, Decimal)
+        or not price.is_finite()
+        or price <= 0
+        or price != Decimal(symbol[-8:]).scaleb(-3)
+    ):
+        raise ValueError("OCC strike mismatch")
     legs = row["deliverables"]
     if not isinstance(legs, list) or len(legs) != 1:
         raise ValueError("ambiguous deliverable")
@@ -135,7 +148,7 @@ def documented_row(row: object, now_ns: int) -> dict:
         option_symbol=row["symbol"],
         underlying=stock,
         expiration_timestamp_ns=extra.expiration_ns,
-        strike=row["strike_price"],
+        strike=price,
         right=right,
         exercise_style=row["style"],
         settlement_type=row["settlement_method"],

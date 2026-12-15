@@ -74,7 +74,7 @@ class Poller:
         self.broker, self.budgets, self.state, self.policy = broker, budgets, state, policy
         self.clock = budgets.clock
         self.scheduler = PollScheduler(state.capacity)
-        self.history: deque[Coverage] = deque(maxlen=256)
+        self.history: deque[Coverage] = deque(maxlen=640)
         self.contracts: dict[str, OptionContract] = {}
         self.failed: set[str] = set()
         self.position: str | None = None
@@ -131,6 +131,13 @@ class Poller:
         self.failed.intersection_update(new)
         self.adapt()
 
+    def revoke(self) -> None:
+        """Fence delayed batches even when a later discovery returns the same IDs."""
+        self.revision += 1
+        for contract in self.contracts.values():
+            self.state.suppress(contract.instrument_id)
+        self.scheduler.replace(())
+
     def adapt(self) -> None:
         now = self.clock.utc_now_ns()
         self.scheduler.replace(tuple(self._candidate(c, now) for c in self.contracts.values()))
@@ -150,6 +157,7 @@ class Poller:
                 not terms
                 or now < terms.effective_ns
                 or pair[0].provider_id != terms.underlying_id
+                or pair[0].session != "RTH"
                 or not in_session(now)
                 or not all(in_session(x.quote.timestamp_ns) for x in pair)
             ):

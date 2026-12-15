@@ -20,15 +20,19 @@ from webull.data.data_streaming_client import DataStreamingClient
 from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.clock import SystemClock
+from optionsbeta.core.schemas import OptionContract
 
 from .candles import completed_bars
 from .discovery import Discovery, webull_page
 from .local_config import local_values
 from .mqtt import MQTT
 from .rate_limit import SECOND, Budgets, Endpoint
+from .runtime import MarketRuntime
 from .sdk import Failure, ProviderError, WebullHTTP, classify
 from .sessions import market_date
-from .webull_contracts import EQUITY_CLEARING, EXPIRY, hundred
+from .state import identity, standard
+from .validation import exercise, session_window
+from .webull_contracts import EQUITY_CLEARING, EXPIRY, documented_row, hundred
 from .webull_stream import depth_observation, snapshot_ids
 
 HOSTS = {
@@ -184,11 +188,33 @@ def history_coverage(body: object, option: str, expected_id: str | None) -> dict
     }
 
 
-def term_checks(row: dict, pid: str | None) -> dict[str, bool]:
+def term_checks(row: dict, pid: str | None, now_ns: int) -> dict[str, bool]:
     """Allowlisted comparisons only. Diagnostics never grant eligibility."""
     legs = row.get("deliverables")
     leg = legs[0] if isinstance(legs, list) and len(legs) == 1 and isinstance(legs[0], dict) else {}
+    checks = {}
+    try:
+        checks["strike_text"] = isinstance(row.get("strike_price"), str)
+        checks["strike_exact"] = Decimal(row["strike_price"]) == Decimal(row["symbol"][-8:]).scaleb(
+            -3
+        )
+        checks["occ_prefix"] = row["symbol"][:-8] == f"AAPL{EXPIRY:%y%m%d}C"
+        checks["valid_id"] = identity(row.get("instrument_id"))
+        checks["terms"] = False
+        values = documented_row(row, now_ns)
+        checks["terms"] = True
+        checks["schema"] = False
+        c = OptionContract.model_validate(values)
+        checks["schema"] = True
+        checks["standard"] = standard(c)
+        checks["in_date_range"] = (
+            0 <= (market_date(c.expiration_timestamp_ns) - market_date(now_ns)).days <= 30
+        )
+        checks["before_close"] = c.decision_end_ns > now_ns
+    except (ValueError, TypeError, InvalidOperation, KeyError, OverflowError, OSError):
+        checks["rejected"] = True
     return dict(
+        **checks,
         monthly=row.get("expired_cycle") == "MONTHLY",
         penny=row.get("ppind") is True,
         penny_text=row.get("ppind") == "true",
@@ -225,6 +251,7 @@ async def diagnose(
     environment: str = "sandbox",
     verify_in_app: bool = False,
     static_check: bool = False,
+    regular: bool = False,
 ) -> dict:
     result = {"environment": environment, "entitlements": "inferred_access_only"}
     clock = budgets.clock
@@ -232,6 +259,7 @@ async def diagnose(
     option_id = None
     spot = None
     qualified = {}
+    diagnostic_ids = {}
 
     async def stocks():
         nonlocal spot
@@ -297,9 +325,13 @@ async def diagnose(
                         reviewed = row["expiration_date"] == EXPIRY.isoformat()
                         rank = (not reviewed, dte, abs(strike - spot), symbol)
                         if reviewed and (best is None or rank < best):
-                            result["term_checks"] = term_checks(row, ids.get(stock))
+                            result["term_checks"] = term_checks(
+                                row, ids.get(stock), clock.utc_now_ns()
+                            )
                         if best is None or rank < best:
                             best = rank
+                            diagnostic_ids.clear()
+                            diagnostic_ids[symbol] = row.get("instrument_id")
                 except (KeyError, ValueError, TypeError, InvalidOperation):
                     continue
             return body
@@ -336,6 +368,10 @@ async def diagnose(
             )
             (q,) = rows
             option_id = q.instrument_id
+            if option in diagnostic_ids:
+                result["diagnostic_identity_match"] = bool(
+                    option_id and q.symbol == option and option_id == diagnostic_ids[option]
+                )
             if option in qualified:
                 result["qualified_identity_match"] = (
                     option == q.symbol and qualified[option].instrument_id == option_id
@@ -388,6 +424,8 @@ async def diagnose(
             await stream.close()
 
     try:
+        if regular and not session_window(clock.utc_now_ns()):
+            return {"status": "outside_validation_window"}
         await budgets.warmup()
         needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
         result["authentication"] = "config_read"
@@ -412,6 +450,18 @@ async def diagnose(
             if pending:
                 return {"status": "verification_timeout"}
             result["authentication"] = "session_verified"
+        if regular:
+            engine = MarketRuntime(
+                UniverseConfig(tickers=(stock,)),
+                {stock: category},
+                budgets,
+                http,
+                stream,
+                WebullReadOnlyAdapter(http),
+                synthetic=False,
+            )
+            result["runtime"] = await exercise(engine, stream.request_reconnect)
+            return result
         for name, check in (
             ("stock", stocks),
             ("chain", contracts),
@@ -448,6 +498,7 @@ def probe(
     environment: str = "sandbox",
     verify_in_app: bool = False,
     static_check: bool = False,
+    regular: bool = False,
     file: Path | None = None,
     getenv=os.getenv,
 ) -> dict:
@@ -462,6 +513,17 @@ def probe(
         or not 1 <= samples <= 10
     ):
         return {"status": "invalid_arguments"}
+    if regular and (
+        static_check
+        or option
+        or samples != 1
+        or stock != "AAPL"
+        or category != "US_STOCK"
+        or environment != "production"
+    ):
+        return {"status": "invalid_arguments"}
+    if regular and not session_window(SystemClock().utc_now_ns()):
+        return {"status": "outside_validation_window"}
     # The CLI owns its process. SDK logging may include response bodies and headers.
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
@@ -482,6 +544,7 @@ def probe(
                 environment,
                 verify_in_app,
                 static_check,
+                regular,
             )
         )
     except Exception as exc:
@@ -494,6 +557,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--authorize-read", choices=HOSTS)
     parser.add_argument("--verify-in-app", action="store_true")
+    parser.add_argument("--regular-session", action="store_true")
     parser.add_argument("--static-check", action="store_true")
     parser.add_argument("--local-env", action="store_true")
     parser.add_argument("--stock", default="")
@@ -508,6 +572,7 @@ def main() -> None:
                 environment=args.authorize_read,
                 verify_in_app=args.verify_in_app,
                 static_check=args.static_check,
+                regular=args.regular_session,
                 file=Path(".env") if args.local_env else None,
                 stock=args.stock,
                 option=args.option,

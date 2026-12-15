@@ -277,6 +277,7 @@ def test_sdk_requests_to_decision_view_through_concrete_adapters():
                 super().subscribe(*args)
                 book = message(str(clock.utc_now_ns() // 1_000_000))
                 book.basic.symbol = "AAPL"
+                book.basic.trading_session = "RTH"
                 self.on_quotes_message(self, "quote", book)
 
         service = MarketRuntime.webull(
@@ -479,7 +480,7 @@ def test_default_scale_multiple_windows_mixed_liquidity_and_throttle():
         assert all(y - x >= SECOND // 4 for x, y in zip(start, start[1:], strict=False))
         assert all(y - x >= WINDOW for x, y in zip(start, start[240:], strict=False))
         assert b.limits[Endpoint.OPTIONS].capacity == 240
-        assert len(b.history) == 512 and len(engine.poller.history) == 256
+        assert len(b.history) == 530 and len(engine.poller.history) == 530
         network.latency = 400_000_000
         t.advance(SECOND)
         await engine.poller.step()

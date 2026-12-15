@@ -109,7 +109,7 @@ class Budgets:
         option_cap = self.limits[Endpoint.OPTIONS].capacity
         self.spacing_ns = (WINDOW + option_cap - 1) // option_cap
         self.blocked: dict[Endpoint, int] = {}
-        self.history: deque[Attempt] = deque(maxlen=512)
+        self.history: deque[Attempt] = deque(maxlen=768)
         self.waits = 0
 
     async def warmup(self) -> None:
