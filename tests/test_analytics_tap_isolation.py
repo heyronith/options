@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from optionsbeta.core.event_bus import BackpressureError, EventBus, PublishOutcome
+from optionsbeta.core.schemas import EventEnvelope, EventType, OptionQuote
+from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
+from optionsbeta.storage.budgets import StorageBudgets
+from optionsbeta.storage.fixtures import make_trusted_underlying
+from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.rights import RightsFence
+
+
+def _bus_event(event_id: str, received_ns: int) -> EventEnvelope[OptionQuote]:
+    quote = OptionQuote(
+        instrument_id="RISK-STAND-IN",
+        symbol="SIM-C",
+        timestamp_ns=received_ns,
+        bid="1.00",
+        ask="1.10",
+        data_quality="synthetic",
+    )
+    return EventEnvelope[OptionQuote](
+        event_id=UUID(event_id),
+        event_type=EventType.OPTION_QUOTE,
+        schema_version=1,
+        source="risk-stand-in",
+        source_timestamp_ns=received_ns,
+        received_timestamp_ns=received_ns,
+        payload=quote,
+    )
+
+
+def test_tap_is_not_event_bus_subscriber() -> None:
+    """Storage must not register on critical fanout (Finding 1)."""
+    bus = EventBus(queue_capacity=2)
+    risk = bus.subscribe()  # stand-in for future risk/OMS
+    fence = RightsFence()
+    tap = AnalyticsTap(fence=fence)
+    # Intentionally do NOT bus.subscribe(tap).
+    async def scenario() -> None:
+        event = _bus_event("00000000-0000-0000-0000-000000000001", 1000)
+        assert await bus.publish(event) is PublishOutcome.PUBLISHED
+        assert await risk.get() == event
+        # Fill risk queue; bus fails closed for ALL delivery — tap unaffected.
+        await bus.publish(_bus_event("00000000-0000-0000-0000-000000000002", 2000))
+        await bus.publish(_bus_event("00000000-0000-0000-0000-000000000003", 3000))
+        with pytest.raises(BackpressureError):
+            await bus.publish(_bus_event("00000000-0000-0000-0000-000000000004", 4000))
+        # Owner loop can still enqueue analytics independently.
+        record = make_trusted_underlying(fence, sequence=1, available_ns=5000)
+        assert tap.try_enqueue(record) is TapResult.ACCEPTED
+
+    asyncio.run(scenario())
+
+
+def test_full_queue_gaps_without_blocking_owner_loop(tmp_path: Path) -> None:
+    fence = RightsFence()
+    budgets = StorageBudgets(
+        analytics_queue_max_items=2,
+        analytics_queue_max_bytes=10_000_000,
+        free_space_reserve_bytes=1,
+    )
+    published: list[int] = []
+    lock = threading.Lock()
+
+    def slow_batch(batch) -> None:
+        time.sleep(0.05)
+        with lock:
+            published.extend(item.sequence for item in batch)
+
+    tap = AnalyticsTap(fence=fence, budgets=budgets, on_batch=slow_batch)
+    tap.start_worker()
+    results = [
+        tap.try_enqueue(make_trusted_underlying(fence, sequence=i, available_ns=10_000 + i))
+        for i in range(6)
+    ]
+    assert TapResult.DROPPED_GAP in results
+    assert tap.stats.dropped_gap >= 1
+    # Owner loop progress: enqueue returns quickly even with slow worker.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and tap.stats.accepted > len(published):
+        time.sleep(0.01)
+    tap.close()
+    assert tap.stats.accepted >= 2
+
+
+def test_worker_crash_does_not_stop_critical_bus() -> None:
+    bus = EventBus(queue_capacity=8)
+    risk = bus.subscribe()
+    fence = RightsFence()
+
+    def boom(_batch) -> None:
+        raise RuntimeError("worker crash")
+
+    tap = AnalyticsTap(fence=fence, on_batch=boom)
+    tap.start_worker()
+
+    async def scenario() -> None:
+        for i in range(3):
+            tap.try_enqueue(make_trusted_underlying(fence, sequence=i, available_ns=1000 + i))
+            event = _bus_event(f"00000000-0000-0000-0000-{i+1:012d}", 2000 + i)
+            assert await bus.publish(event) is PublishOutcome.PUBLISHED
+            assert await risk.get() == event
+
+    asyncio.run(scenario())
+    tap.close()
+
+
+def test_tap_to_parquet_pipeline(tmp_path: Path) -> None:
+    fence = RightsFence()
+    publisher = LocalParquetPublisher(tmp_path, fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1))
+
+    def publish_batch(batch) -> None:
+        publisher.publish(batch)
+
+    tap = AnalyticsTap(fence=fence, on_batch=publish_batch)
+    for i in range(3):
+        assert (
+            tap.try_enqueue(make_trusted_underlying(fence, sequence=i, available_ns=20_000 + i))
+            is TapResult.ACCEPTED
+        )
+    batch = tap.drain_once()
+    publish_batch(batch)
+    assert len(publisher.manifests.committed_paths()) == 1
