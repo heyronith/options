@@ -30,7 +30,7 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
 ```
 
-Observed: lock and pip check passed; **156 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed.
+Observed: lock and pip check passed; **156 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Push CI and PR CI passed on `480489f`.
 
 ### Requested next step (not executed here)
 
