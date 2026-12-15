@@ -1,5 +1,41 @@
 # Project progress
 
+## December 15, 2026 — Phase 3 plan amended for review findings 1–5
+
+**Plan only — no Phase 3 implementation or cloud provisioning.** Independent review [comment 7744351599](https://github.com/heyronith/options/pull/3#issuecomment-7744351599) accepted the architecture in principle and required targeted amendments. [PHASE3_PLAN.md](PHASE3_PLAN.md) revised on `phase-03-storage-plan` (`dd78baa`+).
+
+| # | Finding | Plan response |
+|---|---|---|
+| 1 | EventBus fanout / hot-path coupling | Owner-loop nonblocking `AnalyticsTap` with independent queue + gap accounting; storage not a critical bus subscriber; separate operational journal lane (durable ack, fail-closed, never drop critical); isolation fault tests |
+| 2 | Replay / provenance schema | Versioned source/request/receipt/available/cutoff, nullable provider as-of, session/generation/run/clock-domain, exact decimals, terms as-of, candle revision/availability; reobservation retained or loss encoded; replay by `available_ns` + stable tie-break |
+| 3 | R2 non-atomic publish | Immutable keys, checksums, schema/footer verify, idempotent commit manifests (no raw globs), single publisher, orphan/duplicate recovery; local `fsync` + atomic rename |
+| 4 | Disk / cost pressure | Byte caps for queues/batches/staging/cache/DuckDB spill/SQLite+WAL; free-space reserve; bounded drain; latency baselines; batching + official R2 price estimate before G2; ~$2/mo not a guarantee |
+| 5 | Rights fence timing | Default-deny fence from **3A** on all sinks; trusted-synthetic fixture path; G1 docs may proceed now; G2-only synthetic R2 test separated from G1+G2 real persistence; dual completion bars |
+
+Owner priorities recorded: minimal local storage, reliable historical replay, efficient cloud storage, complete isolation from the real-time trading pipeline. Cloudflare status: **account signup only** — no bucket, no API credentials; signup ≠ G2.
+
+Await independent re-review. No implementation, bucket/credential creation, real persistence, orders, or merge until acceptance and explicit owner authorization.
+
+## December 15, 2026 — Phase 3 plan submitted for independent review
+
+**Plan only — no Phase 3 implementation.** After scoped Phase 2 merge (`3bcb4b3`, PR #2), published [PHASE3_PLAN.md](PHASE3_PLAN.md) on branch `phase-03-storage-plan` for independent review. Historical first draft; see amended section above for current plan.
+
+### Plan contents (summary)
+
+- Hybrid architecture: minimal local SQLite (operational) · compressed Parquet · private Cloudflare R2 · DuckDB research queries · async storage off the MarketRuntime hot path (later amended to analytics tap, not EventBus subscriber).
+- Cumulative integration testing with Phase 0–2 core engine and Webull observational ingestion required on every Phase 3 PR.
+- Subphases 3A–3D synthetic-only; 3E–3F rights- and subscription-gated (G1 retention/usage rights; G2 owner-approved R2/cost).
+- ~$2/month cloud budget remains a planning estimate, not a guarantee.
+- Explicit stop: no real market-data persistence (local or R2) until retention rights are established and recorded.
+
+### Verified merged main (before planning branch)
+
+Exact merge commit `3bcb4b3a3444e1a695cc8f2a9552098e8325ba6f`. Local checks on `main`: `uv lock --check`, `uv pip check`, **156 passed** (1 existing Paho TLS warning), probe `disabled`, offline/mock risk defaults intact, `scripts/scan.py` passed.
+
+### Next step
+
+Await independent review of [PHASE3_PLAN.md](PHASE3_PLAN.md). Do not implement storage modules, create cloud subscriptions, or persist real market data until review acceptance and explicit owner implementation authorization.
+
 ## December 15, 2026 — Phase 2 scoped completion and merge
 
 **Scoped Phase 2 ACCEPT and owner-authorized merge.** Independent review [comment 7744231223](https://github.com/heyronith/options/pull/2#issuecomment-7744231223) accepted the observational ingestion foundation at `09df7ee83cecf139bd7dfb4e387e78ef8d239f40` (documentation delta only since approved `380b862`). Owner authorized scoped Phase 2 closure and merging PR #2. This is **not** live execution certification, broad-universe readiness, executable-fill validation, or order authorization.
@@ -27,7 +63,7 @@ These are **not** resolved by Phase 2 merge. They are mandatory gates for subseq
 
 ### Merge and next step
 
-PR #2 merged under owner authorization after this documentation update. Default remains offline/mock; order submission and live mode stay disabled. Phase 3 implementation must not start until a comprehensive Phase 3 plan passes independent review. Synthetic-only storage/replay design may be planned; real market-data persistence remains blocked until retention rights are established.
+PR #2 merged under owner authorization (`3bcb4b3`). Default remains offline/mock; order submission and live mode stay disabled. Phase 3 implementation must not start until the comprehensive Phase 3 plan passes independent review. Synthetic-only storage/replay design may be planned; real market-data persistence remains blocked until retention rights are established.
 
 ## December 15, 2026 — candidate-policy production pilot + owner architecture decisions
 
