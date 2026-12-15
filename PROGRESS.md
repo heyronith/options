@@ -1,5 +1,32 @@
 # Project progress
 
+## December 15, 2026 regular-session production exercise
+
+**Production gate failed.** The owner requested an early start around 08:44 Chicago time and the redundant 09:00 automation was deleted. The clean checkout and draft PR matched `dc67de5f01b04fdde41cd575e96eb25c1b8fdd75`. Both CI runs passed. Verified Python 3.12.13, SDK 3.1.3 and the offline risk assertions. One owner-approved in-memory Webull session ran `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. No repeat login, order operations or raw data retention.
+
+All 130 samples completed in 130.156 seconds including shutdown. The probe returned incomplete and the final runtime state was degraded. The RTH session marker was observed. Discovery qualified 232 contracts, admitted up to 57 and excluded 175 for capacity. The admission model reported sustainable, but the stream did not sustain coverage.
+
+| Samples | Any fresh pair | Synchronized pairs / admitted slots | Longest run with / without pairs | Current candle samples | Candle count p50 / p95 / p99 / max |
+|---|---:|---:|---:|---:|---:|
+| First 65 | 1/65 (1.54%) | 6/2,679 (0.224%) | 1 / 46 | 1 | 0 / 0 / 16 / 16 |
+| Last 65 | 0/65 | 0/3,705 | 0 / 65 | 0 | 0 / 0 / 0 / 0 |
+| Overall | 1/130 (0.77%) | 6/6,384 (0.094%) | 1 / 111 | 1 | 0 / 0 / 0 / 16 |
+
+Fresh pair counts per sample were 0 at p50, p95 and p99 with a maximum of 6. Nine stream generations and two closed gaps were recorded. The last stream error was `malformed`. The stream was unavailable at sample 65, so no forced reconnect occurred. Controlled invalidation and recovery duration are unmeasured. MQTT queue peak was 1 with no overflow. No final discovery or candle error was reported. This build aggregates several validation errors into the same category. Add per-generation rejection counters before a further authorized run to isolate the failure without logging payloads.
+
+Six option requests, four with multiple received symbols, produced four incomplete and two obsolete reports. Of 117 requested symbol observations, 77 counted as received (65.81%) and 24 were usable at processing (20.51%). Obsolete results are discarded before counting received rows. These counts do not establish provider omissions. No option call errors or throttles were recorded. Pacing passed. Peak was 6 requests in 60 seconds against 240 allowed locally, leaving 234. This low load cannot establish production capacity.
+
+| Metric | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| Option request ms | 6 | 121.686 | 128.574 | 128.574 | 128.574 |
+| Budget wait ms | 6 | 0.0005 | 135.563 | 135.563 | 135.563 |
+| Processing ms | 6 | 0.836 | 1.112 | 1.112 | 1.112 |
+| Backlog in symbols | 6 | 17 | 37 | 37 | 37 |
+| Option age at receipt ms | 77 | 1793.595 | 5473.595 | 14638.595 | 14638.595 |
+| Equity age at pairing ms | 24 | 362.077 | 599.264 | 599.298 | 599.298 |
+
+Access alone does not establish retention rights or historical bid/ask coverage. Phase 2 remains on hold for diagnosis, successful regular-session validation and independent review. Keep PR #2 unmerged.
+
 ## Phase 2 targeted re-review — December 14, 2026
 
 Read the [complete re-review of 9943974](https://github.com/heyronith/options/pull/2#issuecomment-7720924417). The AAPL pilot remains limited to December 18 monthly contracts. Renew the product rules and 2026 calendar and validate broader symbol and expiration coverage before any strategy evaluation.
