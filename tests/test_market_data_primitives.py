@@ -64,40 +64,101 @@ def test_as_of_time_excludes_later_received_quotes() -> None:
     state.replace(("SIM",), (contract(),))
     stock = synthetic()
     option = synthetic("SIM-OPT", 100, "id")
-    state.put_quote("SIM", Observation(stock, 101, "synthetic"), max_age_ns=1000)
-    state.put_quote("id", Observation(option, 110, "synthetic"), max_age_ns=1000)
-    assert state.synchronized("SIM", "id", now_ns=105, max_age_ns=10, max_skew_ns=0) is None
-    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=0) is not None
+    state.put_quote(
+        "SIM", Observation(stock, 101, "synthetic"), max_provider_event_lag_ns=1000
+    )
+    state.put_quote(
+        "id", Observation(option, 110, "synthetic"), max_provider_event_lag_ns=1000
+    )
+    assert (
+        state.synchronized(
+            "SIM",
+            "id",
+            now_ns=105,
+            max_observation_age_ns=10,
+            max_observation_skew_ns=0,
+        )
+        is None
+    )
+    # Receipt times differ; observation skew replaces quote-change coincidence.
+    assert (
+        state.synchronized(
+            "SIM",
+            "id",
+            now_ns=110,
+            max_observation_age_ns=10,
+            max_observation_skew_ns=9,
+        )
+        is not None
+    )
 
 
-def test_quote_ordering_does_not_refresh_duplicate_age_and_sync_checks_skew() -> None:
+def test_quote_ordering_does_not_refresh_stream_duplicate_and_observation_skew() -> None:
     state = MarketState(max_instruments=2, candles_per_instrument=2, synthetic=True)
     state.replace(("SIM",), (contract(),))
     stock = synthetic()
     option = synthetic("SIM-OPT", 102, "id")
     assert (
-        state.put_quote("SIM", Observation(stock, 103, "synthetic"), max_age_ns=1000)
+        state.put_quote(
+            "SIM", Observation(stock, 103, "synthetic"), max_provider_event_lag_ns=1000
+        )
         is Update.ACCEPTED
     )
     assert (
-        state.put_quote("id", Observation(option, 104, "synthetic"), max_age_ns=1000)
+        state.put_quote(
+            "id", Observation(option, 104, "synthetic"), max_provider_event_lag_ns=1000
+        )
         is Update.ACCEPTED
     )
     assert (
-        state.put_quote("id", Observation(option, 999, "synthetic"), max_age_ns=1000)
+        state.put_quote(
+            "id", Observation(option, 999, "synthetic"), max_provider_event_lag_ns=1000
+        )
         is Update.DUPLICATE
     )
-    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=9, max_skew_ns=2) is None
-    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
-    assert state.synchronized("SIM", "id", now_ns=110, max_age_ns=10, max_skew_ns=2) is not None
+    # Observation ages: stock retrieval 103, option 104; age at 110 is 7 and 6.
+    assert (
+        state.synchronized(
+            "SIM",
+            "id",
+            now_ns=110,
+            max_observation_age_ns=6,
+            max_observation_skew_ns=2,
+        )
+        is None
+    )
+    assert (
+        state.synchronized(
+            "SIM",
+            "id",
+            now_ns=110,
+            max_observation_age_ns=10,
+            max_observation_skew_ns=0,
+        )
+        is None
+    )
+    assert (
+        state.synchronized(
+            "SIM",
+            "id",
+            now_ns=110,
+            max_observation_age_ns=10,
+            max_observation_skew_ns=1,
+        )
+        is not None
+    )
     older = option.model_copy(update={"timestamp_ns": 99})
     assert (
-        state.put_quote("id", Observation(older, 110, "synthetic"), max_age_ns=1000)
+        state.put_quote(
+            "id", Observation(older, 110, "synthetic"), max_provider_event_lag_ns=1000
+        )
         is Update.OUT_OF_ORDER
     )
     future = option.model_copy(update={"timestamp_ns": 200})
     assert (
-        state.put_quote("id", Observation(future, 110, "synthetic"), max_age_ns=1000)
+        state.put_quote(
+            "id", Observation(future, 110, "synthetic"), max_provider_event_lag_ns=1000
+        )
         is Update.FUTURE
     )
 
@@ -139,15 +200,28 @@ def test_admission_cutoff_conflicts_quality_and_gap():
 
     def put(q, t=110):
         return s.put_quote(
-            getattr(q, "instrument_id", q.symbol), Observation(q, t, "synthetic"), max_age_ns=10
+            getattr(q, "instrument_id", q.symbol),
+            Observation(q, t, "synthetic"),
+            max_provider_event_lag_ns=10,
         )
 
     with pytest.raises(ValueError):
         put(synthetic("WRONG", 100, "id"))
-    assert put(synthetic(timestamp_ns=99)) == Update.STALE
+    # Quiet HTTP-like book with old quote_change is accepted; freshness is observational.
+    assert put(synthetic(timestamp_ns=99)) == Update.ACCEPTED
     assert put(synthetic()) == put(synthetic("XYZ")) == Update.ACCEPTED
     assert put(synthetic("SIM-OPT", 100, "id")) == Update.ACCEPTED
-    assert s.synchronized("XYZ", "id", now_ns=110, max_age_ns=10, max_skew_ns=1) is None
+    # Observation skew between XYZ@110 and option@110 is 0, but different underlyings.
+    assert (
+        s.synchronized(
+            "XYZ",
+            "id",
+            now_ns=110,
+            max_observation_age_ns=10,
+            max_observation_skew_ns=1,
+        )
+        is None
+    )
     assert put(synthetic(timestamp_ns=110), 111) == Update.ACCEPTED
     assert s.latest("SIM", 110, 10).quote.timestamp_ns == 100
     assert put(synthetic(timestamp_ns=110, ask="3"), 111) == Update.CONFLICT
@@ -189,14 +263,23 @@ def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(
         )
     )
 
-    def put(q, t):
+    def put(q, t, requested=None):
         return state.put_quote(
-            "id", Observation(q, t, "synthetic", available_ns=t + 1), max_age_ns=20
+            "id",
+            Observation(
+                q,
+                t,
+                "synthetic",
+                available_ns=t + 1,
+                requested_ns=requested,
+            ),
+            max_provider_event_lag_ns=20,
         )
 
     assert put(original, 102) == Update.ACCEPTED
     first = state.latest("id", 103, 20)
     assert first.quote == synthetic("SIM-OPT", 100, "id")
+    # Auxiliary-only change with same quote_time remains a duplicate without a new request.
     assert put(changed, 110) == Update.DUPLICATE
     assert state.latest("id", 111, 20) is first
     assert (first.received_ns, first.available_ns) == (102, 103)
@@ -208,8 +291,19 @@ def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(
     assert state.latest("id", 114, 20) is None
     assert put(synthetic("SIM-OPT", 115, "id"), 116) == Update.ACCEPTED
     assert state.latest("id", 117, 20).quote.timestamp_ns == 115
+    # Auxiliary-only payload at the same quote_change remains a duplicate; HTTP
+    # quote-change age no longer invents ingest STALE.
     assert (
         put(changed.model_copy(update={"timestamp_ns": 115, "last_trade_timestamp_ns": 136}), 136)
+        == Update.DUPLICATE
+    )
+    assert state.latest("id", 130, 20).quote.timestamp_ns == 115
+    # Decision-end cutoff still fails closed.
+    assert (
+        state.put_quote(
+            "id",
+            Observation(synthetic("SIM-OPT", 200, "id"), 1_798_000_000_000_000_000, "synthetic"),
+            max_provider_event_lag_ns=20,
+        )
         == Update.STALE
     )
-    assert state.latest("id", 137, 20) is None

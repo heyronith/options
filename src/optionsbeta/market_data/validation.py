@@ -10,6 +10,7 @@ from .pilot import equity, prepare
 from .rate_limit import WINDOW, Endpoint
 from .runtime import MarketRuntime, Status
 from .sessions import MINUTE, SECOND, market_date, regular_session
+from .temporal import observation_skew_ns, quote_change_skew_ns
 
 
 def session_window(now: int, minutes: int = 10) -> bool:
@@ -47,7 +48,11 @@ def coverage(views: list[int], slots: list[int], tails: list[int]) -> dict:
 
 
 def pilot_gates(report: dict) -> dict[str, bool]:
-    """Owner-approved sampling thresholds. No execution or scaling authority."""
+    """Owner-approved sampling thresholds on market-fresh (event-time) coverage.
+
+    Observational coverage is reported separately and is not production acceptance.
+    No execution or scaling authority.
+    """
     observed = report.get("post_warmup_excluding_recovery", {})
     samples = observed.get("samples", 0)
     slots = observed.get("admitted_count", 0)
@@ -93,6 +98,7 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     max_admitted = max_qualified = 0
     rth_session_seen = False
     sampled = []
+    observed_sampled = []
     slots = []
     tails = []
     recovery_ns = None
@@ -101,6 +107,7 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     connected = fresh = 0
     misses = Counter()
     recovery_slots = 0
+    policy = engine.poller.policy
 
     async def observe_recovery(start: int, generation: int) -> None:
         nonlocal recovery_ns
@@ -142,7 +149,7 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 slots.append(len(engine.poller.contracts))
                 bars = max(bars, tails[-1])
                 book = engine.state.latest(
-                    stock, b.clock.utc_now_ns(), engine.poller.policy.max_age_ns
+                    stock, b.clock.utc_now_ns(), policy.max_observation_age_ns
                 )
                 if book and book.session == "RTH":
                     rth_session_seen = True
@@ -151,7 +158,15 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                 if controlled and recovery_ns is None:
                     recovery_slots += 1
                 views = 0
+                observed_views = 0
                 available = set()
+                observed_available = set()
+                now = b.clock.utc_now_ns()
+                for c in engine.poller.contracts.values():
+                    observed = engine.poller.pair(c, now, require_market_fresh=False)
+                    if observed:
+                        observed_views += 1
+                        observed_available.add(c.option_symbol)
                 if engine.status == Status.READY:
                     for symbol in engine.poller.contracts:
                         view = engine.snapshot(symbol)
@@ -162,26 +177,42 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
                                 before += 1
                             elif view.stream_generation > prior:
                                 after += 1
-                now = b.clock.utc_now_ns()
                 for c in engine.poller.contracts.values():
                     if c.option_symbol in available:
                         continue
-                    opt = engine.state.latest(c.instrument_id, now, engine.poller.policy.max_age_ns)
+                    opt = engine.state.latest(
+                        c.instrument_id, now, policy.max_observation_age_ns
+                    )
                     if not engine.stream.connected:
                         misses["disconnected"] += 1
                     elif not equity(engine, stock):
                         misses["no_stock"] += 1
                     elif not opt:
                         misses["no_current_option"] += 1
-                    elif (
-                        book
-                        and abs(opt.quote.timestamp_ns - book.quote.timestamp_ns)
-                        > engine.poller.policy.max_skew_ns
+                    elif c.option_symbol not in observed_available:
+                        if book and (
+                            observation_skew_ns(
+                                book.requested_ns,
+                                book.received_ns,
+                                opt.requested_ns,
+                                opt.received_ns,
+                            )
+                            > policy.max_observation_skew_ns
+                        ):
+                            misses["observation_skew"] += 1
+                        else:
+                            misses["other_gate"] += 1
+                    elif book and (
+                        quote_change_skew_ns(opt.quote.timestamp_ns, book.quote.timestamp_ns)
+                        > policy.max_quote_change_skew_ns
+                        or now - opt.quote.timestamp_ns > policy.max_quote_change_age_ns
+                        or now - book.quote.timestamp_ns > policy.max_quote_change_age_ns
                     ):
-                        misses["skew"] += 1
+                        misses["not_market_fresh"] += 1
                     else:
                         misses["other_gate"] += 1
                 sampled.append(views)
+                observed_sampled.append(observed_views)
                 if i == 64 and engine.stream.ready:
                     prior = engine.stream.generation
                     trigger = b.clock.monotonic_ns()
@@ -230,8 +261,14 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
     )
     requested = sum(len(r.requested) for r in reports)
     returned = sum(r.returned for r in reports)
+
     steady = coverage(
         sampled[5:65] + sampled[65 + recovery_slots :],
+        slots[5:65] + slots[65 + recovery_slots :],
+        tails[5:65] + tails[65 + recovery_slots :],
+    )
+    observational_steady = coverage(
+        observed_sampled[5:65] + observed_sampled[65 + recovery_slots :],
         slots[5:65] + slots[65 + recovery_slots :],
         tails[5:65] + tails[65 + recovery_slots :],
     )
@@ -241,10 +278,16 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
             coverage(sampled[sl], slots[sl], tails[sl])
             for sl in (slice(5, 65), slice(65 + recovery_slots, None))
         ]
+        obs_segments = [
+            coverage(observed_sampled[sl], slots[sl], tails[sl])
+            for sl in (slice(5, 65), slice(65 + recovery_slots, None))
+        ]
         for key in ("longest_available_samples", "longest_empty_samples"):
             steady[key] = max(part[key] for part in segments)
+            observational_steady[key] = max(part[key] for part in obs_segments)
     result.update(
         post_warmup_excluding_recovery=steady,
+        observational_post_warmup_excluding_recovery=observational_steady,
         during_recovery=coverage(
             sampled[65 : 65 + recovery_slots],
             slots[65 : 65 + recovery_slots],
@@ -259,16 +302,28 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         obsolete_rows=sum(r.returned for r in reports if r.failure == "obsolete"),
         outcomes=dict(Counter(k for r in reports for k in r.outcomes)),
         absolute_skew_ns=distribution([n for r in reports for n in r.skews_ns]),
+        observation_skew_ns=distribution(
+            [n for r in reports for n in r.observation_skews_ns]
+        ),
+        quote_change_skew_ns=distribution(
+            [n for r in reports for n in r.quote_change_skews_ns]
+        ),
         all_option_calls=len(starts),
         first_65=coverage(sampled[:65], slots[:65], tails[:65]),
         last_65=coverage(sampled[65:], slots[65:], tails[65:]),
         overall=coverage(sampled, slots, tails),
+        observational_first_65=coverage(observed_sampled[:65], slots[:65], tails[:65]),
+        observational_last_65=coverage(observed_sampled[65:], slots[65:], tails[65:]),
+        observational_overall=coverage(observed_sampled, slots, tails),
         reconnect_to_first_pair_ns=recovery_ns,
         received_fraction=fraction(sum(len(r.received) for r in reports), requested),
         stale_fraction=fraction(
             sum(r.outcomes.count("stale") for r in reports), sum(len(r.received) for r in reports)
         ),
         usable_fraction=fraction(sum(len(r.usable) for r in reports), requested),
+        market_fresh_fraction=fraction(
+            sum(len(r.market_fresh) for r in reports), requested
+        ),
         status="exercise_observed" if complete else "incomplete",
         elapsed_ns=elapsed,
         sample_count=len(sampled),
@@ -276,7 +331,9 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         qualified=max_qualified,
         admitted=max_admitted,
         samples_with_pairs=sum(n > 0 for n in sampled),
+        samples_with_observed_pairs=sum(n > 0 for n in observed_sampled),
         sampled_pairs=distribution(sampled),
+        observational_sampled_pairs=distribution(observed_sampled),
         pairs_before=before,
         pairs_after=after,
         forced_reconnect=controlled,
@@ -302,7 +359,15 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         requested=requested,
         received=sum(len(r.received) for r in reports),
         usable=sum(len(r.usable) for r in reports),
+        market_fresh=sum(len(r.market_fresh) for r in reports),
         option_age_at_receipt_ns=distribution([v for r in reports for v in r.ages_ns]),
+        observation_age_ns=distribution(
+            [v for r in reports for v in r.observation_ages_ns]
+        ),
+        quote_change_age_ns=distribution(
+            [v for r in reports for v in r.quote_change_ages_ns]
+        ),
         stock_age_at_pair_ns=distribution([v for r in reports for v in r.stock_ages_ns]),
+        provider_valid_as_of="unavailable",
     )
     return result

@@ -12,6 +12,7 @@ from .scheduler import Candidate, PollScheduler, Priority
 from .sdk import Failure, ProviderError
 from .sessions import in_session
 from .state import MarketState, Observation, Update
+from .temporal import TemporalPolicy, observation_skew_ns, quote_change_skew_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,8 +20,11 @@ class Policy:
     position_ns: int = SECOND // 2
     liquid_ns: int = SECOND
     other_ns: int = 3 * SECOND // 2
-    max_age_ns: int = 2 * SECOND
-    max_skew_ns: int = SECOND
+    max_observation_age_ns: int = 2 * SECOND
+    max_observation_skew_ns: int = SECOND
+    max_quote_change_age_ns: int = 2 * SECOND
+    max_quote_change_skew_ns: int = SECOND
+    max_provider_event_lag_ns: int = 2 * SECOND
     batch: int = 20
     retries: int = 1
 
@@ -29,10 +33,16 @@ class Policy:
             not 0 < self.position_ns <= self.liquid_ns <= self.other_ns
             or not 1 <= self.batch <= 20
             or not 0 <= self.retries <= 3
-            or self.max_age_ns <= 0
-            or self.max_skew_ns < 0
         ):
             raise ValueError("invalid polling policy")
+        # Validate temporal budgets via shared policy object.
+        TemporalPolicy(
+            max_observation_age_ns=self.max_observation_age_ns,
+            max_observation_skew_ns=self.max_observation_skew_ns,
+            max_quote_change_age_ns=self.max_quote_change_age_ns,
+            max_quote_change_skew_ns=self.max_quote_change_skew_ns,
+            max_provider_event_lag_ns=self.max_provider_event_lag_ns,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +60,11 @@ class Coverage:
     returned: int
     outcomes: tuple[str, ...]
     skews_ns: tuple[int, ...]
+    observation_ages_ns: tuple[int, ...] = ()
+    quote_change_ages_ns: tuple[int, ...] = ()
+    observation_skews_ns: tuple[int, ...] = ()
+    quote_change_skews_ns: tuple[int, ...] = ()
+    market_fresh: tuple[str, ...] = ()
 
     @property
     def missing(self) -> tuple[str, ...]:
@@ -94,7 +109,7 @@ class Poller:
         """
         p = self.policy
         slot = max(self.budgets.spacing_ns, max(self._service, default=0))
-        cycles = min(p.liquid_ns, p.max_age_ns) // slot
+        cycles = min(p.liquid_ns, p.max_observation_age_ns) // slot
         sustainable = cycles > 0 and (not position or slot <= p.position_ns)
         if not sustainable:
             return Admission(min(requested, 1 if position else p.batch), slot, False)
@@ -109,8 +124,8 @@ class Poller:
         p = self.policy
         if self.position == c.instrument_id:
             return Candidate(c.option_symbol, Priority.POSITION, p.position_ns)
-        stock = self.state.latest(c.underlying, now, p.max_age_ns)
-        opt = self.state.latest(c.instrument_id, now, p.max_age_ns)
+        stock = self.state.latest(c.underlying, now, p.max_observation_age_ns)
+        opt = self.state.latest(c.instrument_id, now, p.max_observation_age_ns)
         # Sampling heuristics only. A narrow spread with displayed depth or
         # proximity to spot warrants a higher update frequency.
         near = stock and abs(c.strike - stock.quote.bid) * 20 <= stock.quote.bid
@@ -146,15 +161,25 @@ class Poller:
         now = self.clock.utc_now_ns()
         self.scheduler.replace(tuple(self._candidate(c, now) for c in self.contracts.values()))
 
-    def pair(self, c: OptionContract, now: int) -> tuple[Observation, Observation] | None:
+    def pair(
+        self,
+        c: OptionContract,
+        now: int,
+        *,
+        require_market_fresh: bool = True,
+    ) -> tuple[Observation, Observation] | None:
         if self.blocked(c.underlying):
             return None
+        p = self.policy
         pair = self.state.synchronized(
             c.underlying,
             c.instrument_id,
             now_ns=now,
-            max_age_ns=self.policy.max_age_ns,
-            max_skew_ns=self.policy.max_skew_ns,
+            max_observation_age_ns=p.max_observation_age_ns,
+            max_observation_skew_ns=p.max_observation_skew_ns,
+            require_market_fresh=require_market_fresh,
+            max_quote_change_age_ns=p.max_quote_change_age_ns,
+            max_quote_change_skew_ns=p.max_quote_change_skew_ns,
         )
 
         if pair and not self.state.synthetic:
@@ -189,12 +214,13 @@ class Poller:
             return tag == (self.state.generation, self.revision)
 
         dispatch = None
+        request_ns = None
 
         async def send() -> tuple[OptionQuote, ...]:
             if not current():
                 raise ProviderError(Failure.OBSOLETE)
             # Budget waits may change priorities. Reselect before the first attempt.
-            nonlocal symbols, dispatch
+            nonlocal symbols, dispatch, request_ns
             if attempts == 1:
                 symbols = self.scheduler.due(
                     self.clock.monotonic_ns(), batch_size=self.policy.batch
@@ -202,7 +228,9 @@ class Poller:
                 if not symbols:
                     raise ProviderError(Failure.OBSOLETE)
                 self.scheduler.mark_attempt(symbols, self.clock.monotonic_ns())
+            # Stamp after quota wait: actual attempt start, not scheduling intent.
             dispatch = self.clock.monotonic_ns()
+            request_ns = self.clock.utc_now_ns()
             return await self.broker.get_option_snapshots(symbols)
 
         rows: tuple[OptionQuote, ...] = ()
@@ -234,10 +262,15 @@ class Poller:
         start, now = self.clock.monotonic_ns(), self.clock.utc_now_ns()
         received: list[str] = []
         usable: list[str] = []
+        market_fresh: list[str] = []
         ages = []
         stock_ages = []
         outcomes = []
         skews = []
+        observation_ages: list[int] = []
+        quote_change_ages: list[int] = []
+        observation_skews: list[int] = []
+        quote_change_skews: list[int] = []
         if not current() or failure == Failure.OBSOLETE:
             failure = Failure.OBSOLETE
         else:
@@ -252,33 +285,71 @@ class Poller:
                     break
                 received.append(row.symbol)
                 ages.append(now - row.timestamp_ns)
+                quote_change_ages.append(now - row.timestamp_ns)
+                if request_ns is not None:
+                    observation_ages.append(now - request_ns)
             if failure != Failure.MALFORMED:
                 for row in rows:
                     c = self.contracts[row.symbol]
                     source = "synthetic" if self.state.synthetic else "webull.http"
+                    receipt = now
+                    available = self.clock.utc_now_ns()
                     outcome = self.state.put_quote(
                         c.instrument_id,
-                        Observation(row, now, source, available_ns=self.clock.utc_now_ns()),
-                        max_age_ns=self.policy.max_age_ns,
+                        Observation(
+                            row,
+                            receipt,
+                            source,
+                            available_ns=available,
+                            requested_ns=request_ns,
+                            provider_valid_as_of_ns=None,
+                        ),
+                        max_provider_event_lag_ns=self.policy.max_provider_event_lag_ns,
                     )
                     outcomes.append(outcome.value)
-                    stock = self.state.latest(c.underlying, now, self.policy.max_age_ns)
+                    stock = self.state.latest(
+                        c.underlying, now, self.policy.max_observation_age_ns
+                    )
                     if stock:
                         skews.append(abs(stock.quote.timestamp_ns - row.timestamp_ns))
-                    if outcome in (Update.ACCEPTED, Update.DUPLICATE):
+                        quote_change_skews.append(
+                            quote_change_skew_ns(stock.quote.timestamp_ns, row.timestamp_ns)
+                        )
+                        observation_skews.append(
+                            observation_skew_ns(
+                                stock.requested_ns,
+                                stock.received_ns,
+                                request_ns,
+                                receipt,
+                            )
+                        )
+                    if outcome in (Update.ACCEPTED, Update.DUPLICATE, Update.REOBSERVED):
                         instant = self.clock.utc_now_ns()
-                        if pair := self.pair(c, instant):
+                        observed = self.pair(c, instant, require_market_fresh=False)
+                        fresh = self.pair(c, instant, require_market_fresh=True)
+                        if observed:
                             usable.append(row.symbol)
-                            stock_ages.append(instant - pair[0].quote.timestamp_ns)
-                        elif not stock or self.blocked(c.underlying):
-                            outcomes.append("no_stock")
-                        elif (
-                            abs(stock.quote.timestamp_ns - row.timestamp_ns)
-                            > self.policy.max_skew_ns
-                        ):
-                            outcomes.append("skew")
-                        else:
-                            outcomes.append("unavailable")
+                            stock_ages.append(instant - observed[0].quote.timestamp_ns)
+                        if fresh:
+                            market_fresh.append(row.symbol)
+                        if not observed:
+                            if not stock or self.blocked(c.underlying):
+                                outcomes.append("no_stock")
+                            elif (
+                                stock
+                                and observation_skew_ns(
+                                    stock.requested_ns,
+                                    stock.received_ns,
+                                    request_ns,
+                                    receipt,
+                                )
+                                > self.policy.max_observation_skew_ns
+                            ):
+                                outcomes.append("observation_skew")
+                            else:
+                                outcomes.append("unavailable")
+                        elif not fresh:
+                            outcomes.append("not_market_fresh")
                     else:
                         self.state.suppress(c.instrument_id)
             for symbol in symbols:
@@ -309,6 +380,11 @@ class Poller:
             len(rows),
             tuple(outcomes),
             tuple(skews),
+            observation_ages_ns=tuple(observation_ages),
+            quote_change_ages_ns=tuple(quote_change_ages),
+            observation_skews_ns=tuple(observation_skews),
+            quote_change_skews_ns=tuple(quote_change_skews),
+            market_fresh=tuple(market_fresh),
         )
         self.history.append(report)
         return report

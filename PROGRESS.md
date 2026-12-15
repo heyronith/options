@@ -1,5 +1,46 @@
 # Project progress
 
+## December 15, 2026 — temporal validity model (Webull-exclusive)
+
+**Offline implementation on `phase-02-market-data` after independent design review [comment 7741717861](https://github.com/heyronith/options/pull/2#issuecomment-7741717861).** No authenticated retest, merge, orders, Phase 3, or provider change. Owner retains Webull exclusively.
+
+### Finding
+
+Prior gates treated Webull option `quote_time` (last BBO change) as observation freshness and required stock MQTT event time ≈ option `quote_time` within 1 s. Quiet books and non-coincident quote changes were misclassified. Successful HTTP retrieval does not prove provider-confirmed as-of currency; as-of remains unavailable for option snapshots.
+
+### Decision and tradeoffs
+
+| Approach | Outcome |
+|---|---|
+| Keep quote-time age/skew as sole freshness/sync gates | Rejected: conflates change time with retrieval |
+| Add paid OPRA stream / alternate provider | Rejected by owner: Webull exclusive |
+| Amended temporal model | Accepted: separate clocks; dual metrics; trading gates on market-fresh baseline |
+
+Implemented:
+
+- Observation freshness from HTTP **request start** (after quota wait), else stream **receipt**. Never `available_ns`.
+- HTTP reobservation of unchanged BBO+`quote_time` refreshes request/receipt only; source timestamps preserved; suppression/conflict/future/obsolete rules retained; MQTT retransmission stays duplicate.
+- Observational sync vs strict event-time market-fresh metrics both reported. `snapshot()` / trading readiness require market-fresh. Pilot gates remain on market-fresh coverage; observational coverage is not production acceptance.
+- Equity HTTP depth recovery may use older quote-change as identity context only; subsequent MQTT liveness still required.
+- Cursor rules under `.cursor/rules/` encode AGENTS.md plus temporal validity.
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+```
+
+Observed offline result: `uv lock --check` and `uv pip check` passed; `uv run --locked pytest -q` — **143 passed**, 1 existing Paho TLS warning; offline/mock/risk assertions passed; probe disabled; `scripts/scan.py` and `.env` ignore check passed.
+
+### Remaining blockers
+
+- No owner-authorized production retest under the amended model.
+- Entitlements, retention/derived-use rights, and historical BBO/as-of chain remain unresolved.
+- Await independent ChatGPT technical review before merge or Phase 3.
+- Numeric 2 s / 1 s budgets unchanged in magnitude but not semantically equivalent to prior pilot gates.
+
 ## December 15, 2026 — corrected-clock repeat and suitability decision
 
 **Stop the pilot. The tested Webull equity MQTT and option snapshot configuration is unsuitable for the intended short-horizon system under the approved limits.** Equity availability recovered. Option availability and pair synchronization failed again. No further repetitive runs, scaling, trading, merge or Phase 3. See the [independent diagnostic review](https://github.com/heyronith/options/pull/2#issuecomment-7739885497).

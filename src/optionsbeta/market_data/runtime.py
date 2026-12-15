@@ -52,6 +52,7 @@ class Snapshot:
     stock: Observation
     option: Observation
     synthetic: bool
+    market_fresh: bool
 
 
 class MarketRuntime:
@@ -106,7 +107,7 @@ class MarketRuntime:
             now_ns=self.clock.utc_now_ns,
             consume=self._consume,
             reject=self._reject,
-            max_age_ns=policy.max_age_ns,
+            max_age_ns=policy.max_provider_event_lag_ns,
             sleep=budgets.sleep,
             monotonic=lambda: self.clock.monotonic_ns() / SECOND,
         )
@@ -216,19 +217,13 @@ class MarketRuntime:
                         reason = "depth_future"
                     trace.hit(reason)
                     continue
-                if now - item.quote.timestamp_ns > self.poller.policy.max_age_ns:
-                    trace.hit("depth_stale")
-                    continue
+                # Depth quote_time is last BBO change, used only as recovery
+                # identity context. Currency still requires subsequent MQTT.
                 books[s] = item
                 break
             else:
                 raise ProviderError(Failure.INCOMPLETE)
         now = self.clock.utc_now_ns()
-        if any(
-            now - item.quote.timestamp_ns > self.poller.policy.max_age_ns for item in books.values()
-        ):
-            trace.hit("depth_stale")
-            raise ProviderError(Failure.INCOMPLETE)
         trace.mark("recovery", now)
         self._identities, self._recovered = ids, books
         return ids
@@ -268,13 +263,17 @@ class MarketRuntime:
         now = self.clock.utc_now_ns()
         try:
             item = replace(item, available_ns=now)
-            outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
+            outcome = self.state.put_quote(
+                symbol,
+                item,
+                max_provider_event_lag_ns=self.poller.policy.max_provider_event_lag_ns,
+            )
         except ValueError:
             trace.hit("state_error")
             raise ProviderError(Failure.MALFORMED) from None
         if outcome != Update.ACCEPTED:
             trace.hit(outcome.value)
-            if outcome not in (Update.DUPLICATE, Update.OUT_OF_ORDER):
+            if outcome not in (Update.DUPLICATE, Update.OUT_OF_ORDER, Update.REOBSERVED):
                 self._reject(symbol, stamp, outcome.value)
             return False
         trace.accepted(now)
@@ -305,7 +304,7 @@ class MarketRuntime:
             self.stream.ready
             and not self._recovered
             and all(
-                self.state.latest(s, now, self.poller.policy.max_age_ns)
+                self.state.latest(s, now, self.poller.policy.max_observation_age_ns)
                 for s in self.config.tickers
             )
         )
@@ -354,7 +353,8 @@ class MarketRuntime:
         c = self.poller.contracts.get(symbol)
         if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff_ns:
             return None
-        pair = self.poller.pair(c, cutoff_ns)
+        # Trading/decision views require strict event-time market freshness.
+        pair = self.poller.pair(c, cutoff_ns, require_market_fresh=True)
         if not pair:
             return None
         return Snapshot(
@@ -365,6 +365,7 @@ class MarketRuntime:
             c,
             *pair,
             self.state.synthetic,
+            True,
         )
 
     def monitor(self, position: str | None) -> None:
@@ -385,7 +386,7 @@ class MarketRuntime:
         now = self.clock.utc_now_ns()
         spots = {}
         for s in self.config.tickers:
-            item = self.state.latest(s, now, self.poller.policy.max_age_ns)
+            item = self.state.latest(s, now, self.poller.policy.max_observation_age_ns)
             if item:
                 spots[s] = item.quote.bid
         if len(spots) != len(self.config.tickers):

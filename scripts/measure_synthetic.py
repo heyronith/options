@@ -27,7 +27,7 @@ def main() -> None:
         payload = q.SerializeToString()
         start = perf_counter_ns()
         item = decode_quote(decoder.parse(payload), ms * 1_000_000)
-        outcome = state.put_quote("SIM", item, max_age_ns=1_000_000)
+        outcome = state.put_quote("SIM", item, max_provider_event_lag_ns=1_000_000)
         elapsed = perf_counter_ns() - start
         assert outcome == Update.ACCEPTED
         if i >= 100:

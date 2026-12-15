@@ -194,7 +194,11 @@ class OptionQuote(ImmutableModel):
         return (self.bid + self.ask) / Decimal("2")
 
     def age_ms(self, now_ns: int) -> Decimal:
-        """Return signed age; negative values indicate a future-dated quote."""
+        """Signed quote-change age from ``timestamp_ns`` (Webull ``quote_time``).
+
+        This is last bid/ask change age, not observation retrieval freshness.
+        Negative values indicate a future-dated quote-change timestamp.
+        """
         return Decimal(now_ns - self.timestamp_ns) / Decimal(1_000_000)
 
 

@@ -143,15 +143,21 @@ def test_loss_is_local_to_one_underlying_and_its_dependent_pairs():
         (synthetic("OA", 100, "A"), "A"),
         (synthetic("OB", 100, "B"), "B"),
     ):
-        s.put_quote(key, Observation(q, 100, "synthetic"), max_age_ns=20)
+        s.put_quote(key, Observation(q, 100, "synthetic"), max_provider_event_lag_ns=20)
     s.suppress("AAA", through_ns=102)
 
     def pair(stock, key):
-        return s.synchronized(stock, key, now_ns=104, max_age_ns=20, max_skew_ns=10)
+        return s.synchronized(
+            stock,
+            key,
+            now_ns=104,
+            max_observation_age_ns=20,
+            max_observation_skew_ns=10,
+        )
 
     assert not pair("AAA", "A") and pair("BBB", "B")
     for stamp in (101, 102, 103):
-        s.put_quote("AAA", Observation(synthetic("AAA", stamp), stamp, "synthetic"), max_age_ns=20)
+        s.put_quote("AAA", Observation(synthetic("AAA", stamp), stamp, "synthetic"), max_provider_event_lag_ns=20)
         assert bool(pair("AAA", "A")) == (stamp > 102)
         assert pair("BBB", "B")
 

@@ -15,10 +15,18 @@ from optionsbeta.core.schemas import (
     UnderlyingQuote,
 )
 
+from .temporal import (
+    market_fresh_event_times,
+    observation_fresh,
+    observation_skew_ns,
+    quote_change_skew_ns,
+)
+
 
 class Update(StrEnum):
     ACCEPTED = "accepted"
     DUPLICATE = "duplicate"
+    REOBSERVED = "reobserved"
     OUT_OF_ORDER = "out_of_order"
     CONFLICT = "conflict"
     FUTURE = "future"
@@ -58,6 +66,8 @@ class Observation:
     provider_id: str | None = None
     session: str | None = None
     available_ns: int | None = None
+    requested_ns: int | None = None
+    provider_valid_as_of_ns: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.received_ns) is not int or self.received_ns <= 0 or not identity(self.source):
@@ -66,8 +76,22 @@ class Observation:
             object.__setattr__(self, "available_ns", self.received_ns)
         elif type(self.available_ns) is not int or self.available_ns < self.received_ns:
             raise ValueError("invalid processing time")
+        if self.requested_ns is not None and (
+            type(self.requested_ns) is not int
+            or self.requested_ns <= 0
+            or self.requested_ns > self.received_ns
+        ):
+            raise ValueError("invalid request timestamp")
+        if self.provider_valid_as_of_ns is not None and (
+            type(self.provider_valid_as_of_ns) is not int or self.provider_valid_as_of_ns <= 0
+        ):
+            raise ValueError("invalid provider validity timestamp")
         if self.provider_id is not None and not identity(self.provider_id):
             raise ValueError("invalid provider id")
+
+    @property
+    def retrieval_ns(self) -> int:
+        return retrieval_ns(requested_ns=self.requested_ns, received_ns=self.received_ns)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,10 +170,12 @@ class MarketState:
         self._candles.clear()
         self._blocked.clear()
 
-    def put_quote(self, key: str, observation: Observation, *, max_age_ns: int) -> Update:
+    def put_quote(
+        self, key: str, observation: Observation, *, max_provider_event_lag_ns: int
+    ) -> Update:
         q, received = observation.quote, observation.received_ns
-        if max_age_ns < 0:
-            raise ValueError("negative freshness budget")
+        if max_provider_event_lag_ns < 0:
+            raise ValueError("negative provider event lag budget")
         if not self.synthetic:
             if isinstance(q, OptionQuote):
                 if observation.source != "webull.http":
@@ -177,6 +203,9 @@ class MarketState:
             observation = replace(observation, quote=q)
             if received >= c.decision_end_ns:
                 return Update.STALE
+            # Option snapshots have no provider-confirmed as-of.
+            if observation.provider_valid_as_of_ns is not None:
+                raise ValueError("fabricated option provider validity")
         elif not isinstance(q, UnderlyingQuote) or key != q.symbol or key not in self._stocks:
             raise ValueError("unexpected underlying")
         elif observation.provider_id:
@@ -189,22 +218,49 @@ class MarketState:
         if q.timestamp_ns > received:
             return Update.FUTURE
         available = observation.available_ns or received
-        if available - q.timestamp_ns > max_age_ns:
+        # Stream provider-event lag only. HTTP quote_time age is not ingest STALE.
+        if observation.source == "webull.mqtt" and available - q.timestamp_ns > max_provider_event_lag_ns:
             return Update.STALE
         history = self._quotes.setdefault(key, deque(maxlen=self._depth))
         if history:
             old = history[-1]
+            old_available = old.available_ns or old.received_ns
             if (
                 q.timestamp_ns < old.quote.timestamp_ns
                 or received < old.received_ns
-                or available < (old.available_ns or old.received_ns)
+                or available < old_available
             ):
                 return Update.OUT_OF_ORDER
             if q.timestamp_ns == old.quote.timestamp_ns:
-                if q == old.quote and observation.session == old.session:
-                    return Update.DUPLICATE
-                self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
-                return Update.CONFLICT
+                if q != old.quote or observation.session != old.session:
+                    self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
+                    return Update.CONFLICT
+                # New validated HTTP request of unchanged BBO: reobservation.
+                if (
+                    observation.requested_ns is not None
+                    and (
+                        old.requested_ns is None
+                        or observation.requested_ns > old.requested_ns
+                    )
+                    and received > old.received_ns
+                ):
+                    expected = (
+                        DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
+                    )
+                    if (
+                        q.data_quality != expected
+                        or not q.ask
+                        or not q.bid
+                        or not q.bid_size
+                        or not q.ask_size
+                    ):
+                        self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
+                        return Update.INCOMPLETE
+                    if self._blocked.get(key, 0) >= q.timestamp_ns:
+                        return Update.CONFLICT
+                    history.append(observation)
+                    return Update.REOBSERVED
+                return Update.DUPLICATE
         expected = DataQuality.SYNTHETIC if self.synthetic else DataQuality.COMPLETE_FIELDS
         if q.data_quality != expected or not q.ask or not q.bid or not q.bid_size or not q.ask_size:
             self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
@@ -221,34 +277,78 @@ class MarketState:
         if history := self._quotes.get(key):
             self._blocked[key] = max(history[-1].quote.timestamp_ns, self._blocked.get(key, 0))
 
-    def latest(self, key: str, now_ns: int, max_age_ns: int) -> Observation | None:
-        if max_age_ns < 0:
+    def latest(
+        self, key: str, now_ns: int, max_observation_age_ns: int
+    ) -> Observation | None:
+        if max_observation_age_ns < 0:
             raise ValueError("negative freshness budget")
         if key in self._contracts and self._contracts[key].decision_end_ns <= now_ns:
             return None
         for item in reversed(self._quotes.get(key, ())):
-            if (item.available_ns or item.received_ns) <= now_ns:
-                if (
-                    item.quote.timestamp_ns > self._blocked.get(key, 0)
-                    and now_ns - item.quote.timestamp_ns <= max_age_ns
+            available = item.available_ns or item.received_ns
+            if available <= now_ns:
+                if item.quote.timestamp_ns <= self._blocked.get(key, 0):
+                    break
+                if observation_fresh(
+                    now_ns,
+                    requested_ns=item.requested_ns,
+                    received_ns=item.received_ns,
+                    available_ns=available,
+                    max_observation_age_ns=max_observation_age_ns,
                 ):
                     return item
                 break
         return None
 
     def synchronized(
-        self, underlying: str, option: str, *, now_ns: int, max_age_ns: int, max_skew_ns: int
+        self,
+        underlying: str,
+        option: str,
+        *,
+        now_ns: int,
+        max_observation_age_ns: int,
+        max_observation_skew_ns: int,
+        require_market_fresh: bool = False,
+        max_quote_change_age_ns: int | None = None,
+        max_quote_change_skew_ns: int | None = None,
     ) -> tuple[Observation, Observation] | None:
-        if min(max_age_ns, max_skew_ns) < 0:
+        if min(max_observation_age_ns, max_observation_skew_ns) < 0:
             raise ValueError("limits must be non-negative")
         c = self._contracts.get(option)
         if not c or c.underlying != underlying:
             return None
-        a = self.latest(underlying, now_ns, max_age_ns)
-        b = self.latest(option, now_ns, max_age_ns)
-        if a and b and abs(a.quote.timestamp_ns - b.quote.timestamp_ns) <= max_skew_ns:
-            return a, b
-        return None
+        a = self.latest(underlying, now_ns, max_observation_age_ns)
+        b = self.latest(option, now_ns, max_observation_age_ns)
+        if not a or not b:
+            return None
+        if (
+            observation_skew_ns(
+                a.requested_ns, a.received_ns, b.requested_ns, b.received_ns
+            )
+            > max_observation_skew_ns
+        ):
+            return None
+        if require_market_fresh:
+            if max_quote_change_age_ns is None or max_quote_change_skew_ns is None:
+                raise ValueError("market-fresh limits required")
+            if min(max_quote_change_age_ns, max_quote_change_skew_ns) < 0:
+                raise ValueError("limits must be non-negative")
+            if not (
+                market_fresh_event_times(
+                    now_ns,
+                    quote_change_ns=a.quote.timestamp_ns,
+                    max_quote_change_age_ns=max_quote_change_age_ns,
+                )
+                and market_fresh_event_times(
+                    now_ns,
+                    quote_change_ns=b.quote.timestamp_ns,
+                    max_quote_change_age_ns=max_quote_change_age_ns,
+                )
+                and quote_change_skew_ns(a.quote.timestamp_ns, b.quote.timestamp_ns)
+                <= max_quote_change_skew_ns
+            ):
+                return None
+        return a, b
 
     def clear_candles(self, key: str) -> None:
         self._candles.pop(key, None)

@@ -59,7 +59,7 @@ class Broker:
         self.calls.append(symbols)
         now = self.t.utc_now_ns()
         self.state.put_quote(
-            "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=SECOND
+            "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_provider_event_lag_ns=SECOND
         )
         self.t.advance(7)
         if self.mode == "timeout":
@@ -70,7 +70,19 @@ class Broker:
         if self.mode == "duplicate":
             return rows + rows
         if self.mode == "stale":
-            return (synthetic(symbols[0], now - 10 * SECOND, symbols[0]),)
+            # Quiet books: reuse last quote_change so wall-clock age exceeds the
+            # market-fresh baseline without inventing a newer source event.
+            rows = []
+            for symbol in symbols:
+                key = next(
+                    c.instrument_id
+                    for c in self.state._contracts.values()
+                    if c.option_symbol == symbol
+                )
+                item = self.state.latest(key, now, 10 * SECOND)
+                stamp = item.quote.timestamp_ns if item else now - 3 * SECOND
+                rows.append(synthetic(symbol, stamp, symbol))
+            return tuple(rows)
         if self.mode == "gap":
             self.state.invalidate()
         return rows
@@ -86,7 +98,7 @@ async def setup(names, **kw):
     state.replace(("SIM",), contracts)
     now = t.utc_now_ns()
     state.put_quote(
-        "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=20
+        "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_provider_event_lag_ns=20
     )
     poller = Poller(broker, budgets, state, Policy(position_ns=1, liquid_ns=2, other_ns=3, **kw))
     poller.replace(contracts, names[0])
@@ -120,7 +132,10 @@ def test_partial_missing_conflict_stale_and_timeout():
         broker.mode = "duplicate"
         assert (await p.step()).failure == Failure.MALFORMED
         broker.mode = "stale"
-        assert not (await p.step()).usable
+        # Age wall clock past the market-fresh quote-change budget, then reobserve.
+        t.advance(3 * SECOND)
+        stale = await p.step()
+        assert stale.usable and not stale.market_fresh
         broker.mode = "timeout"
         report = await p.step()
         assert report.attempts == 2 and report.failure == Failure.TIMEOUT
@@ -209,7 +224,7 @@ def test_auxiliary_change_does_not_refresh_or_reinstate_omitted_book():
         async def snapshots(symbols):
             now = t.utc_now_ns()
             broker.state.put_quote(
-                "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_age_ns=SECOND
+                "SIM", Observation(synthetic(timestamp_ns=now), now, "synthetic"), max_provider_event_lag_ns=SECOND
             )
             if broker.mode == "omit":
                 return ()
@@ -228,9 +243,14 @@ def test_auxiliary_change_does_not_refresh_or_reinstate_omitted_book():
         broker.get_option_snapshots = snapshots
         assert (await p.step()).usable == ("P",)
         first = p.state.latest("P", stamp, SECOND)
+        assert first is not None and first.quote.timestamp_ns == stamp
         t.advance(1)
         assert (await p.step()).usable == ("P",)
-        assert first is p.state.latest("P", t.utc_now_ns(), SECOND)
+        # Identical BBO on a new HTTP request is a reobservation, not a new quote-change.
+        second = p.state.latest("P", t.utc_now_ns(), SECOND)
+        assert second is not None and second is not first
+        assert second.quote.timestamp_ns == first.quote.timestamp_ns == stamp
+        assert second.requested_ns is not None and second.requested_ns > (first.requested_ns or 0)
         broker.mode = "omit"
         t.advance(1)
         assert (await p.step()).missing == ("P",)
