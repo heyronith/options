@@ -46,6 +46,37 @@ def coverage(views: list[int], slots: list[int], tails: list[int]) -> dict:
     )
 
 
+def pilot_gates(report: dict) -> dict[str, bool]:
+    """Owner-approved sampling thresholds. No execution or scaling authority."""
+    observed = report.get("post_warmup_excluding_recovery", {})
+    samples = observed.get("samples", 0)
+    slots = observed.get("admitted_count", 0)
+    recovery = report.get("reconnect_to_first_pair_ns")
+    return dict(
+        full_run=report.get("sample_count") == 130 and samples >= 105 and slots == 5 * samples,
+        availability=samples > 0 and 100 * observed.get("with_pairs", 0) >= 95 * samples,
+        synchronized=slots > 0 and 100 * observed.get("pair_count", 0) >= 80 * slots,
+        candles=samples > 0 and 100 * observed.get("candle_samples", 0) >= 95 * samples,
+        recovery=bool(
+            report.get("recovered")
+            and report.get("gap_blocked")
+            and recovery is not None
+            and 0 <= recovery <= 20 * SECOND
+        ),
+        connections=bool(
+            report.get("forced_reconnect")
+            and report.get("generations") == 2
+            and report.get("gaps") == 1
+            and report.get("overflows") == 0
+        ),
+        budget=bool(
+            report.get("paced")
+            and report.get("remaining_slots_at_peak", -1) >= 0
+            and not report.get("failures", {}).get("throttled")
+        ),
+    )
+
+
 async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict:
     """Use one already-authorized, warmed budget. No recording or order interfaces."""
     b = engine.budgets
@@ -204,6 +235,14 @@ async def exercise(engine: MarketRuntime, reconnect: Callable[[], None]) -> dict
         slots[5:65] + slots[65 + recovery_slots :],
         tails[5:65] + tails[65 + recovery_slots :],
     )
+    # Do not join streaks across a removed reconnect interval.
+    if recovery_slots:
+        segments = [
+            coverage(sampled[sl], slots[sl], tails[sl])
+            for sl in (slice(5, 65), slice(65 + recovery_slots, None))
+        ]
+        for key in ("longest_available_samples", "longest_empty_samples"):
+            steady[key] = max(part[key] for part in segments)
     result.update(
         post_warmup_excluding_recovery=steady,
         during_recovery=coverage(

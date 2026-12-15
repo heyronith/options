@@ -1,5 +1,64 @@
 # Project progress
 
+## December 15, 2026 — isolated AAPL and fixed five-contract production pilot
+
+**HOLD. No expansion.** Read the [production failure review](https://github.com/heyronith/options/pull/2#issuecomment-7739187215). Changes in `1743801` separate instrument defects from socket failure. `6771dbe3ff9d8df7435f0584cd4050fc2f0f5653` was the clean production test head. Both [push](https://github.com/heyronith/options/actions/runs/49571082003) and [PR](https://github.com/heyronith/options/actions/runs/49571097531) CI passed. The owner approved these pilot thresholds before the run. No trading, subscription, credential storage, raw capture or Phase 3 actions.
+
+### Protocol and decision
+
+The first authorized launch ended without a usable report. The local output reader treated combined output as a single JSON document and discarded it. Its authentication outcome and any measurements are unknown. The owner reported approving that prompt and explicitly authorized one additional challenge. Reading individual redacted status lines resolved the reporting issue. No automatic login retries. One verified in-memory session covered all measured stages using the same SDK and budgets via `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. No further login authorized.
+
+The measured session ran about 09:12–09:15 Chicago time. Duration was 178.589 s from exercise start to shutdown, including isolation and screening, with 130.196 s in the option pilot. The controller finished all 130 samples and reported incomplete with a degraded final state. Only aggregate diagnostics are retained. The gate calculation and its boundary tests were added after the run and checked against its aggregates. They have no execution or scaling authority.
+
+| Approved gate | Measured | Decision |
+|---|---:|---|
+| At least one fresh pair in ≥95% of evaluated samples | 44/124 (35.48%) | Fail |
+| ≥80% synchronized contract slots | 69/620 (11.13%) | Fail |
+| Current candle tail in ≥95% of evaluated samples | 121/124 (97.58%) | Pass |
+| Controlled recovery within 20 s | 1.679146 s to first fresh pair | Pass |
+| No unexplained reconnects | Two generations, one controlled gap | Pass |
+| Pacing and quota | Peak 156/240 option starts per 60 s, 84 spare | Pass |
+
+| One-second samples | Any pair | Synchronized slots | Current candle tail | Longest run with / without a pair | Candle count p50 / p95 / p99 / max |
+|---|---:|---:|---:|---:|---|
+| First 65 | 23/65 | 32/325 | 64/65 | 6 / 9 | 43 / 43 / 43 / 43 |
+| Last 65 | 21/65 | 37/325 | 62/65 | 3 / 5 | 44 / 44 / 44 / 44 |
+| Full pilot | 44/130 (33.85%) | 69/650 (10.62%) | 126/130 (96.92%) | 6 / 9 | 43 / 44 / 44 / 44 |
+| Recovery interval alone | 0/1 | 0/5 | 0/1 | 0 / 1 | 0 / 0 / 0 / 0 |
+| Excluding five warmup samples and recovery | 44/124 | 69/620 | 121/124 | 6 / 8 | 43 / 44 / 44 / 44 |
+
+One sample landed in the measured outage. The outage duration comes from a monotonic observer, independently of the sample count. The controller immediately blocked views on disconnect. The first generation closed after 113.540 s, including isolation, contract discovery and screening. The second started after about 1 s of backoff. Connection / subscription / depth recovery / first accepted book occurred at 234 / 371 / 633 / 1282 ms in generation one and 221 / 339 / 560 / 560 ms in generation two, relative to each start. The second generation lasted 64.096 s until controlled shutdown. Counts of available pairs per full-run sample at p50 / p95 / p99 / max were 0 / 2 / 4 / 4.
+
+### Attribution
+
+- Equity and depth first, with no option requests. Connected 35/35 samples, fresh 26/35 and 24/30 after warmup. Candle tail available 34/35, maximum 42. First 96 messages yielded 57 accepted and 39 future-dated, 21 suppression and 20 recovery transitions, one status notice. Signed ages ranged from −68.406 to 385.164 ms. Median was 10.257 ms and p95 was 254.741 ms. Delivery lag p50 / p95 / p99 / max was 0.274 / 0.532 / 110.126 / 110.126 ms.
+- Screened ten nearby strikes from 232 metadata-qualified December 18 AAPL monthly contracts. Three budgeted batches returned all 30 rows. Three observations were wide or thin. Nine contracts met the two-sided size ≥5 and spread ≤10% of ask rule on at least two screens. Selected five by qualifying count, relative spread and depth, without ranking by timestamp. No screening quote seeded decision state. Screen age p50 / p95 / p99 / max was 1357.377 / 2269.124 / 2604.239 / 2604.239 ms.
+- Across the session, 483 equity messages yielded 303 accepted and **180 future-dated (37.27%)**. This was the only observed equity rejection category. Generation one recorded 189 accepted, 124 future, 67 blocks, 67 local recoveries and two zero-drop status notices. Generation two recorded 114 accepted, 56 future, 40 blocks, 40 recoveries and one zero-drop notice. Minimum / maximum signed age by generation was −68.406 / 401.558 ms and −31.117 / 445.424 ms. The sole network event was the controlled receive interruption. Two invalidations correspond to the drill and final cancellation. No unknown disconnects, overflows, reported drops, identity errors, decode failures or final discovery/stream/bar errors. MQTT queue peak was one. The earlier generic failure cannot be reconstructed retrospectively.
+- During the option pilot the transport was connected in 129/130 samples, but equity was fresh in only 74/130. Of 650 sampled slots, 69 had pairs. The 581 misses comprised 275 without usable stock, 163 without a current option, 138 above one-second skew and five disconnected. These are mutually exclusive first-failing checks at sample time.
+- 320 option calls including the three screening calls. Pilot only: 317 attempts, one cancellation on shutdown, 316 batch reports, 157 multi-symbol received batches. No 429 or other option HTTP failures. The 316 reports comprised 252 incomplete, one obsolete and 63 complete. All 593 requested observations in those reports returned. Two obsolete rows were fenced, leaving 591 current-generation receipts (99.66%). State outcomes were 452 accepted, 45 duplicates, 94 stale (15.91% of 591). Of 497 accepted or duplicate observations, 160 lacked a usable stock, 148 exceeded skew and 189 were usable at processing (31.87% of 593). This is separate from sampled availability.
+
+| Distribution (ms except backlog) | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| MQTT signed receipt age | 483 | 13.799 | 278.348 | 385.164 | 445.424 |
+| MQTT callback to loop | 483 | 0.301 | 0.585 | 5.428 | 110.126 |
+| Pilot HTTP attempt including cancellation | 317 | 108.036 | 230.960 | 367.020 | 470.996 |
+| Budget wait | 317 | 0.000417 | 143.106 | 148.467 | 152.114 |
+| Processing | 316 | 0.189 | 0.394 | 0.455 | 0.543 |
+| Due symbols | 316 | 0 | 2 | 3 | 4 |
+| Option BBO age at receipt | 591 | 1345.117 | 2380.838 | 3192.884 | 4095.487 |
+| Stock age at usable pair | 189 | 327.482 | 616.910 | 721.920 | 758.412 |
+| Absolute source skew when fresh stock available, including stale options | 403 | 1049 | 2254 | 2920 | 3621 |
+
+### Clock and provider limitations
+
+[Webull's stream specification](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) defines the Basic message timestamp and quote levels. SDK 3.1.3 BasicResult converts the integer from milliseconds. Its age is not one-way network latency. [Option quote_time](https://developer.webull.com/apis/docs/reference/option-snapshot/) records the last bid/ask update. Repeating an unchanged book cannot make it newer. All two-second age, one-second skew and zero future tolerance limits remain intact.
+
+Immediately after the run, read-only `sntp -t 4 -n 3 time.apple.com` gave +82.864 ±46.988 ms. Three independent NTP exchanges to Apple time servers gave server-minus-host estimates of +82.982, +82.486 and +83.494 ms with round trips 48.285, 44.302 and 46.491 ms. These unauthenticated post-run checks suggest the Mac lagged enough to explain the apparent future stamps. They cannot establish the exact offset during the run or justify timestamp corrections. The clock was not changed. Source-to-source skew is independent of a common local clock offset, although clock errors can influence which books were available. No claim of permanent provider infeasibility. First verify host synchronization, then seek separate authorization for another same-size test. If skew persists, evaluate whether to restrict research to contemporaneously synchronized observations or stop the Webull-only pilot. No scaling or relaxed limits.
+
+[OpenAPI permissions](https://developer.webull.com/apis/docs/market-data-api/faq/) remain distinct from actual read access. No verified account-specific retention grant, historical bid/ask service or as-of chain query. [Ticks](https://developer.webull.com/apis/docs/reference/option-tick/) are trade prints. Keep raw collection and historical fill evaluation disabled. No merge or Phase 3.
+
+The production head passed 136 offline tests. After adding offline threshold checks the locked suite passed 137 tests, one existing Paho TLS warning. Ran `uv sync --extra dev --locked --python 3.12.13`, `uv lock --check --python 3.12.13`, `uv pip check`, `uv run --locked pytest -q`, disabled probe and risk assertions, diff checks and `.venv/bin/python scripts/scan.py`. New tests cover bounded redacted diagnostics, local suppression and recovery, snapshot conflicts, delayed messages, depth retries, identity failures, obsolete response counts, staged liquidity screening, threshold boundaries and failure to qualify.
+
 ## December 15, 2026 regular-session production exercise
 
 **Production gate failed.** The owner requested an early start around 08:44 Chicago time and the redundant 09:00 automation was deleted. The clean checkout and draft PR matched `dc67de5f01b04fdde41cd575e96eb25c1b8fdd75`. Both CI runs passed. Verified Python 3.12.13, SDK 3.1.3 and the offline risk assertions. One owner-approved in-memory Webull session ran `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. No repeat login, order operations or raw data retention.

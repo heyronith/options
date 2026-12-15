@@ -218,3 +218,43 @@ def test_staged_pilot_equity_first_fixed_liquidity_and_obsolete_screen():
 
     for mode in ("ok", "thin", "gap"):
         asyncio.run(run(mode))
+
+
+def test_approved_pilot_gates_include_boundaries_and_reject_missing_data():
+    from optionsbeta.market_data.validation import pilot_gates
+
+    assert not any(pilot_gates({}).values())
+    steady = dict(
+        samples=120, admitted_count=600, with_pairs=114, pair_count=480, candle_samples=114
+    )
+    r = dict(
+        post_warmup_excluding_recovery=steady,
+        sample_count=130,
+        recovered=True,
+        gap_blocked=True,
+        reconnect_to_first_pair_ns=20 * SECOND,
+        forced_reconnect=True,
+        generations=2,
+        gaps=1,
+        overflows=0,
+        paced=True,
+        remaining_slots_at_peak=0,
+        failures={},
+    )
+    assert all(pilot_gates(r).values())
+    for key in ("with_pairs", "pair_count", "candle_samples"):
+        assert not all(
+            pilot_gates(
+                dict(r, post_warmup_excluding_recovery=steady | {key: steady[key] - 1})
+            ).values()
+        )
+    for change in (
+        dict(generations=3),
+        dict(gap_blocked=False),
+        dict(sample_count=129),
+        dict(reconnect_to_first_pair_ns=20 * SECOND + 1),
+        dict(reconnect_to_first_pair_ns=None),
+        dict(failures={"throttled": 1}),
+        dict(paced=False),
+    ):
+        assert not all(pilot_gates(r | change).values())

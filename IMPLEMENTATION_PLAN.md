@@ -23,13 +23,13 @@ The offline implementation is available on `phase-02-market-data`. The following
 |---|---|---|
 | 2A | Bounded state, receipt and processing availability, current-only snapshots and continuous stock M1 coverage | `test_market_data_primitives.py`, `test_candles.py`, `test_runtime.py` |
 | 2B | Locked Webull SDK 3.1.3, read-only calls, failure classification and bounded workers | `test_sdk.py`, `test_broker.py` |
-| 2C | MQTT generation isolation, acknowledgement, HTTP recovery, gap and backpressure handling | `test_mqtt.py`, `test_stream_lifecycle.py`, `test_equity_stream.py`, `test_webull_phase2.py` |
+| 2C | MQTT generation isolation, acknowledgement, HTTP recovery, local book suppression, bounded diagnostics, gaps and backpressure | `test_stream_quality.py`, `test_mqtt.py`, `test_stream_lifecycle.py`, `test_equity_stream.py`, `test_webull_phase2.py` |
 | 2D | Paged contract validation, dated AAPL terms, OCC identity, variable increments and position-aware shortlist | `test_discovery.py` |
 | 2E | Paced quota windows, service-based admission, active monitoring, cooldown, partial coverage and retries | `test_polling.py`, `test_runtime.py` |
-| 2F | Opt-in, aggregate-only read-only validation with local credentials and a regular-session guard | `test_probe.py`, `test_validation.py` |
+| 2F | Opt-in read-only AAPL isolation and a fixed five-contract pilot with aggregate metrics and session guard | `test_probe.py`, `test_validation.py` |
 | 2G | Supervised ingestion and deterministic repeatable snapshots across replacement and controlled reconnect | `test_runtime.py`, `test_validation.py` |
 
-Production probes verified login, stock depth, MQTT decoding, contract pagination, option snapshots and the corrected trade-bar parsers. Phase 2 remains on hold pending integrated regular-session evidence, independent confirmation of the dated contract scope and identity matches, and resolution of data-use rights. Confirm fresh decision pairs before and after a controlled reconnect, multiple batches, age and latency distributions and quota headroom. Keep quote-based fill evaluation blocked without point-in-time chain and bid/ask data. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started.
+Production probes verified login, stock depth, MQTT decoding, contract pagination, option snapshots and the corrected trade-bar parsers. Phase 2 remains on hold for the independent review of regular-session evidence and resolution of usage rights. The December 18 AAPL scope requires renewed product and calendar checks before broader use. Do not expand the pilot until reliability passes and the owner authorizes expansion. Confirm fresh decision pairs before and after a controlled reconnect, multiple batches, age and latency distributions and quota headroom. Keep quote-based fill evaluation blocked without point-in-time chain and bid/ask data. Independent technical review and explicit owner merge permission are mandatory. Keep PR #2 open until then. Phase 3 has not started.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

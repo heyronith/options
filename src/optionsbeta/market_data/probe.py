@@ -31,7 +31,7 @@ from .runtime import MarketRuntime
 from .sdk import Failure, ProviderError, WebullHTTP, classify
 from .sessions import market_date
 from .state import identity, standard
-from .validation import exercise, session_window
+from .validation import exercise, pilot_gates, session_window
 from .webull_contracts import EQUITY_CLEARING, EXPIRY, documented_row, hundred
 from .webull_stream import depth_observation, snapshot_ids
 
@@ -467,6 +467,7 @@ async def diagnose(
             except Exception as exc:
                 result["runtime"] = {"status": "aborted", "failure": classify(exc).value}
             result["stream"] = engine.stream.journal.report()
+            result["gates"] = pilot_gates(result["runtime"])
             return result
         for name, check in (
             ("stock", stocks),
