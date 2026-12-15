@@ -719,6 +719,7 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
     )
     committed_identities: list[tuple] = []
     failed = 0
+    post_pressure_seq: list[int] = []
 
     def on_batch(batch) -> None:
         nonlocal failed
@@ -761,9 +762,12 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         # Before pressure: wait for drain of one complete valid frame.
         bridge.publish_measure(engine.measure(), runtime=engine)
         for _ in range(200):
-            loaded = load_committed(tmp_path / "data", fence=fence)
-            before_report = reconstruct_all(tmp_path / "data", fence=fence)
-            if any(v.evaluation_valid and v.frame_kind is FrameKind.PAIRED for v in before_report.views):
+            before_report = reconstruct_all(
+                tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+            )
+            if any(
+                v.evaluation_valid and v.frame_kind is FrameKind.PAIRED for v in before_report.views
+            ):
                 break
             await asyncio.sleep(0.02)
         else:
@@ -782,12 +786,30 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         for _ in range(200):
             await asyncio.sleep(0.02)
         bridge.publish_measure(engine.measure(), runtime=engine)
+        post_seq = bridge.stats.frames_attempted
+        post_pressure_seq.append(post_seq)
         for _ in range(200):
-            after_report = reconstruct_all(tmp_path / "data", fence=fence)
-            if sum(1 for v in after_report.views if v.evaluation_valid) >= 2:
+            after_report = reconstruct_all(
+                tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+            )
+            post = next((v for v in after_report.views if v.frame_seq == post_seq), None)
+            if (
+                post is not None
+                and post.evaluation_valid
+                and post.frame_kind is FrameKind.PAIRED
+            ):
                 break
             await asyncio.sleep(0.02)
-        bridge.close_run(runtime=engine, cutoff_ns=engine.measure().cutoff_ns)
+        else:
+            raise AssertionError(
+                f"post-pressure frame sequence {post_seq} must reconstruct as valid PAIRED"
+            )
+        coverage = engine.measure()
+        bridge.close_run(
+            runtime=engine,
+            cutoff_ns=coverage.cutoff_ns,
+            mono_ns=coverage.mono_ns,
+        )
         tap.close(wait=True)
         engine.stop()
         await asyncio.wait_for(task, timeout=5)
@@ -795,7 +817,10 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
     asyncio.run(scenario())
     assert failed == 0
     assert tap.stats.worker_failed == 0
+    assert tap.stats.undrained == 0, "worker must fully drain on close(wait=True)"
     assert bridge.stats.run_closed
+    assert post_pressure_seq, "post-pressure sequence must be recorded"
+    post_seq = post_pressure_seq[0]
     loaded = load_committed(tmp_path / "data", fence=fence)
     frames = [
         item.record
@@ -803,11 +828,36 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         if isinstance(item.record, StoredDecisionFrame) and not item.record.run_closed
     ]
     assert frames
-    report = reconstruct_all(tmp_path / "data", fence=fence)
-    assert report.termination == "closed"
-    # Complete valid frames exist before and after pressure (storage-loss frames may also exist).
-    valid = [v for v in report.views if v.evaluation_valid]
-    assert valid, "expected at least one complete valid reconstructed frame"
+    report = reconstruct_all(
+        tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+    )
+    # Closed only if every attempted measure is present; pressure drops => incomplete.
+    committed_seqs = {int(f.sequence) for f in frames}
+    expected_missing = tuple(
+        sorted(set(range(1, bridge.stats.frames_attempted + 1)) - committed_seqs)
+    )
+    assert report.missing_frame_sequences == expected_missing
+    if expected_missing:
+        assert report.termination == "incomplete"
+        assert not report.sequence_complete
+    else:
+        assert report.termination == "closed"
+        assert report.sequence_complete
+    invalid = [v for v in report.views if not v.evaluation_valid]
+    storage_loss_seqs = {
+        int(f.sequence)
+        for f in frames
+        if json.loads(getattr(f, "storage_loss_json", "[]") or "[]")
+    }
+    invalid_seqs = {v.frame_seq for v in invalid}
+    assert storage_loss_seqs <= invalid_seqs
+    assert report.frames_attempted == bridge.stats.frames_attempted
+    assert len(report.views) == len(frames)
+    assert bridge.stats.dropped > 0
+    post = next(v for v in report.views if v.frame_seq == post_seq)
+    assert post.evaluation_valid is True
+    assert post.frame_kind is FrameKind.PAIRED
+    assert post_seq not in invalid_seqs
     assert len(committed_identities) == len(set(committed_identities))
     assert len(loaded) == len(committed_identities)
 

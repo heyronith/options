@@ -1,5 +1,25 @@
 # Project progress
 
+## December 15, 2026 — PR #5 residual corrections (comment 7752329460)
+
+**Two narrowly scoped residuals** from [comment 7752329460](https://github.com/heyronith/options/pull/5#issuecomment-7752329460) after ACCEPT of substantive `bb9cb29` fixes. No architecture expansion.
+
+| # | Residual | Fix |
+|---|---|---|
+| 1 | Flat `termination` masks unclosed run A when closed run B sorts last; invented `close_run` cutoff=1 | `reconstruct_all` requires explicit `run_id`+`clock_domain_id` when multiple groups (reject ambiguous); single-group continuum only; watermark `lost_before` covers all-dropped; `close_run` uses paired runtime clock (never invents cutoff=1) |
+| 2 | B3 only asserted any valid frame (baseline satisfied) | Assert exact post-pressure `frame_seq` is valid `PAIRED`; exact missing vs attempted; invalid ⊇ storage-loss seqs; `undrained==0` after `close(wait=True)` |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 208 passed
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Submitted for final synthetic foundation acceptance. No merge/Phase 4 without owner authorization after ACCEPT.
+
 ## December 15, 2026 — PR #5 acceptance failures (comment 7751242550)
 
 **HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751242550](https://github.com/heyronith/options/pull/5#issuecomment-7751242550). Focused corrections only; acceptance criteria not weakened.

@@ -153,24 +153,30 @@ class RuntimeAnalyticsBridge:
         )
         return self.stats
 
-    def close_run(self, *, runtime: MarketRuntime, cutoff_ns: int | None = None) -> BridgeStats:
-        """Persist a durable run watermark so trailing losses are detectable offline."""
+    def close_run(
+        self,
+        *,
+        runtime: MarketRuntime,
+        cutoff_ns: int | None = None,
+        mono_ns: int | None = None,
+    ) -> BridgeStats:
+        """Persist a durable run watermark so trailing losses are detectable offline.
+
+        Timestamps are a real paired clock sample from ``runtime.clock`` unless the
+        caller supplies both ``cutoff_ns`` and ``mono_ns``. Never invents cutoff=1.
+        """
         if not runtime.state.synthetic:
             self.stats.denied += 1
             return self.stats
         if self.stats.run_closed:
             return self.stats
-        now = cutoff_ns if cutoff_ns is not None else 1
-        coverage = DualCoverage(
-            cutoff_ns=now,
-            mono_ns=now,
-            observational=(),
-            event_time=(),
-            clock_ok=True,
-        )
+        if cutoff_ns is None:
+            cutoff_ns = int(runtime.clock.utc_now_ns())
+        if mono_ns is None:
+            mono_ns = int(runtime.clock.monotonic_ns())
         self._frame_seq += 1
         frame_seq = self._frame_seq
-        session_date = _session_date(now)
+        session_date = _session_date(cutoff_ns)
         lost_before = _coalesce_intervals(list(self._pending_lost_frames))
         material = {
             "schema_version": 1,
@@ -183,11 +189,11 @@ class RuntimeAnalyticsBridge:
             "symbol": "__frame__",
             "instrument_id": f"frame-close-{frame_seq}",
             "frame_kind": FrameKind.NO_PAIR.value,
-            "cutoff_ns": now,
-            "mono_ns": now,
+            "cutoff_ns": cutoff_ns,
+            "mono_ns": mono_ns,
             "clock_ok": True,
-            "receipt_ns": now,
-            "available_ns": now,
+            "receipt_ns": cutoff_ns,
+            "available_ns": cutoff_ns,
             "stream_generation": None,
             "state_generation": None,
             "gap_id": None,

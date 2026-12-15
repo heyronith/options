@@ -411,7 +411,15 @@ def reconstruct_all(
     *,
     fence: RightsFence,
     frames_attempted: int | None = None,
+    run_id: str | None = None,
+    clock_domain_id: str | None = None,
 ) -> ReconstructionReport:
+    """Reconstruct one run/domain continuum.
+
+    Multi-run/domain stores are rejected unless ``run_id`` and
+    ``clock_domain_id`` select a single group — a later closed group must not
+    mask an earlier unclosed one via a flat termination flag.
+    """
     observations = load_committed(root, fence=fence)
     index = observation_index(observations)
     frames = [
@@ -427,49 +435,99 @@ def reconstruct_all(
             frame.cutoff_ns,
         )
     )
-    # Measure frames only for views; watermarks supply trusted termination.
-    measure_frames = [frame for frame in frames if not frame.run_closed]
+    by_group: dict[tuple[str, str], list[StoredDecisionFrame]] = {}
+    for frame in frames:
+        by_group.setdefault((frame.run_id, frame.clock_domain_id), []).append(frame)
+
+    if (run_id is None) ^ (clock_domain_id is None):
+        raise ValueError("run_id and clock_domain_id must be provided together")
+    if run_id is not None and clock_domain_id is not None:
+        key = (run_id, clock_domain_id)
+        if key not in by_group:
+            if by_group:
+                raise ValueError(
+                    f"no decision frames for run_id={run_id!r} clock_domain_id={clock_domain_id!r}"
+                )
+            # Empty store: allow selection while polling for first commit.
+            if frames_attempted and frames_attempted > 0:
+                missing = tuple(range(1, frames_attempted + 1))
+                return ReconstructionReport(
+                    views=(),
+                    missing_frame_sequences=missing,
+                    lost_intervals=lost_intervals(missing),
+                    frames_attempted=frames_attempted,
+                    termination="incomplete",
+                )
+            return ReconstructionReport(
+                views=(),
+                missing_frame_sequences=(),
+                lost_intervals=(),
+                frames_attempted=frames_attempted,
+                termination="unknown",
+            )
+        selected_groups = {key: by_group[key]}
+    elif len(by_group) > 1:
+        raise ValueError(
+            "ambiguous multi-run/domain reconstruction; pass run_id and clock_domain_id"
+        )
+    else:
+        selected_groups = by_group
+
+    group_frames = next(iter(selected_groups.values()), [])
+    measure_frames = [frame for frame in group_frames if not frame.run_closed]
     views = tuple(reconstruct_frame(frame, observations=index) for frame in measure_frames)
 
     missing: list[int] = []
     termination = "unknown"
     attempted_resolved = frames_attempted
-    by_group: dict[tuple[str, str], list[StoredDecisionFrame]] = {}
-    for frame in frames:
-        by_group.setdefault((frame.run_id, frame.clock_domain_id), []).append(frame)
 
-    for _key, group in by_group.items():
-        watermarks = [frame for frame in group if frame.run_closed]
-        measures = [frame for frame in group if not frame.run_closed]
-        present = [int(frame.sequence) for frame in measures]
-        if watermarks:
-            attempted = max(int(frame.attempted_so_far) for frame in watermarks)
-            termination = "closed"
-        else:
-            attempted = max(
-                (int(frame.attempted_so_far) for frame in measures),
-                default=frames_attempted,
-            )
-            if attempted is not None and (not measures or max(present, default=0) < attempted):
-                termination = "incomplete"
-            else:
-                termination = "unknown"
-        if frames_attempted is not None:
-            attempted = max(attempted or 0, frames_attempted)
-        attempted_resolved = attempted
-        group_missing = list(missing_sequences(present, attempted=attempted))
-        # Expand lost_before intervals announced on committed frames.
-        for frame in measures:
+    if not group_frames:
+        if frames_attempted and frames_attempted > 0:
+            missing = list(range(1, frames_attempted + 1))
+            termination = "incomplete"
+            attempted_resolved = frames_attempted
+        return ReconstructionReport(
+            views=(),
+            missing_frame_sequences=tuple(missing),
+            lost_intervals=lost_intervals(tuple(missing)),
+            frames_attempted=attempted_resolved,
+            termination=termination,
+        )
+
+    watermarks = [frame for frame in group_frames if frame.run_closed]
+    measures = measure_frames
+    present = [int(frame.sequence) for frame in measures]
+    if watermarks:
+        attempted = max(int(frame.attempted_so_far) for frame in watermarks)
+        termination = "closed"
+        # Watermark lost_before covers trailing/all-dropped measure sequences.
+        for frame in watermarks:
             for start, end in _parse_lost_before_intervals(frame.lost_before_json):
                 for seq in range(start, end + 1):
-                    if seq not in present and seq not in group_missing:
-                        group_missing.append(seq)
-        missing.extend(group_missing)
-
-    if not frames and frames_attempted and frames_attempted > 0:
-        missing = list(range(1, frames_attempted + 1))
-        termination = "incomplete"
-        attempted_resolved = frames_attempted
+                    if seq not in present and seq not in missing:
+                        missing.append(seq)
+    else:
+        attempted = max(
+            (int(frame.attempted_so_far) for frame in measures),
+            default=frames_attempted,
+        )
+        if attempted is not None and (not measures or max(present, default=0) < attempted):
+            termination = "incomplete"
+        else:
+            termination = "unknown"
+    if frames_attempted is not None:
+        attempted = max(attempted or 0, frames_attempted)
+    attempted_resolved = attempted
+    group_missing = list(missing_sequences(present, attempted=attempted))
+    for frame in measures:
+        for start, end in _parse_lost_before_intervals(frame.lost_before_json):
+            for seq in range(start, end + 1):
+                if seq not in present and seq not in group_missing:
+                    group_missing.append(seq)
+    for seq in missing:
+        if seq not in group_missing:
+            group_missing.append(seq)
+    missing = group_missing
 
     missing_sorted = tuple(sorted(set(missing)))
     if termination == "closed" and missing_sorted:

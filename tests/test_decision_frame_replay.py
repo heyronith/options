@@ -453,6 +453,97 @@ def test_run_watermark_detects_trailing_loss_without_caller_attempted(tmp_path: 
     assert len(report.views) == 1
 
 
+def test_ambiguous_multi_run_reconstruction_rejected(tmp_path: Path) -> None:
+    """Unclosed run A must not be masked by closed run B via a flat termination flag."""
+    import pytest
+
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    producer = TrustedSyntheticProducer(fence)
+    publisher.publish(
+        [
+            producer.decision_frame(
+                sequence=1,
+                cutoff_ns=1000,
+                mono_ns=100,
+                run_id="A",
+                attempted_so_far=1,
+            )
+        ]
+    )
+    publisher.publish(
+        [
+            producer.decision_frame(
+                sequence=1,
+                cutoff_ns=2000,
+                mono_ns=200,
+                run_id="B",
+                attempted_so_far=1,
+            )
+        ]
+    )
+    publisher.publish(
+        [
+            producer.decision_frame(
+                sequence=2,
+                cutoff_ns=3000,
+                mono_ns=300,
+                run_id="B",
+                frame_kind=FrameKind.NO_PAIR,
+                attempted_so_far=1,
+                run_closed=True,
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="ambiguous multi-run/domain"):
+        reconstruct_all(tmp_path / "data", fence=fence)
+
+    report_a = reconstruct_all(
+        tmp_path / "data", fence=fence, run_id="A", clock_domain_id="synth-domain"
+    )
+    assert report_a.termination == "unknown"
+    assert not report_a.sequence_complete
+    assert len(report_a.views) == 1
+
+    report_b = reconstruct_all(
+        tmp_path / "data", fence=fence, run_id="B", clock_domain_id="synth-domain"
+    )
+    assert report_b.termination == "closed"
+    assert report_b.sequence_complete
+    assert len(report_b.views) == 1
+
+
+def test_watermark_all_measure_frames_dropped(tmp_path: Path) -> None:
+    """All-dropped measures with only a watermark remain incomplete offline."""
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    producer = TrustedSyntheticProducer(fence)
+    publisher.publish(
+        [
+            producer.decision_frame(
+                sequence=4,
+                cutoff_ns=4000,
+                mono_ns=400,
+                run_id="r",
+                frame_kind=FrameKind.NO_PAIR,
+                attempted_so_far=3,
+                run_closed=True,
+                lost_before_json="[[1,3]]",
+            )
+        ]
+    )
+    report = reconstruct_all(tmp_path / "data", fence=fence)
+    assert report.termination == "incomplete"
+    assert report.missing_frame_sequences == (1, 2, 3)
+    assert report.lost_intervals == ((1, 3),)
+    assert report.views == ()
+    assert not report.sequence_complete
+
+
 def test_candle_content_revision_not_generation_proxy(tmp_path: Path) -> None:
     """Same-interval OHLC change bumps revision via content digest (C3)."""
     fence = make_fence(tmp_path / "catalog.json")
