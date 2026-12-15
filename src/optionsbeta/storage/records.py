@@ -57,8 +57,12 @@ class StoredUnderlyingQuote(ImmutableModel):
 
     @model_validator(mode="after")
     def validate_order(self) -> StoredUnderlyingQuote:
-        if self.available_ns < self.receipt_ns:
-            raise ValueError("available_ns must be >= receipt_ns")
+        validate_snapshot_causality(
+            request_ns=self.request_ns,
+            receipt_ns=self.receipt_ns,
+            available_ns=self.available_ns,
+            cutoff_ns=self.cutoff_ns,
+        )
         if self.bid is not None and self.ask is not None and self.ask < self.bid:
             raise ValueError("ask must not be below bid")
         if self.provenance is Provenance.TRUSTED_SYNTHETIC and not self.trust_token:
@@ -107,8 +111,14 @@ class StoredOptionQuote(ImmutableModel):
 
     @model_validator(mode="after")
     def validate_order(self) -> StoredOptionQuote:
-        if self.available_ns < self.receipt_ns:
-            raise ValueError("available_ns must be >= receipt_ns")
+        validate_snapshot_causality(
+            request_ns=self.request_ns,
+            receipt_ns=self.receipt_ns,
+            available_ns=self.available_ns,
+            cutoff_ns=self.cutoff_ns,
+        )
+        if self.terms_effective_ns > self.source_ns:
+            raise ValueError("contract terms must be effective at or before source_ns")
         if self.bid is not None and self.ask is not None and self.ask < self.bid:
             raise ValueError("ask must not be below bid")
         if self.provenance is Provenance.TRUSTED_SYNTHETIC and not self.trust_token:
@@ -150,14 +160,29 @@ class StoredCandle(ImmutableModel):
     def validate_candle(self) -> StoredCandle:
         if self.end_ns <= self.start_ns:
             raise ValueError("candle end_ns must be after start_ns")
-        if self.available_ns < self.receipt_ns:
-            raise ValueError("available_ns must be >= receipt_ns")
+        if self.availability_ns < self.end_ns:
+            raise ValueError("candle availability_ns must be >= end_ns (complete interval)")
+        if not (self.receipt_ns <= self.available_ns <= self.cutoff_ns):
+            raise ValueError("candle receipt/available/cutoff causality violated")
         if self.provenance is Provenance.TRUSTED_SYNTHETIC and not self.trust_token:
             raise ValueError("trusted_synthetic requires trust_token")
         return self
 
 
 StoredRecord = StoredUnderlyingQuote | StoredOptionQuote | StoredCandle
+
+
+def validate_snapshot_causality(
+    *,
+    request_ns: int | None,
+    receipt_ns: int,
+    available_ns: int,
+    cutoff_ns: int,
+) -> None:
+    if request_ns is not None and not (request_ns <= receipt_ns):
+        raise ValueError("request_ns must be <= receipt_ns")
+    if not (receipt_ns <= available_ns <= cutoff_ns):
+        raise ValueError("receipt_ns <= available_ns <= cutoff_ns required")
 
 
 def decimal_to_str(value: Decimal | None) -> str | None:

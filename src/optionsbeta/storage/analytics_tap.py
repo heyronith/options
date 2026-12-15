@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import queue
 import threading
 import time
 from collections import deque
@@ -12,7 +11,7 @@ from typing import Callable
 
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.records import StoredRecord
-from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.rights import RightsFence, Sink
 
 
 class TapResult(StrEnum):
@@ -22,39 +21,56 @@ class TapResult(StrEnum):
     DENIED = "denied"
 
 
+@dataclass(frozen=True, slots=True)
+class QueuedRecord:
+    record: StoredRecord
+    size_bytes: int
+    sequence: int
+    symbol: str
+
+
 @dataclass(slots=True)
 class TapStats:
     accepted: int = 0
     dropped_gap: int = 0
     denied: int = 0
     closed: int = 0
+    worker_failed: int = 0
     bytes_enqueued: int = 0
-    gaps: list[str] = field(default_factory=list)
+    undrained: int = 0
+    gap_sequences: deque[tuple[str, int]] = field(default_factory=lambda: deque(maxlen=256))
+    failed_sequences: deque[tuple[str, int]] = field(default_factory=lambda: deque(maxlen=256))
 
 
 class AnalyticsTap:
     """Independent bounded queue for analytical persistence.
 
     Critical EventBus fan-out must not register this tap as a subscriber.
+    ``on_batch`` is required — silent no-op consumption is rejected.
     """
 
     def __init__(
         self,
         *,
         fence: RightsFence,
+        on_batch: Callable[[list[StoredRecord]], None],
         budgets: StorageBudgets | None = None,
-        on_batch: Callable[[list[StoredRecord]], None] | None = None,
+        max_record_bytes: int = 65536,
     ) -> None:
+        if on_batch is None:
+            raise ValueError("on_batch callback is required")
         self._fence = fence
         self._budgets = budgets or StorageBudgets()
         self._on_batch = on_batch
-        self._queue: deque[StoredRecord] = deque()
+        self._max_record_bytes = max_record_bytes
+        self._queue: deque[QueuedRecord] = deque()
         self._bytes = 0
         self._closed = False
         self._lock = threading.Lock()
         self.stats = TapStats()
         self._worker: threading.Thread | None = None
         self._wake = threading.Event()
+        self._join_thread: threading.Thread | None = None
 
     def start_worker(self) -> None:
         if self._worker is not None:
@@ -62,12 +78,23 @@ class AnalyticsTap:
         self._worker = threading.Thread(target=self._run_worker, name="analytics-tap", daemon=True)
         self._worker.start()
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = False) -> None:
+        """Signal shutdown. Owner loop never blocks; optional background join."""
         with self._lock:
             self._closed = True
+            self.stats.undrained = len(self._queue)
         self._wake.set()
-        if self._worker is not None:
+        if wait and self._worker is not None:
             self._worker.join(timeout=self._budgets.shutdown_drain_timeout_ms / 1000)
+            return
+        if self._worker is not None and self._join_thread is None:
+
+            def _join() -> None:
+                assert self._worker is not None
+                self._worker.join(timeout=self._budgets.shutdown_drain_timeout_ms / 1000)
+
+            self._join_thread = threading.Thread(target=_join, name="analytics-tap-join", daemon=True)
+            self._join_thread.start()
 
     def try_enqueue(self, record: StoredRecord) -> TapResult:
         """Nonblocking enqueue from the owner loop. Never awaits disk IO."""
@@ -82,28 +109,37 @@ class AnalyticsTap:
                 self.stats.denied += 1
             return TapResult.DENIED
 
-        payload_bytes = len(repr(record).encode("utf-8"))
+        size_bytes = estimate_record_bytes(record)
+        if size_bytes > self._max_record_bytes:
+            with self._lock:
+                self.stats.denied += 1
+            return TapResult.DENIED
+
+        queued = QueuedRecord(
+            record=record,
+            size_bytes=size_bytes,
+            sequence=record.sequence,
+            symbol=record.symbol,
+        )
         with self._lock:
             if self._closed:
                 self.stats.closed += 1
                 return TapResult.CLOSED
             if (
                 len(self._queue) >= self._budgets.analytics_queue_max_items
-                or self._bytes + payload_bytes > self._budgets.analytics_queue_max_bytes
+                or self._bytes + size_bytes > self._budgets.analytics_queue_max_bytes
             ):
-                gap = f"gap-{time.time_ns()}-{record.sequence}"
                 self.stats.dropped_gap += 1
-                self.stats.gaps.append(gap)
+                self.stats.gap_sequences.append((record.symbol, record.sequence))
                 return TapResult.DROPPED_GAP
-            self._queue.append(record)
-            self._bytes += payload_bytes
+            self._queue.append(queued)
+            self._bytes += size_bytes
             self.stats.accepted += 1
-            self.stats.bytes_enqueued += payload_bytes
+            self.stats.bytes_enqueued += size_bytes
         self._wake.set()
         return TapResult.ACCEPTED
 
     def drain_once(self) -> list[StoredRecord]:
-        """Test helper: synchronously drain up to one batch without a worker."""
         return self._take_batch()
 
     def _take_batch(self) -> list[StoredRecord]:
@@ -111,16 +147,23 @@ class AnalyticsTap:
         batch_bytes = 0
         with self._lock:
             while self._queue:
-                if (
+                nxt = self._queue[0]
+                if batch and (
                     len(batch) >= self._budgets.batch_max_rows
-                    or batch_bytes >= self._budgets.batch_max_bytes
+                    or batch_bytes + nxt.size_bytes > self._budgets.batch_max_bytes
                 ):
                     break
+                if not batch and nxt.size_bytes > self._budgets.batch_max_bytes:
+                    # Single oversized item relative to batch cap: drop with gap accounting.
+                    item = self._queue.popleft()
+                    self._bytes = max(0, self._bytes - item.size_bytes)
+                    self.stats.dropped_gap += 1
+                    self.stats.gap_sequences.append((item.symbol, item.sequence))
+                    continue
                 item = self._queue.popleft()
-                size = len(repr(item).encode("utf-8"))
-                self._bytes = max(0, self._bytes - size)
-                batch.append(item)
-                batch_bytes += size
+                self._bytes = max(0, self._bytes - item.size_bytes)
+                batch.append(item.record)
+                batch_bytes += item.size_bytes
         return batch
 
     def _run_worker(self) -> None:
@@ -131,20 +174,23 @@ class AnalyticsTap:
                 batch = self._take_batch()
                 if not batch:
                     break
-                if self._on_batch is not None:
-                    try:
-                        # Compression/IO happens off the owner loop.
-                        self._on_batch(batch)
-                    except Exception:
-                        # Worker faults must not propagate into the owner loop.
-                        # Gaps/failures are visible via stats; critical bus is separate.
-                        with self._lock:
-                            self.stats.gaps.append(f"worker-fault-{time.time_ns()}")
-                        continue
+                try:
+                    self._on_batch(batch)
+                except Exception:
+                    with self._lock:
+                        self.stats.worker_failed += 1
+                        for record in batch:
+                            self.stats.failed_sequences.append((record.symbol, record.sequence))
+                            self.stats.dropped_gap += 1
+                            self.stats.gap_sequences.append((record.symbol, record.sequence))
+                    continue
             with self._lock:
                 if self._closed and not self._queue:
+                    self.stats.undrained = 0
                     return
+                if self._closed:
+                    self.stats.undrained = len(self._queue)
 
 
 def estimate_record_bytes(record: StoredRecord) -> int:
-    return len(repr(record).encode("utf-8"))
+    return len(record.model_dump_json().encode("utf-8"))

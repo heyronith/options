@@ -16,6 +16,7 @@ def test_manifest_atomic_merge(tmp_path: Path) -> None:
         row_count=3,
         producer_run_id="run",
         byte_size=10,
+        content_hash="h1",
     )
     store.publish(CommitManifest(manifest_id="m1", schema_version=1, entries=(first,)))
     second = ManifestEntry(
@@ -27,12 +28,9 @@ def test_manifest_atomic_merge(tmp_path: Path) -> None:
         row_count=4,
         producer_run_id="run",
         byte_size=11,
+        content_hash="h2",
     )
     store.publish(CommitManifest(manifest_id="m2", schema_version=1, entries=(second,)))
     loaded = store.load()
     assert loaded is not None
     assert len(loaded.entries) == 2
-    assert store.committed_paths("a") == [
-        tmp_path / "datasets/a/part-1.parquet",
-        tmp_path / "datasets/a/part-2.parquet",
-    ]

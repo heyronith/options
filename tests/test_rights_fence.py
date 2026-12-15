@@ -4,46 +4,60 @@ from pathlib import Path
 
 import pytest
 
-from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink
+from optionsbeta.storage.factory import make_fence
+from optionsbeta.storage.producer import TrustedSyntheticProducer
+from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink, SyntheticCatalog
 
 
 def test_default_deny_real_and_unknown(tmp_path: Path) -> None:
-    fence = RightsFence()
+    fence = make_fence(tmp_path / "catalog.json")
     with pytest.raises(RightsDenied):
         fence.allow_persist(Provenance.REAL, Sink.SQLITE)
     with pytest.raises(RightsDenied):
         fence.allow_persist(Provenance.UNKNOWN, Sink.PARQUET)
     with pytest.raises(RightsDenied):
-        fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.TEMP)
+        fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.TEMP, trust_token="seal:sha256:" + "0" * 64)
 
 
-def test_trusted_synthetic_requires_fence_token() -> None:
-    fence = RightsFence()
-    token = fence.mark_trusted_synthetic("trusted-synthetic:fixture-a")
-    fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.SQLITE, trust_token=token)
+def test_content_bound_seal_and_fresh_process_restart(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "catalog.json"
+    fence = make_fence(catalog_path)
+    record = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000)
+    fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.PARQUET, trust_token=record.trust_token)
+
+    # Fresh process: new fence loads durable catalog.
+    fence2 = make_fence(catalog_path)
+    fence2.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.PARQUET, trust_token=record.trust_token)
+
+    # Forged/reusable arbitrary token rejected.
+    with pytest.raises(RightsDenied):
+        fence2.allow_persist(
+            Provenance.TRUSTED_SYNTHETIC,
+            Sink.PARQUET,
+            trust_token="seal:sha256:" + "a" * 64,
+        )
+
+
+def test_fake_g1_marker_cannot_unlock_real(tmp_path: Path) -> None:
+    evidence = tmp_path / "g1.txt"
+    evidence.write_text(
+        "G1_RIGHTS_EVIDENCE_RECORDED\nscope: local-research-only\n",
+        encoding="utf-8",
+    )
+    fence = RightsFence(
+        catalog=SyntheticCatalog(tmp_path / "catalog.json"),
+        allow_real_market_persistence=True,
+        rights_evidence_path=evidence,
+    )
+    with pytest.raises(RightsDenied, match="3E"):
+        fence.allow_persist(Provenance.REAL, Sink.PARQUET)
+
+
+def test_label_alone_insufficient(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
     with pytest.raises(RightsDenied):
         fence.allow_persist(
             Provenance.TRUSTED_SYNTHETIC,
             Sink.SQLITE,
             trust_token="trusted-synthetic:forged",
         )
-
-
-def test_real_requires_g1_evidence_file(tmp_path: Path) -> None:
-    evidence = tmp_path / "g1.txt"
-    evidence.write_text("incomplete", encoding="utf-8")
-    fence = RightsFence(allow_real_market_persistence=True, rights_evidence_path=evidence)
-    with pytest.raises(RightsDenied):
-        fence.allow_persist(Provenance.REAL, Sink.PARQUET)
-
-    evidence.write_text(
-        "G1_RIGHTS_EVIDENCE_RECORDED\nscope: local-research-only\n",
-        encoding="utf-8",
-    )
-    fence.allow_persist(Provenance.REAL, Sink.PARQUET)
-
-
-def test_label_alone_is_insufficient() -> None:
-    fence = RightsFence()
-    with pytest.raises(ValueError):
-        fence.mark_trusted_synthetic("synthetic")

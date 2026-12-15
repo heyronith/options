@@ -1,5 +1,42 @@
 # Project progress
 
+## December 15, 2026 — Phase 3A–3D review corrections (comment 7746086878)
+
+**HOLD merge addressed on PR #4.** Independent review [comment 7746086878](https://github.com/heyronith/options/pull/4#issuecomment-7746086878) required five targeted completions within the existing architecture. Corrections pushed to `phase-03-synthetic-storage` for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.
+
+| # | Finding | Correction |
+|---|---|---|
+| 1 | Weak rights / reusable tokens / SQLite bypass / DuckDB unfenced | Removed real-write unlock for 3A–3D; content-bound seals + durable `SyntheticCatalog`; reject real/unknown at every sink/read; typed `OperationalStateKey` only; DuckDB seal validation |
+| 2 | Non-idempotent Parquet / no orphan recovery / unverified reads | Stable `batch_content_hash` keys; explicit Arrow schemas; checksum+schema verify; path safety; conflicting-hash reject; `cleanup_orphans`; crash/retry tests |
+| 3 | Collapsed provenance / incomplete replay | `ReplayObservation` keeps full provenance; underlying+option+candle load; causality `request≤receipt≤available≤cutoff`; availability order + stable tie-break; bounded bus replay |
+| 4 | No MarketRuntime bridge; enqueue-only latency | `RuntimeAnalyticsBridge` + `tests/test_storage_runtime_integration.py`; required `on_batch`; bounded gaps/shutdown; integrated loop + publish latency |
+| 5 | Post-write budgets; ambiguous journal | Preventive `_reserve_write` (db+wal+shm); DuckDB `max_temp_directory_size`; durable ack before stand-in side effects; crash/restart journal tests |
+
+### Validation commands and results
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **178 passed**, 1 existing Paho TLS warning; scan passed. Integration test printed `integrated_loop_p50_ms≈0.41`, `integrated_loop_p95_ms≈1.25` (synthetic MarketRuntime + bridge + bus + slow worker).
+
+### Latency (synthetic, n=500, local)
+
+| Metric | Value (ms) |
+|---|---:|
+| baseline p50 / p95 / p99 | 0.000042 / 0.000125 / 0.000334 |
+| enqueue-only p50 / p95 / p99 | 0.00275 / 0.004 / 0.0132 |
+| integrated publish p50 / p95 / p99 | 13.27 / 16.45 / 16.83 |
+| MarketRuntime integrated loop p50 / p95 | ~0.41 / ~1.25 |
+
+Integrated publish = accepted enqueue start → Parquet publish complete (worker path). Loop metric from `tests/test_storage_runtime_integration.py` (measure + bridge + critical bus + slow worker). Not a production certification; synthetic only.
+
+### G1 / non-goals unchanged
+
+G1 remains open (`docs/G1_RIGHTS_INVESTIGATION.md`). No Cloudflare/R2, no real persistence, no authenticated Webull, no orders, no Phase 4, no merge without owner authorization after re-review.
+
 ## December 15, 2026 — Phase 3A–3D synthetic foundation implementation
 
 **Implementation PR (synthetic foundation only).** Plan PR #3 merged at `b8a5a82` after acceptance [comment 7744776088](https://github.com/heyronith/options/pull/3#issuecomment-7744776088). Branch `phase-03-synthetic-storage` implements 3A–3D per approved [PHASE3_PLAN.md](PHASE3_PLAN.md).
@@ -13,7 +50,7 @@
 | 3C | `AnalyticsTap` nonblocking owner-loop enqueue; **not** an EventBus subscriber; isolation tests with risk/OMS stand-ins |
 | 3D | DuckDB manifest-backed queries, replay loader through existing `EventBus`/`ReplayClock`, latency bench, config defaults, G1 public-docs investigation |
 
-### Validation commands and results
+### Validation commands and results (pre-correction head `ca98d91`)
 
 ```text
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv sync --extra dev --extra storage --locked
@@ -24,17 +61,11 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage p
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
 ```
 
-Observed: **177 passed**, 1 existing Paho TLS warning; probe `disabled`; storage defaults `enabled=false`, `allow_real_market_persistence=false`, `r2.enabled=false`; scan passed.
+Observed: **177 passed**, 1 existing Paho TLS warning; probe `disabled`; storage defaults `enabled=false`, `allow_real_market_persistence=false`, `r2.enabled=false`; scan passed. Superseded by review-correction section above (178 passed).
 
-### Latency baseline (synthetic tap, n=2000, local)
+### Latency baseline (synthetic tap, n=2000, local) — superseded
 
-| Metric | Value (ms) |
-|---|---:|
-| baseline p50 / p95 / p99 | ~0.000042 / ~0.000084 / ~0.000084 |
-| tap enqueue p50 / p95 / p99 | ~0.0046 / ~0.0059 / ~0.0088 |
-| tap mean | ~0.0049 |
-
-Accepted enqueues capped by queue budget (1024/2000) as designed; remaining attempts accounted as gaps. Not a claim about MarketRuntime production loop latency.
+Enqueue-only baselines recorded at first submission; see correction section for integrated publish metrics.
 
 ### Dependencies
 
@@ -53,7 +84,7 @@ Public-doc review in [docs/G1_RIGHTS_INVESTIGATION.md](docs/G1_RIGHTS_INVESTIGAT
 
 ### Next step
 
-Independent review of this implementation PR. Do not merge without owner authorization after review.
+Independent re-review of corrected PR #4. Do not merge without owner authorization after review.
 
 ## December 15, 2026 — Phase 3 plan amended for review findings 1–5
 

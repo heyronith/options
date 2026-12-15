@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Measure owner-loop enqueue latency with and without storage tap enabled.
+"""Measure owner-loop latency: baseline vs storage-enabled integrated path.
 
 Synthetic-only. Does not touch Webull, R2, or real market data.
+Reports isolated enqueue and a lightweight integrated publish path.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from pathlib import Path
 
 from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
 from optionsbeta.storage.budgets import StorageBudgets
+from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.fixtures import make_trusted_underlying
-from optionsbeta.storage.rights import RightsFence
+from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -24,42 +26,70 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def measure(n: int = 2000) -> dict[str, float]:
-    fence = RightsFence()
+def measure(n: int = 500) -> dict[str, float]:
+    root = Path("data/bench-synth")
+    root.mkdir(parents=True, exist_ok=True)
+    fence = make_fence(root / "catalog.json")
     budgets = StorageBudgets(free_space_reserve_bytes=1)
+    publisher = LocalParquetPublisher(root / "parquet", fence=fence, budgets=budgets)
+
     baseline: list[float] = []
     for i in range(n):
         record = make_trusted_underlying(fence, sequence=i, available_ns=10_000 + i)
         t0 = time.perf_counter_ns()
-        _ = record.available_ns  # stand-in owner-loop work without storage
+        _ = record.available_ns
         baseline.append((time.perf_counter_ns() - t0) / 1e6)
 
-    tap = AnalyticsTap(fence=fence, budgets=budgets, on_batch=lambda _batch: None)
-    enabled: list[float] = []
+    batches: list[int] = []
+    integrated: list[float] = []
+    pending_starts_ns: list[int] = []
+
+    def on_batch(batch) -> None:
+        publisher.publish(batch)
+        done_ns = time.perf_counter_ns()
+        for _ in batch:
+            if not pending_starts_ns:
+                break
+            start_ns = pending_starts_ns.pop(0)
+            integrated.append((done_ns - start_ns) / 1e6)
+        batches.append(len(batch))
+
+    tap = AnalyticsTap(fence=fence, budgets=budgets, on_batch=on_batch)
+    tap.start_worker()
+    enqueue_only: list[float] = []
     accepted = 0
     for i in range(n):
         record = make_trusted_underlying(fence, sequence=i, available_ns=20_000 + i)
         t0 = time.perf_counter_ns()
         result = tap.try_enqueue(record)
-        enabled.append((time.perf_counter_ns() - t0) / 1e6)
+        enqueue_only.append((time.perf_counter_ns() - t0) / 1e6)
         if result is TapResult.ACCEPTED:
             accepted += 1
-    tap.close()
+            pending_starts_ns.append(t0)
+    # Integrated: wait for worker drain (bounded).
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and tap.stats.accepted > sum(batches):
+        time.sleep(0.01)
+    tap.close(wait=True)
     return {
         "n": float(n),
         "accepted": float(accepted),
+        "published_rows": float(sum(batches)),
         "baseline_p50_ms": _percentile(baseline, 50),
         "baseline_p95_ms": _percentile(baseline, 95),
         "baseline_p99_ms": _percentile(baseline, 99),
-        "tap_p50_ms": _percentile(enabled, 50),
-        "tap_p95_ms": _percentile(enabled, 95),
-        "tap_p99_ms": _percentile(enabled, 99),
-        "tap_mean_ms": statistics.fmean(enabled),
+        "enqueue_p50_ms": _percentile(enqueue_only, 50),
+        "enqueue_p95_ms": _percentile(enqueue_only, 95),
+        "enqueue_p99_ms": _percentile(enqueue_only, 99),
+        "enqueue_mean_ms": statistics.fmean(enqueue_only) if enqueue_only else 0.0,
+        "integrated_publish_p50_ms": _percentile(integrated, 50),
+        "integrated_publish_p95_ms": _percentile(integrated, 95),
+        "integrated_publish_p99_ms": _percentile(integrated, 99),
+        "integrated_publish_mean_ms": statistics.fmean(integrated) if integrated else 0.0,
     }
 
 
 def main() -> None:
-    Path("data").mkdir(exist_ok=True)
     stats = measure()
     for key, value in stats.items():
         print(f"{key}={value}")

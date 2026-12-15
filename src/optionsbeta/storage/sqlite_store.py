@@ -1,10 +1,12 @@
-"""Minimal SQLite operational journal with durable ack and size caps."""
+"""Minimal SQLite operational journal with durable ack and preventive caps."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,6 @@ from optionsbeta.storage.budgets import (
     BudgetExceeded,
     StorageBudgets,
     ensure_free_space,
-    ensure_path_within_cap,
 )
 from optionsbeta.storage.rights import Provenance, RightsFence, Sink
 
@@ -35,7 +36,8 @@ _MIGRATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
                 payload_json TEXT NOT NULL,
                 provenance TEXT NOT NULL,
                 trust_token TEXT,
-                created_ns INTEGER NOT NULL
+                created_ns INTEGER NOT NULL,
+                status TEXT NOT NULL
             )
             """,
             """
@@ -65,11 +67,32 @@ _MIGRATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+class JournalStatus(StrEnum):
+    COMMITTED = "committed"
+    FAILED = "failed"
+
+
+class OperationalStateKey(StrEnum):
+    MODE = "mode"
+    GENERATION = "generation"
+    CHECKPOINT = "checkpoint"
+    LAST_GAP = "last_gap"
+
+
+_ALLOWED_STATE: dict[OperationalStateKey, set[str]] = {
+    OperationalStateKey.MODE: {"offline_replay", "paper", "shadow"},
+    OperationalStateKey.GENERATION: set(),  # digits only
+    OperationalStateKey.CHECKPOINT: set(),  # opaque short token
+    OperationalStateKey.LAST_GAP: set(),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class JournalAck:
     event_key: str
     rowid: int
     created_ns: int
+    status: JournalStatus
 
 
 class OperationalJournalUnavailable(RuntimeError):
@@ -122,6 +145,29 @@ class SqliteOperationalStore:
             raise OperationalJournalUnavailable("operational journal is not open")
         return self._conn
 
+    def _aggregate_size(self) -> int:
+        total = 0
+        for candidate in (
+            self._path,
+            Path(f"{self._path}-wal"),
+            Path(f"{self._path}-shm"),
+        ):
+            if candidate.exists():
+                total += candidate.stat().st_size
+        return total
+
+    def _enforce_size_cap(self) -> None:
+        total = self._aggregate_size()
+        if total > self._budgets.sqlite_max_bytes:
+            raise BudgetExceeded(
+                f"sqlite aggregate size {total} exceeds cap {self._budgets.sqlite_max_bytes}"
+            )
+
+    def _reserve_write(self, approx_bytes: int) -> None:
+        ensure_free_space(self._path.parent, self._budgets)
+        if self._aggregate_size() + approx_bytes > self._budgets.sqlite_max_bytes:
+            raise BudgetExceeded("sqlite write reservation would exceed cap")
+
     def _apply_migrations(self) -> None:
         conn = self._require()
         conn.execute(
@@ -155,20 +201,6 @@ class SqliteOperationalStore:
                     pass
                 raise
 
-    def _enforce_size_cap(self) -> None:
-        total = 0
-        for candidate in (
-            self._path,
-            Path(f"{self._path}-wal"),
-            Path(f"{self._path}-shm"),
-        ):
-            if candidate.exists():
-                total += candidate.stat().st_size
-        if total > self._budgets.sqlite_max_bytes:
-            raise BudgetExceeded(
-                f"sqlite aggregate size {total} exceeds cap {self._budgets.sqlite_max_bytes}"
-            )
-
     def durable_append(
         self,
         *,
@@ -178,18 +210,35 @@ class SqliteOperationalStore:
         provenance: Provenance,
         trust_token: str | None = None,
     ) -> JournalAck:
-        """Persist one critical record and durable-ack before returning."""
+        """Persist one critical record and durable-ack before returning.
+
+        Reconciles by stable ``event_key``: a prior COMMITTED row is returned;
+        a prior FAILED row may be retried.
+        """
         self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
+        if len(payload_json) > 4096:
+            raise ValueError("operational payload too large")
         conn = self._require()
-        ensure_free_space(self._path.parent, self._budgets)
+        existing = self.get_event(event_key)
+        if existing is not None:
+            if existing["status"] == JournalStatus.COMMITTED.value:
+                return JournalAck(
+                    event_key=event_key,
+                    rowid=int(existing["id"]),
+                    created_ns=int(existing["created_ns"]),
+                    status=JournalStatus.COMMITTED,
+                )
+        self._reserve_write(len(payload_json) + 512)
         created_ns = time.time_ns()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if existing is not None and existing["status"] == JournalStatus.FAILED.value:
+                conn.execute("DELETE FROM event_journal WHERE event_key = ?", (event_key,))
             cur = conn.execute(
                 """
                 INSERT INTO event_journal(
-                    event_key, kind, payload_json, provenance, trust_token, created_ns
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    event_key, kind, payload_json, provenance, trust_token, created_ns, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_key,
@@ -198,13 +247,18 @@ class SqliteOperationalStore:
                     provenance.value,
                     trust_token,
                     created_ns,
+                    JournalStatus.COMMITTED.value,
                 ),
             )
             conn.execute("COMMIT")
-            # synchronous=FULL makes COMMIT durable on this connection.
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             self._enforce_size_cap()
-            return JournalAck(event_key=event_key, rowid=int(cur.lastrowid), created_ns=created_ns)
+            return JournalAck(
+                event_key=event_key,
+                rowid=int(cur.lastrowid),
+                created_ns=created_ns,
+                status=JournalStatus.COMMITTED,
+            )
         except BudgetExceeded:
             try:
                 conn.execute("ROLLBACK")
@@ -216,13 +270,39 @@ class SqliteOperationalStore:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
+            # Record failed outcome when possible for unambiguous reconciliation.
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO event_journal(
+                        event_key, kind, payload_json, provenance, trust_token, created_ns, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(event_key) DO UPDATE SET status=excluded.status
+                    """,
+                    (
+                        event_key,
+                        kind,
+                        payload_json,
+                        provenance.value,
+                        trust_token,
+                        created_ns,
+                        JournalStatus.FAILED.value,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise OperationalJournalUnavailable(str(exc)) from exc
 
     def get_event(self, event_key: str) -> dict[str, Any] | None:
         conn = self._require()
         row = conn.execute(
             """
-            SELECT event_key, kind, payload_json, provenance, trust_token, created_ns
+            SELECT id, event_key, kind, payload_json, provenance, trust_token, created_ns, status
             FROM event_journal WHERE event_key = ?
             """,
             (event_key,),
@@ -230,20 +310,39 @@ class SqliteOperationalStore:
         if row is None:
             return None
         return {
-            "event_key": row[0],
-            "kind": row[1],
-            "payload_json": row[2],
-            "provenance": row[3],
-            "trust_token": row[4],
-            "created_ns": row[5],
+            "id": row[0],
+            "event_key": row[1],
+            "kind": row[2],
+            "payload_json": row[3],
+            "provenance": row[4],
+            "trust_token": row[5],
+            "created_ns": row[6],
+            "status": row[7],
         }
 
-    def set_state(self, key: str, value: str) -> None:
+    def set_state(
+        self,
+        key: OperationalStateKey,
+        value: str,
+        *,
+        provenance: Provenance,
+        trust_token: str | None,
+    ) -> None:
+        """Typed bounded operational metadata only — never market payloads."""
+        self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
+        if not isinstance(key, OperationalStateKey):
+            raise ValueError("system_state key must be OperationalStateKey")
+        if not isinstance(value, str) or not value or len(value) > 64 or not value.isascii():
+            raise ValueError("system_state value must be a short ASCII string")
+        allowed = _ALLOWED_STATE[key]
+        if allowed and value not in allowed:
+            raise ValueError(f"invalid value for {key.value}")
+        if key is OperationalStateKey.GENERATION and not value.isdigit():
+            raise ValueError("generation must be digits")
+        if any(token in value.lower() for token in ("bid", "ask", "quote", "strike", "option")):
+            raise ValueError("system_state must not contain market-shaped tokens")
+        self._reserve_write(len(value) + 128)
         conn = self._require()
-        # system_state is operational metadata; treat as trusted-synthetic only via empty payload path
-        # Callers must not store market observations here.
-        if "bid" in value.lower() or "ask" in value.lower():
-            raise RightsDeniedMarketShape("system_state must not store market bid/ask payloads")
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
@@ -251,13 +350,21 @@ class SqliteOperationalStore:
                 INSERT INTO system_state(key, value, updated_ns) VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ns=excluded.updated_ns
                 """,
-                (key, value, time.time_ns()),
+                (key.value, value, time.time_ns()),
             )
             conn.execute("COMMIT")
-        except sqlite3.Error:
-            conn.execute("ROLLBACK")
+            self._enforce_size_cap()
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
-
-class RightsDeniedMarketShape(ValueError):
-    """Defensive rejection of market-shaped operational state payloads."""
+    def get_state(self, key: OperationalStateKey) -> str | None:
+        conn = self._require()
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key = ?",
+            (key.value,),
+        ).fetchone()
+        return None if row is None else str(row[0])

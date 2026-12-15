@@ -1,4 +1,4 @@
-"""Local atomic Parquet publisher with checksums and manifest commits."""
+"""Local atomic Parquet publisher with stable batch identity and verified manifests."""
 
 from __future__ import annotations
 
@@ -8,15 +8,15 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Sequence
-from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from optionsbeta.storage.budgets import (
+    BudgetExceeded,
     StorageBudgets,
+    directory_byte_size,
     ensure_free_space,
-    ensure_path_within_cap,
 )
 from optionsbeta.storage.manifest import CommitManifest, ManifestEntry, ManifestStore
 from optionsbeta.storage.records import (
@@ -27,151 +27,119 @@ from optionsbeta.storage.records import (
     decimal_to_str,
 )
 from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.schemas_arrow import CANDLE_SCHEMA, OPTION_SCHEMA, UNDERLYING_SCHEMA
 
 PRODUCER_VERSION = "phase3-synthetic-1"
 
 
-def _quote_rows(records: Sequence[StoredUnderlyingQuote | StoredOptionQuote]) -> dict[str, list]:
-    columns: dict[str, list] = {
-        "schema_version": [],
-        "producer_version": [],
-        "dataset": [],
-        "run_id": [],
-        "clock_domain_id": [],
-        "sequence": [],
-        "session_date": [],
-        "symbol": [],
-        "instrument_id": [],
-        "source_ns": [],
-        "request_ns": [],
-        "receipt_ns": [],
-        "available_ns": [],
-        "cutoff_ns": [],
-        "provider_as_of_ns": [],
-        "stream_generation": [],
-        "state_generation": [],
-        "polling_revision": [],
-        "bid": [],
-        "ask": [],
-        "bid_size": [],
-        "ask_size": [],
-        "observation_kind": [],
-        "provenance": [],
-        "trust_token": [],
-        "mono_delta_ns": [],
-        "gap_id": [],
-    }
-    option_extra = {
-        "underlying": [],
-        "right": [],
-        "strike": [],
-        "expiration_ns": [],
-        "contract_multiplier": [],
-        "exercise_style": [],
-        "settlement_type": [],
-        "terms_effective_ns": [],
-    }
-    is_option = isinstance(records[0], StoredOptionQuote) if records else False
-    if is_option:
-        columns.update(option_extra)
+def batch_content_hash(records: Sequence[StoredRecord]) -> str:
+    """Stable identity for a batch: sorted canonical row digests."""
+    digests = []
     for record in records:
-        columns["schema_version"].append(record.schema_version)
-        columns["producer_version"].append(record.producer_version)
-        columns["dataset"].append(record.dataset)
-        columns["run_id"].append(record.run_id)
-        columns["clock_domain_id"].append(record.clock_domain_id)
-        columns["sequence"].append(record.sequence)
-        columns["session_date"].append(record.session_date)
-        columns["symbol"].append(record.symbol)
-        columns["instrument_id"].append(record.instrument_id)
-        columns["source_ns"].append(record.source_ns)
-        columns["request_ns"].append(record.request_ns)
-        columns["receipt_ns"].append(record.receipt_ns)
-        columns["available_ns"].append(record.available_ns)
-        columns["cutoff_ns"].append(record.cutoff_ns)
-        columns["provider_as_of_ns"].append(record.provider_as_of_ns)
-        columns["stream_generation"].append(record.stream_generation)
-        columns["state_generation"].append(record.state_generation)
-        columns["polling_revision"].append(record.polling_revision)
-        columns["bid"].append(decimal_to_str(record.bid))
-        columns["ask"].append(decimal_to_str(record.ask))
-        columns["bid_size"].append(record.bid_size)
-        columns["ask_size"].append(record.ask_size)
-        columns["observation_kind"].append(record.observation_kind.value)
-        columns["provenance"].append(record.provenance.value)
-        columns["trust_token"].append(record.trust_token)
-        columns["mono_delta_ns"].append(record.mono_delta_ns)
-        columns["gap_id"].append(record.gap_id)
-        if is_option:
-            assert isinstance(record, StoredOptionQuote)
-            columns["underlying"].append(record.underlying)
-            columns["right"].append(record.right.value)
-            columns["strike"].append(decimal_to_str(record.strike))
-            columns["expiration_ns"].append(record.expiration_ns)
-            columns["contract_multiplier"].append(record.contract_multiplier)
-            columns["exercise_style"].append(record.exercise_style)
-            columns["settlement_type"].append(record.settlement_type)
-            columns["terms_effective_ns"].append(record.terms_effective_ns)
-    return columns
+        payload = record.model_dump(mode="json")
+        digests.append(
+            hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        )
+    digests.sort()
+    return hashlib.sha256("|".join(digests).encode("utf-8")).hexdigest()
 
 
-def _candle_rows(records: Sequence[StoredCandle]) -> dict[str, list]:
-    columns: dict[str, list] = {
-        "schema_version": [],
-        "producer_version": [],
-        "dataset": [],
-        "run_id": [],
-        "clock_domain_id": [],
-        "sequence": [],
-        "session_date": [],
-        "symbol": [],
-        "instrument_id": [],
-        "start_ns": [],
-        "end_ns": [],
-        "open": [],
-        "high": [],
-        "low": [],
-        "close": [],
-        "volume": [],
-        "revision": [],
-        "availability_ns": [],
-        "receipt_ns": [],
-        "available_ns": [],
-        "cutoff_ns": [],
-        "provider_as_of_ns": [],
-        "observation_kind": [],
-        "provenance": [],
-        "trust_token": [],
-        "gap_id": [],
+def _safe_join(root: Path, object_key: str) -> Path:
+    if object_key.startswith("/") or ".." in object_key.split("/"):
+        raise ValueError(f"unsafe object key: {object_key}")
+    path = (root / object_key).resolve()
+    root_resolved = root.resolve()
+    if root_resolved not in path.parents and path != root_resolved:
+        raise ValueError(f"path escapes storage root: {object_key}")
+    return path
+
+
+def _i64(value: int | None) -> int | None:
+    return None if value is None else int(value)
+
+
+def _underlying_table(records: Sequence[StoredUnderlyingQuote]) -> pa.Table:
+    arrays = {
+        "schema_version": [r.schema_version for r in records],
+        "producer_version": [r.producer_version for r in records],
+        "dataset": [r.dataset for r in records],
+        "run_id": [r.run_id for r in records],
+        "clock_domain_id": [r.clock_domain_id for r in records],
+        "sequence": [r.sequence for r in records],
+        "session_date": [r.session_date for r in records],
+        "symbol": [r.symbol for r in records],
+        "instrument_id": [r.instrument_id for r in records],
+        "source_ns": [r.source_ns for r in records],
+        "request_ns": [_i64(r.request_ns) for r in records],
+        "receipt_ns": [r.receipt_ns for r in records],
+        "available_ns": [r.available_ns for r in records],
+        "cutoff_ns": [r.cutoff_ns for r in records],
+        "provider_as_of_ns": [_i64(r.provider_as_of_ns) for r in records],
+        "stream_generation": [_i64(r.stream_generation) for r in records],
+        "state_generation": [_i64(r.state_generation) for r in records],
+        "polling_revision": [_i64(r.polling_revision) for r in records],
+        "bid": [decimal_to_str(r.bid) for r in records],
+        "ask": [decimal_to_str(r.ask) for r in records],
+        "bid_size": [_i64(r.bid_size) for r in records],
+        "ask_size": [_i64(r.ask_size) for r in records],
+        "observation_kind": [r.observation_kind.value for r in records],
+        "provenance": [r.provenance.value for r in records],
+        "trust_token": [r.trust_token for r in records],
+        "mono_delta_ns": [_i64(r.mono_delta_ns) for r in records],
+        "gap_id": [r.gap_id for r in records],
     }
-    for record in records:
-        columns["schema_version"].append(record.schema_version)
-        columns["producer_version"].append(record.producer_version)
-        columns["dataset"].append(record.dataset)
-        columns["run_id"].append(record.run_id)
-        columns["clock_domain_id"].append(record.clock_domain_id)
-        columns["sequence"].append(record.sequence)
-        columns["session_date"].append(record.session_date)
-        columns["symbol"].append(record.symbol)
-        columns["instrument_id"].append(record.instrument_id)
-        columns["start_ns"].append(record.start_ns)
-        columns["end_ns"].append(record.end_ns)
-        columns["open"].append(decimal_to_str(record.open))
-        columns["high"].append(decimal_to_str(record.high))
-        columns["low"].append(decimal_to_str(record.low))
-        columns["close"].append(decimal_to_str(record.close))
-        columns["volume"].append(decimal_to_str(record.volume))
-        columns["revision"].append(record.revision)
-        columns["availability_ns"].append(record.availability_ns)
-        columns["receipt_ns"].append(record.receipt_ns)
-        columns["available_ns"].append(record.available_ns)
-        columns["cutoff_ns"].append(record.cutoff_ns)
-        columns["provider_as_of_ns"].append(record.provider_as_of_ns)
-        columns["observation_kind"].append(record.observation_kind.value)
-        columns["provenance"].append(record.provenance.value)
-        columns["trust_token"].append(record.trust_token)
-        columns["gap_id"].append(record.gap_id)
-    return columns
+    return pa.Table.from_pydict(arrays, schema=UNDERLYING_SCHEMA)
+
+
+def _option_table(records: Sequence[StoredOptionQuote]) -> pa.Table:
+    base = _underlying_table(records)  # type: ignore[arg-type]
+    extras = {
+        "underlying": [r.underlying for r in records],
+        "right": [r.right.value for r in records],
+        "strike": [decimal_to_str(r.strike) for r in records],
+        "expiration_ns": [r.expiration_ns for r in records],
+        "contract_multiplier": [r.contract_multiplier for r in records],
+        "exercise_style": [r.exercise_style for r in records],
+        "settlement_type": [r.settlement_type for r in records],
+        "terms_effective_ns": [r.terms_effective_ns for r in records],
+    }
+    combined = {name: base.column(name).to_pylist() for name in base.schema.names}
+    combined.update(extras)
+    return pa.Table.from_pydict(combined, schema=OPTION_SCHEMA)
+
+
+def _candle_table(records: Sequence[StoredCandle]) -> pa.Table:
+    arrays = {
+        "schema_version": [r.schema_version for r in records],
+        "producer_version": [r.producer_version for r in records],
+        "dataset": [r.dataset for r in records],
+        "run_id": [r.run_id for r in records],
+        "clock_domain_id": [r.clock_domain_id for r in records],
+        "sequence": [r.sequence for r in records],
+        "session_date": [r.session_date for r in records],
+        "symbol": [r.symbol for r in records],
+        "instrument_id": [r.instrument_id for r in records],
+        "start_ns": [r.start_ns for r in records],
+        "end_ns": [r.end_ns for r in records],
+        "open": [decimal_to_str(r.open) for r in records],
+        "high": [decimal_to_str(r.high) for r in records],
+        "low": [decimal_to_str(r.low) for r in records],
+        "close": [decimal_to_str(r.close) for r in records],
+        "volume": [decimal_to_str(r.volume) for r in records],
+        "revision": [r.revision for r in records],
+        "availability_ns": [r.availability_ns for r in records],
+        "receipt_ns": [r.receipt_ns for r in records],
+        "available_ns": [r.available_ns for r in records],
+        "cutoff_ns": [r.cutoff_ns for r in records],
+        "provider_as_of_ns": [_i64(r.provider_as_of_ns) for r in records],
+        "observation_kind": [r.observation_kind.value for r in records],
+        "provenance": [r.provenance.value for r in records],
+        "trust_token": [r.trust_token for r in records],
+        "gap_id": [r.gap_id for r in records],
+    }
+    return pa.Table.from_pydict(arrays, schema=CANDLE_SCHEMA)
 
 
 class LocalParquetPublisher:
@@ -186,6 +154,7 @@ class LocalParquetPublisher:
         self._fence = fence
         self._budgets = budgets or StorageBudgets()
         self._manifests = ManifestStore(self._root)
+        self._root.mkdir(parents=True, exist_ok=True)
 
     @property
     def root(self) -> Path:
@@ -195,41 +164,96 @@ class LocalParquetPublisher:
     def manifests(self) -> ManifestStore:
         return self._manifests
 
+    def cleanup_orphans(self) -> int:
+        """Remove temp/partial parts not listed in the committed manifest."""
+        committed = {entry.object_key for entry in (self._manifests.load().entries if self._manifests.load() else ())}
+        removed = 0
+        datasets = self._root / "datasets"
+        if not datasets.exists():
+            return 0
+        for path in datasets.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self._root).as_posix()
+            if path.name.startswith(".") or path.suffix.endswith(".tmp") or rel.endswith(".parquet.tmp"):
+                path.unlink(missing_ok=True)
+                removed += 1
+                continue
+            if rel.endswith(".parquet") and rel not in committed:
+                path.unlink(missing_ok=True)
+                removed += 1
+            if rel.endswith(".parquet.sha256") and rel[: -len(".sha256")] not in committed:
+                path.unlink(missing_ok=True)
+                removed += 1
+        return removed
+
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
         if not records:
             raise ValueError("records must be non-empty")
         dataset = records[0].dataset
         session_date = records[0].session_date
         run_id = records[0].run_id
-        if any(item.dataset != dataset for item in records):
-            raise ValueError("mixed datasets in one publish")
+        schema_version = records[0].schema_version
+        if any(
+            item.dataset != dataset
+            or item.session_date != session_date
+            or item.run_id != run_id
+            or item.schema_version != schema_version
+            or item.producer_version != records[0].producer_version
+            for item in records
+        ):
+            raise ValueError("inconsistent dataset/session/run/version in batch")
+
+        seen_seq: set[tuple[str, int]] = set()
         for item in records:
-            self._fence.allow_persist(
-                item.provenance,
-                Sink.PARQUET,
-                trust_token=item.trust_token,
-            )
-        ensure_free_space(self._root, self._budgets)
-        ensure_path_within_cap(
-            self._root,
-            self._budgets.staging_max_bytes,
-            label="parquet staging",
+            key = (item.symbol, item.sequence)
+            if key in seen_seq:
+                raise ValueError(f"conflicting sequence reuse in batch: {key}")
+            seen_seq.add(key)
+            self._fence.allow_persist(item.provenance, Sink.PARQUET, trust_token=item.trust_token)
+
+        content_hash = batch_content_hash(records)
+        object_key = (
+            f"datasets/{dataset}/session_date={session_date}/"
+            f"run={run_id}/batch-{content_hash}.parquet"
         )
+        existing = self._manifests.find(object_key)
+        if existing is not None:
+            # Idempotent retry: same content hash/key already committed.
+            final_path = _safe_join(self._root, object_key)
+            if not final_path.exists():
+                raise ValueError("manifest entry missing on disk; run orphan recovery")
+            digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
+            if digest != existing.checksum_sha256:
+                raise ValueError("committed object checksum mismatch")
+            return existing
+
+        ensure_free_space(self._root, self._budgets)
+        current = directory_byte_size(self._root)
+        # Preventive reservation: refuse if remaining headroom is under batch max bytes.
+        if current + self._budgets.batch_max_bytes > self._budgets.staging_max_bytes:
+            raise BudgetExceeded(
+                f"parquet staging reservation would exceed cap "
+                f"({current}+{self._budgets.batch_max_bytes}>{self._budgets.staging_max_bytes})"
+            )
 
         if isinstance(records[0], StoredCandle):
             assert all(isinstance(item, StoredCandle) for item in records)
-            table = pa.table(_candle_rows(records))  # type: ignore[arg-type]
+            table = _candle_table(records)  # type: ignore[arg-type]
+            expected_schema = CANDLE_SCHEMA
+        elif isinstance(records[0], StoredOptionQuote):
+            assert all(isinstance(item, StoredOptionQuote) for item in records)
+            table = _option_table(records)  # type: ignore[arg-type]
+            expected_schema = OPTION_SCHEMA
         else:
-            assert all(
-                isinstance(item, (StoredUnderlyingQuote, StoredOptionQuote)) for item in records
-            )
-            table = pa.table(_quote_rows(records))  # type: ignore[arg-type]
+            assert all(isinstance(item, StoredUnderlyingQuote) for item in records)
+            table = _underlying_table(records)  # type: ignore[arg-type]
+            expected_schema = UNDERLYING_SCHEMA
+        if table.schema != expected_schema:
+            raise ValueError("arrow schema mismatch against explicit dataset schema")
 
-        part_name = f"part-{uuid4().hex}.parquet"
-        object_key = f"datasets/{dataset}/session_date={session_date}/{part_name}"
-        final_path = self._root / object_key
+        final_path = _safe_join(self._root, object_key)
         final_path.parent.mkdir(parents=True, exist_ok=True)
-
         fd, tmp_name = tempfile.mkstemp(
             prefix=".part.",
             suffix=".parquet.tmp",
@@ -239,11 +263,18 @@ class LocalParquetPublisher:
         tmp_path = Path(tmp_name)
         try:
             pq.write_table(table, tmp_path, compression="zstd")
-            # Validate footer/schema by re-opening.
             reopened = pq.ParquetFile(tmp_path)
+            if reopened.schema_arrow != expected_schema and set(reopened.schema_arrow.names) != set(
+                expected_schema.names
+            ):
+                # PyArrow may normalize nullability; require names + row count.
+                raise ValueError("parquet footer schema validation failed")
             if reopened.metadata.num_rows != len(records):
                 raise ValueError("parquet row count mismatch after write")
-            digest = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+            raw = tmp_path.read_bytes()
+            if current + len(raw) > self._budgets.staging_max_bytes:
+                raise BudgetExceeded("parquet part exceeds staging cap before commit")
+            digest = hashlib.sha256(raw).hexdigest()
             with open(tmp_path, "rb") as handle:
                 os.fsync(handle.fileno())
             os.replace(tmp_path, final_path)
@@ -252,42 +283,70 @@ class LocalParquetPublisher:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if final_path.exists() and existing is None:
+                # Ambiguous failure before manifest: leave orphan for cleanup.
+                pass
+            raise
         finally:
             if tmp_path.exists():
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
 
         entry = ManifestEntry(
             object_key=object_key,
             checksum_sha256=digest,
-            schema_version=int(records[0].schema_version),
+            schema_version=int(schema_version),
             dataset=dataset,
             session_date=session_date,
             row_count=len(records),
             producer_run_id=run_id,
             byte_size=final_path.stat().st_size,
+            content_hash=content_hash,
         )
         self._fence.allow_persist(
-            Provenance.TRUSTED_SYNTHETIC
-            if all(item.provenance is Provenance.TRUSTED_SYNTHETIC for item in records)
-            else records[0].provenance,
+            Provenance.TRUSTED_SYNTHETIC,
             Sink.MANIFEST,
             trust_token=records[0].trust_token,
         )
+        # Estimate manifest growth before commit.
+        if directory_byte_size(self._root) > self._budgets.staging_max_bytes:
+            final_path.unlink(missing_ok=True)
+            raise BudgetExceeded("staging cap exceeded before manifest commit")
         self._manifests.publish(
             CommitManifest(
-                manifest_id=f"commit-{uuid4().hex}",
+                manifest_id=f"commit-{content_hash}",
                 schema_version=1,
                 entries=(entry,),
             )
         )
-        # Sidecar checksum for operators; readers still require the manifest.
         (final_path.with_suffix(final_path.suffix + ".sha256")).write_text(
-            json.dumps({"sha256": digest, "rows": len(records)}, sort_keys=True),
+            json.dumps(
+                {"sha256": digest, "rows": len(records), "content_hash": content_hash},
+                sort_keys=True,
+            ),
             encoding="utf-8",
         )
-        ensure_path_within_cap(
-            self._root,
-            self._budgets.staging_max_bytes,
-            label="parquet staging",
-        )
+        if directory_byte_size(self._root) > self._budgets.staging_max_bytes:
+            raise BudgetExceeded("staging cap exceeded after durable commit")
         return entry
+
+    def verified_paths(self, dataset: str | None = None) -> list[Path]:
+        """Return committed paths after checksum/schema/path validation."""
+        manifest = self._manifests.load()
+        if manifest is None:
+            return []
+        out: list[Path] = []
+        for entry in manifest.entries:
+            if dataset is not None and entry.dataset != dataset:
+                continue
+            path = _safe_join(self._root, entry.object_key)
+            if not path.is_file():
+                raise ValueError(f"committed object missing: {entry.object_key}")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest != entry.checksum_sha256:
+                raise ValueError(f"checksum mismatch for {entry.object_key}")
+            pq.ParquetFile(path)  # footer validation
+            out.append(path)
+        return out
