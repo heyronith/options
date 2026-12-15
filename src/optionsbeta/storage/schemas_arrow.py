@@ -1,0 +1,103 @@
+"""Explicit Arrow schemas for Parquet datasets (no pa.table inference)."""
+
+from __future__ import annotations
+
+import pyarrow as pa
+
+_STRING = pa.string()
+_I64 = pa.int64()
+_I32 = pa.int32()
+
+
+def _f(name: str, typ: pa.DataType, nullable: bool = False) -> pa.Field:
+    return pa.field(name, typ, nullable=nullable)
+
+
+UNDERLYING_SCHEMA = pa.schema(
+    [
+        _f("schema_version", _I32),
+        _f("producer_version", _STRING),
+        _f("dataset", _STRING),
+        _f("run_id", _STRING),
+        _f("clock_domain_id", _STRING),
+        _f("sequence", _I64),
+        _f("session_date", _STRING),
+        _f("symbol", _STRING),
+        _f("instrument_id", _STRING),
+        _f("source_ns", _I64),
+        _f("request_ns", _I64, nullable=True),
+        _f("receipt_ns", _I64),
+        _f("available_ns", _I64),
+        _f("cutoff_ns", _I64),
+        _f("provider_as_of_ns", _I64, nullable=True),
+        _f("stream_generation", _I64, nullable=True),
+        _f("state_generation", _I64, nullable=True),
+        _f("polling_revision", _I64, nullable=True),
+        _f("bid", _STRING, nullable=True),
+        _f("ask", _STRING, nullable=True),
+        _f("bid_size", _I64, nullable=True),
+        _f("ask_size", _I64, nullable=True),
+        _f("observation_kind", _STRING),
+        _f("provenance", _STRING),
+        _f("trust_token", _STRING, nullable=True),
+        _f("mono_delta_ns", _I64, nullable=True),
+        _f("gap_id", _STRING, nullable=True),
+    ]
+)
+
+OPTION_SCHEMA = pa.schema(
+    list(UNDERLYING_SCHEMA)
+    + [
+        _f("underlying", _STRING),
+        _f("right", _STRING),
+        _f("strike", _STRING),
+        _f("expiration_ns", _I64),
+        _f("contract_multiplier", _I32, nullable=True),
+        _f("exercise_style", _STRING, nullable=True),
+        _f("settlement_type", _STRING, nullable=True),
+        _f("terms_effective_ns", _I64, nullable=True),
+    ]
+)
+
+CANDLE_SCHEMA = pa.schema(
+    [
+        _f("schema_version", _I32),
+        _f("producer_version", _STRING),
+        _f("dataset", _STRING),
+        _f("run_id", _STRING),
+        _f("clock_domain_id", _STRING),
+        _f("sequence", _I64),
+        _f("session_date", _STRING),
+        _f("symbol", _STRING),
+        _f("instrument_id", _STRING),
+        _f("start_ns", _I64),
+        _f("end_ns", _I64),
+        _f("open", _STRING),
+        _f("high", _STRING),
+        _f("low", _STRING),
+        _f("close", _STRING),
+        _f("volume", _STRING),
+        _f("revision", _I64),
+        _f("availability_ns", _I64),
+        _f("receipt_ns", _I64),
+        _f("available_ns", _I64),
+        _f("cutoff_ns", _I64),
+        _f("provider_as_of_ns", _I64, nullable=True),
+        _f("observation_kind", _STRING),
+        _f("provenance", _STRING),
+        _f("trust_token", _STRING, nullable=True),
+        _f("gap_id", _STRING, nullable=True),
+    ]
+)
+
+
+def schemas_types_equal(actual: pa.Schema, expected: pa.Schema) -> bool:
+    """Compare field names and types (nullability-tolerant on readers)."""
+    if actual.names != expected.names:
+        return False
+    for name in expected.names:
+        a = actual.field(name).type
+        e = expected.field(name).type
+        if a != e:
+            return False
+    return True

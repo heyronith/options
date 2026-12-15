@@ -1,6 +1,6 @@
 # Options research scaffold
 
-Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and a scoped Webull observational market-data ingestion foundation (not live trading or fill certification). Default remains offline/mock; order submission stays disabled.
+Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and a scoped Webull observational market-data ingestion foundation (not live trading or fill certification). Phase 3 adds an optional synthetic storage foundation (`uv sync --extra storage`) with a default-deny rights fence; real market-data persistence and Cloudflare R2 remain disabled. Default remains offline/mock; order submission stays disabled.
 
 ## Setup
 

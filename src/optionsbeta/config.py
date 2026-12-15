@@ -210,6 +210,57 @@ class ExecutionConfig(StrictConfig):
         return self
 
 
+class StorageBudgetsConfig(StrictConfig):
+    analytics_queue_max_items: int = Field(default=1024, gt=0)
+    analytics_queue_max_bytes: int = Field(default=33_554_432, gt=0)
+    staging_max_bytes: int = Field(default=268_435_456, gt=0)
+    sqlite_max_bytes: int = Field(default=67_108_864, gt=0)
+    duckdb_spill_max_bytes: int = Field(default=268_435_456, gt=0)
+    free_space_reserve_bytes: int = Field(default=1_073_741_824, gt=0)
+    shutdown_drain_timeout_ms: int = Field(default=5000, gt=0)
+    batch_max_rows: int = Field(default=2048, gt=0)
+    batch_max_bytes: int = Field(default=8_388_608, gt=0)
+
+
+class StorageR2Config(StrictConfig):
+    enabled: bool = False
+    allow_synthetic_connectivity_test: bool = False
+    bucket: str = ""
+    endpoint_url: str = ""
+
+    @model_validator(mode="after")
+    def r2_disabled_by_default(self) -> StorageR2Config:
+        if self.enabled or self.allow_synthetic_connectivity_test:
+            raise ValueError("R2 remains disabled until explicit G2 owner authorization")
+        if self.bucket or self.endpoint_url:
+            raise ValueError("R2 bucket/endpoint must stay empty while R2 is disabled")
+        return self
+
+
+class StorageDuckDBConfig(StrictConfig):
+    threads: int = Field(default=2, gt=0)
+    memory_limit: str = "2GB"
+
+
+class StorageConfig(StrictConfig):
+    enabled: bool = False
+    allow_real_market_persistence: bool = False
+    rights_evidence_path: str = ""
+    sqlite_path: str = "data/operational.sqlite"
+    parquet_local_root: str = "data/parquet"
+    budgets: StorageBudgetsConfig = StorageBudgetsConfig()
+    r2: StorageR2Config = StorageR2Config()
+    duckdb: StorageDuckDBConfig = StorageDuckDBConfig()
+
+    @model_validator(mode="after")
+    def real_persistence_stays_off(self) -> StorageConfig:
+        if self.allow_real_market_persistence:
+            raise ValueError(
+                "allow_real_market_persistence requires recorded G1 evidence and owner unlock"
+            )
+        return self
+
+
 class AppConfig(StrictConfig):
     system: SystemConfig = SystemConfig()
     broker: BrokerConfig = BrokerConfig()
@@ -217,6 +268,7 @@ class AppConfig(StrictConfig):
     forecasting: ForecastingConfig = ForecastingConfig()
     risk: RiskConfig = RiskConfig()
     execution: ExecutionConfig = ExecutionConfig()
+    storage: StorageConfig = StorageConfig()
 
     @model_validator(mode="after")
     def offline_replay_uses_mock(self) -> AppConfig:

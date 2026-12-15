@@ -1,5 +1,174 @@
 # Project progress
 
+## December 15, 2026 — Phase 3 scoped merge (PR #4) + deferred follow-up
+
+**SCOPED ACCEPT and owner-authorized merge of PR #4.** Independent review [comment 7749021035](https://github.com/heyronith/options/pull/4#issuecomment-7749021035) recommends merge as a **disabled synthetic storage development foundation only**, contingent on explicit owner acceptance of reduced scope. Owner authorized that scoped merge. **Full 3A–3D Phase 3 synthetic foundation acceptance remains open.**
+
+### What this merge closes
+
+- Synthetic storage modules (SQLite journal, local Parquet/manifests, AnalyticsTap, DuckDB, replay loader, runtime bridge) land on `main` with **defaults off**: `storage.enabled=false`, `allow_real_market_persistence=false`, R2 disabled, orders/live disabled.
+- Useful increments accepted: no owner-loop catalog fsync; partitioned worker publish; payload seals; partial-overlap dedup; fresh-publisher manifest identity rebuild; event-envelope provenance reconstruction; bus isolation stand-ins.
+
+### What this merge does **not** close
+
+Documented in [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md). Summary:
+
+| Gate | Residual |
+|---|---|
+| Origin boundary | Arbitrary `trusted_synthetic`-labeled mappings still accepted; need actual real→synthetic relabel rejection |
+| Worker/publisher durability | Same-publisher stale index after ambiguous post-manifest failure; partition success lost on later raise; tap batch-drop accounting |
+| Decision-frame replay | Mandatory pre–Phase 4: identical synthetic snapshots for no-pair/reconnect/clock-fault/changed-candle; candle revision lineage; no invented metadata |
+
+**Do not claim** complete rights-origin enforcement, durable worker accounting, or MarketRuntime snapshot equivalence. Latency samples remain diagnostic only.
+
+### Follow-up
+
+One bounded PR (`phase-03-deferred-correctness-replay`) implements A–C in `docs/PHASE3_DEFERRED.md` before Phase 4. No R2, real persistence, auth Webull, orders, or Phase 4 in that PR without separate authorization.
+
+### Validation at merge head `ea673c2`
+
+CI exact merge green; **194 passed**; storage/risk defaults asserted off. G1 open (`docs/G1_RIGHTS_INVESTIGATION.md`). G2 signup only.
+
+## December 15, 2026 — Phase 3A–3D focused correctness (comment 7747913011)
+
+**HOLD merge addressed on PR #4.** Independent re-review [comment 7747913011](https://github.com/heyronith/options/pull/4#issuecomment-7747913011) required focused correctness fixes (not another broad refactor).
+
+| # | Defect | Fix |
+|---|---|---|
+| 1 | Partial-overlap rewrite of B; identity index after manifest crash | Dedup novel rows only; rebuild identity from committed manifests on open/retry; crash-between test |
+| 2 | Decision-frame / snapshot-equivalence replay incomplete | **Deferred acceptance gate:** current replay is event-envelope export + `ProvenanceAwareEvent` reconstruction; full MarketRuntime snapshot equivalence before Phase 4. Bridge: candle revision/completeness, no history resend, gap_id on reconnect/clock fault |
+| 3 | Relabelable PendingCapture; SQLite unbound payload | Frozen `MappingProxyType` material; reject non-synthetic labels; operational journal/state seals bound to kind/payload; catalog flush budgeted before Parquet; per-partition commit/fail counts |
+
+### Deferred synthetic acceptance gate (explicit)
+
+Superseded by scoped merge section above and [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **194 passed**; scan passed. G1 open. No R2/real/auth/orders until owner authorization.
+
+## December 15, 2026 — Phase 3A–3D re-review corrections (comment 7746973637)
+
+**HOLD merge addressed on PR #4.** Independent re-review [comment 7746973637](https://github.com/heyronith/options/pull/4#issuecomment-7746973637) required remaining concrete defects within the existing architecture. Corrections pushed for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.
+
+| # | Defect | Correction |
+|---|---|---|
+| 1 | Catalog fsync on owner loop; mixed-batch publish; weak integration asserts | `PendingCapture` enqueue only; worker `seal_and_publish_partitioned`; tests assert `published_rows>0`, verified paths, baseline vs enabled p50/p95/p99 |
+| 2 | Seal membership without payload bind; DuckDB LIMIT truncation | `allow_persist` recomputes seal from payload on market sinks; `seal_and_register` rejects non-synthetic; DuckDB validates every row before aggregate |
+| 3 | Fabricated bridge fields; provenance stripped; candle lookahead | Bridge preserves nullables / source vs reobservation / candles; `ProvenanceAwareEvent`; candle `replay_available_ns >= end_ns` |
+| 4 | Cross-batch identity conflict; journal identity; COMMIT→FAILED | Durable identity index; journal exact-identity reconcile + `JournalConflict`; never downgrade COMMITTED |
+| 5 | Post-commit budget exceptions; weak free-space | `DurableCommitPressure` after durable commit; projected free-space + WAL headroom; catalog in staging reservation |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **188 passed**; scan passed; probe `disabled`.
+
+| Metric | Value |
+|---|---:|
+| Integrated publish p50/p95/p99 (n=500) | 18.9 / 30.1 / 37.7 ms |
+| MarketRuntime baseline loop p50/p95/p99 | ~0.010 / ~0.017 / ~0.017 ms |
+| MarketRuntime enabled loop p50/p95/p99 | ~0.30 / ~0.94 / ~0.94 ms |
+| Persisted rows (integration asserts) | 64–97 verified |
+
+G1 remains open.
+
+## December 15, 2026 — Phase 3A–3D review corrections (comment 7746086878)
+
+**HOLD merge addressed on PR #4.** Independent review [comment 7746086878](https://github.com/heyronith/options/pull/4#issuecomment-7746086878) required five targeted completions within the existing architecture. Corrections pushed to `phase-03-synthetic-storage` for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.
+
+| # | Finding | Correction |
+|---|---|---|
+| 1 | Weak rights / reusable tokens / SQLite bypass / DuckDB unfenced | Removed real-write unlock for 3A–3D; content-bound seals + durable `SyntheticCatalog`; reject real/unknown at every sink/read; typed `OperationalStateKey` only; DuckDB seal validation |
+| 2 | Non-idempotent Parquet / no orphan recovery / unverified reads | Stable `batch_content_hash` keys; explicit Arrow schemas; checksum+schema verify; path safety; conflicting-hash reject; `cleanup_orphans`; crash/retry tests |
+| 3 | Collapsed provenance / incomplete replay | `ReplayObservation` keeps full provenance; underlying+option+candle load; causality `request≤receipt≤available≤cutoff`; availability order + stable tie-break; bounded bus replay |
+| 4 | No MarketRuntime bridge; enqueue-only latency | `RuntimeAnalyticsBridge` + `tests/test_storage_runtime_integration.py`; required `on_batch`; bounded gaps/shutdown; integrated loop + publish latency |
+| 5 | Post-write budgets; ambiguous journal | Preventive `_reserve_write` (db+wal+shm); DuckDB `max_temp_directory_size`; durable ack before stand-in side effects; crash/restart journal tests |
+
+### Validation commands and results
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **178 passed**, 1 existing Paho TLS warning; scan passed. Integration test printed `integrated_loop_p50_ms≈0.41`, `integrated_loop_p95_ms≈1.25` (synthetic MarketRuntime + bridge + bus + slow worker).
+
+### Latency (synthetic, n=500, local)
+
+| Metric | Value (ms) |
+|---|---:|
+| baseline p50 / p95 / p99 | 0.000042 / 0.000125 / 0.000334 |
+| enqueue-only p50 / p95 / p99 | 0.00275 / 0.004 / 0.0132 |
+| integrated publish p50 / p95 / p99 | 13.27 / 16.45 / 16.83 |
+| MarketRuntime integrated loop p50 / p95 | ~0.41 / ~1.25 |
+
+Integrated publish = accepted enqueue start → Parquet publish complete (worker path). Loop metric from `tests/test_storage_runtime_integration.py` (measure + bridge + critical bus + slow worker). Not a production certification; synthetic only.
+
+### G1 / non-goals unchanged
+
+G1 remains open (`docs/G1_RIGHTS_INVESTIGATION.md`). No Cloudflare/R2, no real persistence, no authenticated Webull, no orders, no Phase 4, no merge without owner authorization after re-review.
+
+## December 15, 2026 — Phase 3A–3D synthetic foundation implementation
+
+**Implementation PR (synthetic foundation only).** Plan PR #3 merged at `b8a5a82` after acceptance [comment 7744776088](https://github.com/heyronith/options/pull/3#issuecomment-7744776088). Branch `phase-03-synthetic-storage` implements 3A–3D per approved [PHASE3_PLAN.md](PHASE3_PLAN.md).
+
+### Ordered commits
+
+| Subphase | Scope |
+|---|---|
+| 3A | Rights fence (default-deny), storage budgets, minimal SQLite operational journal |
+| 3B | Versioned observation records, local Parquet publisher (`fsync`+atomic rename), commit manifests |
+| 3C | `AnalyticsTap` nonblocking owner-loop enqueue; **not** an EventBus subscriber; isolation tests with risk/OMS stand-ins |
+| 3D | DuckDB manifest-backed queries, replay loader through existing `EventBus`/`ReplayClock`, latency bench, config defaults, G1 public-docs investigation |
+
+### Validation commands and results (pre-correction head `ca98d91`)
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv sync --extra dev --extra storage --locked
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **177 passed**, 1 existing Paho TLS warning; probe `disabled`; storage defaults `enabled=false`, `allow_real_market_persistence=false`, `r2.enabled=false`; scan passed. Superseded by review-correction section above (178 passed).
+
+### Latency baseline (synthetic tap, n=2000, local) — superseded
+
+Enqueue-only baselines recorded at first submission; see correction section for integrated publish metrics.
+
+### Dependencies
+
+Optional extra `storage`: `pyarrow==21.0.0`, `duckdb==1.3.2` (ARM64 wheels). CI installs `--extra storage`.
+
+### G1 rights (parallel investigation — not cleared)
+
+Public-doc review in [docs/G1_RIGHTS_INVESTIGATION.md](docs/G1_RIGHTS_INVESTIGATION.md). OpenAPI non-display entitlements and ToS IPR language reviewed; **no affirmative retention/derived-use/cloud-archive grant** found. G1 remains open. Fence stays default-deny. No Webull contact. No real persistence.
+
+### Explicitly not done / still gated
+
+- No Cloudflare bucket, API credentials, or R2 network access (signup ≠ G2).
+- No authenticated Webull sessions; no real market-data persistence.
+- No orders, live trading, or Phase 4.
+- Synthetic foundation ≠ real-persistence readiness.
+
+### Next step
+
+Independent re-review of corrected PR #4. Do not merge without owner authorization after review.
+
 ## December 15, 2026 — Phase 3 plan amended for review findings 1–5
 
 **Plan only — no Phase 3 implementation or cloud provisioning.** Independent review [comment 7744351599](https://github.com/heyronith/options/pull/3#issuecomment-7744351599) accepted the architecture in principle and required targeted amendments. [PHASE3_PLAN.md](PHASE3_PLAN.md) revised on `phase-03-storage-plan` (`dd78baa`+).
