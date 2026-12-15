@@ -2,27 +2,39 @@
 
 **Status:** prepared for owner cost review — **not authorized**.  
 **Do not create buckets, API tokens, or commit credentials.**  
-**G2-synth may be authorized independently of G1; real data in R2 still requires G1 + session auth.**
+**G2-synth may be authorized independently of G1 after package review; real data in R2 still requires G1 + session auth.**
+
+Official pricing (confirm before signup): https://developers.cloudflare.com/r2/pricing/  
+Page last checked against review note: **updated Dec 8, 2026**.
 
 ---
 
-## Cost estimate (planning only)
+## Official Standard pricing (planning — not a guarantee)
 
-Sources: [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/) — confirm on official page before any signup.
-
-| Item | Planning figure |
+| Item | Official figure (Standard) |
 |---|---|
-| Storage (Standard) | Free tier historically **10 GB-month**; paid ~**$0.015/GB-month** (path to ~**$0.0185** for new subscriptions after 2027-01-01 — verify) |
-| Class A ops | ~**$4.50 / million** |
-| Class B ops | ~**$0.36 / million** |
-| Egress | Free on R2 (confirm current policy) |
-| Small research corpus target | Fit free tier when possible; ~**$2/month** upper planning envelope for light batched use — **not a guarantee** |
+| Free tier | **10 GB-month** storage, **1M Class A / month**, **10M Class B / month** |
+| Storage | **$0.015/GB-month** until **March 15, 2027** for existing subscriptions before Jan 1, 2027; **$0.0185/GB-month** for new subscriptions on/after Jan 1, 2027 and for all existing PAYG from March 15, 2027 |
+| Class A | **$4.50 / million** |
+| Class B | **$0.36 / million** |
+| Direct egress | Free (confirm current policy) |
 
-Assumptions for this project’s synthetic Phase 3 cloud path:
+---
 
-- Batched Parquet parts + small manifests (not per-quote puts)
-- DuckDB cloud reads are Class B-heavy; prefer local verified paths in CI
-- No public buckets; no CDN redistribution
+## Projected research corpus (synthetic planning envelope)
+
+Assumptions for this project’s **synthetic** Phase 3 cloud path (batched Parquet + manifests; not per-quote puts):
+
+| Metric | Planning projection |
+|---|---|
+| Stored corpus | **≤ 2 GB** active synthetic research set (frames + quotes + candles + manifests) |
+| Monthly Class A | **≤ 50k** (batch puts + manifest updates) |
+| Monthly Class B | **≤ 500k** (DuckDB / verification reads) |
+| Frame/candle overhead | Decision frames and candle revisions add roughly **5–15%** object count vs quote-only batches in local synthetic runs (measure on authorized synthetic upload; do not invent production volumes) |
+| Monthly cost ceiling (alert) | Stay inside free tier when possible; soft alert at **$2/month**; hard stop review at **$5/month** — **planning ceilings, not guarantees** |
+
+Cost formula (paid Standard, illustrative):  
+`storage_gb * rate + (class_a_millions * 4.50) + (class_b_millions * 0.36)`.
 
 ---
 
@@ -47,8 +59,9 @@ Assumptions for this project’s synthetic Phase 3 cloud path:
 - S3-compatible client behind a narrow interface (`put_part`, `get_part`, `list_manifest`)
 - Manifest keys mirror local layout: `datasets/<dataset>/session_date=…/run=…/batch-*.parquet`
 - Rights fence: trusted_synthetic seals required; real provenance still denied without G1
-- DuckDB: optional `read_parquet` over https/presigned — fail closed on checksum/manifest mismatch
-- Tests: moto/localstack **or** recorded synthetic fixtures; never require live Cloudflare in default CI
+- DuckDB: optional cloud read — fail closed on checksum/manifest mismatch
+- Tests: recorded synthetic fixtures; never require live Cloudflare in default CI
+- Emit measured GB and Class A/B counts after first authorized synthetic upload for ceiling checks
 
 ---
 
@@ -58,9 +71,10 @@ Assumptions for this project’s synthetic Phase 3 cloud path:
 - No public ACL / sharing
 - No production cost commitment beyond owner-approved free-tier/light use
 - No Phase 4 / orders
+- No provisioning in this PR
 
 ---
 
 ## Stop condition
 
-Stop before any Cloudflare provisioning or credential creation until the owner explicitly authorizes G2 after reviewing this cost package.
+Stop before any Cloudflare provisioning or credential creation until the owner explicitly authorizes G2 after reviewing this cost package. G2 synthetic approval may proceed independently of G1.

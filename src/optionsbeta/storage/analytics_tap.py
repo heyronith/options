@@ -10,11 +10,17 @@ from typing import Callable
 
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.pending import PendingCapture
-from optionsbeta.storage.records import StoredRecord
+from optionsbeta.storage.records import StoredDecisionFrame, StoredRecord
 from optionsbeta.storage.rights import RightsFence, Sink
 from optionsbeta.storage.seal_material import seal_material
 
 TapItem = PendingCapture | StoredRecord
+
+
+def _is_decision_frame(item: TapItem) -> bool:
+    if isinstance(item, PendingCapture):
+        return item.dataset == "decision_frames"
+    return isinstance(item, StoredDecisionFrame)
 
 
 class TapResult(StrEnum):
@@ -137,10 +143,15 @@ class AnalyticsTap:
             if self._closed:
                 self.stats.closed += 1
                 return TapResult.CLOSED
-            if (
-                len(self._queue) >= self._budgets.analytics_queue_max_items
-                or self._bytes + size_bytes > self._budgets.analytics_queue_max_bytes
-            ):
+            max_items = self._budgets.analytics_queue_max_items
+            reserve = self._budgets.analytics_frame_reserve_items
+            # Decision frames may consume reserved slots; other datasets may not.
+            if _is_decision_frame(item):
+                items_full = len(self._queue) >= max_items
+            else:
+                items_full = len(self._queue) >= max(0, max_items - reserve)
+            bytes_full = self._bytes + size_bytes > self._budgets.analytics_queue_max_bytes
+            if items_full or bytes_full:
                 self.stats.dropped_gap += 1
                 self.stats.gap_sequences.append((symbol, sequence))
                 return TapResult.DROPPED_GAP

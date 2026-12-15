@@ -2,7 +2,7 @@
 
 Replay order is recorded ``frame_seq`` (``StoredDecisionFrame.sequence``) within
 ``run_id`` / ``clock_domain_id`` — never UTC cutoff alone. Missing referenced
-observation rows invalidate the affected frame evaluation; no silent fill-in.
+observation rows or missing frame sequences invalidate evaluation; no silent fill-in.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from optionsbeta.storage.records import (
     StoredOptionQuote,
     StoredRecord,
     StoredUnderlyingQuote,
+    decimal_to_str,
 )
 from optionsbeta.storage.replay_loader import ReplayObservation, load_committed
 from optionsbeta.storage.rights import RightsFence
@@ -64,6 +65,21 @@ class ReconstructedDecisionView:
     gap_id: str | None = None
     stream_generation: int | None = None
     state_generation: int | None = None
+    lost_before: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReconstructionReport:
+    """Full reconstruction plus integrity of the frame sequence continuum."""
+
+    views: tuple[ReconstructedDecisionView, ...]
+    missing_frame_sequences: tuple[int, ...]
+    lost_intervals: tuple[tuple[int, int], ...]
+    frames_attempted: int | None = None
+
+    @property
+    def sequence_complete(self) -> bool:
+        return not self.missing_frame_sequences
 
 
 def load_decision_frames(
@@ -105,6 +121,42 @@ def observation_index(
     return index
 
 
+def missing_sequences(
+    present: Sequence[int],
+    *,
+    attempted: int | None = None,
+) -> tuple[int, ...]:
+    """Detect missing frame sequences including leading/trailing losses."""
+    if not present and attempted is None:
+        return ()
+    present_set = set(int(x) for x in present)
+    if attempted is not None:
+        upper = max(attempted, max(present_set) if present_set else 0)
+        expected = range(1, upper + 1)
+    elif present_set:
+        expected = range(1, max(present_set) + 1)
+    else:
+        return ()
+    return tuple(seq for seq in expected if seq not in present_set)
+
+
+def lost_intervals(missing: Sequence[int]) -> tuple[tuple[int, int], ...]:
+    if not missing:
+        return ()
+    ordered = sorted(missing)
+    start = ordered[0]
+    prev = ordered[0]
+    out: list[tuple[int, int]] = []
+    for seq in ordered[1:]:
+        if seq == prev + 1:
+            prev = seq
+            continue
+        out.append((start, prev))
+        start = prev = seq
+    out.append((start, prev))
+    return tuple(out)
+
+
 def reconstruct_frame(
     frame: StoredDecisionFrame,
     *,
@@ -115,6 +167,7 @@ def reconstruct_frame(
     admitted_raw = _parse_list(frame.admitted_json)
     missing = _parse_list(frame.missing_json)
     candle_refs = _parse_list(frame.candle_refs_json)
+    lost_before = tuple(int(x) for x in json.loads(frame.lost_before_json or "[]"))
 
     expected_symbols = tuple(sorted(str(item["symbol"]) for item in expected))
     missing_symbols = tuple(sorted(str(item["symbol"]) for item in missing))
@@ -129,6 +182,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "admitted entry missing row refs",
             )
         under = observations.get(_ref_key(under_ref))
@@ -139,6 +193,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "missing referenced observation row",
             )
         if not isinstance(under, StoredUnderlyingQuote) or not isinstance(
@@ -149,6 +204,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "referenced row type mismatch",
             )
         if under.cutoff_ns > frame.cutoff_ns or option.cutoff_ns > frame.cutoff_ns:
@@ -157,7 +213,17 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "lookahead past frame cutoff",
+            )
+        if under.clock_domain_id != frame.clock_domain_id or option.clock_domain_id != frame.clock_domain_id:
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "clock domain mismatch vs frame",
             )
         reconstructed_admitted.append(
             {
@@ -193,9 +259,15 @@ def reconstruct_frame(
 
     reconstructed_candles: list[dict[str, Any]] = []
     for ref in candle_refs:
-        if ref.get("unchanged"):
-            reconstructed_candles.append(dict(ref))
-            continue
+        if ref.get("enqueue_status") == "dropped":
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "candle enqueue dropped; frame evaluation invalid",
+            )
         sequence = ref.get("sequence")
         if sequence is None:
             return _invalid(
@@ -203,6 +275,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "candle ref missing sequence",
             )
         key = (
@@ -218,6 +291,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "missing referenced candle row",
             )
         if not isinstance(candle, StoredCandle):
@@ -226,6 +300,7 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "candle ref type mismatch",
             )
         if candle.cutoff_ns > frame.cutoff_ns:
@@ -234,7 +309,17 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "candle lookahead past frame cutoff",
+            )
+        if candle.clock_domain_id != frame.clock_domain_id:
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "candle clock domain mismatch",
             )
         if int(candle.revision) != int(ref["revision"]):
             return _invalid(
@@ -242,7 +327,27 @@ def reconstruct_frame(
                 expected_symbols,
                 missing_symbols,
                 candle_refs,
+                lost_before,
                 "candle revision mismatch vs frame ref",
+            )
+        if int(candle.start_ns) != int(ref["start_ns"]) or int(candle.end_ns) != int(ref["end_ns"]):
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "candle interval mismatch vs frame ref",
+            )
+        computed = candle_row_content_digest(candle)
+        if computed != str(ref.get("content_digest")):
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "candle content digest mismatch vs stored row",
             )
         reconstructed_candles.append(
             {
@@ -250,11 +355,12 @@ def reconstruct_frame(
                 "start_ns": candle.start_ns,
                 "end_ns": candle.end_ns,
                 "revision": candle.revision,
-                "content_digest": ref.get("content_digest"),
+                "content_digest": computed,
                 "sequence": candle.sequence,
-                "unchanged": False,
+                "unchanged": bool(ref.get("unchanged")),
                 "receipt_ns": candle.receipt_ns,
                 "available_ns": candle.available_ns,
+                "clock_domain_id": candle.clock_domain_id,
             }
         )
 
@@ -275,6 +381,7 @@ def reconstruct_frame(
         gap_id=frame.gap_id,
         stream_generation=frame.stream_generation,
         state_generation=frame.state_generation,
+        lost_before=lost_before,
     )
 
 
@@ -282,7 +389,8 @@ def reconstruct_all(
     root: Path,
     *,
     fence: RightsFence,
-) -> list[ReconstructedDecisionView]:
+    frames_attempted: int | None = None,
+) -> ReconstructionReport:
     observations = load_committed(root, fence=fence)
     index = observation_index(observations)
     frames = [
@@ -298,7 +406,28 @@ def reconstruct_all(
             frame.cutoff_ns,
         )
     )
-    return [reconstruct_frame(frame, observations=index) for frame in frames]
+    views = tuple(reconstruct_frame(frame, observations=index) for frame in frames)
+    # Per run/domain: detect missing sequences (leading/trailing/interior).
+    missing: list[int] = []
+    by_group: dict[tuple[str, str], list[int]] = {}
+    announced_lost: set[int] = set()
+    for frame, view in zip(frames, views, strict=True):
+        key = (frame.run_id, frame.clock_domain_id)
+        by_group.setdefault(key, []).append(int(frame.sequence))
+        announced_lost.update(view.lost_before)
+    for seqs in by_group.values():
+        missing.extend(missing_sequences(seqs, attempted=frames_attempted))
+    # Also include lost sequences announced on committed frames but never present.
+    for seq in announced_lost:
+        if seq not in {v.frame_seq for v in views} and seq not in missing:
+            missing.append(seq)
+    missing_sorted = tuple(sorted(set(missing)))
+    return ReconstructionReport(
+        views=views,
+        missing_frame_sequences=missing_sorted,
+        lost_intervals=lost_intervals(missing_sorted),
+        frames_attempted=frames_attempted,
+    )
 
 
 def views_equivalent(live: LiveDecisionView, reconstructed: ReconstructedDecisionView) -> bool:
@@ -317,6 +446,7 @@ def views_equivalent(live: LiveDecisionView, reconstructed: ReconstructedDecisio
         or live.missing_symbols != reconstructed.missing_symbols
         or live.stream_generation != reconstructed.stream_generation
         or live.state_generation != reconstructed.state_generation
+        or live.gap_id != reconstructed.gap_id
     ):
         return False
     if len(live.admitted) != len(reconstructed.admitted):
@@ -341,20 +471,49 @@ def views_equivalent(live: LiveDecisionView, reconstructed: ReconstructedDecisio
             for key in quote_keys:
                 if live_pair[side].get(key) != recon_pair[side].get(key):
                     return False
-    # Candle refs are asserted when the live oracle supplied them (changed-content cases).
-    if not live.candle_refs:
-        return True
+            live_kind = live_pair[side].get("observation_kind")
+            if live_kind is not None and live_kind != recon_pair[side].get("observation_kind"):
+                return False
+        if live_pair.get("stream_generation") != recon_pair.get("stream_generation"):
+            return False
+        if live_pair.get("state_generation") != recon_pair.get("state_generation"):
+            return False
+        if live_pair.get("polling_revision") != recon_pair.get("polling_revision"):
+            return False
+    # Candle content identity from runtime OHLC digests; durable sequence is
+    # validated in reconstruct_frame against stored rows.
+    def _content_key(c: Mapping[str, Any]) -> tuple:
+        return (
+            str(c["instrument_id"]),
+            int(c["start_ns"]),
+            int(c["end_ns"]),
+            c.get("content_digest"),
+        )
+
     live_candles = {
-        (c["instrument_id"], c["start_ns"], c["end_ns"], c["revision"], c.get("content_digest"))
+        _content_key(c)
         for c in live.candle_refs
-        if not c.get("unchanged")
+        if c.get("enqueue_status") != "dropped"
     }
-    recon_candles = {
-        (c["instrument_id"], c["start_ns"], c["end_ns"], c["revision"], c.get("content_digest"))
-        for c in reconstructed.candle_refs
-        if not c.get("unchanged")
-    }
-    return live_candles == recon_candles
+    recon_candles = {_content_key(c) for c in reconstructed.candle_refs}
+    if not live_candles:
+        return not recon_candles
+    if live_candles != recon_candles:
+        return False
+    for c in live.candle_refs:
+        if c.get("sequence") is None:
+            continue
+        match = next(
+            (
+                r
+                for r in reconstructed.candle_refs
+                if _content_key(r) == _content_key(c)
+            ),
+            None,
+        )
+        if match is None or int(match["sequence"]) != int(c["sequence"]):
+            return False
+    return True
 
 
 def live_view_from_coverage(
@@ -396,6 +555,7 @@ def live_view_from_coverage(
                     "ask": _dec_str(stock.quote.ask),
                     "bid_size": stock.quote.bid_size,
                     "ask_size": stock.quote.ask_size,
+                    "observation_kind": None,  # filled by bridge path; compare when present
                 },
                 "option": {
                     "source_ns": option.quote.timestamp_ns,
@@ -406,6 +566,7 @@ def live_view_from_coverage(
                     "ask": _dec_str(option.quote.ask),
                     "bid_size": option.quote.bid_size,
                     "ask_size": option.quote.ask_size,
+                    "observation_kind": None,
                 },
                 "stream_generation": snap.stream_generation,
                 "state_generation": snap.generation,
@@ -437,6 +598,7 @@ def _invalid(
     expected_symbols: tuple[str, ...],
     missing_symbols: tuple[str, ...],
     candle_refs: list[dict[str, Any]],
+    lost_before: tuple[int, ...],
     reason: str,
 ) -> ReconstructedDecisionView:
     return ReconstructedDecisionView(
@@ -456,6 +618,7 @@ def _invalid(
         gap_id=frame.gap_id,
         stream_generation=frame.stream_generation,
         state_generation=frame.state_generation,
+        lost_before=lost_before,
     )
 
 
@@ -486,3 +649,17 @@ def _dec_str(value: object) -> str | None:
     from decimal import Decimal
 
     return format(Decimal(str(value)), "f")
+
+
+def candle_row_content_digest(candle: StoredCandle) -> str:
+    import hashlib
+
+    payload = {
+        "open": decimal_to_str(candle.open),
+        "high": decimal_to_str(candle.high),
+        "low": decimal_to_str(candle.low),
+        "close": decimal_to_str(candle.close),
+        "volume": decimal_to_str(candle.volume),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

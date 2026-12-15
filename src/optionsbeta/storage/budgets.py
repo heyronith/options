@@ -27,6 +27,8 @@ class DurableCommitPressure(RuntimeError):
 class StorageBudgets:
     analytics_queue_max_items: int = 1024
     analytics_queue_max_bytes: int = 32 * 1024 * 1024
+    # Slots held exclusively for decision_frames so quote floods cannot starve frames.
+    analytics_frame_reserve_items: int = 64
     staging_max_bytes: int = 256 * 1024 * 1024
     sqlite_max_bytes: int = 64 * 1024 * 1024
     duckdb_spill_max_bytes: int = 256 * 1024 * 1024
@@ -39,6 +41,7 @@ class StorageBudgets:
         for name in (
             "analytics_queue_max_items",
             "analytics_queue_max_bytes",
+            "analytics_frame_reserve_items",
             "staging_max_bytes",
             "sqlite_max_bytes",
             "duckdb_spill_max_bytes",
@@ -49,6 +52,13 @@ class StorageBudgets:
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        # Clamp reserve to at most 1/4 of queue (and always leave ≥1 non-frame slot).
+        capped = min(
+            self.analytics_frame_reserve_items,
+            max(1, self.analytics_queue_max_items // 4),
+            self.analytics_queue_max_items - 1,
+        )
+        object.__setattr__(self, "analytics_frame_reserve_items", capped)
 
 
 def directory_byte_size(path: Path) -> int:

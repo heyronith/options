@@ -1,32 +1,37 @@
 # Project progress
 
-## December 15, 2026 — PR #5: A–C synthetic foundation + G1/G2 owner packages
+## December 15, 2026 — PR #5 re-review fixes (comment 7751041740)
 
-**Branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
-**Owner authorization:** complete Phase 3 plan with independent-review clarifications [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381).  
-**Charter:** [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
+**HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751041740](https://github.com/heyronith/options/pull/5#issuecomment-7751041740).
 
-| Gate | Status |
-|---|---|
-| A Origin boundary | A1–A3: authorized origins; REAL/UNKNOWN content relabel fingerprint denylist (`RightsFence`) |
-| B Publisher/worker durability | B1–B3: same-publisher rebuild; partition accounting; sustained synthetic under budgets |
-| C Decision-frame replay | `StoredDecisionFrame` + bridge on every `measure()`; independent reconstruction via `decision_replay`; frame_seq order; missing refs invalidate; candle content-digest revision |
-
-### Parallel owner packages (no provisioning)
-
-- [docs/G1_OWNER_EVIDENCE_PACKAGE.md](docs/G1_OWNER_EVIDENCE_PACKAGE.md) — scope-specific fail-closed evidence contract
-- [docs/G2_R2_SETUP_PACKAGE.md](docs/G2_R2_SETUP_PACKAGE.md) — cost estimate + setup steps; G2-synth independent of G1
-
-### Hard stops still in force
-
-No R2 credentials/bucket, no real market-data persistence, no authenticated Webull, no orders, no Phase 4 until separate owner authorization after independent review of this PR and (for real/cloud) G1/G2 gates.
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Decision-frame starvation under queue pressure (CI B3: 0 frames) | Reserved frame slots in `AnalyticsTap`; lost frame sequences + `lost_before_json`; `reconstruct_all` detects missing sequences/intervals; B3 asserts frame before/during/after pressure |
+| 2 | Phantom candle lineage / unchanged `sequence=None` | `_seen_candle` advances only after successful enqueue; unchanged refs keep durable sequence; reconstruct validates digest/revision/interval/clock domain from stored rows; dropped enqueue invalidates frame |
+| 3 | Weak equivalence / fabricated clock-fault oracle | Stricter `views_equivalent` (gap_id, generations, candles); runtime JumpClock clock-fault + omit paths; gap_id preserved for frames before snapshot clear |
+| 4 | Caller-string origins / denylist workaround | `CaptureOrigin` tokens + `source_authority`; denylist removed; synthetic session required for every frame/candle/quote; real runtime denies all persistence |
+| 5 | G1/G2 package gaps | G1: derived_use, feeds/source, revocation/review; G2: Dec 8 2026 pricing, projected GB/ops, ceilings |
 
 ### Validation
 
 ```text
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 204 passed
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
 ```
+
+No merge, R2 provisioning, real retention/auth, or Phase 4.
+
+## December 15, 2026 — PR #5: A–C synthetic foundation + G1/G2 owner packages
+
+**Branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
+**Owner authorization:** complete Phase 3 plan with independent-review clarifications [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381).  
+**Charter:** [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md). Superseded residuals addressed in re-review section above.
+
+### Parallel owner packages (no provisioning)
+
+- [docs/G1_OWNER_EVIDENCE_PACKAGE.md](docs/G1_OWNER_EVIDENCE_PACKAGE.md)
+- [docs/G2_R2_SETUP_PACKAGE.md](docs/G2_R2_SETUP_PACKAGE.md)
 
 Defaults remain off: `storage.enabled=false`, `allow_real_market_persistence=false`.
 

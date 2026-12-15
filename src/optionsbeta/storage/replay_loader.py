@@ -289,6 +289,7 @@ def _row_to_decision_frame(row: dict) -> StoredDecisionFrame:
         admitted_json=str(row["admitted_json"]),
         missing_json=str(row["missing_json"]),
         candle_refs_json=str(row["candle_refs_json"]),
+        lost_before_json=str(row.get("lost_before_json") or "[]"),
         observation_kind=ObservationKind.DECISION_FRAME,
         provenance=provenance,
         trust_token=row.get("trust_token"),

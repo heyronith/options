@@ -3,7 +3,7 @@
 **Status:** follow-up PR implements A–C synthetic foundation residuals for independent review.  
 **Scoped merge (PR #4):** disabled synthetic storage **development foundation only** — not full 3A–3D acceptance.  
 **Follow-up branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
-**Review clarifications:** [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381).
+**Review clarifications:** [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381); HOLD fixes [comment 7751041740](https://github.com/heyronith/options/pull/5#issuecomment-7751041740).
 
 Defaults remain: `storage.enabled=false`, `allow_real_market_persistence=false`, R2 off, orders/live off. G1 open. G2 not provisioned.
 

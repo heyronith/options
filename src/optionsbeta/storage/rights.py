@@ -157,22 +157,15 @@ class SyntheticCatalog:
                 os.unlink(tmp_name)
 
 
-def _content_fingerprint_excluding_provenance(payload: Mapping[str, object]) -> str:
-    """Stable digest of observation content with provenance label stripped.
-
-    Used to reject REAL/UNKNOWN content that is later relabeled trusted_synthetic
-    within the same fence process (A2).
-    """
-    material = {key: value for key, value in dict(payload).items() if key != "provenance"}
-    encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 class RightsFence:
     """Reject real/unknown at every public sink and reader boundary.
 
     ``allow_real_market_persistence`` and evidence paths are accepted for config
     compatibility but **cannot unlock real writes in 3A–3D** (deferred to 3E).
+
+    Trusted-synthetic acceptance is origin-bound at ``PendingCapture`` construction
+    (``CaptureOrigin`` tokens + ``source_authority``) and content-seal verified here.
+    No in-process denylist of prior REAL payloads — that is not durable provenance.
     """
 
     def __init__(
@@ -185,7 +178,6 @@ class RightsFence:
         self._catalog = catalog
         self._allow_real_ignored = allow_real_market_persistence
         self._evidence_ignored = rights_evidence_path
-        self._denied_non_synthetic_fingerprints: set[str] = set()
 
     @property
     def catalog(self) -> SyntheticCatalog:
@@ -213,24 +205,10 @@ class RightsFence:
                     raise RightsDenied(
                         f"seal does not match payload for sink={sink.value}"
                     )
-                fingerprint = _content_fingerprint_excluding_provenance(payload)
-                if fingerprint in self._denied_non_synthetic_fingerprints:
-                    raise RightsDenied(
-                        "relabeled real/unknown observation content rejected "
-                        f"for sink={sink.value}"
-                    )
             return
         if provenance is Provenance.REAL:
-            if payload is not None:
-                self._denied_non_synthetic_fingerprints.add(
-                    _content_fingerprint_excluding_provenance(payload)
-                )
             raise RightsDenied(
                 f"real provenance denied for sink={sink.value}; 3E unlock not implemented"
-            )
-        if payload is not None:
-            self._denied_non_synthetic_fingerprints.add(
-                _content_fingerprint_excluding_provenance(payload)
             )
         raise RightsDenied(f"unknown provenance denied for sink={sink.value}")
 

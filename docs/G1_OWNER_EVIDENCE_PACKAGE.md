@@ -20,11 +20,12 @@ Define the minimum written evidence required to unlock **scoped** real observati
 2. Extract (redact account IDs / personal data) the clauses that affirmatively authorize:
    - Client-side **retention** of quotes/bars for private research
    - Optional **private cloud object storage** (R2) if cloud persistence is desired
-   - Any **derived use** limits (features/models) relevant to this project
-3. Record **scope** explicitly: products, venues, symbols/classes, retention duration, redistribution prohibition, geography.
-4. Record **effective / expiration / revocation** dates or “until revoked” with review cadence.
-5. Place redacted evidence outside git (or in an owner-only path), then create a tracked evidence stub only after independent review of the redacted set.
-6. Do **not** contact Webull support unless you explicitly authorize that outreach in a separate message.
+   - **Derived use** (features, models, offline research artifacts) within the stated research scope
+3. Record **approved product / feed / source** explicitly (not “market data” generically).
+4. Record **scope**: products, venues, symbols/classes, retention duration, redistribution prohibition, geography.
+5. Record **effective / expiration / revocation** dates or “until revoked” with a **review cadence**.
+6. Place redacted evidence outside git (or in an owner-only path), then create a tracked evidence stub only after independent review of the redacted set.
+7. Do **not** contact Webull support unless you explicitly authorize that outreach in a separate message.
 
 ---
 
@@ -34,32 +35,37 @@ Future evidence file (path configured via `rights_evidence_path`) must contain *
 
 | Field | Requirement |
 |---|---|
-| `G1_RIGHTS_EVIDENCE_RECORDED` | Exact marker on its own line |
+| `G1_RIGHTS_EVIDENCE_RECORDED` | Exact marker on its own line (**necessary, not sufficient**) |
 | `scope:` | Machine-readable scope id (e.g. `local_research_opra_nondisplay_no_redistrib`) |
 | `products:` | Entitled products (e.g. OPRA Real-Time Non-Display, Nasdaq Basic, …) |
+| `feeds:` | Approved feeds/sources (OpenAPI REST / stream / historical bars as authorized) |
+| `source:` | Provider source identity (Webull OpenAPI non-display) |
 | `retention:` | What may be retained (quotes / bars / both) and max retention window |
+| `derived_use:` | Explicit yes/no + bounds for features/models/offline research derivation |
 | `sinks:` | Allowed sinks (`local_parquet`, `r2`, …) — omit sinks that are not authorized |
 | `effective_utc:` | ISO-8601 start |
-| `expires_utc:` | ISO-8601 end **or** `until_revoked` plus `review_by_utc:` |
+| `expires_utc:` | ISO-8601 end **or** `until_revoked` |
+| `review_by_utc:` | Next mandatory review date (required when `until_revoked`) |
+| `revocation:` | How revocation is detected/applied; fence must fail closed on revoke |
 | `source_docs:` | Redacted document titles/dates (no secrets) |
-| `fail_closed:` | Must state that missing/expired/revoked evidence denies real persistence |
+| `fail_closed:` | Must state that missing/expired/revoked/mismatched-scope evidence denies real persistence |
 
 **Fence behavior (implementation target in 3E):**
 
-- Missing path / missing marker / unknown scope → deny real provenance (current default).
-- `expires_utc` in the past → deny.
-- Scope that does not include the requested sink or product → deny.
+- Missing path / missing marker / unknown scope / unknown product-feed-source → deny real provenance (current default).
+- `expires_utc` in the past or `review_by_utc` overdue → deny.
+- Scope that does not include the requested sink, product, feed, or derived-use → deny.
 - Synthetic trusted paths remain independent of G1.
 
 ---
 
 ## Independent of G2
 
-- **G2-only synthetic R2** (synthetic objects in Cloudflare) may be owner-authorized without G1.
+- **G2-only synthetic R2** (synthetic objects in Cloudflare) may be owner-authorized without G1 after package review.
 - **Real** collection into local or R2 storage still requires **G1 + per-session owner authorization**.
 
 ---
 
 ## Stop condition
 
-Stop here until the owner supplies redacted agreement excerpts and authorizes creating the evidence file. Do not invent permissions, BBO, or as-of stamps.
+Stop here until the owner supplies redacted agreement excerpts and authorizes creating the evidence file. Do not invent permissions, BBO, or as-of stamps. This package is a checklist — not evidence.

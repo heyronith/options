@@ -46,14 +46,20 @@ class TrustedSyntheticProducer:
 
     def materialize(self, capture: PendingCapture, *, persist_catalog: bool = True) -> StoredRecord:
         """Worker-side: seal capture material and build a stored record."""
-        if capture.origin not in ("runtime_bridge", "trusted_producer", "trusted_fixture"):
+        from optionsbeta.storage.pending import _AUTHORIZED_ORIGINS
+
+        if capture.origin not in _AUTHORIZED_ORIGINS:
             raise RightsDenied("unauthorized capture origin for materialize")
         if capture.material.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied("pending capture is not trusted_synthetic")
         if capture.material.get("dataset") != capture.dataset:
             raise ValueError("capture dataset mismatch")
-        seal = self._seal_and_register(capture.material, persist_catalog=persist_catalog)
-        return _record_from_material(dict(capture.material), seal)
+        if capture.material.get("source_authority") != capture.origin.name:
+            raise RightsDenied("capture source_authority does not match origin token")
+        # Authority is a construction gate only — not part of durable row seal material.
+        material = {key: value for key, value in dict(capture.material).items() if key != "source_authority"}
+        seal = self._seal_and_register(material, persist_catalog=persist_catalog)
+        return _record_from_material(material, seal)
 
     def underlying(
         self,
@@ -316,6 +322,7 @@ class TrustedSyntheticProducer:
         admitted_json: str = "[]",
         missing_json: str = "[]",
         candle_refs_json: str = "[]",
+        lost_before_json: str = "[]",
         stream_generation: int | None = None,
         state_generation: int | None = None,
         gap_id: str | None = None,
@@ -344,6 +351,7 @@ class TrustedSyntheticProducer:
             admitted_json=admitted_json,
             missing_json=missing_json,
             candle_refs_json=candle_refs_json,
+            lost_before_json=lost_before_json,
             observation_kind=ObservationKind.DECISION_FRAME.value,
             provenance=Provenance.TRUSTED_SYNTHETIC.value,
         )
@@ -369,6 +377,7 @@ class TrustedSyntheticProducer:
             admitted_json=admitted_json,
             missing_json=missing_json,
             candle_refs_json=candle_refs_json,
+            lost_before_json=lost_before_json,
             observation_kind=ObservationKind.DECISION_FRAME,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=seal,
@@ -401,6 +410,7 @@ def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
             admitted_json=str(material["admitted_json"]),
             missing_json=str(material["missing_json"]),
             candle_refs_json=str(material["candle_refs_json"]),
+            lost_before_json=str(material.get("lost_before_json", "[]")),
             observation_kind=ObservationKind.DECISION_FRAME,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=seal,

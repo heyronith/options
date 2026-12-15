@@ -40,6 +40,7 @@ def seal_material(record: StoredRecord) -> dict[str, Any]:
             "admitted_json": record.admitted_json,
             "missing_json": record.missing_json,
             "candle_refs_json": record.candle_refs_json,
+            "lost_before_json": record.lost_before_json,
             "observation_kind": record.observation_kind.value,
             "provenance": record.provenance.value,
         }

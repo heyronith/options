@@ -202,6 +202,8 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
     # Do not start worker yet — only enqueue captures.
     from optionsbeta.storage.pending import PendingCapture
 
+    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE
+
     material = {
         "schema_version": 1,
         "producer_version": "phase3-synthetic-1",
@@ -229,6 +231,7 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         "provenance": "trusted_synthetic",
         "mono_delta_ns": None,
         "gap_id": None,
+        "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
     }
     capture = PendingCapture.trusted(
         dataset="underlying_quotes",
@@ -239,7 +242,7 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
-        origin="trusted_fixture",
+        origin=ORIGIN_TRUSTED_FIXTURE,
     )
     assert tap.try_enqueue(capture) is TapResult.ACCEPTED
     after = catalog_path.read_bytes() if catalog_path.exists() else b""
@@ -444,7 +447,7 @@ def test_same_publisher_rebuilds_identity_before_next_write(tmp_path: Path) -> N
 
 
 def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
-    from optionsbeta.storage.pending import PendingCapture
+    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE, PendingCapture
 
     with pytest.raises(RightsDenied, match="trusted_synthetic"):
         PendingCapture.trusted(
@@ -460,8 +463,9 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "sequence": 1,
                 "symbol": "SIM",
                 "provenance": "real",
+                "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
             },
-            origin="trusted_fixture",
+            origin=ORIGIN_TRUSTED_FIXTURE,
         )
     with pytest.raises(RightsDenied, match="unauthorized capture origin"):
         PendingCapture.trusted(
@@ -477,13 +481,32 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "sequence": 1,
                 "symbol": "SIM",
                 "provenance": "trusted_synthetic",
+                "source_authority": "runtime_bridge",
             },
-            origin="arbitrary_caller",
+            origin="arbitrary_caller",  # type: ignore[arg-type]
+        )
+    with pytest.raises(RightsDenied, match="source_authority"):
+        PendingCapture.trusted(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="SIM",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "SIM",
+                "provenance": "trusted_synthetic",
+                "source_authority": "runtime_bridge",
+            },
+            origin=ORIGIN_TRUSTED_FIXTURE,
         )
 
 
 def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
-    from optionsbeta.storage.pending import PendingCapture
+    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE, PendingCapture
 
     material = {
         "dataset": "underlying_quotes",
@@ -491,6 +514,7 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         "symbol": "SIM",
         "provenance": "trusted_synthetic",
         "bid": "1.00",
+        "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
     }
     capture = PendingCapture.trusted(
         dataset="underlying_quotes",
@@ -501,7 +525,7 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
-        origin="trusted_fixture",
+        origin=ORIGIN_TRUSTED_FIXTURE,
     )
     with pytest.raises(TypeError):
         capture.material["bid"] = "9.99"  # type: ignore[index]
@@ -509,8 +533,8 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
     assert capture.material["bid"] == "1.00"
 
 
-def test_a2_real_observation_content_relabel_rejected(tmp_path: Path) -> None:
-    """A2: REAL observation content later relabeled trusted_synthetic is rejected."""
+def test_a2_real_provenance_and_string_origin_rejected(tmp_path: Path) -> None:
+    """A2: REAL publish denied; caller string origins cannot mint trusted captures."""
     from optionsbeta.storage.records import ObservationKind, StoredUnderlyingQuote
 
     fence = make_fence(tmp_path / "catalog.json")
@@ -535,57 +559,48 @@ def test_a2_real_observation_content_relabel_rejected(tmp_path: Path) -> None:
         provenance=Provenance.REAL,
         trust_token=None,
     )
-    real_payload = seal_material(real)
     with pytest.raises(RightsDenied, match="real provenance denied"):
-        fence.allow_persist(Provenance.REAL, Sink.PARQUET, payload=real_payload)
-
-    relabeled_payload = dict(real_payload)
-    relabeled_payload["provenance"] = Provenance.TRUSTED_SYNTHETIC.value
-    forged_seal = content_seal(relabeled_payload)
-    fence.catalog.register(forged_seal)
-    with pytest.raises(RightsDenied, match="relabeled real/unknown"):
-        fence.allow_persist(
-            Provenance.TRUSTED_SYNTHETIC,
-            Sink.PARQUET,
-            trust_token=forged_seal,
-            payload=relabeled_payload,
-        )
+        fence.allow_persist(Provenance.REAL, Sink.PARQUET, payload=seal_material(real))
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    with pytest.raises(RightsDenied, match="real provenance denied"):
+        publisher.publish([real])
 
 
 def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
-    """B3: sustained synthetic publish asserts committed counts and unique identities."""
+    """B3: deterministic overload/recovery with frame reserve; no frame starvation."""
+    from optionsbeta.storage.decision_replay import reconstruct_all
+    from optionsbeta.storage.records import StoredDecisionFrame
+
     fence = make_fence(tmp_path / "catalog.json")
     publisher = LocalParquetPublisher(
         tmp_path / "data",
         fence=fence,
-        budgets=StorageBudgets(
-            free_space_reserve_bytes=1,
-            analytics_queue_max_items=16,
-            staging_max_bytes=50_000_000,
-        ),
+        budgets=StorageBudgets(free_space_reserve_bytes=1, staging_max_bytes=50_000_000),
     )
-    committed = 0
+    committed_identities: list[tuple] = []
     failed = 0
-    seen_identities: set[tuple] = set()
 
     def on_batch(batch) -> None:
-        nonlocal committed, failed
+        nonlocal failed
         try:
             sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
-            committed += len(sealed)
             for record in sealed:
                 key = (record.dataset, record.run_id, record.symbol, int(record.sequence))
-                assert key not in seen_identities
-                seen_identities.add(key)
+                assert key not in committed_identities
+                committed_identities.append(key)
         except Exception:
             failed += 1
             raise
 
+    # Tiny queue but reserved frame slots so quote floods cannot starve frames.
     tap = AnalyticsTap(
         fence=fence,
         on_batch=on_batch,
         budgets=StorageBudgets(
             analytics_queue_max_items=16,
+            analytics_frame_reserve_items=4,
             free_space_reserve_bytes=1,
             staging_max_bytes=50_000_000,
         ),
@@ -600,36 +615,55 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         assert await feed.acks.get() == 1
         feed.push()
         await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
-        for _ in range(24):
-            coverage = engine.measure()
-            bridge.publish_measure(coverage, runtime=engine)
-            # Re-observation path: same books, new measure cutoffs.
-            feed.push()
-            await asyncio.sleep(0)
-        for _ in range(200):
-            if tap.stats.worker_failed == 0 and bridge.stats.frames_enqueued >= 24:
+
+        # Before pressure: at least one complete frame must commit.
+        bridge.publish_measure(engine.measure(), runtime=engine)
+        for _ in range(100):
+            if any(k[0] == "decision_frames" for k in committed_identities):
                 break
             await asyncio.sleep(0.02)
+        assert any(k[0] == "decision_frames" for k in committed_identities)
+        frames_before = bridge.stats.frames_enqueued
+        assert frames_before >= 1
+
+        # Pressure phase: sustained samples under bound; frames must still enqueue.
+        for _ in range(24):
+            bridge.publish_measure(engine.measure(), runtime=engine)
+            feed.push()
+            await asyncio.sleep(0)
+
+        assert bridge.stats.dropped > 0
+        assert bridge.stats.frames_enqueued > frames_before
+        assert bridge.stats.frames_attempted == frames_before + 24
+
+        # Recovery: drain then one more complete frame after pressure.
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+        bridge.publish_measure(engine.measure(), runtime=engine)
         tap.close(wait=True)
         engine.stop()
         await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(scenario())
-    assert bridge.stats.samples == 24
-    # Bounded queue: drops are expected under sustained load; accounting must stay coherent.
-    assert bridge.stats.dropped > 0
-    assert bridge.stats.frames_enqueued >= 1
-    assert bridge.stats.enqueued + bridge.stats.dropped >= bridge.stats.samples
-    assert committed > 0
     assert failed == 0
     assert tap.stats.worker_failed == 0
+    assert bridge.stats.frames_enqueued >= 2
+    assert len(committed_identities) == len(set(committed_identities))
     loaded = load_committed(tmp_path / "data", fence=fence)
-    identities = {
-        (item.record.dataset, item.record.run_id, item.record.symbol, int(item.record.sequence))
-        for item in loaded
-    }
-    assert len(identities) == len(loaded)
-    assert len(identities) == committed
+    assert len(loaded) == len(committed_identities)
+    frames = [item.record for item in loaded if isinstance(item.record, StoredDecisionFrame)]
+    assert frames, "expected committed decision frames before and after pressure"
+    report = reconstruct_all(
+        tmp_path / "data",
+        fence=fence,
+        frames_attempted=bridge.stats.frames_attempted,
+    )
+    # Lost intervals (if any) must be identified; committed frames stay evaluable when deps exist.
+    assert report.frames_attempted == bridge.stats.frames_attempted
+    if bridge.stats.frames_dropped:
+        assert report.missing_frame_sequences
+        assert report.lost_intervals
+    assert bridge.stats.frames_enqueued == len(frames)
 
 
 def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:

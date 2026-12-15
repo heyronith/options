@@ -9,15 +9,28 @@ from typing import Any, Mapping
 
 from optionsbeta.storage.rights import Provenance, RightsDenied
 
-# Authorized construction origins only (application boundary — not OS security).
-CAPTURE_ORIGINS = frozenset({"runtime_bridge", "trusted_producer", "trusted_fixture"})
+
+@dataclass(frozen=True, slots=True)
+class CaptureOrigin:
+    """Module-issued construction authority — not a caller-chosen string label."""
+
+    name: str
+
+
+ORIGIN_RUNTIME_BRIDGE = CaptureOrigin("runtime_bridge")
+ORIGIN_TRUSTED_PRODUCER = CaptureOrigin("trusted_producer")
+ORIGIN_TRUSTED_FIXTURE = CaptureOrigin("trusted_fixture")
+
+_AUTHORIZED_ORIGINS = frozenset(
+    {ORIGIN_RUNTIME_BRIDGE, ORIGIN_TRUSTED_PRODUCER, ORIGIN_TRUSTED_FIXTURE}
+)
 
 
 @dataclass(frozen=True, slots=True)
 class PendingCapture:
     """Bounded hot-path capture. No catalog IO, no Parquet, no sealing.
 
-    Construct via ``trusted(..., origin=...)`` with an authorized origin.
+    Construct only via ``authorized(..., origin=<CaptureOrigin token>)``.
     Material is frozen; real/unknown provenance labels are rejected.
     """
 
@@ -29,10 +42,10 @@ class PendingCapture:
     schema_version: int
     producer_version: str
     material: Mapping[str, Any]
-    origin: str
+    origin: CaptureOrigin
 
     def __post_init__(self) -> None:
-        if self.origin not in CAPTURE_ORIGINS:
+        if not isinstance(self.origin, CaptureOrigin) or self.origin not in _AUTHORIZED_ORIGINS:
             raise RightsDenied(f"unauthorized capture origin: {self.origin!r}")
         payload = dict(self.material)
         provenance = payload.get("provenance")
@@ -40,6 +53,10 @@ class PendingCapture:
             raise RightsDenied(
                 "PendingCapture only accepts trusted_synthetic provenance "
                 f"(got {provenance!r})"
+            )
+        if payload.get("source_authority") != self.origin.name:
+            raise RightsDenied(
+                "source_authority must be bound at construction to the CaptureOrigin token"
             )
         if payload.get("dataset") != self.dataset:
             raise ValueError("capture dataset mismatch vs material")
@@ -50,7 +67,7 @@ class PendingCapture:
         object.__setattr__(self, "material", MappingProxyType(payload))
 
     @classmethod
-    def trusted(
+    def authorized(
         cls,
         *,
         dataset: str,
@@ -61,7 +78,7 @@ class PendingCapture:
         schema_version: int,
         producer_version: str,
         material: Mapping[str, Any],
-        origin: str,
+        origin: CaptureOrigin,
     ) -> PendingCapture:
         return cls(
             dataset=dataset,
@@ -74,6 +91,11 @@ class PendingCapture:
             material=material,
             origin=origin,
         )
+
+    @classmethod
+    def trusted(cls, **kwargs: Any) -> PendingCapture:
+        """Backward-compatible name — ``origin`` must be a ``CaptureOrigin`` token."""
+        return cls.authorized(**kwargs)
 
     def estimate_bytes(self) -> int:
         return len(

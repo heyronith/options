@@ -114,6 +114,7 @@ DECISION_FRAME_SCHEMA = pa.schema(
         _f("admitted_json", _STRING),
         _f("missing_json", _STRING),
         _f("candle_refs_json", _STRING),
+        _f("lost_before_json", _STRING),
         _f("observation_kind", _STRING),
         _f("provenance", _STRING),
         _f("trust_token", _STRING, nullable=True),

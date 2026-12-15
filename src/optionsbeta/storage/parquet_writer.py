@@ -188,6 +188,7 @@ def _decision_frame_table(records: Sequence[StoredDecisionFrame]) -> pa.Table:
         "admitted_json": [r.admitted_json for r in records],
         "missing_json": [r.missing_json for r in records],
         "candle_refs_json": [r.candle_refs_json for r in records],
+        "lost_before_json": [r.lost_before_json for r in records],
         "observation_kind": [r.observation_kind.value for r in records],
         "provenance": [r.provenance.value for r in records],
         "trust_token": [r.trust_token for r in records],
