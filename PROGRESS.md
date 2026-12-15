@@ -1,5 +1,135 @@
 # Project progress
 
+## December 15, 2026 — candidate-policy production pilot + owner architecture decisions
+
+**One owner-authorized read-only production pilot** under the candidate observational decision policy (`380b862` / implementation `480489f`). Independent review [comment 7744013959](https://github.com/heyronith/options/pull/2#issuecomment-7744013959) accepted offline work for this limited diagnostic and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3, no cloud subscription setup. Aggregate redacted results only; no raw books, tokens, credentials, or contract identifiers retained in Git.
+
+### Host clock preflight (required before auth)
+
+Unauthenticated public NTP (server−host convention; practical estimate only). Proceed rule: ≥2 credible low-delay (RTT ≤50 ms) samples with `|offset|+uncertainty ≤ 150 ms`. Timestamps not rewritten.
+
+| When | Host | Offset | RTT | Unc | \|o\|+unc | Low-delay | Bound OK |
+|---|---|---:|---:|---:|---:|---|---|
+| Preflight | Google | +71.09 ms | 24.07 ms | ±17.04 ms | 88.13 | yes | yes |
+| Preflight | Google | +71.35 ms | 20.87 ms | ±15.43 ms | 86.78 | yes | yes |
+| Preflight | Google | +74.75 ms | 13.62 ms | ±11.81 ms | 86.56 | yes | yes |
+| Preflight | Cloudflare | +81.14 ms | 21.77 ms | ±15.88 ms | 97.02 | yes | yes |
+| Preflight | Cloudflare | +73.49 ms | 6.62 ms | ±8.31 ms | 81.80 | yes | yes |
+| Preflight | Apple | +74.69 ms | 43.52 ms | ±26.76 ms | 101.45 | no | yes |
+| Preflight | NIST | +87.84 ms | 62.05 ms | ±36.02 ms | 123.87 | no | yes |
+| Post-run | Google | +74.62 ms | 15.39 ms | ±12.70 ms | 87.32 | yes | yes |
+| Post-run | Google | +74.87 ms | 13.43 ms | ±11.71 ms | 86.58 | yes | yes |
+| Post-run | Google | +74.67 ms | 13.67 ms | ±11.83 ms | 86.50 | yes | yes |
+| Post-run | Cloudflare | +73.78 ms | 6.39 ms | ±8.19 ms | 81.98 | yes | yes |
+| Post-run | Cloudflare | +73.39 ms | 6.22 ms | ±8.11 ms | 81.50 | yes | yes |
+| Post-run | Apple | +78.89 ms | 54.04 ms | ±32.02 ms | 110.90 | no | yes |
+| Post-run | NIST | +86.46 ms | 59.51 ms | ±34.76 ms | 121.21 | no | yes |
+
+Credible low-delay bound-OK counts: **5** preflight, **5** post-run. `session_window` True. `max_clock_uncertainty_ns=150_000_000`. Host still lags public NTP by ~70–81 ms; the 150 ms bound is an experimental FUTURE reject ceiling, not measured clock correction.
+
+### Command and authentication
+
+Exact head before run: `380b8625dc8bf0c1edad8a2b1afacbe135d9ec20`. Draft PR #2 unmerged.
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe \
+  --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app
+```
+
+Authentication: one `verification_pending` line, then `session_verified`. No second login attempt. Process wall ~254 s; exercise elapsed 178.403 s including 130.195 s pilot. Chicago wall clock around 11:37–11:41 CST on December 15, 2026.
+
+### Protocol (unchanged scope)
+
+35 isolated equity samples → screen 10 nearby Dec 18 AAPL monthly contracts → freeze five → 130 one-second pilot samples → controlled reconnect after sample 65. Candidate policy `observational_freshness_skew`. `measure()` dual-mode sampling. Provider-confirmed as-of unavailable; event-time baseline remains heuristic and is **not** the decision gate.
+
+### Acceptance metrics (post-warmup excluding recovery; n=124 samples, 620 admitted slots)
+
+| Metric | Observational (candidate gate) | Strict event-time baseline (diagnostic) | Target |
+|---|---:|---:|---|
+| Samples with any pair | 124/124 (**100%**) | 51/124 (**41.13%**) | ≥95% |
+| Synchronized slots | 620/620 (**100%**) | 69/620 (**11.13%**) | ≥80% |
+| Current candle samples | 122/124 (**98.39%**) | same candles | ≥95% |
+
+| Recovery / continuity | Value | Target |
+|---|---:|---|
+| Reconnect → first observational pair | 1_631_121_166 ns (~1.631 s) | ≤20 s |
+| Reconnect → first strict pair | 1_631_122_000 ns (~1.631 s) | ≤20 s |
+| Unexplained reconnects | 0 (1 controlled only) | 0 |
+| HTTP 429 / option request errors | 0 | 0 |
+| `clock_discontinuity_breaks` | 0 | 0 |
+
+Common and independent recovery exclusions both dropped **1** sample. Observational steady on the common recovery window matched the independent observational window (124/124, 620/620).
+
+Full-run observational availability 129/130 (99.23%), slots 645/650 (99.23%); strict 54/130 (41.54%), slots 73/650 (11.23%). Longest empty observational run 1 sample (reconnect slot); strict longest empty 9.
+
+### Pilot gates vs strict diagnostic gates
+
+| Gate | `gates` (observational / pilot) | `strict_diagnostic_gates` |
+|---|---|---|
+| full_run | true | true |
+| availability | **true** | false |
+| synchronized | **true** | false |
+| candles | true | true |
+| recovery | true | true |
+| connections | true | true |
+| budget | true | true |
+
+Runtime `status=exercise_observed`, `final_state=ready`. RTH session seen. Sustainable admission; metadata_qualified 232; staged admitted 5; excluded_capacity 0. Generations 2, gaps 1, overflows 0, paced True. Peak 62/240 option requests per rolling minute; 178 slots remaining at peak. `provider_valid_as_of=unavailable`, `event_time_baseline_is_heuristic=True`, `event_time_baseline_is_decision_gate=False`.
+
+### Equity, stream, and batch diagnostics
+
+Equity-only stage: connected 35/35, fresh 34/35 (29/30 post-warmup); candle tail p50 189. Screen returned 30/30, liquid 9/10, wide_or_thin 4. During option pilot: connected 129/130, fresh equity 129/130.
+
+Stream journal aggregates: accepted 464, conflict 1, quality_block/recovered 1, controlled reconnect 1, network 1, status notices 3, invalidated 2, cancelled 1. Signed age p50 ~28.2 ms / p95 ~340.9 ms / max ~522.3 ms (includes negative leads within uncertainty: gen1 min −25.4 ms, gen2 min −22.0 ms). Delivery lag p50 ~0.30 ms. Gen2 start→first_book ~521 ms. No separate `future` reject counter appeared in this run’s stream counts (contrast prior dual-metric diagnostic with 174 future rejects under zero future tolerance).
+
+| Batch / ingest | Count |
+|---|---:|
+| Source-change accepted | 443 |
+| Unchanged reobservations | 202 |
+| Duplicate receipts | 0 |
+| Usable observational pairs at batch | 645/645 (100%) |
+| Event-time baseline at batch | 235/645 (36.43%) |
+| `not_event_time_baseline` after observational path | 410 |
+| Stale ingest fraction | 0 |
+| Obsolete rows | 0 |
+
+| Distribution | n | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Observation age | 645 | 108 ms | 136 ms | 158 ms | 168 ms |
+| Quote-change age | 645 | 1.481 s | 3.441 s | 4.851 s | 6.840 s |
+| Observation skew | 645 | 86 ms | 281 ms | 369 ms | 482 ms |
+| Quote-change skew | 645 | 1.243 s | 3.067 s | 4.664 s | 6.719 s |
+| HTTP latency | 129 | 108 ms | 136 ms | 158 ms | 168 ms |
+
+Sampled misses (strict decision slots): `not_event_time_baseline` 572, `disconnected` 5. Observational sampled pairs p50/p95/max = 5/5/5; strict sampled pairs p50/p95/max = 0/2/3.
+
+### Interpretation
+
+1. **Candidate observational acceptance targets were met** on this single authorized five-contract regular-session pilot: availability 100%, slots 100%, candles 98.39%, recovery ~1.63 s, zero unexplained reconnects/429s/clock faults.
+2. **Strict event-time baseline still fails** (~41% / ~11% slots). Quiet reobservations (202) and quote-change ages (p50 ~1.5 s, p95 ~3.4 s) continue to explain most of the gap versus the diagnostic 2 s / 1 s quote-change heuristics.
+3. Observational validity remains **not** provider-confirmed executable currency. As-of, cache behavior, retention/usage rights, and historical BBO coverage remain unresolved. Snapshot/READY under this policy are candidate observational gates only.
+4. Passing this limited pilot is **not** automatic merge, broad production certification, order enablement, or Phase 3 start. Independent review of these results is required next.
+5. No further authenticated session without a new explicit owner authorization.
+
+### Owner-approved architectural decisions (subsequent phases; not implemented here)
+
+Documented direction only. Subject to market-data rights verification and cost confirmation. **No cloud account/subscription setup and no Phase 3 implementation in this change.**
+
+| Decision | Intent |
+|---|---|
+| Cumulative integration and production-like validation every phase | Each later phase must carry forward offline + (when authorized) production-like integration evidence; phase completion is not offline-only. |
+| Cloudflare R2 for compressed historical Parquet | Private object storage for partitioned, compressed historical datasets; not on the quote/order hot path. |
+| DuckDB for direct cloud dataset queries | Research/replay queries against R2 Parquet without requiring a full local historical copy. |
+| Minimal local SQLite operational storage | Small authoritative operational journal (orders, capital, risk, system state); not a bulk market-data warehouse. |
+| Asynchronous storage outside the execution path | Writers buffer off the hot path; never block risk/order handling on analytics I/O. |
+| Estimated initial cloud budget ~$2/month | Planning estimate only — not a hard cost guarantee; re-verify before any subscription. |
+
+See `ARCHITECTURE.md` §11 and `IMPLEMENTATION_PLAN.md` Phase 3 row / validation notes for the recorded design direction.
+
+### Safeguards unchanged
+
+Offline/mock defaults, both 5% caps, settled cash, no leverage, single long call/put, no overnight, disabled order submission/live mode. Webull exclusive. PR #2 remains draft and unmerged pending independent review of this pilot evidence.
+
 ## December 15, 2026 — candidate observational decision policy
 
 **Owner-authorized simplified temporal policy revision.** No comprehensive calibration framework. Initial thresholds taken from existing production measurements (host lag ~80 ms with NTP uncertainty tens of ms → 150 ms clock-uncertainty bound; observation age/skew remain 2 s / 1 s). Quote-change age/skew demoted to diagnostic-only. No authenticated pilot in this commit — **owner approval requested** after independent offline/CI review.
@@ -32,9 +162,9 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
 
 Observed: lock and pip check passed; **156 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Push CI and PR CI passed on `480489f`.
 
-### Requested next step (not executed here)
+### Requested next step (executed under separate owner authorization)
 
-One owner-authorized read-only regular-session five-contract pilot under this candidate policy. Acceptance targets: observational availability ≥95%, synchronized slots ≥80%, candles ≥95%, recovery ≤20 s, zero unexplained reconnects / 429s. Report results, remaining uncertainties (as-of, cache, rights), and suitability for subsequent development. No merge, orders, expansion, or Phase 3 without further authorization.
+One owner-authorized read-only regular-session five-contract pilot under this candidate policy was run after independent offline acceptance; results are in the section **candidate-policy production pilot + owner architecture decisions** above. No merge, orders, expansion, or Phase 3 without further authorization.
 
 ## December 15, 2026 — dual-metric regular-session diagnostic (`bd09b6d` / `04a23ea`)
 

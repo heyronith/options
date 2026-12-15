@@ -155,7 +155,14 @@ Track actual simulated fills rather than intents. Evaluate continuation value ve
 - TradeOutcome: position_id, entry/exit fill IDs, gross/net_pnl, fees, holding_seconds, modeled_vs_realized_slippage, exit_reason, forecast IDs.
 
 ### 11 Storage
-SQLite transactional single writer (WAL and tested durability policy): accounts, orders, executions, positions, capital_reservations, risk_decisions, system_state, event_journal. Unique keys, transactions, migrations, restart/replay tests. Parquet via PyArrow: underlying_quotes, option_quotes, candles, option_chains, feature_snapshots, forecasts, pricing_scenarios, opportunities, trade_outcomes; partition by session date and dataset, atomic file writes and schema versions. DuckDB queries Parquet for walk-forward evaluation and diagnostics, outside execution hot path. Verify broker data storage/usage rights; retention and disk capacity configurable. No secrets in data.
+Owner-approved subsequent-phase direction (December 15, 2026; **not implemented in Phase 2**): hybrid local/cloud analytical storage with a minimal local operational journal.
+
+- **Local SQLite** (minimal operational store; transactional single writer, WAL and tested durability): accounts, orders, executions, positions, capital_reservations, risk_decisions, system_state, event_journal. Unique keys, transactions, migrations, restart/replay tests. Not a bulk market-data warehouse; bounded local temp/cache only as needed.
+- **Cloudflare R2** for compressed historical Parquet datasets (private object storage). Parquet via PyArrow for underlying_quotes, option_quotes, candles, option_chains, feature_snapshots, forecasts, pricing_scenarios, opportunities, trade_outcomes; partition by session date and dataset, atomic publishes and schema versions.
+- **DuckDB** queries compressed Parquet in R2 directly for walk-forward evaluation, research and diagnostics — outside the execution hot path; no requirement to keep a full historical copy locally.
+- **Asynchronous storage** buffers and writers run off the quote/order hot path; never block risk or order handling on analytical I/O.
+- **Initial cloud budget estimate ~$2/month** for planning only; not a hard cost guarantee. Re-verify pricing before any subscription. No cloud account or Phase 3 implementation is authorized by this architecture note alone.
+- Verify broker data storage/usage rights before any persistent collection; retention configurable. No secrets in data.
 
 ### 12 Validation and safety
 Historical replay uses injected clock and exact as-of events; same strategy interfaces for replay and shadow modes. Conservative fill model based on contemporaneous bid/ask and size; no optimistic mid fills, no future data, no random train/test splits. Evaluate MAE/RMSE, pinball loss, calibration, directional accuracy, net expectancy after costs, drawdown, profit factor, fill rate, latency and uncertainty. Compare simple baselines and ablations. Assess trade selection bias, regime variation, multiple testing and sample size; hold out untouched sessions. A model that predicts price accurately may still have no tradable edge.
