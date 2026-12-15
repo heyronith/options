@@ -22,7 +22,7 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
 ```
 
-Observed: lock and pip check passed; **155 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Regressions: advancing-on-every-read clock (external cutoff fails, `measure` works; strict ⊆ observational), interleaved older receipt after owner sample, wall jump fault + no pre-fault resurrection.
+Observed: lock and pip check passed; **155 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Push CI and PR CI passed on `04a23ea`. Regressions: advancing-on-every-read clock (external cutoff fails, `measure` works; strict ⊆ observational), interleaved older receipt after owner sample, wall jump fault + no pre-fault resurrection.
 
 ## December 15, 2026 — temporal review corrections (comment 7742303027)
 
