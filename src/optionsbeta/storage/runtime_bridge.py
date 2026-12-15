@@ -3,27 +3,30 @@
 Owner-loop only: immutable ``PendingCapture`` enqueue — no catalog fsync,
 sealing, or Parquet. Worker seals and publishes via ``publish_worker``.
 
-Every ``publish_measure`` enqueues one ``decision_frames`` capture covering all
-admitted pairs and expected/missing candidates at that cutoff. Decision frames
-use reserved tap capacity so quote floods cannot starve them.
+Live admission is recorded independently of persistence outcome. Dependency
+enqueue drops mark the frame with explicit storage-loss refs (never a silent
+valid NO_PAIR). Decision frames use reserved tap item/byte capacity.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from optionsbeta.core.schemas import OptionQuote, UnderlyingQuote
+from optionsbeta.core.schemas import DataQuality, OptionQuote, UnderlyingQuote
 from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime, Snapshot
 from optionsbeta.market_data.state import CandleObservation
 from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
-from optionsbeta.storage.pending import ORIGIN_RUNTIME_BRIDGE, PendingCapture
+from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.producer import PRODUCER_VERSION
 from optionsbeta.storage.records import FrameKind, ObservationKind
 from optionsbeta.storage.rights import Provenance, RightsFence
+
+_LOST_FRAME_BOUND = 256
 
 
 @dataclass(slots=True)
@@ -36,9 +39,14 @@ class BridgeStats:
     frames_attempted: int = 0
     frames_enqueued: int = 0
     frames_dropped: int = 0
+    frames_dropped_total: int = 0
     clock_faults: int = 0
     gaps: int = 0
-    lost_frame_sequences: list[int] = field(default_factory=list)
+    lost_frame_sequences: deque[int] = field(
+        default_factory=lambda: deque(maxlen=_LOST_FRAME_BOUND)
+    )
+    lost_frame_intervals: list[tuple[int, int]] = field(default_factory=list)
+    run_closed: bool = False
 
 
 class RuntimeAnalyticsBridge:
@@ -62,7 +70,7 @@ class RuntimeAnalyticsBridge:
         self._last_stream_generation: int | None = None
         self._active_gap_id: str | None = None
         self._reconnect_pending = False
-        self._pending_lost_frames: list[int] = []
+        self._pending_lost_frames: deque[int] = deque(maxlen=_LOST_FRAME_BOUND)
         self.stats = BridgeStats()
 
     def publish_measure(
@@ -74,7 +82,9 @@ class RuntimeAnalyticsBridge:
         """Publish observational snapshots and one decision frame from ``measure()``."""
         self.stats.samples += 1
         if runtime is None or not runtime.state.synthetic:
-            # Verified synthetic session required for every frame/candle/quote path.
+            self.stats.denied += 1
+            return self.stats
+        if self.stats.run_closed:
             self.stats.denied += 1
             return self.stats
 
@@ -91,7 +101,7 @@ class RuntimeAnalyticsBridge:
                 coverage,
                 runtime=runtime,
                 frame_kind=FrameKind.CLOCK_FAULT,
-                admitted=[],
+                live_pairs=[],
                 candle_refs=[],
                 stream_generation=None,
                 state_generation=None,
@@ -106,28 +116,27 @@ class RuntimeAnalyticsBridge:
             if self._note_stream_generation(snap.stream_generation, cutoff_ns=coverage.cutoff_ns):
                 reconnect = True
 
-        # Preserve gap annotation for the frame before snapshot enqueue clears it.
         frame_gap_id = self._active_gap_id
-
-        admitted: list[dict[str, object]] = []
+        live_pairs: list[dict[str, object]] = []
         candle_refs: list[dict[str, object]] = []
         for snap in coverage.observational:
             if not snap.synthetic:
                 self.stats.denied += 1
                 continue
-            pair_refs = self._enqueue_snapshot(snap, cutoff_ns=coverage.cutoff_ns)
-            if pair_refs is not None:
-                admitted.append(pair_refs)
+            pair = self._enqueue_snapshot(snap, cutoff_ns=coverage.cutoff_ns, runtime=runtime)
+            if pair is not None:
+                live_pairs.append(pair)
             candle_refs.extend(
                 self._enqueue_candles(runtime, snap, cutoff_ns=coverage.cutoff_ns)
             )
 
+        # Frame kind from LIVE admission — never from persistence success alone.
         if reconnect or self._reconnect_pending:
             frame_kind = FrameKind.RECONNECT
             self._reconnect_pending = False
-        elif frame_gap_id is not None and not admitted:
+        elif frame_gap_id is not None and not live_pairs:
             frame_kind = FrameKind.GAP
-        elif not admitted:
+        elif not live_pairs:
             frame_kind = FrameKind.NO_PAIR
         else:
             frame_kind = FrameKind.PAIRED
@@ -136,12 +145,86 @@ class RuntimeAnalyticsBridge:
             coverage,
             runtime=runtime,
             frame_kind=frame_kind,
-            admitted=admitted,
+            live_pairs=live_pairs,
             candle_refs=candle_refs,
             stream_generation=stream_generation,
             state_generation=state_generation,
             frame_gap_id=frame_gap_id if frame_kind is not FrameKind.PAIRED else None,
         )
+        return self.stats
+
+    def close_run(self, *, runtime: MarketRuntime, cutoff_ns: int | None = None) -> BridgeStats:
+        """Persist a durable run watermark so trailing losses are detectable offline."""
+        if not runtime.state.synthetic:
+            self.stats.denied += 1
+            return self.stats
+        if self.stats.run_closed:
+            return self.stats
+        now = cutoff_ns if cutoff_ns is not None else 1
+        coverage = DualCoverage(
+            cutoff_ns=now,
+            mono_ns=now,
+            observational=(),
+            event_time=(),
+            clock_ok=True,
+        )
+        self._frame_seq += 1
+        frame_seq = self._frame_seq
+        session_date = _session_date(now)
+        lost_before = _coalesce_intervals(list(self._pending_lost_frames))
+        material = {
+            "schema_version": 1,
+            "producer_version": PRODUCER_VERSION,
+            "dataset": "decision_frames",
+            "run_id": self._run_id,
+            "clock_domain_id": self._clock_domain_id,
+            "sequence": frame_seq,
+            "session_date": session_date,
+            "symbol": "__frame__",
+            "instrument_id": f"frame-close-{frame_seq}",
+            "frame_kind": FrameKind.NO_PAIR.value,
+            "cutoff_ns": now,
+            "mono_ns": now,
+            "clock_ok": True,
+            "receipt_ns": now,
+            "available_ns": now,
+            "stream_generation": None,
+            "state_generation": None,
+            "gap_id": None,
+            "expected_json": "[]",
+            "admitted_json": "[]",
+            "missing_json": "[]",
+            "candle_refs_json": "[]",
+            "lost_before_json": _json_dumps(lost_before),
+            "storage_loss_json": "[]",
+            "attempted_so_far": self.stats.frames_attempted,
+            "run_closed": True,
+            "observation_kind": ObservationKind.DECISION_FRAME.value,
+            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+        }
+        result = self._tap.try_enqueue(
+            PendingCapture.from_runtime_bridge(
+                dataset="decision_frames",
+                sequence=frame_seq,
+                symbol="__frame__",
+                session_date=session_date,
+                run_id=self._run_id,
+                schema_version=1,
+                producer_version=PRODUCER_VERSION,
+                material=material,
+                synthetic_session=True,
+                observation_quality=DataQuality.SYNTHETIC,
+            )
+        )
+        self._account(result)
+        if result is TapResult.ACCEPTED:
+            self.stats.frames_enqueued += 1
+            self._pending_lost_frames.clear()
+            self.stats.run_closed = True
+        else:
+            self.stats.frames_dropped += 1
+            self.stats.frames_dropped_total += 1
+            self._record_lost_frame(frame_seq)
         return self.stats
 
     def _note_stream_generation(self, stream_generation: int, *, cutoff_ns: int) -> bool:
@@ -154,7 +237,13 @@ class RuntimeAnalyticsBridge:
             return True
         return False
 
-    def _enqueue_snapshot(self, snap: Snapshot, *, cutoff_ns: int) -> dict[str, object] | None:
+    def _enqueue_snapshot(
+        self,
+        snap: Snapshot,
+        *,
+        cutoff_ns: int,
+        runtime: MarketRuntime,
+    ) -> dict[str, object] | None:
         stock = snap.stock
         option = snap.option
         if not isinstance(stock.quote, UnderlyingQuote) or not isinstance(option.quote, OptionQuote):
@@ -163,13 +252,22 @@ class RuntimeAnalyticsBridge:
         if not snap.synthetic:
             self.stats.denied += 1
             return None
+        stock_quality = getattr(stock.quote, "data_quality", DataQuality.PARTIAL)
+        option_quality = getattr(option.quote, "data_quality", DataQuality.PARTIAL)
+        if stock_quality is not DataQuality.SYNTHETIC or option_quality is not DataQuality.SYNTHETIC:
+            self.stats.denied += 1
+            return None
+        if snap.contract.strike is None or snap.contract.right is None:
+            self.stats.denied += 1
+            return None
 
         session_date = _session_date(stock.available_ns or stock.received_ns)
         stock_kind = self._observation_kind(stock.quote.symbol, stock.quote.timestamp_ns)
+        opt_kind = self._observation_kind(option.quote.symbol, option.quote.timestamp_ns)
+        gap_id = self._active_gap_id
+
         self._seq += 1
         stock_seq = self._seq
-        mono = _mono_delta(stock)
-        gap_id = self._active_gap_id
         stock_material = {
             "schema_version": 1,
             "producer_version": PRODUCER_VERSION,
@@ -195,12 +293,11 @@ class RuntimeAnalyticsBridge:
             "ask_size": stock.quote.ask_size,
             "observation_kind": stock_kind.value,
             "provenance": Provenance.TRUSTED_SYNTHETIC.value,
-            "mono_delta_ns": mono,
+            "mono_delta_ns": _mono_delta(stock),
             "gap_id": gap_id,
-            "source_authority": ORIGIN_RUNTIME_BRIDGE.name,
         }
         stock_result = self._tap.try_enqueue(
-            PendingCapture.authorized(
+            PendingCapture.from_runtime_bridge(
                 dataset="underlying_quotes",
                 sequence=stock_seq,
                 symbol=stock.quote.symbol,
@@ -209,17 +306,12 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=stock_material,
-                origin=ORIGIN_RUNTIME_BRIDGE,
+                synthetic_session=runtime.state.synthetic,
+                observation_quality=stock_quality,
             )
         )
         self._account(stock_result)
-        if stock_result is not TapResult.ACCEPTED:
-            return None
 
-        if snap.contract.strike is None or snap.contract.right is None:
-            self.stats.denied += 1
-            return None
-        opt_kind = self._observation_kind(option.quote.symbol, option.quote.timestamp_ns)
         self._seq += 1
         opt_seq = self._seq
         terms_effective = (
@@ -264,10 +356,9 @@ class RuntimeAnalyticsBridge:
             "provenance": Provenance.TRUSTED_SYNTHETIC.value,
             "mono_delta_ns": _mono_delta(option),
             "gap_id": gap_id,
-            "source_authority": ORIGIN_RUNTIME_BRIDGE.name,
         }
         opt_result = self._tap.try_enqueue(
-            PendingCapture.authorized(
+            PendingCapture.from_runtime_bridge(
                 dataset="option_quotes",
                 sequence=opt_seq,
                 symbol=option.quote.symbol,
@@ -276,15 +367,16 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=opt_material,
-                origin=ORIGIN_RUNTIME_BRIDGE,
+                synthetic_session=runtime.state.synthetic,
+                observation_quality=option_quality,
             )
         )
         self._account(opt_result)
-        if opt_result is not TapResult.ACCEPTED:
-            return None
-        # Gap annotation applies once per reconnect/fault window on quote rows.
         self._active_gap_id = None
 
+        stock_status = "accepted" if stock_result is TapResult.ACCEPTED else "dropped"
+        opt_status = "accepted" if opt_result is TapResult.ACCEPTED else "dropped"
+        # Live admission is always returned — persistence outcome is explicit.
         return {
             "option_symbol": option.quote.symbol,
             "underlying_symbol": stock.quote.symbol,
@@ -300,6 +392,11 @@ class RuntimeAnalyticsBridge:
                 "symbol": option.quote.symbol,
                 "sequence": opt_seq,
             },
+            "stock_enqueue_status": stock_status,
+            "option_enqueue_status": opt_status,
+            "enqueue_status": (
+                "accepted" if stock_status == "accepted" and opt_status == "accepted" else "dropped"
+            ),
             "stock": {
                 "source_ns": stock.quote.timestamp_ns,
                 "request_ns": stock.requested_ns,
@@ -346,6 +443,7 @@ class RuntimeAnalyticsBridge:
                 item,
                 cutoff_ns=cutoff_ns,
                 session_date=_session_date(item.available_ns),
+                runtime=runtime,
             )
             if ref is not None:
                 refs.append(ref)
@@ -357,6 +455,7 @@ class RuntimeAnalyticsBridge:
         *,
         cutoff_ns: int,
         session_date: str,
+        runtime: MarketRuntime,
     ) -> dict[str, object] | None:
         candle = item.candle
         if not candle.is_complete:
@@ -365,11 +464,14 @@ class RuntimeAnalyticsBridge:
         if item.available_ns < candle.end_ns:
             self.stats.denied += 1
             return None
+        quality = getattr(candle, "data_quality", DataQuality.PARTIAL)
+        if quality is not DataQuality.SYNTHETIC:
+            self.stats.denied += 1
+            return None
         content_digest = _candle_content_digest(candle)
         key = (str(candle.instrument_id), int(candle.start_ns), int(candle.end_ns))
         prior = self._seen_candle.get(key)
         if prior is not None and prior[1] == content_digest:
-            # Unchanged: always reference the durable prior row sequence.
             return {
                 "instrument_id": str(candle.instrument_id),
                 "start_ns": int(candle.start_ns),
@@ -415,10 +517,9 @@ class RuntimeAnalyticsBridge:
             "observation_kind": kind.value,
             "provenance": Provenance.TRUSTED_SYNTHETIC.value,
             "gap_id": self._active_gap_id,
-            "source_authority": ORIGIN_RUNTIME_BRIDGE.name,
         }
         result = self._tap.try_enqueue(
-            PendingCapture.authorized(
+            PendingCapture.from_runtime_bridge(
                 dataset="candles",
                 sequence=sequence,
                 symbol=str(candle.instrument_id),
@@ -427,12 +528,12 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
-                origin=ORIGIN_RUNTIME_BRIDGE,
+                synthetic_session=runtime.state.synthetic,
+                observation_quality=quality,
             )
         )
         self._account(result)
         if result is TapResult.ACCEPTED:
-            # Lineage advances only after successful enqueue — no phantom digests.
             self._seen_candle[key] = (revision, content_digest, sequence)
             self.stats.candles_enqueued += 1
             return {
@@ -464,7 +565,7 @@ class RuntimeAnalyticsBridge:
         *,
         runtime: MarketRuntime,
         frame_kind: FrameKind,
-        admitted: list[dict[str, object]],
+        live_pairs: list[dict[str, object]],
         candle_refs: list[dict[str, object]],
         stream_generation: int | None,
         state_generation: int | None,
@@ -473,19 +574,41 @@ class RuntimeAnalyticsBridge:
         if not runtime.state.synthetic:
             self.stats.denied += 1
             return
-        # Dropped candle enqueues invalidate the frame evaluation at reconstruction.
         expected = _expected_candidates(runtime)
-        admitted_symbols = {str(item["option_symbol"]) for item in admitted}
+        live_symbols = {str(item["option_symbol"]) for item in live_pairs}
         missing = [
             {**item, "reason": "not_admitted_at_cutoff"}
             for item in expected
-            if item["symbol"] not in admitted_symbols
+            if item["symbol"] not in live_symbols
         ]
+        storage_losses = []
+        for pair in live_pairs:
+            if pair.get("enqueue_status") == "dropped":
+                storage_losses.append(
+                    {
+                        "reason": "dependency_enqueue_dropped",
+                        "option_symbol": pair["option_symbol"],
+                        "underlying_ref": pair["underlying_ref"],
+                        "option_ref": pair["option_ref"],
+                        "stock_enqueue_status": pair.get("stock_enqueue_status"),
+                        "option_enqueue_status": pair.get("option_enqueue_status"),
+                    }
+                )
+        for ref in candle_refs:
+            if ref.get("enqueue_status") == "dropped":
+                storage_losses.append(
+                    {
+                        "reason": "candle_enqueue_dropped",
+                        "instrument_id": ref.get("instrument_id"),
+                        "sequence": ref.get("sequence"),
+                    }
+                )
+
         self._frame_seq += 1
         self.stats.frames_attempted += 1
         frame_seq = self._frame_seq
         session_date = _session_date(coverage.cutoff_ns)
-        lost_before = list(self._pending_lost_frames)
+        lost_before = _coalesce_intervals(list(self._pending_lost_frames))
         material = {
             "schema_version": 1,
             "producer_version": PRODUCER_VERSION,
@@ -506,16 +629,19 @@ class RuntimeAnalyticsBridge:
             "state_generation": state_generation,
             "gap_id": frame_gap_id,
             "expected_json": _json_dumps(expected),
-            "admitted_json": _json_dumps(admitted),
+            # Live pairs retained even when deps dropped (enqueue_status on each).
+            "admitted_json": _json_dumps(live_pairs),
             "missing_json": _json_dumps(missing),
             "candle_refs_json": _json_dumps(candle_refs),
             "lost_before_json": _json_dumps(lost_before),
+            "storage_loss_json": _json_dumps(storage_losses),
+            "attempted_so_far": self.stats.frames_attempted,
+            "run_closed": False,
             "observation_kind": ObservationKind.DECISION_FRAME.value,
             "provenance": Provenance.TRUSTED_SYNTHETIC.value,
-            "source_authority": ORIGIN_RUNTIME_BRIDGE.name,
         }
         result = self._tap.try_enqueue(
-            PendingCapture.authorized(
+            PendingCapture.from_runtime_bridge(
                 dataset="decision_frames",
                 sequence=frame_seq,
                 symbol="__frame__",
@@ -524,7 +650,8 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
-                origin=ORIGIN_RUNTIME_BRIDGE,
+                synthetic_session=True,
+                observation_quality=DataQuality.SYNTHETIC,
             )
         )
         self._account(result)
@@ -533,8 +660,15 @@ class RuntimeAnalyticsBridge:
             self._pending_lost_frames.clear()
         else:
             self.stats.frames_dropped += 1
-            self.stats.lost_frame_sequences.append(frame_seq)
-            self._pending_lost_frames.append(frame_seq)
+            self.stats.frames_dropped_total += 1
+            self._record_lost_frame(frame_seq)
+
+    def _record_lost_frame(self, frame_seq: int) -> None:
+        self.stats.lost_frame_sequences.append(frame_seq)
+        self._pending_lost_frames.append(frame_seq)
+        self.stats.lost_frame_intervals = _coalesce_intervals(
+            list(self.stats.lost_frame_sequences)
+        )
 
     def _observation_kind(self, symbol: str, source_ns: int) -> ObservationKind:
         prior = self._last_source.get(symbol)
@@ -563,6 +697,23 @@ def _expected_candidates(runtime: MarketRuntime) -> list[dict[str, object]]:
                 "underlying": contract.underlying,
             }
         )
+    return out
+
+
+def _coalesce_intervals(seqs: list[int]) -> list[tuple[int, int]]:
+    if not seqs:
+        return []
+    ordered = sorted(set(seqs))
+    start = ordered[0]
+    prev = ordered[0]
+    out: list[tuple[int, int]] = []
+    for seq in ordered[1:]:
+        if seq == prev + 1:
+            prev = seq
+            continue
+        out.append((start, prev))
+        start = prev = seq
+    out.append((start, prev))
     return out
 
 

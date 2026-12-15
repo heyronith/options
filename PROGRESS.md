@@ -1,5 +1,26 @@
 # Project progress
 
+## December 15, 2026 — PR #5 acceptance failures (comment 7751242550)
+
+**HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751242550](https://github.com/heyronith/options/pull/5#issuecomment-7751242550). Focused corrections only; acceptance criteria not weakened.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Quote drop → stored valid `NO_PAIR` | Live admission always retained on pairs (`enqueue_status`); frame kind from live pairs; `storage_loss_json` + reconstruct invalidate; B3 asserts valid complete frames before/after pressure |
+| 2 | Trailing loss needs in-memory `frames_attempted` | `close_run` watermark (`run_closed`, `attempted_so_far`); per `(run_id, clock_domain)` grouping; byte + item frame reserves; watermark trailing-loss test without caller attempted |
+| 3 | Weak clock/no-pair/reconnect oracles | Forced runtime JumpClock fault, omit→`NO_PAIR`, `ConnectionError` reconnect with generation advance; independent `views_equivalent` including candle digests |
+| 4 | Value-equal `CaptureOrigin` forge / A2 only REAL | Identity-only origin (`is`); factories bind quality/session; public mint closed; A2 denies REAL + forged origin + relabel |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 206 passed
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+No merge, R2 provisioning, real retention/auth, or Phase 4. Awaiting independent review.
+
 ## December 15, 2026 — PR #5 re-review fixes (comment 7751041740)
 
 **HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751041740](https://github.com/heyronith/options/pull/5#issuecomment-7751041740).

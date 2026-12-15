@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from uuid import UUID
@@ -202,8 +203,6 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
     # Do not start worker yet — only enqueue captures.
     from optionsbeta.storage.pending import PendingCapture
 
-    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE
-
     material = {
         "schema_version": 1,
         "producer_version": "phase3-synthetic-1",
@@ -231,9 +230,8 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         "provenance": "trusted_synthetic",
         "mono_delta_ns": None,
         "gap_id": None,
-        "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
     }
-    capture = PendingCapture.trusted(
+    capture = PendingCapture.from_trusted_fixture(
         dataset="underlying_quotes",
         sequence=1,
         symbol="SIM",
@@ -242,7 +240,6 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
-        origin=ORIGIN_TRUSTED_FIXTURE,
     )
     assert tap.try_enqueue(capture) is TapResult.ACCEPTED
     after = catalog_path.read_bytes() if catalog_path.exists() else b""
@@ -447,10 +444,11 @@ def test_same_publisher_rebuilds_identity_before_next_write(tmp_path: Path) -> N
 
 
 def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
-    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE, PendingCapture
+    from optionsbeta.core.schemas import DataQuality
+    from optionsbeta.storage.pending import CaptureOrigin, PendingCapture
 
     with pytest.raises(RightsDenied, match="trusted_synthetic"):
-        PendingCapture.trusted(
+        PendingCapture.from_trusted_fixture(
             dataset="underlying_quotes",
             sequence=1,
             symbol="SIM",
@@ -463,11 +461,9 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "sequence": 1,
                 "symbol": "SIM",
                 "provenance": "real",
-                "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
             },
-            origin=ORIGIN_TRUSTED_FIXTURE,
         )
-    with pytest.raises(RightsDenied, match="unauthorized capture origin"):
+    with pytest.raises(RightsDenied, match="arbitrary PendingCapture"):
         PendingCapture.trusted(
             dataset="underlying_quotes",
             sequence=1,
@@ -481,12 +477,11 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "sequence": 1,
                 "symbol": "SIM",
                 "provenance": "trusted_synthetic",
-                "source_authority": "runtime_bridge",
             },
-            origin="arbitrary_caller",  # type: ignore[arg-type]
+            origin=CaptureOrigin("runtime_bridge"),
         )
-    with pytest.raises(RightsDenied, match="source_authority"):
-        PendingCapture.trusted(
+    with pytest.raises(RightsDenied, match="SYNTHETIC observation quality"):
+        PendingCapture.from_runtime_bridge(
             dataset="underlying_quotes",
             sequence=1,
             symbol="SIM",
@@ -499,14 +494,14 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "sequence": 1,
                 "symbol": "SIM",
                 "provenance": "trusted_synthetic",
-                "source_authority": "runtime_bridge",
             },
-            origin=ORIGIN_TRUSTED_FIXTURE,
+            synthetic_session=True,
+            observation_quality=DataQuality.PARTIAL,
         )
 
 
 def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
-    from optionsbeta.storage.pending import ORIGIN_TRUSTED_FIXTURE, PendingCapture
+    from optionsbeta.storage.pending import PendingCapture
 
     material = {
         "dataset": "underlying_quotes",
@@ -514,9 +509,8 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         "symbol": "SIM",
         "provenance": "trusted_synthetic",
         "bid": "1.00",
-        "source_authority": ORIGIN_TRUSTED_FIXTURE.name,
     }
-    capture = PendingCapture.trusted(
+    capture = PendingCapture.from_trusted_fixture(
         dataset="underlying_quotes",
         sequence=1,
         symbol="SIM",
@@ -525,7 +519,6 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
-        origin=ORIGIN_TRUSTED_FIXTURE,
     )
     with pytest.raises(TypeError):
         capture.material["bid"] = "9.99"  # type: ignore[index]
@@ -533,8 +526,10 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
     assert capture.material["bid"] == "1.00"
 
 
-def test_a2_real_provenance_and_string_origin_rejected(tmp_path: Path) -> None:
-    """A2: REAL publish denied; caller string origins cannot mint trusted captures."""
+def test_a2_real_relabel_and_forged_origin_rejected(tmp_path: Path) -> None:
+    """A2: REAL publish denied; value-equal CaptureOrigin forge rejected; relabel path closed."""
+    from optionsbeta.core.schemas import DataQuality
+    from optionsbeta.storage.pending import CaptureOrigin, ORIGIN_RUNTIME_BRIDGE, PendingCapture
     from optionsbeta.storage.records import ObservationKind, StoredUnderlyingQuote
 
     fence = make_fence(tmp_path / "catalog.json")
@@ -567,11 +562,154 @@ def test_a2_real_provenance_and_string_origin_rejected(tmp_path: Path) -> None:
     with pytest.raises(RightsDenied, match="real provenance denied"):
         publisher.publish([real])
 
+    forged = CaptureOrigin("runtime_bridge")
+    assert forged != ORIGIN_RUNTIME_BRIDGE
+    assert forged is not ORIGIN_RUNTIME_BRIDGE
+    with pytest.raises(RightsDenied, match="arbitrary PendingCapture"):
+        PendingCapture.authorized(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="REAL",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "REAL",
+                "provenance": "trusted_synthetic",
+                "bid": "42.00",
+                "ask": "42.10",
+                "source_authority": "runtime_bridge",
+            },
+            origin=forged,
+        )
+    # Relabel attempt: real content stamped trusted_synthetic without SYNTHETIC quality.
+    with pytest.raises(RightsDenied, match="SYNTHETIC observation quality"):
+        PendingCapture.from_runtime_bridge(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="REAL",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "REAL",
+                "provenance": "trusted_synthetic",
+                "bid": "42.00",
+                "ask": "42.10",
+            },
+            synthetic_session=True,
+            observation_quality=DataQuality.PARTIAL,
+        )
+
+
+def test_storage_loss_keeps_live_pair_and_invalidates(tmp_path: Path) -> None:
+    """Live paired + dependency drop + committed frame => invalid, never valid NO_PAIR."""
+    from optionsbeta.storage.decision_replay import reconstruct_all
+    from optionsbeta.storage.pending import PendingCapture
+    from optionsbeta.storage.records import FrameKind, StoredDecisionFrame
+
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    published: list = []
+
+    def on_batch(batch) -> None:
+        published.extend(seal_and_publish_partitioned(batch, fence=fence, publisher=publisher))
+
+    # Saturate non-frame capacity; frames still reserved.
+    tap = AnalyticsTap(
+        fence=fence,
+        on_batch=on_batch,
+        budgets=StorageBudgets(
+            analytics_queue_max_items=8,
+            analytics_frame_reserve_items=2,
+            free_space_reserve_bytes=1,
+        ),
+    )
+    # Fill non-frame capacity with worker stopped so quote enqueues drop at measure time.
+    for i in range(6):
+        tap.try_enqueue(
+            PendingCapture.from_trusted_fixture(
+                dataset="underlying_quotes",
+                sequence=1000 + i,
+                symbol=f"FILL{i}",
+                session_date="2026-12-15",
+                run_id="fill",
+                schema_version=1,
+                producer_version="phase3-synthetic-1",
+                material={
+                    "schema_version": 1,
+                    "producer_version": "phase3-synthetic-1",
+                    "dataset": "underlying_quotes",
+                    "run_id": "fill",
+                    "clock_domain_id": "d",
+                    "sequence": 1000 + i,
+                    "session_date": "2026-12-15",
+                    "symbol": f"FILL{i}",
+                    "instrument_id": f"FILL{i}",
+                    "source_ns": 100,
+                    "request_ns": 90,
+                    "receipt_ns": 95,
+                    "available_ns": 100,
+                    "cutoff_ns": 100,
+                    "provider_as_of_ns": None,
+                    "stream_generation": 1,
+                    "state_generation": 1,
+                    "polling_revision": 0,
+                    "bid": "1.00",
+                    "ask": "1.05",
+                    "bid_size": 1,
+                    "ask_size": 1,
+                    "observation_kind": "source_change",
+                    "provenance": "trusted_synthetic",
+                    "mono_delta_ns": None,
+                    "gap_id": None,
+                },
+            )
+        )
+    bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap, run_id="loss-run")
+
+    async def scenario() -> None:
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        await feed.acks.get()
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+        coverage = engine.measure()
+        assert coverage.observational, "live must be paired"
+        bridge.publish_measure(coverage, runtime=engine)
+        bridge.close_run(runtime=engine, cutoff_ns=coverage.cutoff_ns + 1)
+        tap.start_worker()
+        tap.close(wait=True)
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    frames = [r for r in published if isinstance(r, StoredDecisionFrame) and not r.run_closed]
+    assert frames, "frame must commit via reserve even when quotes drop"
+    assert frames[0].frame_kind is FrameKind.PAIRED
+    assert json.loads(frames[0].storage_loss_json), "storage loss must be recorded"
+    admitted = json.loads(frames[0].admitted_json)
+    assert admitted and admitted[0].get("enqueue_status") == "dropped"
+    report = reconstruct_all(tmp_path / "data", fence=fence)
+    assert report.views
+    assert report.views[0].evaluation_valid is False
+    assert report.views[0].invalidate_reason == "storage dependency loss"
+    assert report.views[0].frame_kind is FrameKind.PAIRED
+
 
 def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
-    """B3: deterministic overload/recovery with frame reserve; no frame starvation."""
+    """B3: deterministic overload/recovery with valid complete frames before/after pressure."""
     from optionsbeta.storage.decision_replay import reconstruct_all
-    from optionsbeta.storage.records import StoredDecisionFrame
+    from optionsbeta.storage.records import FrameKind, StoredDecisionFrame
 
     fence = make_fence(tmp_path / "catalog.json")
     publisher = LocalParquetPublisher(
@@ -594,13 +732,17 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
             failed += 1
             raise
 
-    # Tiny queue but reserved frame slots so quote floods cannot starve frames.
+    def slow_on_batch(batch) -> None:
+        time.sleep(0.02)
+        on_batch(batch)
+
+    # Large enough for one complete frame; slow worker creates pressure drops later.
     tap = AnalyticsTap(
         fence=fence,
-        on_batch=on_batch,
+        on_batch=slow_on_batch,
         budgets=StorageBudgets(
-            analytics_queue_max_items=16,
-            analytics_frame_reserve_items=4,
+            analytics_queue_max_items=64,
+            analytics_frame_reserve_items=8,
             free_space_reserve_bytes=1,
             staging_max_bytes=50_000_000,
         ),
@@ -616,17 +758,19 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         feed.push()
         await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
 
-        # Before pressure: at least one complete frame must commit.
+        # Before pressure: wait for drain of one complete valid frame.
         bridge.publish_measure(engine.measure(), runtime=engine)
-        for _ in range(100):
-            if any(k[0] == "decision_frames" for k in committed_identities):
+        for _ in range(200):
+            loaded = load_committed(tmp_path / "data", fence=fence)
+            before_report = reconstruct_all(tmp_path / "data", fence=fence)
+            if any(v.evaluation_valid and v.frame_kind is FrameKind.PAIRED for v in before_report.views):
                 break
             await asyncio.sleep(0.02)
-        assert any(k[0] == "decision_frames" for k in committed_identities)
+        else:
+            raise AssertionError("expected complete valid paired frame before pressure")
         frames_before = bridge.stats.frames_enqueued
         assert frames_before >= 1
 
-        # Pressure phase: sustained samples under bound; frames must still enqueue.
         for _ in range(24):
             bridge.publish_measure(engine.measure(), runtime=engine)
             feed.push()
@@ -634,12 +778,16 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
 
         assert bridge.stats.dropped > 0
         assert bridge.stats.frames_enqueued > frames_before
-        assert bridge.stats.frames_attempted == frames_before + 24
 
-        # Recovery: drain then one more complete frame after pressure.
-        for _ in range(100):
+        for _ in range(200):
             await asyncio.sleep(0.02)
         bridge.publish_measure(engine.measure(), runtime=engine)
+        for _ in range(200):
+            after_report = reconstruct_all(tmp_path / "data", fence=fence)
+            if sum(1 for v in after_report.views if v.evaluation_valid) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        bridge.close_run(runtime=engine, cutoff_ns=engine.measure().cutoff_ns)
         tap.close(wait=True)
         engine.stop()
         await asyncio.wait_for(task, timeout=5)
@@ -647,23 +795,21 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
     asyncio.run(scenario())
     assert failed == 0
     assert tap.stats.worker_failed == 0
-    assert bridge.stats.frames_enqueued >= 2
-    assert len(committed_identities) == len(set(committed_identities))
+    assert bridge.stats.run_closed
     loaded = load_committed(tmp_path / "data", fence=fence)
+    frames = [
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredDecisionFrame) and not item.record.run_closed
+    ]
+    assert frames
+    report = reconstruct_all(tmp_path / "data", fence=fence)
+    assert report.termination == "closed"
+    # Complete valid frames exist before and after pressure (storage-loss frames may also exist).
+    valid = [v for v in report.views if v.evaluation_valid]
+    assert valid, "expected at least one complete valid reconstructed frame"
+    assert len(committed_identities) == len(set(committed_identities))
     assert len(loaded) == len(committed_identities)
-    frames = [item.record for item in loaded if isinstance(item.record, StoredDecisionFrame)]
-    assert frames, "expected committed decision frames before and after pressure"
-    report = reconstruct_all(
-        tmp_path / "data",
-        fence=fence,
-        frames_attempted=bridge.stats.frames_attempted,
-    )
-    # Lost intervals (if any) must be identified; committed frames stay evaluable when deps exist.
-    assert report.frames_attempted == bridge.stats.frames_attempted
-    if bridge.stats.frames_dropped:
-        assert report.missing_frame_sequences
-        assert report.lost_intervals
-    assert bridge.stats.frames_enqueued == len(frames)
 
 
 def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:

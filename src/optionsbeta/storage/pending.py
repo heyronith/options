@@ -7,14 +7,26 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from optionsbeta.core.schemas import DataQuality
 from optionsbeta.storage.rights import Provenance, RightsDenied
 
 
-@dataclass(frozen=True, slots=True)
 class CaptureOrigin:
-    """Module-issued construction authority — not a caller-chosen string label."""
+    """Identity-only construction authority (``is`` checks — not value equality)."""
 
-    name: str
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __eq__(self, other: object) -> bool:
+        return other is self
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __repr__(self) -> str:
+        return f"CaptureOrigin({self.name!r}@{id(self):x})"
 
 
 ORIGIN_RUNTIME_BRIDGE = CaptureOrigin("runtime_bridge")
@@ -30,8 +42,7 @@ _AUTHORIZED_ORIGINS = frozenset(
 class PendingCapture:
     """Bounded hot-path capture. No catalog IO, no Parquet, no sealing.
 
-    Construct only via ``authorized(..., origin=<CaptureOrigin token>)``.
-    Material is frozen; real/unknown provenance labels are rejected.
+    Construct only via named factories that bind trusted observation quality.
     """
 
     dataset: str
@@ -45,7 +56,7 @@ class PendingCapture:
     origin: CaptureOrigin
 
     def __post_init__(self) -> None:
-        if not isinstance(self.origin, CaptureOrigin) or self.origin not in _AUTHORIZED_ORIGINS:
+        if self.origin not in _AUTHORIZED_ORIGINS:
             raise RightsDenied(f"unauthorized capture origin: {self.origin!r}")
         payload = dict(self.material)
         provenance = payload.get("provenance")
@@ -67,7 +78,7 @@ class PendingCapture:
         object.__setattr__(self, "material", MappingProxyType(payload))
 
     @classmethod
-    def authorized(
+    def from_runtime_bridge(
         cls,
         *,
         dataset: str,
@@ -78,8 +89,19 @@ class PendingCapture:
         schema_version: int,
         producer_version: str,
         material: Mapping[str, Any],
-        origin: CaptureOrigin,
+        synthetic_session: bool,
+        observation_quality: DataQuality,
     ) -> PendingCapture:
+        """Runtime path: requires verified synthetic session + SYNTHETIC quote quality."""
+        if not synthetic_session:
+            raise RightsDenied("runtime_bridge capture requires synthetic session")
+        if observation_quality is not DataQuality.SYNTHETIC:
+            raise RightsDenied(
+                f"runtime_bridge capture requires SYNTHETIC observation quality "
+                f"(got {observation_quality!r})"
+            )
+        payload = dict(material)
+        payload["source_authority"] = ORIGIN_RUNTIME_BRIDGE.name
         return cls(
             dataset=dataset,
             sequence=sequence,
@@ -88,14 +110,81 @@ class PendingCapture:
             run_id=run_id,
             schema_version=schema_version,
             producer_version=producer_version,
-            material=material,
-            origin=origin,
+            material=payload,
+            origin=ORIGIN_RUNTIME_BRIDGE,
+        )
+
+    @classmethod
+    def from_trusted_fixture(
+        cls,
+        *,
+        dataset: str,
+        sequence: int,
+        symbol: str,
+        session_date: str,
+        run_id: str,
+        schema_version: int,
+        producer_version: str,
+        material: Mapping[str, Any],
+    ) -> PendingCapture:
+        payload = dict(material)
+        payload["source_authority"] = ORIGIN_TRUSTED_FIXTURE.name
+        if payload.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
+            raise RightsDenied("trusted_fixture capture requires trusted_synthetic provenance")
+        return cls(
+            dataset=dataset,
+            sequence=sequence,
+            symbol=symbol,
+            session_date=session_date,
+            run_id=run_id,
+            schema_version=schema_version,
+            producer_version=producer_version,
+            material=payload,
+            origin=ORIGIN_TRUSTED_FIXTURE,
+        )
+
+    @classmethod
+    def from_trusted_producer(
+        cls,
+        *,
+        dataset: str,
+        sequence: int,
+        symbol: str,
+        session_date: str,
+        run_id: str,
+        schema_version: int,
+        producer_version: str,
+        material: Mapping[str, Any],
+    ) -> PendingCapture:
+        payload = dict(material)
+        payload["source_authority"] = ORIGIN_TRUSTED_PRODUCER.name
+        if payload.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
+            raise RightsDenied("trusted_producer capture requires trusted_synthetic provenance")
+        return cls(
+            dataset=dataset,
+            sequence=sequence,
+            symbol=symbol,
+            session_date=session_date,
+            run_id=run_id,
+            schema_version=schema_version,
+            producer_version=producer_version,
+            material=payload,
+            origin=ORIGIN_TRUSTED_PRODUCER,
+        )
+
+    @classmethod
+    def authorized(cls, **kwargs: Any) -> PendingCapture:
+        raise RightsDenied(
+            "arbitrary PendingCapture.authorized closed; use from_runtime_bridge / "
+            "from_trusted_fixture / from_trusted_producer"
         )
 
     @classmethod
     def trusted(cls, **kwargs: Any) -> PendingCapture:
-        """Backward-compatible name — ``origin`` must be a ``CaptureOrigin`` token."""
-        return cls.authorized(**kwargs)
+        raise RightsDenied(
+            "arbitrary PendingCapture.trusted closed; use from_runtime_bridge / "
+            "from_trusted_fixture / from_trusted_producer"
+        )
 
     def estimate_bytes(self) -> int:
         return len(

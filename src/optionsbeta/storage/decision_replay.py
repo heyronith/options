@@ -76,10 +76,11 @@ class ReconstructionReport:
     missing_frame_sequences: tuple[int, ...]
     lost_intervals: tuple[tuple[int, int], ...]
     frames_attempted: int | None = None
+    termination: str = "unknown"  # closed | unknown | incomplete
 
     @property
     def sequence_complete(self) -> bool:
-        return not self.missing_frame_sequences
+        return self.termination == "closed" and not self.missing_frame_sequences
 
 
 def load_decision_frames(
@@ -167,13 +168,33 @@ def reconstruct_frame(
     admitted_raw = _parse_list(frame.admitted_json)
     missing = _parse_list(frame.missing_json)
     candle_refs = _parse_list(frame.candle_refs_json)
-    lost_before = tuple(int(x) for x in json.loads(frame.lost_before_json or "[]"))
+    lost_before = _parse_lost_before(frame.lost_before_json)
+    storage_losses = _parse_list(frame.storage_loss_json)
 
     expected_symbols = tuple(sorted(str(item["symbol"]) for item in expected))
     missing_symbols = tuple(sorted(str(item["symbol"]) for item in missing))
 
+    if storage_losses:
+        return _invalid(
+            frame,
+            expected_symbols,
+            missing_symbols,
+            candle_refs,
+            lost_before,
+            "storage dependency loss",
+        )
+
     reconstructed_admitted: list[dict[str, Any]] = []
     for entry in admitted_raw:
+        if entry.get("enqueue_status") == "dropped":
+            return _invalid(
+                frame,
+                expected_symbols,
+                missing_symbols,
+                candle_refs,
+                lost_before,
+                "storage dependency loss",
+            )
         under_ref = entry.get("underlying_ref")
         opt_ref = entry.get("option_ref")
         if not isinstance(under_ref, dict) or not isinstance(opt_ref, dict):
@@ -406,27 +427,59 @@ def reconstruct_all(
             frame.cutoff_ns,
         )
     )
-    views = tuple(reconstruct_frame(frame, observations=index) for frame in frames)
-    # Per run/domain: detect missing sequences (leading/trailing/interior).
+    # Measure frames only for views; watermarks supply trusted termination.
+    measure_frames = [frame for frame in frames if not frame.run_closed]
+    views = tuple(reconstruct_frame(frame, observations=index) for frame in measure_frames)
+
     missing: list[int] = []
-    by_group: dict[tuple[str, str], list[int]] = {}
-    announced_lost: set[int] = set()
-    for frame, view in zip(frames, views, strict=True):
-        key = (frame.run_id, frame.clock_domain_id)
-        by_group.setdefault(key, []).append(int(frame.sequence))
-        announced_lost.update(view.lost_before)
-    for seqs in by_group.values():
-        missing.extend(missing_sequences(seqs, attempted=frames_attempted))
-    # Also include lost sequences announced on committed frames but never present.
-    for seq in announced_lost:
-        if seq not in {v.frame_seq for v in views} and seq not in missing:
-            missing.append(seq)
+    termination = "unknown"
+    attempted_resolved = frames_attempted
+    by_group: dict[tuple[str, str], list[StoredDecisionFrame]] = {}
+    for frame in frames:
+        by_group.setdefault((frame.run_id, frame.clock_domain_id), []).append(frame)
+
+    for _key, group in by_group.items():
+        watermarks = [frame for frame in group if frame.run_closed]
+        measures = [frame for frame in group if not frame.run_closed]
+        present = [int(frame.sequence) for frame in measures]
+        if watermarks:
+            attempted = max(int(frame.attempted_so_far) for frame in watermarks)
+            termination = "closed"
+        else:
+            attempted = max(
+                (int(frame.attempted_so_far) for frame in measures),
+                default=frames_attempted,
+            )
+            if attempted is not None and (not measures or max(present, default=0) < attempted):
+                termination = "incomplete"
+            else:
+                termination = "unknown"
+        if frames_attempted is not None:
+            attempted = max(attempted or 0, frames_attempted)
+        attempted_resolved = attempted
+        group_missing = list(missing_sequences(present, attempted=attempted))
+        # Expand lost_before intervals announced on committed frames.
+        for frame in measures:
+            for start, end in _parse_lost_before_intervals(frame.lost_before_json):
+                for seq in range(start, end + 1):
+                    if seq not in present and seq not in group_missing:
+                        group_missing.append(seq)
+        missing.extend(group_missing)
+
+    if not frames and frames_attempted and frames_attempted > 0:
+        missing = list(range(1, frames_attempted + 1))
+        termination = "incomplete"
+        attempted_resolved = frames_attempted
+
     missing_sorted = tuple(sorted(set(missing)))
+    if termination == "closed" and missing_sorted:
+        termination = "incomplete"
     return ReconstructionReport(
         views=views,
         missing_frame_sequences=missing_sorted,
         lost_intervals=lost_intervals(missing_sorted),
-        frames_attempted=frames_attempted,
+        frames_attempted=attempted_resolved,
+        termination=termination,
     )
 
 
@@ -623,7 +676,7 @@ def _invalid(
 
 
 def _parse_list(raw: str) -> list[dict[str, Any]]:
-    value = json.loads(raw)
+    value = json.loads(raw or "[]")
     if not isinstance(value, list):
         raise ValueError("decision frame JSON payload must be a list")
     out: list[dict[str, Any]] = []
@@ -631,6 +684,27 @@ def _parse_list(raw: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("decision frame JSON list items must be objects")
         out.append(item)
+    return out
+
+
+def _parse_lost_before(raw: str) -> tuple[int, ...]:
+    """Flatten lost-before intervals or legacy int lists into sequence numbers."""
+    seqs: list[int] = []
+    for start, end in _parse_lost_before_intervals(raw):
+        seqs.extend(range(start, end + 1))
+    return tuple(seqs)
+
+
+def _parse_lost_before_intervals(raw: str) -> list[tuple[int, int]]:
+    value = json.loads(raw or "[]")
+    if not isinstance(value, list):
+        return []
+    out: list[tuple[int, int]] = []
+    for item in value:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            out.append((int(item[0]), int(item[1])))
+        elif isinstance(item, int):
+            out.append((item, item))
     return out
 
 

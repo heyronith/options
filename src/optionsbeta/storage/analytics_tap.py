@@ -145,12 +145,15 @@ class AnalyticsTap:
                 return TapResult.CLOSED
             max_items = self._budgets.analytics_queue_max_items
             reserve = self._budgets.analytics_frame_reserve_items
-            # Decision frames may consume reserved slots; other datasets may not.
+            max_bytes = self._budgets.analytics_queue_max_bytes
+            byte_reserve = self._budgets.analytics_frame_reserve_bytes
+            # Decision frames may consume reserved slots/bytes; other datasets may not.
             if _is_decision_frame(item):
                 items_full = len(self._queue) >= max_items
+                bytes_full = self._bytes + size_bytes > max_bytes
             else:
                 items_full = len(self._queue) >= max(0, max_items - reserve)
-            bytes_full = self._bytes + size_bytes > self._budgets.analytics_queue_max_bytes
+                bytes_full = self._bytes + size_bytes > max(0, max_bytes - byte_reserve)
             if items_full or bytes_full:
                 self.stats.dropped_gap += 1
                 self.stats.gap_sequences.append((symbol, sequence))

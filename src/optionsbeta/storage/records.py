@@ -209,6 +209,9 @@ class StoredDecisionFrame(ImmutableModel):
     missing_json: str = Field(min_length=2)
     candle_refs_json: str = Field(min_length=2)
     lost_before_json: str = Field(default="[]", min_length=2)
+    storage_loss_json: str = Field(default="[]", min_length=2)
+    attempted_so_far: NonNegativeInt = 0
+    run_closed: bool = False
     observation_kind: ObservationKind = ObservationKind.DECISION_FRAME
     provenance: Provenance
     trust_token: str | None = None
