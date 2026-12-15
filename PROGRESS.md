@@ -44,7 +44,7 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m options
 .venv/bin/python scripts/scan.py
 ```
 
-Observed: lock and pip check passed; **152 passed**, 1 existing Paho TLS warning; probe `{"status": "disabled"}`; offline/mock/risk assertions passed; `scripts/scan.py` and `.env` ignore check passed. Awaiting CI on push.
+Observed: lock and pip check passed; **152 passed**, 1 existing Paho TLS warning; probe `{"status": "disabled"}`; offline/mock/risk assertions passed; `scripts/scan.py` and `.env` ignore check passed. Push CI `49595167982` and PR CI `49595186703` both passed on `a3ff483`.
 
 ## December 15, 2026 — temporal validity model (Webull-exclusive)
 
