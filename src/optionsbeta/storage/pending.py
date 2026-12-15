@@ -9,13 +9,16 @@ from typing import Any, Mapping
 
 from optionsbeta.storage.rights import Provenance, RightsDenied
 
+# Authorized construction origins only (application boundary — not OS security).
+CAPTURE_ORIGINS = frozenset({"runtime_bridge", "trusted_producer", "trusted_fixture"})
+
 
 @dataclass(frozen=True, slots=True)
 class PendingCapture:
     """Bounded hot-path capture. No catalog IO, no Parquet, no sealing.
 
-    Prefer ``trusted()``. Any construction freezes material and rejects
-    real/unknown provenance labels at the application boundary.
+    Construct via ``trusted(..., origin=...)`` with an authorized origin.
+    Material is frozen; real/unknown provenance labels are rejected.
     """
 
     dataset: str
@@ -26,8 +29,11 @@ class PendingCapture:
     schema_version: int
     producer_version: str
     material: Mapping[str, Any]
+    origin: str
 
     def __post_init__(self) -> None:
+        if self.origin not in CAPTURE_ORIGINS:
+            raise RightsDenied(f"unauthorized capture origin: {self.origin!r}")
         payload = dict(self.material)
         provenance = payload.get("provenance")
         if provenance != Provenance.TRUSTED_SYNTHETIC.value:
@@ -55,6 +61,7 @@ class PendingCapture:
         schema_version: int,
         producer_version: str,
         material: Mapping[str, Any],
+        origin: str,
     ) -> PendingCapture:
         return cls(
             dataset=dataset,
@@ -65,6 +72,7 @@ class PendingCapture:
             schema_version=schema_version,
             producer_version=producer_version,
             material=material,
+            origin=origin,
         )
 
     def estimate_bytes(self) -> int:

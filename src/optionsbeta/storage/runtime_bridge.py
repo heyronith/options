@@ -132,6 +132,7 @@ class RuntimeAnalyticsBridge:
                     schema_version=1,
                     producer_version=PRODUCER_VERSION,
                     material=stock_material,
+                    origin="runtime_bridge",
                 )
             )
         )
@@ -195,6 +196,7 @@ class RuntimeAnalyticsBridge:
                     schema_version=1,
                     producer_version=PRODUCER_VERSION,
                     material=opt_material,
+                    origin="runtime_bridge",
                 )
             )
         )
@@ -282,6 +284,7 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
+                origin="runtime_bridge",
             )
         )
         self._account(result)

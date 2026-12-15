@@ -1,5 +1,17 @@
 # Project progress
 
+## December 15, 2026 — Follow-up PR: deferred correctness + replay
+
+**Branch:** `phase-03-deferred-correctness-replay` (post scoped merge of PR #4). Charter: [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
+
+| Gate | Status |
+|---|---|
+| A Origin boundary | Authorized capture origins; public `seal_and_register` closed; unauthorized origin rejected |
+| B Publisher/worker durability | Same-publisher identity rebuild after post-manifest failure; `PartitionPublishError` preserves committed vs failed identities for tap accounting |
+| C Decision-frame replay | **Still open** — mandatory pre–Phase 4 (identical synthetic snapshots, no-pair/reconnect/clock-fault/changed-candle) |
+
+No R2, real persistence, auth Webull, orders, or Phase 4 in this PR.
+
 ## December 15, 2026 — Phase 3 scoped merge (PR #4) + deferred follow-up
 
 **SCOPED ACCEPT and owner-authorized merge of PR #4.** Independent review [comment 7749021035](https://github.com/heyronith/options/pull/4#issuecomment-7749021035) recommends merge as a **disabled synthetic storage development foundation only**, contingent on explicit owner acceptance of reduced scope. Owner authorized that scoped merge. **Full 3A–3D Phase 3 synthetic foundation acceptance remains open.**

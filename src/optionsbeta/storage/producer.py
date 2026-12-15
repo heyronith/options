@@ -27,7 +27,7 @@ class TrustedSyntheticProducer:
     def __init__(self, fence: RightsFence) -> None:
         self._fence = fence
 
-    def seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
+    def _seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
         provenance = payload.get("provenance")
         if provenance != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied("seal_and_register only accepts trusted_synthetic provenance")
@@ -35,13 +35,22 @@ class TrustedSyntheticProducer:
         self._fence.catalog.register(seal, persist=persist_catalog)
         return seal
 
+    def seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
+        """Public entry is closed — use underlying/option/candle or materialize(PendingCapture)."""
+        raise RightsDenied(
+            "arbitrary seal_and_register closed; use TrustedSyntheticProducer "
+            "underlying/option/candle or materialize(authorized PendingCapture)"
+        )
+
     def materialize(self, capture: PendingCapture, *, persist_catalog: bool = True) -> StoredRecord:
         """Worker-side: seal capture material and build a stored record."""
+        if capture.origin not in ("runtime_bridge", "trusted_producer", "trusted_fixture"):
+            raise RightsDenied("unauthorized capture origin for materialize")
         if capture.material.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied("pending capture is not trusted_synthetic")
         if capture.material.get("dataset") != capture.dataset:
             raise ValueError("capture dataset mismatch")
-        seal = self.seal_and_register(capture.material, persist_catalog=persist_catalog)
+        seal = self._seal_and_register(capture.material, persist_catalog=persist_catalog)
         return _record_from_material(dict(capture.material), seal)
 
     def underlying(
@@ -102,7 +111,7 @@ class TrustedSyntheticProducer:
             mono_delta_ns=mono_delta_ns,
             gap_id=gap_id,
         )
-        seal = self.seal_and_register(material)
+        seal = self._seal_and_register(material)
         return StoredUnderlyingQuote(
             producer_version=PRODUCER_VERSION,
             run_id=run_id,
@@ -183,7 +192,7 @@ class TrustedSyntheticProducer:
             mono_delta_ns=mono_delta_ns,
             gap_id=gap_id,
         )
-        seal = self.seal_and_register(material)
+        seal = self._seal_and_register(material)
         return StoredOptionQuote(
             producer_version=PRODUCER_VERSION,
             run_id=run_id,
@@ -263,7 +272,7 @@ class TrustedSyntheticProducer:
             provenance=Provenance.TRUSTED_SYNTHETIC.value,
             gap_id=gap_id,
         )
-        seal = self.seal_and_register(material)
+        seal = self._seal_and_register(material)
         return StoredCandle(
             producer_version=PRODUCER_VERSION,
             run_id=run_id,

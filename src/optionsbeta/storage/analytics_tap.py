@@ -187,15 +187,24 @@ class AnalyticsTap:
                     break
                 try:
                     self._on_batch(batch)
-                except Exception:
+                except Exception as exc:
+                    from optionsbeta.storage.publish_worker import PartitionPublishError
+
                     with self._lock:
                         self.stats.worker_failed += 1
-                        for record in batch:
-                            seq = record.sequence
-                            sym = record.symbol
-                            self.stats.failed_sequences.append((sym, seq))
-                            self.stats.dropped_gap += 1
-                            self.stats.gap_sequences.append((sym, seq))
+                        if isinstance(exc, PartitionPublishError):
+                            # Only count partitions that did not commit.
+                            for sym, seq in exc.result.failed_identities:
+                                self.stats.failed_sequences.append((sym, seq))
+                                self.stats.dropped_gap += 1
+                                self.stats.gap_sequences.append((sym, seq))
+                        else:
+                            for record in batch:
+                                seq = record.sequence
+                                sym = record.symbol
+                                self.stats.failed_sequences.append((sym, seq))
+                                self.stats.dropped_gap += 1
+                                self.stats.gap_sequences.append((sym, seq))
                     continue
             with self._lock:
                 if self._closed and not self._queue:

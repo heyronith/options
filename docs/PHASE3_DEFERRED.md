@@ -2,6 +2,7 @@
 
 **Status:** mandatory gates before claiming complete Phase 3 synthetic foundation or starting Phase 4.  
 **Scoped merge (PR #4):** disabled synthetic storage **development foundation only** — not full 3A–3D acceptance.  
+**Follow-up branch:** `phase-03-deferred-correctness-replay` (A/B in progress; **C decision-frame replay still open**).  
 **Authority:** independent scoped acceptance [comment 7749021035](https://github.com/heyronith/options/pull/4#issuecomment-7749021035); owner merge authorization for that reduced scope.
 
 Defaults remain: `storage.enabled=false`, `allow_real_market_persistence=false`, R2 off, orders/live off. G1 open. G2 signup only.

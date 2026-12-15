@@ -48,10 +48,12 @@ def test_reused_seal_with_altered_payload_rejected(tmp_path: Path) -> None:
         publisher.publish([altered])
 
 
-def test_seal_and_register_rejects_non_synthetic_payload(tmp_path: Path) -> None:
+def test_seal_and_register_rejects_arbitrary_public_use(tmp_path: Path) -> None:
     fence = make_fence(tmp_path / "catalog.json")
     producer = TrustedSyntheticProducer(fence)
-    with pytest.raises(RightsDenied, match="trusted_synthetic"):
+    with pytest.raises(RightsDenied, match="arbitrary seal_and_register closed"):
+        producer.seal_and_register({"provenance": "trusted_synthetic", "x": 1})
+    with pytest.raises(RightsDenied, match="arbitrary seal_and_register closed"):
         producer.seal_and_register({"provenance": "real", "x": 1})
 
 
@@ -237,6 +239,7 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
+        origin="trusted_fixture",
     )
     assert tap.try_enqueue(capture) is TapResult.ACCEPTED
     after = catalog_path.read_bytes() if catalog_path.exists() else b""
@@ -422,6 +425,24 @@ def test_crash_after_manifest_index_rebuilt_on_fresh_publisher(tmp_path: Path) -
     assert loaded[0].record.sequence == 1
 
 
+def test_same_publisher_rebuilds_identity_before_next_write(tmp_path: Path) -> None:
+    """B1: after post-manifest crash, same publisher must not use a stale index."""
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    first = [make_trusted_underlying(fence, sequence=1, available_ns=1000)]
+    publisher._crash_after_manifest = True
+    with pytest.raises(RuntimeError, match="before identity rebuild"):
+        publisher.publish(first)
+    assert publisher._identity_dirty is True
+    publisher._crash_after_manifest = False
+    second = [make_trusted_underlying(fence, sequence=2, available_ns=2000)]
+    publisher.publish(second)
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    assert {(item.record.sequence) for item in loaded} == {1, 2}
+
+
 def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
     from optionsbeta.storage.pending import PendingCapture
 
@@ -440,6 +461,24 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "symbol": "SIM",
                 "provenance": "real",
             },
+            origin="trusted_fixture",
+        )
+    with pytest.raises(RightsDenied, match="unauthorized capture origin"):
+        PendingCapture.trusted(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="SIM",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "SIM",
+                "provenance": "trusted_synthetic",
+            },
+            origin="arbitrary_caller",
         )
 
 
@@ -462,6 +501,7 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         schema_version=1,
         producer_version="phase3-synthetic-1",
         material=material,
+        origin="trusted_fixture",
     )
     with pytest.raises(TypeError):
         capture.material["bid"] = "9.99"  # type: ignore[index]

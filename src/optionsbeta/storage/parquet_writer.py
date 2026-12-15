@@ -177,6 +177,7 @@ class LocalParquetPublisher:
         self._root.mkdir(parents=True, exist_ok=True)
         # Manifests are authoritative; rebuild identity from committed parts on every open.
         self._identity_index = self._rebuild_identity_index()
+        self._identity_dirty = False
 
     @property
     def root(self) -> Path:
@@ -189,6 +190,12 @@ class LocalParquetPublisher:
     @property
     def budgets(self) -> StorageBudgets:
         return self._budgets
+
+    def _ensure_identity_fresh(self) -> None:
+        """Rebuild from manifests after ambiguous post-manifest failures (same publisher)."""
+        if self._identity_dirty:
+            self._identity_index = self._rebuild_identity_index()
+            self._identity_dirty = False
 
     @staticmethod
     def _identity_key(identity: RowIdentity) -> str:
@@ -244,6 +251,7 @@ class LocalParquetPublisher:
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
         if not records:
             raise ValueError("records must be non-empty")
+        self._ensure_identity_fresh()
         dataset = records[0].dataset
         session_date = records[0].session_date
         run_id = records[0].run_id
@@ -418,11 +426,14 @@ class LocalParquetPublisher:
             encoding="utf-8",
         )
 
+        # Durable manifest exists; identity must be refreshed before further writes.
+        self._identity_dirty = True
         # Crash between durable manifest and identity refresh (tests).
         if getattr(self, "_crash_after_manifest", False):
             raise RuntimeError("injected crash after manifest before identity rebuild")
 
         self._identity_index = self._rebuild_identity_index()
+        self._identity_dirty = False
 
         if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             raise DurableCommitPressure(
