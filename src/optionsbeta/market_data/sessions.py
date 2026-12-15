@@ -44,3 +44,11 @@ def regular_session(day: date) -> Session | None:
 def in_session(ns: int) -> bool:
     session = regular_session(market_date(ns))
     return bool(session and session.contains(ns))
+
+
+def same_session(now_ns: int, *stamps: int) -> bool:
+    """Require ``now`` and every stamp to fall in the same current regular session."""
+    session = regular_session(market_date(now_ns))
+    if not session or not session.contains(now_ns):
+        return False
+    return all(session.contains(stamp) for stamp in stamps)

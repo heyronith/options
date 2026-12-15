@@ -135,7 +135,7 @@ def test_partial_missing_conflict_stale_and_timeout():
         # Age wall clock past the market-fresh quote-change budget, then reobserve.
         t.advance(3 * SECOND)
         stale = await p.step()
-        assert stale.usable and not stale.market_fresh
+        assert stale.usable and not stale.event_time_baseline
         broker.mode = "timeout"
         report = await p.step()
         assert report.attempts == 2 and report.failure == Failure.TIMEOUT
@@ -242,12 +242,16 @@ def test_auxiliary_change_does_not_refresh_or_reinstate_omitted_book():
 
         broker.get_option_snapshots = snapshots
         assert (await p.step()).usable == ("P",)
-        first = p.state.latest("P", stamp, SECOND)
+        first = p.state.latest(
+            "P", t.utc_now_ns(), SECOND, now_mono_ns=t.monotonic_ns()
+        )
         assert first is not None and first.quote.timestamp_ns == stamp
         t.advance(1)
         assert (await p.step()).usable == ("P",)
         # Identical BBO on a new HTTP request is a reobservation, not a new quote-change.
-        second = p.state.latest("P", t.utc_now_ns(), SECOND)
+        second = p.state.latest(
+            "P", t.utc_now_ns(), SECOND, now_mono_ns=t.monotonic_ns()
+        )
         assert second is not None and second is not first
         assert second.quote.timestamp_ns == first.quote.timestamp_ns == stamp
         assert second.requested_ns is not None and second.requested_ns > (first.requested_ns or 0)

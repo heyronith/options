@@ -1,5 +1,51 @@
 # Project progress
 
+## December 15, 2026 — temporal review corrections (comment 7742303027)
+
+**HOLD for independent re-review on PR #2.** Implemented the five findings from [comment 7742303027](https://github.com/heyronith/options/pull/2#issuecomment-7742303027) against head `d234c21` plus this correction commit. No authenticated retest, merge, orders, or Phase 3.
+
+### Corrections
+
+| Finding | Correction |
+|---|---|
+| (1) `Observation.retrieval_ns` NameError | Import aliased `retrieval_ns`; property regression covers request-start age |
+| (2) Monotonic / discontinuity guard | Paired UTC+mono samples on HTTP attempt and MQTT receipt; mono age/RTT; `ContinuityGuard` invalidates generation on discontinuity; replay-clock regressions |
+| (3) Same-session stamps | `same_session(now, *stamps)` requires current RTH session for quote-change and retrieval stamps; prior-session quiet HTTP books fail observational pairing |
+| (4) Observational runtime guards | `observational_view` shares transport/admission/generation/session fences with `snapshot`; validation samples both at one atomic cutoff; recovery times reported independently |
+| (5) Provenance / labeling | Real HTTP options require request timestamps; MQTT rejects request stamps; reobservation HTTP-only (synthetic fixtures exercise equivalent); `event_time_baseline_is_heuristic=True`; `provider_valid_as_of=unavailable`; no invented as-of |
+
+Also: `_complete_books` / `_select` / `equity()` pass `now_mono_ns` so mono-stamped MQTT books remain selectable.
+
+### Next production diagnostic (prepared; not run)
+
+Objective: establish whether Webull provides sufficiently reliable data for the intended live architecture—not merely pass prior timestamp gates.
+
+Protocol (owner-authorized only; identical five-contract staged pilot):
+
+1. Host clock verified near ±10 ms before start; leave timestamps unchanged.
+2. Same command path as prior pilots: production read-only probe, AAPL, regular session, staged five-contract universe, 130 samples, controlled reconnect after sample 65.
+3. Report independently at each sample cutoff:
+   - observational availability / synchronized slots (`observational_*` fields)
+   - strict event-time baseline availability / slots (`snapshot` / `event_time_baseline_*`)
+   - reobservation vs accepted source-change counts, observation ages, quote-change ages, skews, HTTP latency, quota peak
+   - `reconnect_to_first_observed_pair_ns` vs `reconnect_to_first_pair_ns`
+   - `post_warmup_excluding_recovery` vs `observational_post_warmup_excluding_recovery`
+4. Interpret: if observational passes and strict fails, discuss evidence-based execution data-quality policy with owner—do not silently relax gates or claim validated executable currency from HTTP success. Provider-confirmed as-of remains unknown.
+
+No authenticated run until the owner explicitly authorizes that diagnostic after this offline correction is independently reviewed.
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe
+.venv/bin/python scripts/scan.py
+```
+
+Observed: lock and pip check passed; **152 passed**, 1 existing Paho TLS warning; probe `{"status": "disabled"}`; offline/mock/risk assertions passed; `scripts/scan.py` and `.env` ignore check passed. Awaiting CI on push.
+
 ## December 15, 2026 — temporal validity model (Webull-exclusive)
 
 **Offline implementation on `phase-02-market-data` after independent design review [comment 7741717861](https://github.com/heyronith/options/pull/2#issuecomment-7741717861).** No authenticated retest, merge, orders, Phase 3, or provider change. Owner retains Webull exclusively.
@@ -14,31 +60,25 @@ Prior gates treated Webull option `quote_time` (last BBO change) as observation 
 |---|---|
 | Keep quote-time age/skew as sole freshness/sync gates | Rejected: conflates change time with retrieval |
 | Add paid OPRA stream / alternate provider | Rejected by owner: Webull exclusive |
-| Amended temporal model | Accepted: separate clocks; dual metrics; trading gates on market-fresh baseline |
+| Amended temporal model | Accepted: separate clocks; dual metrics; trading gates on strict event-time baseline heuristic |
 
 Implemented:
 
 - Observation freshness from HTTP **request start** (after quota wait), else stream **receipt**. Never `available_ns`.
 - HTTP reobservation of unchanged BBO+`quote_time` refreshes request/receipt only; source timestamps preserved; suppression/conflict/future/obsolete rules retained; MQTT retransmission stays duplicate.
-- Observational sync vs strict event-time market-fresh metrics both reported. `snapshot()` / trading readiness require market-fresh. Pilot gates remain on market-fresh coverage; observational coverage is not production acceptance.
+- Observational sync vs strict event-time baseline metrics both reported. `snapshot()` / trading readiness require the event-time baseline heuristic. Pilot gates remain on that coverage; observational coverage is not production acceptance.
 - Equity HTTP depth recovery may use older quote-change as identity context only; subsequent MQTT liveness still required.
 - Cursor rules under `.cursor/rules/` encode AGENTS.md plus temporal validity.
 
-### Validation
+### Validation (superseded by review-corrections section above)
 
-```text
-UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
-UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
-UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
-```
-
-Observed offline result: `uv lock --check` and `uv pip check` passed; `uv run --locked pytest -q` — **143 passed**, 1 existing Paho TLS warning; offline/mock/risk assertions passed; probe disabled; `scripts/scan.py` and `.env` ignore check passed.
+Earlier offline result on `d234c21`: **143 passed**, 1 existing Paho TLS warning.
 
 ### Remaining blockers
 
 - No owner-authorized production retest under the amended model.
 - Entitlements, retention/derived-use rights, and historical BBO/as-of chain remain unresolved.
-- Await independent ChatGPT technical review before merge or Phase 3.
+- Await independent technical review of review corrections before merge or Phase 3.
 - Numeric 2 s / 1 s budgets unchanged in magnitude but not semantically equivalent to prior pilot gates.
 
 ## December 15, 2026 — corrected-clock repeat and suitability decision

@@ -30,12 +30,19 @@ class StreamingClient(Protocol):
 class _Bridge:
     """Bound pressure before crossing threads. At most one pending loop notification."""
 
-    def __init__(self, capacity: int, now: Callable[[], int], trace: Generation | None = None):
+    def __init__(
+        self,
+        capacity: int,
+        now: Callable[[], int],
+        mono: Callable[[], int],
+        trace: Generation | None = None,
+    ):
         self.trace = trace or Journal().current
         self.pending_bad: dict[str, RejectedBook] = {}
         self.loop = asyncio.get_running_loop()
         self.lock = threading.Lock()
         self.now = now
+        self.mono = mono
         self.inbox: deque[Observation | RejectedBook] = deque(maxlen=capacity)
         self.changed = asyncio.Event()
         self.pending = self.connected = self.ack = self.closed = False
@@ -101,6 +108,7 @@ class _Bridge:
                 self.fail(Failure.MALFORMED, "unexpected_topic")
                 return
             now = self.now()
+            mono = self.mono()
             basic = payload.basic
             if not identity(basic.instrument_id) or not identity(basic.symbol):
                 self.fail(Failure.MALFORMED, "missing_identity")
@@ -111,7 +119,7 @@ class _Bridge:
                 self.fail(Failure.MALFORMED, "invalid_timestamp")
                 return
             try:
-                item = decode_quote(payload, now)
+                item = decode_quote(payload, now, received_mono_ns=mono)
             except ValueError:
                 levels = (*payload.bids, *payload.asks)
                 if stamp > now:
@@ -175,12 +183,19 @@ class MQTT:
         capacity: int,
         admit: Admission,
         now: Callable[[], int] = time.time_ns,
+        mono: Callable[[], int] = time.monotonic_ns,
         timeout: float = 20,
     ):
         if capacity <= 0 or timeout <= 0 or not categories:
             raise ValueError("invalid MQTT limits")
         self.factory, self.categories = factory, dict(categories)
-        self.capacity, self.admit, self.now, self.timeout = capacity, admit, now, timeout
+        self.capacity, self.admit, self.now, self.mono, self.timeout = (
+            capacity,
+            admit,
+            now,
+            mono,
+            timeout,
+        )
         self._bridge: _Bridge | None = None
         self._client: StreamingClient | None = None
         self._thread: threading.Thread | None = None
@@ -241,7 +256,7 @@ class MQTT:
     async def connect(self) -> None:
         if self._bridge is not None:
             raise RuntimeError("previous MQTT loop not closed")
-        b = self._bridge = _Bridge(self.capacity, self.now, self.journal.current)
+        b = self._bridge = _Bridge(self.capacity, self.now, self.mono, self.journal.current)
         self._thread = threading.Thread(target=self._run, args=(b,), daemon=True)
         self._thread.start()
         async with asyncio.timeout(self.timeout):

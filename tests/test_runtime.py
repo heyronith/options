@@ -332,6 +332,53 @@ def test_empty_batch_revokes_readiness_until_new_synchronized_book():
     asyncio.run(asyncio.wait_for(run(), 3))
 
 
+def test_observational_view_shares_transport_guards_and_splits_event_time():
+    """Observation-only views use the same health fence; quiet books stay non-decision."""
+    from optionsbeta.market_data.sdk import Failure
+
+    async def run():
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        try:
+            await feed.acks.get()
+            feed.push()
+            await until(engine, lambda: engine.status == Status.READY)
+            now = feed.t.utc_now_ns()
+            decision = engine.snapshot(feed.symbol, now)
+            observed = engine.observational_view(feed.symbol, now)
+            assert decision is not None and observed is not None
+            assert decision.event_time_baseline and not observed.event_time_baseline
+            assert decision.option.quote.timestamp_ns == observed.option.quote.timestamp_ns
+            # Quiet option: advance past quote-change budget while reobserving same BBO.
+            quiet = feed.t.utc_now_ns()
+
+            async def quiet_books(symbols):
+                return tuple(synthetic(s, quiet, s) for s in symbols)
+
+            feed.get_option_snapshots = quiet_books
+            feed.t.advance(3 * SECOND)
+            feed.push()
+            await until(
+                engine,
+                lambda: engine.observational_view(feed.symbol) is not None
+                and engine.snapshot(feed.symbol) is None,
+            )
+            assert engine.status == Status.DEGRADED
+            assert engine.transport_status == Status.READY
+            # Revoked transport fences both modes at the same atomic cutoff.
+            cutoff = feed.t.utc_now_ns()
+            engine.poller.transport_failure = Failure.NETWORK
+            assert engine.transport_status == Status.DEGRADED
+            assert engine.snapshot(feed.symbol, cutoff) is None
+            assert engine.observational_view(feed.symbol, cutoff) is None
+        finally:
+            engine.stop()
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
 def test_current_only_views_do_not_backdate_recovery_or_membership():
     from optionsbeta.market_data.sdk import Failure
 

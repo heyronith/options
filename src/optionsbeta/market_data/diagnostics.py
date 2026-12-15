@@ -17,7 +17,7 @@ unexpected cleanup_error cancelled invalidated identity_mismatch unknown_symbol 
 receipt_clock stale incomplete before_snapshot snapshot_conflict depth_stale
 stock_snapshot_invalid depth_identity depth_invalid depth_future depth_one_sided
 depth_retry recover_identity state_error off_session accepted conflict duplicate out_of_order
-quality_block quality_recovered closed_callback callback_failure
+reobserved quality_block quality_recovered closed_callback callback_failure clock_discontinuity
 """.split()
 ) | {x.value for x in Failure}
 STAGES = frozenset(

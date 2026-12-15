@@ -95,10 +95,17 @@ def test_controller_drives_two_live_generations_of_synthetic_runtime():
         assert report["multi_symbol_batches"] > 2 and report["requests"] > 50
         assert report["usable"] == report["received"] == report["requested"]
         assert report["reconnect_to_first_pair_ns"] == 2 * SECOND
+        assert report["reconnect_to_first_observed_pair_ns"] == 2 * SECOND
         assert report["first_65"]["with_pairs"] == report["last_65"]["with_pairs"] == 65
+        assert report["observational_first_65"]["with_pairs"] == 65
+        assert report["observational_overall"]["with_pairs"] == report["overall"]["with_pairs"]
         assert report["overall"]["longest_available_samples"] == 130
         assert report["overall"]["candle_samples"] > 0
         assert report["received_fraction"] == report["usable_fraction"] == 1
+        assert report["event_time_baseline_is_heuristic"] is True
+        assert report["provider_valid_as_of"] == "unavailable"
+        assert "post_warmup_excluding_recovery" in report
+        assert "observational_post_warmup_excluding_recovery" in report
         assert report["sample_count"] == 130 and report["paced"]
         assert report["latency_ns"]["n"] == report["requests"]
         assert engine.status == Status.STOPPED and feed.closed == 2

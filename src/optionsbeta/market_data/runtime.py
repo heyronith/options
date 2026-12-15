@@ -22,6 +22,7 @@ from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
 from .sessions import MINUTE, in_session
 from .state import CandleObservation, MarketState, Observation, Update
 from .stream_lifecycle import StreamStatus
+from .temporal import ClockSample
 from .webull_contracts import ContractRequest
 from .webull_stream import depth_observation, snapshot_ids
 
@@ -52,7 +53,7 @@ class Snapshot:
     stock: Observation
     option: Observation
     synthetic: bool
-    market_fresh: bool
+    event_time_baseline: bool
 
 
 class MarketRuntime:
@@ -95,6 +96,7 @@ class MarketRuntime:
         self.bar_coverage: dict[str, BarCoverage] = {}
         self._bars = asyncio.Event()
         self.poller = Poller(broker, budgets, self.state, policy)
+        self.poller.on_clock_fault = self._clock_fault
         self.admission = self.poller.admission(shortlist, False)
         self.excluded_capacity = 0
         self.discovery = Discovery(config, self._page, synthetic=synthetic)
@@ -148,7 +150,12 @@ class MarketRuntime:
             await budgets.call(Endpoint.SUBSCRIBE, send)
 
         transport = MQTT(
-            factory, categories, capacity=capacity, admit=admit, now=budgets.clock.utc_now_ns
+            factory,
+            categories,
+            capacity=capacity,
+            admit=admit,
+            now=budgets.clock.utc_now_ns,
+            mono=budgets.clock.monotonic_ns,
         )
         return cls(
             config,
@@ -260,6 +267,14 @@ class MarketRuntime:
             trace.hit("off_session")
             self._reject(symbol, stamp, "off_session")
             return False
+        mono = (
+            item.received_mono_ns
+            if item.received_mono_ns is not None
+            else self.clock.monotonic_ns()
+        )
+        if not self.poller.continuity.observe(ClockSample(item.received_ns, mono)):
+            self._clock_fault()
+            return False
         now = self.clock.utc_now_ns()
         try:
             item = replace(item, available_ns=now)
@@ -300,11 +315,17 @@ class MarketRuntime:
         self.changed.set()
 
     def _complete_books(self, now: int) -> bool:
+        mono = self.clock.monotonic_ns()
         return (
             self.stream.ready
             and not self._recovered
             and all(
-                self.state.latest(s, now, self.poller.policy.max_observation_age_ns)
+                self.state.latest(
+                    s,
+                    now,
+                    self.poller.policy.max_observation_age_ns,
+                    now_mono_ns=mono,
+                )
                 for s in self.config.tickers
             )
         )
@@ -316,7 +337,8 @@ class MarketRuntime:
     def _status_at(self, now: int) -> Status:
         status = self.transport_status
         if status == Status.READY and not any(
-            self.poller.pair(c, now) for c in self.poller.contracts.values()
+            self.poller.pair(c, now, require_event_time_baseline=True)
+            for c in self.poller.contracts.values()
         ):
             return Status.DEGRADED
         return status
@@ -344,8 +366,14 @@ class MarketRuntime:
             return Status.DEGRADED
         return Status.READY
 
-    def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
-        """Atomic, current decision only. A supplied time must match the clock exactly."""
+    def _view(
+        self,
+        symbol: str,
+        cutoff_ns: int | None,
+        *,
+        event_time_baseline: bool,
+    ) -> Snapshot | None:
+        """Atomic current view. Shares transport/admission/generation guards."""
         now = self.clock.utc_now_ns()
         if cutoff_ns is not None and (type(cutoff_ns) is not int or cutoff_ns != now):
             return None
@@ -353,8 +381,12 @@ class MarketRuntime:
         c = self.poller.contracts.get(symbol)
         if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff_ns:
             return None
-        # Trading/decision views require strict event-time market freshness.
-        pair = self.poller.pair(c, cutoff_ns, require_market_fresh=True)
+        pair = self.poller.pair(
+            c,
+            cutoff_ns,
+            require_event_time_baseline=event_time_baseline,
+            now_mono_ns=self.clock.monotonic_ns(),
+        )
         if not pair:
             return None
         return Snapshot(
@@ -365,8 +397,24 @@ class MarketRuntime:
             c,
             *pair,
             self.state.synthetic,
-            True,
+            event_time_baseline,
         )
+
+    def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Decision view: strict event-time baseline (heuristic, not confirmed as-of)."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=True)
+
+    def observational_view(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Research observation view: retrieval freshness/skew only. Not execution currency."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=False)
+
+    def _clock_fault(self) -> None:
+        """Host UTC/monotonic discontinuity: invalidate and require recovery."""
+        self.stream.journal.current.hit("clock_discontinuity")
+        self._invalidate()
+        self.poller.continuity.reset()
+        self.poller.transport_failure = Failure.UNAVAILABLE
+        self.changed.set()
 
     def monitor(self, position: str | None) -> None:
         """One existing position by instrument ID. Never create an order."""
@@ -384,9 +432,15 @@ class MarketRuntime:
         if not self.universe or not self._complete_books(self.clock.utc_now_ns()):
             return
         now = self.clock.utc_now_ns()
+        mono = self.clock.monotonic_ns()
         spots = {}
         for s in self.config.tickers:
-            item = self.state.latest(s, now, self.poller.policy.max_observation_age_ns)
+            item = self.state.latest(
+                s,
+                now,
+                self.poller.policy.max_observation_age_ns,
+                now_mono_ns=mono,
+            )
             if item:
                 spots[s] = item.quote.bid
         if len(spots) != len(self.config.tickers):

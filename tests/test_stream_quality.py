@@ -20,7 +20,7 @@ def test_decoded_defects_are_local_but_losses_and_unknown_identity_are_fatal():
     async def run():
         log = Journal()
         g = log.begin(1, 1)
-        b = _Bridge(8, lambda: 10_000_000, g)
+        b = _Bridge(8, lambda: 10_000_000, lambda: 0, g)
         for reason in ("one_sided", "zero_size", "size_format", "crossed", "future"):
             q = message(
                 "11" if reason == "future" else "10",
@@ -35,7 +35,7 @@ def test_decoded_defects_are_local_but_losses_and_unknown_identity_are_fatal():
             assert not b.failure and b.pending_bad["SIM"] is invalid
         b.message(None, "notice", {"type": "1001", "drop": "3", "content": "sensitive"})
         assert b.failure and g.counts["reported_drops"] == 3
-        other = _Bridge(8, lambda: 10_000_000, g)
+        other = _Bridge(8, lambda: 10_000_000, lambda: 0, g)
         q = message()
         q.basic.instrument_id = ""
         other.message(None, "quote", q)

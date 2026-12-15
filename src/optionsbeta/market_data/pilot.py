@@ -18,7 +18,12 @@ def equity(engine: MarketRuntime, stock: str):
     if not engine.stream.ready or engine.stream.blocked(stock):
         return None
     now = engine.clock.utc_now_ns()
-    item = engine.state.latest(stock, now, engine.poller.policy.max_observation_age_ns)
+    item = engine.state.latest(
+        stock,
+        now,
+        engine.poller.policy.max_observation_age_ns,
+        now_mono_ns=engine.clock.monotonic_ns(),
+    )
     if item and (
         engine.state.synthetic or (item.session == "RTH" and in_session(item.quote.timestamp_ns))
     ):

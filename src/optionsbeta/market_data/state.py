@@ -16,10 +16,11 @@ from optionsbeta.core.schemas import (
 )
 
 from .temporal import (
-    market_fresh_event_times,
+    event_time_baseline,
     observation_fresh,
     observation_skew_ns,
     quote_change_skew_ns,
+    retrieval_ns as utc_retrieval_ns,
 )
 
 
@@ -68,6 +69,8 @@ class Observation:
     available_ns: int | None = None
     requested_ns: int | None = None
     provider_valid_as_of_ns: int | None = None
+    requested_mono_ns: int | None = None
+    received_mono_ns: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.received_ns) is not int or self.received_ns <= 0 or not identity(self.source):
@@ -86,12 +89,28 @@ class Observation:
             type(self.provider_valid_as_of_ns) is not int or self.provider_valid_as_of_ns <= 0
         ):
             raise ValueError("invalid provider validity timestamp")
+        if self.requested_mono_ns is not None and (
+            type(self.requested_mono_ns) is not int or self.requested_mono_ns < 0
+        ):
+            raise ValueError("invalid request monotonic timestamp")
+        if self.received_mono_ns is not None and (
+            type(self.received_mono_ns) is not int or self.received_mono_ns < 0
+        ):
+            raise ValueError("invalid receipt monotonic timestamp")
+        if (
+            self.requested_mono_ns is not None
+            and self.received_mono_ns is not None
+            and self.requested_mono_ns > self.received_mono_ns
+        ):
+            raise ValueError("request monotonic after receipt")
+        if self.source == "webull.mqtt" and self.requested_ns is not None:
+            raise ValueError("mqtt observations cannot carry request timestamps")
         if self.provider_id is not None and not identity(self.provider_id):
             raise ValueError("invalid provider id")
 
     @property
     def retrieval_ns(self) -> int:
-        return retrieval_ns(requested_ns=self.requested_ns, received_ns=self.received_ns)
+        return utc_retrieval_ns(requested_ns=self.requested_ns, received_ns=self.received_ns)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +199,8 @@ class MarketState:
             if isinstance(q, OptionQuote):
                 if observation.source != "webull.http":
                     raise ValueError("unverified option source")
+                if observation.requested_ns is None:
+                    raise ValueError("http option observation requires request timestamp")
             elif observation.source != "webull.mqtt" or not observation.provider_id:
                 raise ValueError("unverified stock source")
         if isinstance(q, OptionQuote):
@@ -235,9 +256,15 @@ class MarketState:
                 if q != old.quote or observation.session != old.session:
                     self._blocked[key] = max(q.timestamp_ns, self._blocked.get(key, 0))
                     return Update.CONFLICT
-                # New validated HTTP request of unchanged BBO: reobservation.
+                # HTTP options (or synthetic fixtures exercising the same path).
+                http_like = observation.source == "webull.http" or (
+                    self.synthetic
+                    and isinstance(observation.quote, OptionQuote)
+                    and observation.requested_ns is not None
+                )
                 if (
-                    observation.requested_ns is not None
+                    http_like
+                    and observation.requested_ns is not None
                     and (
                         old.requested_ns is None
                         or observation.requested_ns > old.requested_ns
@@ -278,7 +305,12 @@ class MarketState:
             self._blocked[key] = max(history[-1].quote.timestamp_ns, self._blocked.get(key, 0))
 
     def latest(
-        self, key: str, now_ns: int, max_observation_age_ns: int
+        self,
+        key: str,
+        now_ns: int,
+        max_observation_age_ns: int,
+        *,
+        now_mono_ns: int | None = None,
     ) -> Observation | None:
         if max_observation_age_ns < 0:
             raise ValueError("negative freshness budget")
@@ -295,6 +327,9 @@ class MarketState:
                     received_ns=item.received_ns,
                     available_ns=available,
                     max_observation_age_ns=max_observation_age_ns,
+                    now_mono_ns=now_mono_ns,
+                    requested_mono_ns=item.requested_mono_ns,
+                    received_mono_ns=item.received_mono_ns,
                 ):
                     return item
                 break
@@ -308,17 +343,18 @@ class MarketState:
         now_ns: int,
         max_observation_age_ns: int,
         max_observation_skew_ns: int,
-        require_market_fresh: bool = False,
+        require_event_time_baseline: bool = False,
         max_quote_change_age_ns: int | None = None,
         max_quote_change_skew_ns: int | None = None,
+        now_mono_ns: int | None = None,
     ) -> tuple[Observation, Observation] | None:
         if min(max_observation_age_ns, max_observation_skew_ns) < 0:
             raise ValueError("limits must be non-negative")
         c = self._contracts.get(option)
         if not c or c.underlying != underlying:
             return None
-        a = self.latest(underlying, now_ns, max_observation_age_ns)
-        b = self.latest(option, now_ns, max_observation_age_ns)
+        a = self.latest(underlying, now_ns, max_observation_age_ns, now_mono_ns=now_mono_ns)
+        b = self.latest(option, now_ns, max_observation_age_ns, now_mono_ns=now_mono_ns)
         if not a or not b:
             return None
         if (
@@ -328,18 +364,18 @@ class MarketState:
             > max_observation_skew_ns
         ):
             return None
-        if require_market_fresh:
+        if require_event_time_baseline:
             if max_quote_change_age_ns is None or max_quote_change_skew_ns is None:
-                raise ValueError("market-fresh limits required")
+                raise ValueError("event-time baseline limits required")
             if min(max_quote_change_age_ns, max_quote_change_skew_ns) < 0:
                 raise ValueError("limits must be non-negative")
             if not (
-                market_fresh_event_times(
+                event_time_baseline(
                     now_ns,
                     quote_change_ns=a.quote.timestamp_ns,
                     max_quote_change_age_ns=max_quote_change_age_ns,
                 )
-                and market_fresh_event_times(
+                and event_time_baseline(
                     now_ns,
                     quote_change_ns=b.quote.timestamp_ns,
                     max_quote_change_age_ns=max_quote_change_age_ns,

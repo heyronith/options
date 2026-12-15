@@ -23,7 +23,9 @@ def timestamp_ns(raw: str | int) -> int:
     return value * 1_000_000
 
 
-def decode_quote(payload: QuoteResult, received_ns: int) -> Observation:
+def decode_quote(
+    payload: QuoteResult, received_ns: int, *, received_mono_ns: int | None = None
+) -> Observation:
     """Use the best displayed levels, irrespective of payload order."""
     basic = payload.basic
     if (
@@ -58,7 +60,12 @@ def decode_quote(payload: QuoteResult, received_ns: int) -> Observation:
     if quote.timestamp_ns > received_ns:
         raise ValueError("future quote")
     return Observation(
-        quote, received_ns, "webull.mqtt", basic.instrument_id, basic.trading_session
+        quote,
+        received_ns,
+        "webull.mqtt",
+        basic.instrument_id,
+        basic.trading_session,
+        received_mono_ns=received_mono_ns,
     )
 
 
