@@ -390,7 +390,8 @@ def test_current_only_views_do_not_backdate_recovery_or_membership():
     asyncio.run(asyncio.wait_for(run(), 3))
 
 
-def test_default_scale_multiple_windows_mixed_liquidity_and_throttle():
+@pytest.mark.parametrize("liquid_count", [36, 100])
+def test_default_scale_multiple_windows_mixed_liquidity_and_throttle(liquid_count):
     """Virtual 100-contract universe, paced requests and synthetic transport latency."""
     from collections import Counter
 
@@ -441,7 +442,9 @@ def test_default_scale_multiple_windows_mixed_liquidity_and_throttle():
         fresh()
         stream.recovered(t.utc_now_ns())
         engine._phase = Status.STARTING
-        rows = tuple(contract(str(i), str(i), strike="1" if i < 36 else "100") for i in range(100))
+        rows = tuple(
+            contract(str(i), str(i), strike="1" if i < liquid_count else "100") for i in range(100)
+        )
         engine.universe = Universe(rows, 0, 0, 1, True)
         engine._select()
         assert engine.admission.limit == 57 and engine.excluded_capacity == 43
@@ -471,7 +474,12 @@ def test_default_scale_multiple_windows_mixed_liquidity_and_throttle():
             assert report.stock_ages_ns == (0,) * len(report.usable)
             hits.update(report.usable)
         assert set(hits) == set(engine.poller.contracts)
-        assert hits["99"] > hits["0"] > hits["40"] > 50
+        assert hits["99"] > max(n for key, n in hits.items() if key != "99")
+        assert min(hits.values()) > 50
+        if liquid_count == 36:
+            assert hits["0"] > hits["40"]
+        else:
+            assert all(abs(n - hits["0"]) <= 2 for key, n in hits.items() if key != "99")
         assert (
             max(y - x for x, y in zip(position, position[1:], strict=False) if y - x < WINDOW)
             <= SECOND
