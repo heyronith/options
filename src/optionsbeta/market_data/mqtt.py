@@ -10,9 +10,10 @@ from typing import Protocol
 
 from webull.data.quotes.subscribe.quote_result import QuoteResult
 
+from .diagnostics import Generation, Journal, RejectedBook
 from .sdk import Failure, ProviderError, classify, stock_symbols
-from .state import Observation
-from .webull_stream import decode_quote
+from .state import Observation, identity
+from .webull_stream import decode_quote, timestamp_ns
 
 
 class StreamingClient(Protocol):
@@ -29,11 +30,13 @@ class StreamingClient(Protocol):
 class _Bridge:
     """Bound pressure before crossing threads. At most one pending loop notification."""
 
-    def __init__(self, capacity: int, now: Callable[[], int]):
+    def __init__(self, capacity: int, now: Callable[[], int], trace: Generation | None = None):
+        self.trace = trace or Journal().current
+        self.pending_bad: dict[str, RejectedBook] = {}
         self.loop = asyncio.get_running_loop()
         self.lock = threading.Lock()
         self.now = now
-        self.inbox: deque[Observation] = deque(maxlen=capacity)
+        self.inbox: deque[Observation | RejectedBook] = deque(maxlen=capacity)
         self.changed = asyncio.Event()
         self.pending = self.connected = self.ack = self.closed = False
         self.failure: Failure | None = None
@@ -51,14 +54,19 @@ class _Bridge:
             self.pending = True
             self.loop.call_soon_threadsafe(self._notify)
 
-    def fail(self, reason: Failure) -> None:
+    def fail(self, reason: Failure, code: str = "disconnected") -> None:
         with self.lock:
+            if self.closed or self.failure:
+                return
+            self.trace.hit(code)
+            self.reason = code
             self.failure = self.failure or reason
             self._signal()
 
     def connect(self, *_: object) -> None:
         with self.lock:
             if self.connected:
+                self.trace.hit("connect_duplicate")
                 self.failure = Failure.NETWORK
             self.connected = True
             self._signal()
@@ -70,45 +78,70 @@ class _Bridge:
 
     def message(self, client: StreamingClient, topic: str, payload: QuoteResult | dict) -> None:
         try:
-            if topic == "notice" and isinstance(payload, dict):
-                # 3.1.3 NoticeDecoder distinguishes status (1001) and preemption (1002).
+            if self.closed or self.failure:
+                self.trace.hit("closed_callback")
+                return
+            if topic == "notice":
                 self.notices += 1
-                kind = str(payload.get("type"))
-                if kind == "1002":
-                    self.reason = "preemption"
-                    self.fail(Failure.DENIED)
-                    return
-                if kind == "1001" and str(payload.get("drop")) == "0":
-                    return
-                self.reason = "drop_or_unknown_notice"
-                self.fail(Failure.MALFORMED)
+                if isinstance(payload, dict):
+                    if str(payload.get("type")) == "1002":
+                        self.fail(Failure.DENIED, "preemption")
+                        return
+                    if str(payload.get("type")) == "1001":
+                        drops = str(payload.get("drop"))
+                        if 0 < len(drops) <= 10 and drops.isascii() and drops.isdigit():
+                            self.trace.hit("status")
+                            if int(drops):
+                                self.trace.hit("reported_drops", int(drops))
+                                self.fail(Failure.MALFORMED, "drops")
+                            return
+                self.fail(Failure.MALFORMED, "invalid_notice")
                 return
             if topic != "quote" or not isinstance(payload, QuoteResult):
-                self.reason = "unexpected_topic"
-                self.fail(Failure.MALFORMED)
+                self.fail(Failure.MALFORMED, "unexpected_topic")
                 return
-            item = decode_quote(payload, self.now())
-        except Exception:
-            self.reason = "decode"
-            if isinstance(payload, QuoteResult):
-                if not payload.basic.instrument_id or not payload.basic.symbol:
-                    self.reason = "identity"
+            now = self.now()
+            basic = payload.basic
+            if not identity(basic.instrument_id) or not identity(basic.symbol):
+                self.fail(Failure.MALFORMED, "missing_identity")
+                return
+            try:
+                stamp = timestamp_ns(basic.timestamp)
+            except ValueError:
+                self.fail(Failure.MALFORMED, "invalid_timestamp")
+                return
+            try:
+                item = decode_quote(payload, now)
+            except ValueError:
+                levels = (*payload.bids, *payload.asks)
+                if stamp > now:
+                    reason = "future"
                 elif not payload.bids or not payload.asks:
-                    self.reason = "one_sided"
-                elif payload.basic.timestamp * 1_000_000 > self.now():
-                    self.reason = "future"
-                elif any(not x.size.isdigit() for x in (*payload.bids, *payload.asks)):
-                    self.reason = "size_format"
+                    reason = "one_sided"
+                elif any(not x.size.isascii() or not x.size.isdigit() for x in levels):
+                    reason = "size_format"
+                elif any(int(x.size) <= 0 for x in levels):
+                    reason = "zero_size"
+                elif any(not x.price.is_finite() or x.price <= 0 for x in levels):
+                    reason = "invalid_price"
+                elif max(x.price for x in payload.bids) > min(x.price for x in payload.asks):
+                    reason = "crossed"
                 else:
-                    self.reason = "invalid_levels"
-            self.fail(Failure.MALFORMED)
+                    self.fail(Failure.MALFORMED, "decode")
+                    return
+                item = RejectedBook(basic.symbol, basic.instrument_id, stamp, now, reason)
+        except Exception:
+            self.fail(Failure.MALFORMED, "callback_failure")
             return
         with self.lock:
             if self.closed or self.failure:
                 return
             if len(self.inbox) == self.inbox.maxlen:
+                self.trace.hit("overflow")
                 self.failure = Failure.OVERLOAD
             else:
+                if isinstance(item, RejectedBook):
+                    self.pending_bad[item.symbol] = item
                 self.inbox.append(item)
                 self.peak = max(self.peak, len(self.inbox))
             self._signal()
@@ -117,7 +150,7 @@ class _Bridge:
         if self.failure or self.closed:
             raise ProviderError(self.failure or Failure.NETWORK)
 
-    async def wait(self, *, connecting: bool = False) -> Observation | None:
+    async def wait(self, *, connecting: bool = False) -> Observation | RejectedBook | None:
         while True:
             self.changed.clear()
             with self.lock:
@@ -153,13 +186,28 @@ class MQTT:
         self._thread: threading.Thread | None = None
         self._operation: asyncio.Task | None = None
         self.peak = self.overflows = 0
+        self.journal = Journal()
+
+    def blocked(self, symbol: str) -> bool:
+        b = self._bridge
+        if b is None:
+            return True
+        with b.lock:
+            return symbol in b.pending_bad
+
+    def handled(self, item: RejectedBook) -> None:
+        b = self._bridge
+        if b:
+            with b.lock:
+                if b.pending_bad.get(item.symbol) is item:
+                    del b.pending_bad[item.symbol]
 
     def request_reconnect(self) -> None:
         """Revoke the current generation and wake its owner to close the socket."""
         bridge = self._bridge
         if not self.healthy or not bridge:
             raise ProviderError(Failure.NETWORK)
-        bridge.fail(Failure.NETWORK)
+        bridge.fail(Failure.NETWORK, "controlled")
 
     def diagnostics(self) -> dict:
         b = self._bridge
@@ -183,14 +231,17 @@ class MQTT:
                 self._client = client
             client.connect_and_loop_forever(logger_enable=False)
         except Exception as exc:
-            b.fail(classify(exc))
+            b.fail(
+                classify(exc),
+                "decode" if isinstance(exc, (ValueError, UnicodeError)) else "loop_exception",
+            )
         finally:
-            b.fail(Failure.NETWORK)
+            b.fail(Failure.NETWORK, "loop_exit")
 
     async def connect(self) -> None:
         if self._bridge is not None:
             raise RuntimeError("previous MQTT loop not closed")
-        b = self._bridge = _Bridge(self.capacity, self.now)
+        b = self._bridge = _Bridge(self.capacity, self.now, self.journal.current)
         self._thread = threading.Thread(target=self._run, args=(b,), daemon=True)
         self._thread.start()
         async with asyncio.timeout(self.timeout):
@@ -209,9 +260,11 @@ class MQTT:
             async with asyncio.timeout(self.timeout):
                 await asyncio.shield(self._operation)
         except Exception as exc:
+            b.trace.hit("subscribe_exception")
             raise ProviderError(classify(exc)) from None
         b.check()
         if not b.ack:
+            b.trace.hit("subscribe_denied")
             raise ProviderError(Failure.DENIED)
 
     async def subscribe(self, symbols: Sequence[str]) -> None:
@@ -222,7 +275,7 @@ class MQTT:
                 stock_symbols(tuple(batch), category)
                 await self.admit(partial(self._subscribe, batch, category))
 
-    async def receive(self) -> Observation:
+    async def receive(self) -> Observation | RejectedBook:
         if self._bridge is None:
             raise ProviderError(Failure.NETWORK)
         item = await self._bridge.wait()

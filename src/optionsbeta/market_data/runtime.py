@@ -104,10 +104,12 @@ class MarketRuntime:
             invalidate=self._invalidate,
             now_ns=self.clock.utc_now_ns,
             consume=self._consume,
+            reject=self._reject,
             max_age_ns=policy.max_age_ns,
             sleep=budgets.sleep,
             monotonic=lambda: self.clock.monotonic_ns() / SECOND,
         )
+        self.poller.blocked = self.stream.blocked
         self.universe: Universe | None = None
         self.position: str | None = None
         self.discovery_failure: Failure | None = None
@@ -121,6 +123,7 @@ class MarketRuntime:
         self._needs_selection = True
         self._identities: dict[str, str] = {}
         self._recovered: dict[str, Observation] = {}
+        self._bad: set[str] = set()
         self._known: dict[str, OptionContract] = {}
         self._by_symbol: dict[str, str] = {}
 
@@ -160,6 +163,8 @@ class MarketRuntime:
         return await self.budgets.call(Endpoint.CONTRACTS, lambda: self.queries.contracts(page))
 
     async def _recover(self, symbols: Sequence[str]) -> dict[str, str]:
+        trace = self.stream.journal.current
+        trace.mark("stocks", self.clock.utc_now_ns())
         ids: dict[str, str] = {}
         books = {}
         try:
@@ -171,44 +176,113 @@ class MarketRuntime:
                         Endpoint.STOCKS, partial(self.queries.stocks, batch, category)
                     )
                     ids.update(snapshot_ids(batch, rows))
-            for s, pid in ids.items():
-                if self._identities.get(s, pid) != pid:
-                    raise ProviderError(Failure.MALFORMED)
+        except (ValueError, TypeError):
+            trace.hit("stock_snapshot_invalid")
+            raise ProviderError(Failure.MALFORMED) from None
+        trace.mark("depth", self.clock.utc_now_ns())
+        for s, pid in ids.items():
+            if self._identities.get(s, pid) != pid:
+                trace.hit("recover_identity")
+                raise ProviderError(Failure.MALFORMED)
+            for attempt in range(3):
+                if attempt:
+                    trace.hit("depth_retry")
+                    await self.budgets.sleep(0.25 * attempt)
                 body = await self.budgets.call(
                     Endpoint.DEPTH, partial(self.queries.depth, s, self.categories[s])
                 )
-                books[s] = depth_observation(s, pid, body, self.clock.utc_now_ns())
-        except (ValueError, TypeError):
-            raise ProviderError(Failure.MALFORMED) from None
+                if (
+                    not isinstance(body, dict)
+                    or body.get("symbol") != s
+                    or body.get("instrument_id") != pid
+                ):
+                    trace.hit("depth_identity")
+                    raise ProviderError(Failure.MALFORMED)
+                now = self.clock.utc_now_ns()
+                try:
+                    item = depth_observation(s, pid, body, now)
+                except (ValueError, TypeError):
+                    reason = "depth_invalid"
+                    if not body.get("bids") or not body.get("asks"):
+                        reason = "depth_one_sided"
+                    elif (
+                        str(body.get("quote_time")).isascii()
+                        and str(body.get("quote_time")).isdigit()
+                        and len(str(body["quote_time"])) <= 16
+                        and int(body["quote_time"]) * 1_000_000 > now
+                    ):
+                        reason = "depth_future"
+                    trace.hit(reason)
+                    continue
+                if now - item.quote.timestamp_ns > self.poller.policy.max_age_ns:
+                    trace.hit("depth_stale")
+                    continue
+                books[s] = item
+                break
+            else:
+                raise ProviderError(Failure.INCOMPLETE)
         now = self.clock.utc_now_ns()
         if any(
             now - item.quote.timestamp_ns > self.poller.policy.max_age_ns for item in books.values()
         ):
+            trace.hit("depth_stale")
             raise ProviderError(Failure.INCOMPLETE)
+        trace.mark("recovery", now)
         self._identities, self._recovered = ids, books
         return ids
 
+    def _reject(self, symbol: str, stamp: int, reason: str) -> None:
+        trace = self.stream.journal.current
+        recovered = self._recovered.get(symbol)
+        if recovered and stamp < recovered.quote.timestamp_ns:
+            trace.hit("before_snapshot")
+            return
+        if symbol not in self._bad:
+            trace.hit("quality_block")
+        self._bad.add(symbol)
+        self.state.suppress(symbol, through_ns=stamp)
+        self.changed.set()
+
     def _consume(self, item: Observation) -> bool:
+        trace = self.stream.journal.current
         symbol = item.quote.symbol
+        stamp = item.quote.timestamp_ns
         recovered = self._recovered.get(symbol)
         if recovered:
             a, b = recovered.quote, item.quote
-            if b.timestamp_ns < a.timestamp_ns:
-                return False  # queued before HTTP recovery
-            if b.timestamp_ns == a.timestamp_ns and a.model_dump(
+            if stamp < a.timestamp_ns:
+                trace.hit("before_snapshot")
+                return False
+            if stamp == a.timestamp_ns and a.model_dump(exclude={"data_quality"}) != b.model_dump(
                 exclude={"data_quality"}
-            ) != b.model_dump(exclude={"data_quality"}):
-                raise ProviderError(Failure.MALFORMED)
+            ):
+                trace.hit("snapshot_conflict")
+                self._reject(symbol, stamp, "snapshot_conflict")
+                return False
+        if not self.state.synthetic and item.session != "RTH":
+            trace.hit("off_session")
+            self._reject(symbol, stamp, "off_session")
+            return False
+        now = self.clock.utc_now_ns()
+        try:
+            item = replace(item, available_ns=now)
+            outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
+        except ValueError:
+            trace.hit("state_error")
+            raise ProviderError(Failure.MALFORMED) from None
+        if outcome != Update.ACCEPTED:
+            trace.hit(outcome.value)
+            if outcome not in (Update.DUPLICATE, Update.OUT_OF_ORDER):
+                self._reject(symbol, stamp, outcome.value)
+            return False
+        trace.accepted(now)
+        if symbol in self._bad:
+            self._bad.remove(symbol)
+            trace.hit("quality_recovered")
+        if recovered:
             del self._recovered[symbol]
             if not self._recovered:
                 self._bars.set()
-        try:
-            item = replace(item, available_ns=self.clock.utc_now_ns())
-            outcome = self.state.put_quote(symbol, item, max_age_ns=self.poller.policy.max_age_ns)
-        except ValueError:
-            raise ProviderError(Failure.MALFORMED) from None
-        if outcome not in (Update.ACCEPTED, Update.DUPLICATE, Update.OUT_OF_ORDER):
-            raise ProviderError(Failure.MALFORMED)
         if not self._recovered:
             self._poll.set()
         self.changed.set()
@@ -217,6 +291,7 @@ class MarketRuntime:
     def _invalidate(self) -> None:
         self.state.invalidate()
         self._recovered.clear()
+        self._bad.clear()
         self.bar_coverage.clear()
         self._bars.set()
         self._needs_selection = True

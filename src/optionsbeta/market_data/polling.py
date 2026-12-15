@@ -73,6 +73,7 @@ class Poller:
     ):
         self.broker, self.budgets, self.state, self.policy = broker, budgets, state, policy
         self.clock = budgets.clock
+        self.blocked = lambda symbol: False
         self.scheduler = PollScheduler(state.capacity)
         self.history: deque[Coverage] = deque(maxlen=640)
         self.contracts: dict[str, OptionContract] = {}
@@ -143,6 +144,8 @@ class Poller:
         self.scheduler.replace(tuple(self._candidate(c, now) for c in self.contracts.values()))
 
     def pair(self, c: OptionContract, now: int) -> tuple[Observation, Observation] | None:
+        if self.blocked(c.underlying):
+            return None
         pair = self.state.synchronized(
             c.underlying,
             c.instrument_id,

@@ -214,8 +214,10 @@ class MarketState:
         history.append(observation)
         return Update.ACCEPTED
 
-    def suppress(self, key: str) -> None:
+    def suppress(self, key: str, *, through_ns: int = 0) -> None:
         """An omitted or invalid book needs a strictly newer valid observation."""
+        if through_ns and key in self._stocks:
+            self._blocked[key] = max(through_ns, self._blocked.get(key, 0))
         if history := self._quotes.get(key):
             self._blocked[key] = max(history[-1].quote.timestamp_ns, self._blocked.get(key, 0))
 
