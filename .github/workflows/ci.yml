@@ -49,8 +49,11 @@ jobs:
           assert config.risk.allow_leverage is False
           assert config.risk.max_trade_risk_pct <= Decimal("5")
           assert config.risk.max_daily_loss_pct <= Decimal("5")
+          assert config.storage.enabled is False
+          assert config.storage.allow_real_market_persistence is False
+          assert config.storage.r2.enabled is False
           print("offline mock defaults and risk limits are safe")
           PY
 
       - name: Run tests
-        run: uv run --locked pytest -q
+        run: uv run --locked --extra storage pytest -q
