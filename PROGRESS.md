@@ -1,5 +1,34 @@
 # Project progress
 
+## December 15, 2026 — Phase 3 scoped merge (PR #4) + deferred follow-up
+
+**SCOPED ACCEPT and owner-authorized merge of PR #4.** Independent review [comment 7749021035](https://github.com/heyronith/options/pull/4#issuecomment-7749021035) recommends merge as a **disabled synthetic storage development foundation only**, contingent on explicit owner acceptance of reduced scope. Owner authorized that scoped merge. **Full 3A–3D Phase 3 synthetic foundation acceptance remains open.**
+
+### What this merge closes
+
+- Synthetic storage modules (SQLite journal, local Parquet/manifests, AnalyticsTap, DuckDB, replay loader, runtime bridge) land on `main` with **defaults off**: `storage.enabled=false`, `allow_real_market_persistence=false`, R2 disabled, orders/live disabled.
+- Useful increments accepted: no owner-loop catalog fsync; partitioned worker publish; payload seals; partial-overlap dedup; fresh-publisher manifest identity rebuild; event-envelope provenance reconstruction; bus isolation stand-ins.
+
+### What this merge does **not** close
+
+Documented in [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md). Summary:
+
+| Gate | Residual |
+|---|---|
+| Origin boundary | Arbitrary `trusted_synthetic`-labeled mappings still accepted; need actual real→synthetic relabel rejection |
+| Worker/publisher durability | Same-publisher stale index after ambiguous post-manifest failure; partition success lost on later raise; tap batch-drop accounting |
+| Decision-frame replay | Mandatory pre–Phase 4: identical synthetic snapshots for no-pair/reconnect/clock-fault/changed-candle; candle revision lineage; no invented metadata |
+
+**Do not claim** complete rights-origin enforcement, durable worker accounting, or MarketRuntime snapshot equivalence. Latency samples remain diagnostic only.
+
+### Follow-up
+
+One bounded PR (`phase-03-deferred-correctness-replay`) implements A–C in `docs/PHASE3_DEFERRED.md` before Phase 4. No R2, real persistence, auth Webull, orders, or Phase 4 in that PR without separate authorization.
+
+### Validation at merge head `ea673c2`
+
+CI exact merge green; **194 passed**; storage/risk defaults asserted off. G1 open (`docs/G1_RIGHTS_INVESTIGATION.md`). G2 signup only.
+
 ## December 15, 2026 — Phase 3A–3D focused correctness (comment 7747913011)
 
 **HOLD merge addressed on PR #4.** Independent re-review [comment 7747913011](https://github.com/heyronith/options/pull/4#issuecomment-7747913011) required focused correctness fixes (not another broad refactor).
@@ -12,7 +41,7 @@
 
 ### Deferred synthetic acceptance gate (explicit)
 
-**Not claimed complete for Phase 3 synthetic foundation bar:** MarketRuntime decision-frame replay with identical synthetic snapshot results across no-pair/reconnect/changed-candle. Current acceptance covers provenance-aware event-envelope reconstruction and availability-ordered bus replay. Owner/reviewer must accept this gate or require decision-frame work before marking 3A–3D complete.
+Superseded by scoped merge section above and [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
 
 ### Validation
 
@@ -21,7 +50,7 @@ UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage p
 UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
 ```
 
-Observed: **194 passed**; scan passed. G1 open. No R2/real/auth/orders/merge/Phase 4.
+Observed: **194 passed**; scan passed. G1 open. No R2/real/auth/orders until owner authorization.
 
 ## December 15, 2026 — Phase 3A–3D re-review corrections (comment 7746973637)
 
