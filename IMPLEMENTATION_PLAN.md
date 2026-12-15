@@ -7,7 +7,7 @@ Start with Phase 0; no live trading. Work in order, commit or document checkpoin
 | 0 | Read architecture; inspect repo and environment; audit official Webull docs, SDK and model/library sources, licensing, ARM64 compatibility, permissions, data costs, API limits and available historical fields. | Written compatibility matrix with links, exact versions, verified/unverified distinctions, setup plan and blockers. No real credentials needed. |
 | 1 | Scaffold typed configs, schemas, event bus, clock, mock/read-only broker adapter, test fixtures and dependency lock. | Offline tests run; secrets ignored; deterministic event replay; no live submission path enabled. |
 | 2 | Build market data ingestion, quote/candle buffers, chain discovery/filtering, rate limit and stale-data handling. | Verified fixtures from documented or actual read-only API; replay matches snapshots; gaps and missing fields detected; synthetic data marked. |
-| 3 | SQLite operational journal, Parquet writer and DuckDB queries; establish permitted data collection and historical coverage. | Transaction/restart tests, atomic files, schema migration, reproducible queries, coverage report and data rights review. |
+| 3 | Minimal local SQLite operational journal; async Parquet writers to private Cloudflare R2 (compressed historical datasets); DuckDB queries against cloud Parquet; establish permitted data collection and historical coverage. Initial cloud budget estimate ~$2/month (planning only). | Transaction/restart tests, atomic publishes, schema migration, reproducible cloud queries, coverage report, data rights review, and cost verification. No hot-path blocking I/O. |
 | 4 | Integrate Kronos and Chronos-2; benchmark local inference and compare simple forecasts. | Reproducible versioned outputs, no leakage, correct horizon alignment, CPU/MPS measurements, documented model limitations. |
 | 5 | Integrate OpenGreeks and QuantLib; verify numerical accuracy, Greek units, dividends, American exercise and 0DTE time conventions; test joint scenarios. | Reference price tests, finite-difference checks, invalid inputs fail closed, scenario assumptions versioned. No probability claims without calibration. |
 | 6 | Implement opportunity scoring and direct/structural forecast comparison; build historical replay and conservative simulated fill model. | Reproducible chronological walk-forward evaluation, cost-aware baselines and ablations, held-out test report. If no edge or no data, report and stop strategy promotion. |
@@ -15,8 +15,45 @@ Start with Phase 0; no live trading. Work in order, commit or document checkpoin
 | 8 | Integrate complete paper execution loop, shadow trading with read-only market stream, operational monitoring. | End-to-end paper replay; reliable state reconciliation; no real orders; measured latency and costs; risk and data-quality report. |
 | 9 | Independent review and decision on whether the project merits further development. | Document net expectancy and uncertainty, drawdown, realistic fills, model limitations, account constraints and all outstanding blockers. Live activation remains outside V1 and requires separate owner approval. |
 
-## First task
-Read AGENTS.md and ARCHITECTURE.md. Audit Phase 0, then create the minimal Phase 1 scaffold only after reporting the dependency/API findings. Do not install unnecessary packages or commit secrets. Record decisions and actual test results. If current documentation or account permissions cannot be checked, make a clearly labeled mock/read-only integration and specify what must be verified before using real data. No orders may be sent to a live account.
+## Phase 2 acceptance gates
+
+The offline implementation is available on `phase-02-market-data`. The following tests use synthetic observations, including those that exercise real SDK request types and protobuf parsing. Authenticated evidence is tracked separately in [PROGRESS.md](PROGRESS.md).
+
+| Subphase | Implemented boundary | Offline evidence |
+|---|---|---|
+| 2A | Bounded state, temporal validity (request/receipt vs quote-change), current-only snapshots and continuous stock M1 coverage | `test_market_data_primitives.py`, `test_temporal.py`, `test_candles.py`, `test_runtime.py` |
+| 2B | Locked Webull SDK 3.1.3, read-only calls, failure classification and bounded workers | `test_sdk.py`, `test_broker.py` |
+| 2C | MQTT generation isolation, acknowledgement, HTTP recovery, local book suppression, bounded diagnostics, gaps and backpressure | `test_stream_quality.py`, `test_mqtt.py`, `test_stream_lifecycle.py`, `test_equity_stream.py`, `test_webull_phase2.py` |
+| 2D | Paged contract validation, dated AAPL terms, OCC identity, variable increments and position-aware shortlist | `test_discovery.py` |
+| 2E | Paced quota windows, service-based admission, active monitoring, cooldown, partial coverage and retries | `test_polling.py`, `test_runtime.py` |
+| 2F | Opt-in read-only AAPL isolation and a fixed five-contract pilot with aggregate metrics and session guard | `test_probe.py`, `test_validation.py` |
+| 2G | Supervised ingestion and deterministic repeatable snapshots across replacement and controlled reconnect | `test_runtime.py`, `test_validation.py` |
+
+### Phase 2 scoped completion (December 15, 2026)
+
+Independent review [comment 7744231223](https://github.com/heyronith/options/pull/2#issuecomment-7744231223) and owner authorization closed Phase 2 as a **scoped observational ingestion foundation** at `09df7ee` / merged PR #2. Production probes verified login, stock depth, MQTT decoding, contract pagination, option snapshots and trade-bar parsers. Candidate observational policy (2 s freshness, 1 s sync, ≤150 ms clock uncertainty) with quote-change diagnostics and one five-contract AAPL pilot meeting observational targets are recorded in [PROGRESS.md](PROGRESS.md).
+
+**Not certified by Phase 2:** live execution, broad universe, provider-confirmed as-of/cache currency, executable fills, order submission, or resolved data-storage rights.
+
+### Mandatory carry-forward gates (from Phase 2 into later phases)
+
+| Gate | Blocks until |
+|---|---|
+| Retention / usage / derived-use rights | Any real market-data persistence (local or R2) |
+| Historical BBO / as-of chain evidence | Quote-based fill claims or executable historical PnL |
+| Provider currency uncertainty acknowledged | Claims of executable market freshness from observational pairs |
+| Wider contract metadata / calendar / admission | Expansion beyond dated AAPL monthly scope |
+| Sustained multi-session reliability | Production-readiness / continuous monitoring claims |
+| Live risk monitoring + disabled live orders | Any live trading path |
+| Explicit cloud subscription approval | R2 or other paid cloud enablement |
+
+## Cross-phase validation (owner-approved)
+
+Later phases require **cumulative** offline and, when authorized, production-like integration validation — not offline-only phase gates. Each phase must preserve prior Phase 0–2 acceptance evidence (core event bus/replay, risk defaults, Webull ingestion observational gates), fail closed on regressions, and document any new production-like checks in PROGRESS.md before requesting independent review.
+
+## Phase 3 status
+
+Phase 3 **implementation has not started**. A comprehensive plan will be published on a dedicated Phase 3 planning branch/PR for independent review before any implementation. Synthetic-only storage and replay design may proceed only after that plan is accepted. Real market-data persistence remains blocked until retention rights are established.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

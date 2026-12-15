@@ -1,0 +1,14 @@
+---
+description: Options Factor mission, stack boundaries, and phase gating
+alwaysApply: true
+---
+
+# Project mission
+
+Build a local, non-agentic, event-driven quantitative options research and scalping engine.
+
+- Read `ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md`, and `PROGRESS.md` before changing design or phase scope.
+- Python-first on macOS Apple Silicon; pinned reproducible deps. No runtime LLMs, agents, NautilusTrader, CatBoost, or LightGBM in V1.
+- Webull official OpenAPI/SDK is the exclusive broker/data provider unless the owner explicitly authorizes otherwise.
+- Work by gated phases on `phase-XX-*` branches with PRs to `main`. Do not start the next phase or merge without independent review and explicit owner authorization.
+- Keep `PROGRESS.md` current with decisions, assumptions, blockers, commands, and observed results.

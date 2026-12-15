@@ -62,7 +62,7 @@ def _optional_integer(record: Mapping[str, Any], field: str) -> int | None:
     value = _optional_decimal(record, field)
     if value is None:
         return None
-    if value < 0 or value != value.to_integral_value():
+    if value < 0 or value > 2**63-1 or value != value.to_integral_value():
         raise BrokerDataError(f"invalid integer field: {field}")
     return int(value)
 
@@ -86,7 +86,7 @@ def _timestamp_ms_to_ns(record: Mapping[str, Any], field: str, *, required: bool
         timestamp_ms = Decimal(str(raw))
     except (InvalidOperation, TypeError, ValueError):
         raise BrokerDataError(f"invalid timestamp field: {field}") from None
-    if not timestamp_ms.is_finite() or timestamp_ms <= 0:
+    if not timestamp_ms.is_finite() or not 0 < timestamp_ms <= 9223372036854:
         raise BrokerDataError(f"invalid timestamp field: {field}")
     if timestamp_ms != timestamp_ms.to_integral_value():
         raise BrokerDataError(f"fractional timestamp field: {field}")
@@ -134,7 +134,8 @@ class WebullReadOnlyAdapter:
     fails closed if that identity changes during the adapter's lifetime.
     """
 
-    def __init__(self, transport: ReadOnlyGetTransport) -> None:
+    def __init__(self, transport: ReadOnlyGetTransport, *, max_identities: int = 25000) -> None:
+        self._capacity = max_identities
         self._transport = transport
         self._instrument_ids_by_symbol: dict[str, str] = {}
         self._symbols_by_instrument_id: dict[str, str] = {}
@@ -186,6 +187,8 @@ class WebullReadOnlyAdapter:
         if missing:
             raise IncompleteSnapshotBatchError(symbols, quotes)
 
+        if len(self._instrument_ids_by_symbol.keys() | returned) > self._capacity:
+            raise BrokerDataError("identity cache exhausted")
         for quote in quotes:
             self._instrument_ids_by_symbol[quote.symbol] = quote.instrument_id
             self._symbols_by_instrument_id[quote.instrument_id] = quote.symbol

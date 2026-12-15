@@ -1,0 +1,697 @@
+"""Supervised, read-only ingestion. Decisions use immutable current views on the owner loop."""
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from functools import partial
+from typing import Protocol
+
+from optionsbeta.broker.base import ReadOnlyMarketDataBroker
+from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
+from optionsbeta.config import UniverseConfig
+from optionsbeta.core.schemas import OptionContract
+
+from .candles import BarCoverage, CandleIngestor
+from .discovery import Discovery, Universe
+from .equity_stream import EquityStream, EquityTransport
+from .mqtt import MQTT, StreamingClient
+from .polling import DEFAULT_POLICY, Policy, Poller
+from .rate_limit import SECOND, Budgets, Endpoint
+from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
+from .sessions import MINUTE, in_session
+from .state import CandleObservation, MarketState, Observation, Update
+from .stream_lifecycle import StreamStatus
+from .temporal import ClockSample, paired_elapsed_ok
+from .webull_contracts import ContractRequest
+from .webull_stream import depth_observation, snapshot_ids
+
+
+class Queries(Protocol):
+    async def stock_bars(self, symbol: str, category: str) -> object: ...
+    async def stocks(self, symbols: tuple[str, ...], category: str) -> object: ...
+    async def depth(self, symbol: str, category: str) -> object: ...
+    async def contracts(self, page: ContractRequest) -> object: ...
+    async def close(self) -> None: ...
+
+
+class Status(StrEnum):
+    STARTING = "starting"
+    READY = "ready"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    cutoff_ns: int
+    generation: int
+    stream_generation: int
+    revision: int
+    contract: OptionContract
+    stock: Observation
+    option: Observation
+    synthetic: bool
+    event_time_baseline: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DualCoverage:
+    """One owner-loop cutoff for both modes. Strict event-time is a subset of observational."""
+
+    cutoff_ns: int
+    mono_ns: int
+    observational: tuple[Snapshot, ...]
+    event_time: tuple[Snapshot, ...]
+    clock_ok: bool
+
+
+class MarketRuntime:
+    """Single-use owner. Synthetic mode requires explicit injected offline transports."""
+
+    def __init__(
+        self,
+        config: UniverseConfig,
+        categories: Mapping[str, str],
+        budgets: Budgets,
+        queries: Queries,
+        transport: EquityTransport,
+        broker: ReadOnlyMarketDataBroker,
+        *,
+        synthetic: bool,
+        policy: Policy = DEFAULT_POLICY,
+        shortlist: int = 100,
+        capacity: int = 256,
+        refresh_seconds: float = 300,
+        staged: bool = False,
+    ):
+        if (
+            set(categories) != set(config.tickers)
+            or not 1 <= shortlist <= 25000
+            or not 1 <= refresh_seconds <= 86400
+        ):
+            raise ValueError("invalid runtime configuration")
+        for symbol, category in categories.items():
+            stock_symbols((symbol,), category)
+        self.config, self.categories = config, dict(categories)
+        self.budgets, self.queries, self.clock = budgets, queries, budgets.clock
+        self.shortlist, self.refresh_seconds = shortlist, refresh_seconds
+        self.state = MarketState(
+            max_instruments=len(categories) + shortlist,
+            candles_per_instrument=256,
+            synthetic=synthetic,
+        )
+        self.state.replace(config.tickers, ())
+        self.ingestor = CandleIngestor(queries, budgets, self.state)
+        self.bar_coverage: dict[str, BarCoverage] = {}
+        self._bars = asyncio.Event()
+        self.poller = Poller(broker, budgets, self.state, policy)
+        self.poller.on_clock_fault = self._clock_fault
+        self.admission = self.poller.admission(shortlist, False)
+        self.excluded_capacity = 0
+        self.discovery = Discovery(config, self._page, synthetic=synthetic)
+        self.stream = EquityStream(
+            transport,
+            config.tickers,
+            capacity=capacity,
+            recover=self._recover,
+            invalidate=self._invalidate,
+            now_ns=self.clock.utc_now_ns,
+            consume=self._consume,
+            reject=self._reject,
+            max_age_ns=policy.max_provider_event_lag_ns,
+            max_clock_uncertainty_ns=policy.max_clock_uncertainty_ns,
+            sleep=budgets.sleep,
+            monotonic=lambda: self.clock.monotonic_ns() / SECOND,
+        )
+        self.poller.blocked = self.stream.blocked
+        self.universe: Universe | None = None
+        self.position: str | None = None
+        self.discovery_failure: Failure | None = None
+        self._phase = Status.STOPPED
+        self._used = False
+        self.staged = staged
+        self._halt = asyncio.Event()
+        self._poll = asyncio.Event()
+        self._refresh = asyncio.Event()
+        self.changed = asyncio.Event()
+        self._admitted_ns = 0
+        self._needs_selection = True
+        self._identities: dict[str, str] = {}
+        self._recovered: dict[str, Observation] = {}
+        self._bad: set[str] = set()
+        self._known: dict[str, OptionContract] = {}
+        self._by_symbol: dict[str, str] = {}
+
+    @classmethod
+    def webull(
+        cls,
+        config: UniverseConfig,
+        categories: dict[str, str],
+        budgets: Budgets,
+        http: WebullHTTP,
+        factory: Callable[[], StreamingClient],
+        *,
+        policy: Policy = DEFAULT_POLICY,
+        capacity: int = 256,
+    ) -> "MarketRuntime":
+        """Caller supplies authorized, same-environment clients with SDK retries disabled."""
+
+        async def admit(send):
+            await budgets.call(Endpoint.SUBSCRIBE, send)
+
+        transport = MQTT(
+            factory,
+            categories,
+            capacity=capacity,
+            admit=admit,
+            now=budgets.clock.utc_now_ns,
+            mono=budgets.clock.monotonic_ns,
+            max_clock_uncertainty_ns=policy.max_clock_uncertainty_ns,
+        )
+        return cls(
+            config,
+            categories,
+            budgets,
+            http,
+            transport,
+            WebullReadOnlyAdapter(http),
+            synthetic=False,
+            policy=policy,
+            capacity=capacity,
+        )
+
+    async def _page(self, page: ContractRequest) -> object:
+        return await self.budgets.call(Endpoint.CONTRACTS, lambda: self.queries.contracts(page))
+
+    async def _recover(self, symbols: Sequence[str]) -> dict[str, str]:
+        trace = self.stream.journal.current
+        trace.mark("stocks", self.clock.utc_now_ns())
+        ids: dict[str, str] = {}
+        books = {}
+        try:
+            for category in sorted(set(self.categories.values())):
+                group = tuple(s for s in symbols if self.categories[s] == category)
+                for i in range(0, len(group), 20):
+                    batch = group[i : i + 20]
+                    rows = await self.budgets.call(
+                        Endpoint.STOCKS, partial(self.queries.stocks, batch, category)
+                    )
+                    ids.update(snapshot_ids(batch, rows))
+        except (ValueError, TypeError):
+            trace.hit("stock_snapshot_invalid")
+            raise ProviderError(Failure.MALFORMED) from None
+        trace.mark("depth", self.clock.utc_now_ns())
+        for s, pid in ids.items():
+            if self._identities.get(s, pid) != pid:
+                trace.hit("recover_identity")
+                raise ProviderError(Failure.MALFORMED)
+            for attempt in range(3):
+                if attempt:
+                    trace.hit("depth_retry")
+                    await self.budgets.sleep(0.25 * attempt)
+                body = await self.budgets.call(
+                    Endpoint.DEPTH, partial(self.queries.depth, s, self.categories[s])
+                )
+                if (
+                    not isinstance(body, dict)
+                    or body.get("symbol") != s
+                    or body.get("instrument_id") != pid
+                ):
+                    trace.hit("depth_identity")
+                    raise ProviderError(Failure.MALFORMED)
+                now = self.clock.utc_now_ns()
+                try:
+                    item = depth_observation(
+                        s,
+                        pid,
+                        body,
+                        now,
+                        max_clock_uncertainty_ns=self.poller.policy.max_clock_uncertainty_ns,
+                    )
+                except (ValueError, TypeError):
+                    reason = "depth_invalid"
+                    if not body.get("bids") or not body.get("asks"):
+                        reason = "depth_one_sided"
+                    elif (
+                        str(body.get("quote_time")).isascii()
+                        and str(body.get("quote_time")).isdigit()
+                        and len(str(body["quote_time"])) <= 16
+                        and int(body["quote_time"]) * 1_000_000
+                        > now + self.poller.policy.max_clock_uncertainty_ns
+                    ):
+                        reason = "depth_future"
+                    trace.hit(reason)
+                    continue
+                # Depth quote_time is last BBO change, used only as recovery
+                # identity context. Currency still requires subsequent MQTT.
+                books[s] = item
+                break
+            else:
+                raise ProviderError(Failure.INCOMPLETE)
+        now = self.clock.utc_now_ns()
+        trace.mark("recovery", now)
+        self._identities, self._recovered = ids, books
+        return ids
+
+    def _reject(self, symbol: str, stamp: int, reason: str) -> None:
+        trace = self.stream.journal.current
+        recovered = self._recovered.get(symbol)
+        if recovered and stamp < recovered.quote.timestamp_ns:
+            trace.hit("before_snapshot")
+            return
+        if symbol not in self._bad:
+            trace.hit("quality_block")
+        self._bad.add(symbol)
+        self.state.suppress(symbol, through_ns=stamp)
+        self.changed.set()
+
+    def _consume(self, item: Observation) -> bool:
+        trace = self.stream.journal.current
+        symbol = item.quote.symbol
+        stamp = item.quote.timestamp_ns
+        recovered = self._recovered.get(symbol)
+        if recovered:
+            a, b = recovered.quote, item.quote
+            if stamp < a.timestamp_ns:
+                trace.hit("before_snapshot")
+                return False
+            if stamp == a.timestamp_ns and a.model_dump(exclude={"data_quality"}) != b.model_dump(
+                exclude={"data_quality"}
+            ):
+                trace.hit("snapshot_conflict")
+                self._reject(symbol, stamp, "snapshot_conflict")
+                return False
+        if not self.state.synthetic and item.session != "RTH":
+            trace.hit("off_session")
+            self._reject(symbol, stamp, "off_session")
+            return False
+        if not self.state.synthetic and item.received_mono_ns is None:
+            trace.hit("state_error")
+            raise ProviderError(Failure.MALFORMED)
+        # Owner-loop current sample only. Receipt stamps are not chronological peers.
+        processing = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(processing):
+            self._clock_fault()
+            return False
+        if item.received_mono_ns is not None and not paired_elapsed_ok(
+            ClockSample(item.received_ns, item.received_mono_ns),
+            processing,
+            max_discontinuity_ns=self.poller.policy.max_clock_discontinuity_ns,
+        ):
+            self._clock_fault()
+            return False
+        try:
+            item = replace(item, available_ns=processing.utc_ns)
+            outcome = self.state.put_quote(
+                symbol,
+                item,
+                max_provider_event_lag_ns=self.poller.policy.max_provider_event_lag_ns,
+                max_clock_uncertainty_ns=self.poller.policy.max_clock_uncertainty_ns,
+            )
+        except ValueError:
+            trace.hit("state_error")
+            raise ProviderError(Failure.MALFORMED) from None
+        if outcome != Update.ACCEPTED:
+            trace.hit(outcome.value)
+            if outcome not in (Update.DUPLICATE, Update.OUT_OF_ORDER, Update.REOBSERVED):
+                self._reject(symbol, stamp, outcome.value)
+            return False
+        trace.accepted(processing.utc_ns)
+        if symbol in self._bad:
+            self._bad.remove(symbol)
+            trace.hit("quality_recovered")
+        if recovered:
+            del self._recovered[symbol]
+            if not self._recovered:
+                self._bars.set()
+        if not self._recovered:
+            self._poll.set()
+        self.changed.set()
+        return True
+
+    def _invalidate(self) -> None:
+        self.state.invalidate()
+        self._recovered.clear()
+        self._bad.clear()
+        self.bar_coverage.clear()
+        self._bars.set()
+        self._needs_selection = True
+        self._poll.set()
+        self.changed.set()
+
+    def _complete_books(self, now: int) -> bool:
+        mono = self.clock.monotonic_ns()
+        return (
+            self.stream.ready
+            and not self._recovered
+            and all(
+                self.state.latest(
+                    s,
+                    now,
+                    self.poller.policy.max_observation_age_ns,
+                    now_mono_ns=mono,
+                )
+                for s in self.config.tickers
+            )
+        )
+
+    @property
+    def status(self) -> Status:
+        return self._status_at(self.clock.utc_now_ns())
+
+    def _status_at(self, now: int) -> Status:
+        status = self.transport_status
+        # Candidate decision readiness uses observational validity, not quote-change.
+        if status == Status.READY and not any(
+            self.poller.pair(c, now, require_event_time_baseline=False)
+            for c in self.poller.contracts.values()
+        ):
+            return Status.DEGRADED
+        return status
+
+    @property
+    def transport_status(self) -> Status:
+        if self._phase != Status.STARTING:
+            return self._phase
+        if (
+            self._halt.is_set()
+            or self.discovery_failure
+            or self.stream.failure
+            or self.stream.lifecycle.status == StreamStatus.READY
+            and not self.stream.ready
+        ):
+            return Status.DEGRADED
+        if not self.stream.ready or self.universe is None:
+            return Status.STARTING
+        if (
+            self._recovered
+            or self._needs_selection
+            or self.poller.transport_failure
+            or not self.admission.sustainable
+        ):
+            return Status.DEGRADED
+        return Status.READY
+
+    def _view_at(
+        self,
+        symbol: str,
+        cutoff: ClockSample,
+        *,
+        event_time_baseline: bool,
+    ) -> Snapshot | None:
+        """Evaluate one symbol at an already-captured owner-loop cutoff."""
+        c = self.poller.contracts.get(symbol)
+        if self.transport_status != Status.READY or not c or self._admitted_ns > cutoff.utc_ns:
+            return None
+        pair = self.poller.pair(
+            c,
+            cutoff.utc_ns,
+            require_event_time_baseline=event_time_baseline,
+            now_mono_ns=cutoff.mono_ns,
+        )
+        if not pair:
+            return None
+        return Snapshot(
+            cutoff.utc_ns,
+            self.state.generation,
+            self.stream.generation,
+            self.poller.revision,
+            c,
+            *pair,
+            self.state.synthetic,
+            event_time_baseline,
+        )
+
+    def _view(
+        self,
+        symbol: str,
+        cutoff_ns: int | None,
+        *,
+        event_time_baseline: bool,
+    ) -> Snapshot | None:
+        """Current-only public view. External cutoffs must match a fresh clock read."""
+        sample = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(sample):
+            self._clock_fault()
+            return None
+        if cutoff_ns is not None and (type(cutoff_ns) is not int or cutoff_ns != sample.utc_ns):
+            return None
+        return self._view_at(symbol, sample, event_time_baseline=event_time_baseline)
+
+    def measure(self) -> DualCoverage:
+        """Atomic dual-mode sample: one paired cutoff, no external equality gate."""
+        sample = ClockSample(self.clock.utc_now_ns(), self.clock.monotonic_ns())
+        if not self.poller.continuity.observe(sample):
+            self._clock_fault()
+            return DualCoverage(sample.utc_ns, sample.mono_ns, (), (), False)
+        observational = []
+        event_time = []
+        for symbol in self.poller.contracts:
+            observed = self._view_at(symbol, sample, event_time_baseline=False)
+            if observed:
+                observational.append(observed)
+            # Strict quote-change baseline retained for diagnostic comparison only.
+            strict = self._view_at(symbol, sample, event_time_baseline=True)
+            if strict:
+                event_time.append(strict)
+        return DualCoverage(
+            sample.utc_ns,
+            sample.mono_ns,
+            tuple(observational),
+            tuple(event_time),
+            True,
+        )
+
+    def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Candidate decision view: observational freshness/skew. Not provider-confirmed as-of."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=False)
+
+    def observational_view(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Alias of candidate observational validity. Explicit name for dual-metric reports."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=False)
+
+    def strict_event_time_view(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
+        """Diagnostic-only original quote-change baseline. Not decision authority."""
+        return self._view(symbol, cutoff_ns, event_time_baseline=True)
+
+    def _clock_fault(self) -> None:
+        """Host discontinuity: invalidate, fence in-flight work, force stream recovery."""
+        self.stream.journal.current.hit("clock_discontinuity")
+        self._invalidate()
+        self.poller.continuity.reset()
+        self.poller.transport_failure = Failure.UNAVAILABLE
+        self.poller.revoke()
+        reconnect = getattr(self.stream.transport, "request_reconnect", None)
+        if reconnect is None:
+            reconnect = getattr(self.stream.transport, "reconnect", None)
+        if reconnect is not None:
+            try:
+                reconnect()
+            except ProviderError:
+                self.stream.failure = Failure.UNAVAILABLE
+        else:
+            self.stream.failure = Failure.UNAVAILABLE
+        self.changed.set()
+
+    def monitor(self, position: str | None) -> None:
+        """One existing position by instrument ID. Never create an order."""
+        if position is not None and (
+            not self.universe
+            or not any(c.instrument_id == position for c in self.universe.contracts)
+        ):
+            raise ValueError("unknown position")
+        self.position = position
+        self._needs_selection = True
+        self._select()
+        self._poll.set()
+
+    def _select(self) -> None:
+        if not self.universe or not self._complete_books(self.clock.utc_now_ns()):
+            return
+        now = self.clock.utc_now_ns()
+        mono = self.clock.monotonic_ns()
+        spots = {}
+        for s in self.config.tickers:
+            item = self.state.latest(
+                s,
+                now,
+                self.poller.policy.max_observation_age_ns,
+                now_mono_ns=mono,
+            )
+            if item:
+                spots[s] = item.quote.bid
+        if len(spots) != len(self.config.tickers):
+            return
+        self.admission = self.poller.admission(self.shortlist, self.position is not None)
+        contracts = self.universe.shortlist(spots, self.admission.limit, self.position)
+        self.excluded_capacity = len(self.universe.contracts) - len(contracts)
+        if not self.state.synthetic:
+            for c in contracts:
+                if (
+                    c.equity_terms is None
+                    or c.equity_terms.underlying_id != self._identities[c.underlying]
+                ):
+                    raise ProviderError(Failure.MALFORMED)
+        generation = self.state.generation
+        self.state.replace(self.config.tickers, contracts)
+        self.poller.replace(contracts, self.position)
+        self._needs_selection = False
+        if generation != self.state.generation:
+            self._admitted_ns = now
+
+    async def _discover(self) -> None:
+        while True:
+            self._refresh.clear()
+            try:
+                result = await self.discovery.refresh(self.clock.utc_now_ns())
+                for c in result.contracts:
+                    if (
+                        self._known.get(c.instrument_id, c) != c
+                        or self._by_symbol.get(c.option_symbol, c.instrument_id) != c.instrument_id
+                    ):
+                        raise ProviderError(Failure.MALFORMED)
+                if len(self._known.keys() | {c.instrument_id for c in result.contracts}) > 25000:
+                    raise ProviderError(Failure.OVERLOAD)
+                for c in result.contracts:
+                    self._known[c.instrument_id] = c
+                    self._by_symbol[c.option_symbol] = c.instrument_id
+                if self.position and not any(
+                    c.instrument_id == self.position for c in result.contracts
+                ):
+                    raise ProviderError(Failure.UNSUPPORTED)
+                self.universe = result
+                self._needs_selection = True
+                self.discovery_failure = None
+                self._select()
+            except (ProviderError, ValueError) as exc:
+                self.discovery_failure = (
+                    exc.kind if isinstance(exc, ProviderError) else Failure.MALFORMED
+                )
+                self.universe = None
+                self.poller.revoke()
+                if self.position:
+                    monitored = tuple(
+                        c
+                        for c in self.poller.contracts.values()
+                        if c.instrument_id == self.position
+                    )
+                    if monitored:
+                        self.poller.replace(monitored, self.position)
+            self.changed.set()
+            self._poll.set()
+            await self._wait(self._refresh, self.refresh_seconds)
+
+    @staticmethod
+    async def _wait(event: asyncio.Event, seconds: float | None) -> None:
+        try:
+            async with asyncio.timeout(seconds):
+                await event.wait()
+        except TimeoutError:
+            return  # scheduled refresh or next polling deadline
+
+    async def _poll_loop(self) -> None:
+        while True:
+            self._poll.clear()
+            if not self.stream.ready or self._recovered:
+                await self._poll.wait()
+                continue
+            if (
+                self._needs_selection
+                and self.universe
+                and self._complete_books(self.clock.utc_now_ns())
+            ):
+                self._select()
+            if self.universe is None and not self.position:
+                await self._poll.wait()
+                continue
+            report = await self.poller.step()
+            if report:
+                plan = self.poller.admission(self.shortlist, self.position is not None)
+                if (
+                    plan.limit != self.admission.limit
+                    or plan.sustainable != self.admission.sustainable
+                ):
+                    self._needs_selection = True
+                    self._select()
+                else:
+                    self.admission = plan
+                self.changed.set()
+            delay = self.poller.scheduler.delay_ns(self.clock.monotonic_ns())
+            if delay == 0:
+                await asyncio.sleep(0)  # yield between nonempty batches
+            else:
+                await self._wait(self._poll, None if delay is None else delay / SECOND)
+
+    def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
+        """Only a contiguous, complete tail through the last closed RTH minute."""
+        now = self.clock.utc_now_ns()
+        coverage = self.bar_coverage.get(symbol)
+        if (
+            self._halt.is_set()
+            or not self.stream.ready
+            or not in_session(now)
+            or not coverage
+            or coverage.failure
+        ):
+            return ()
+        bars = self.state.bar_history(symbol, now)
+        return bars if bars and bars[-1].candle.end_ns == now - now % MINUTE else ()
+
+    async def _bar_loop(self) -> None:
+        while True:
+            self._bars.clear()
+            if self.stream.ready and not self._recovered and in_session(self.clock.utc_now_ns()):
+                generation = self.stream.generation
+                for symbol, category in self.categories.items():
+                    report = await self.ingestor.refresh(symbol, category, self._identities[symbol])
+                    if not self.stream.ready or self.stream.generation != generation:
+                        break
+                    self.bar_coverage[symbol] = report
+                    self.changed.set()
+            next_minute = (MINUTE - self.clock.utc_now_ns() % MINUTE) / SECOND + 1
+            retry = any(r.failure for r in self.bar_coverage.values())
+            await self._wait(self._bars, min(10, next_minute) if retry else next_minute)
+
+    def refresh(self) -> None:
+        self._refresh.set()
+
+    def stop(self) -> None:
+        self._halt.set()
+
+    async def run(self) -> None:
+        if self._used:
+            raise RuntimeError("construct a fresh runtime")
+        self._used = True
+        self._phase = Status.STARTING
+        try:
+            async with asyncio.TaskGroup() as group:
+                warm = group.create_task(self.budgets.warmup())
+                stop = group.create_task(self._halt.wait())
+                await asyncio.wait((warm, stop), return_when=asyncio.FIRST_COMPLETED)
+                if self._halt.is_set():
+                    warm.cancel()
+                    return
+                workers = (
+                    group.create_task(self.stream.run()),
+                    *(() if self.staged else (group.create_task(self._discover()),)),
+                    group.create_task(self._poll_loop()),
+                    group.create_task(self._bar_loop()),
+                )
+                await stop
+                for worker in workers:
+                    worker.cancel()
+        except Exception:
+            self._phase = Status.FAILED
+            raise
+        finally:
+            self._invalidate()
+            if self._phase != Status.FAILED:
+                self._phase = Status.STOPPED
+            try:
+                async with asyncio.timeout(10):
+                    await self.queries.close()
+            except Exception:
+                self._phase = Status.FAILED
+                raise

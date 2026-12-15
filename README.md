@@ -1,6 +1,6 @@
 # Options research scaffold
 
-Python 3.12, offline-first and non-agentic. The current phase provides validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and mock/read-only market-data boundaries.
+Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and a scoped Webull observational market-data ingestion foundation (not live trading or fill certification). Default remains offline/mock; order submission stays disabled.
 
 ## Setup
 
@@ -12,11 +12,19 @@ uv run --locked python -c 'from optionsbeta.config import load_config; print(loa
 
 Use CPython 3.12.13 from `.python-version`; `uv` will select or install that interpreter. The system `python3` may point at a different version.
 
-`config/system.yaml` defaults to offline replay and a mock broker. The mock quote fixture is synthetic and is not an observed market record. The Webull adapter is a read-only transport boundary tested with a fake client; no authentication, account access, network call, order method, fill, forecast or strategy is implemented.
+`config/system.yaml` defaults to offline replay and a mock broker. The mock quote fixture is synthetic and is not an observed market record. Phase 2 includes Webull HTTP and MQTT ingestion. The offline suite uses synthetic inputs and fake clients. There is no order submission interface.
 
 Replay processes one event at a time: consumers must acknowledge an event only after its handler finishes, and replay will not advance its shared clock until all subscribers acknowledge. Webull snapshot batches that omit requested symbols raise `IncompleteSnapshotBatchError`; the adapter never fills gaps from cached quotes.
 
 The Phase 0 API and dependency findings, unresolved assumptions, and documented Webull option-data limitations are in [PHASE0_AUDIT.md](PHASE0_AUDIT.md). In particular, the reviewed Webull market stream does not document options, and its option history does not include historical bid/ask quotes.
+
+## Market data
+
+Run `uv run --locked pytest -q tests/test_runtime.py` for repeatable offline startup, discovery, quote ingestion, gap recovery, as-of reads and shutdown. The final integration case uses Webull request objects and its protobuf decoder with simulated providers. See [the architecture](ARCHITECTURE.md) for the input and readiness contracts.
+
+The standalone `uv run --locked python -m optionsbeta.market_data.probe` command is disabled by default. For an explicitly authorized read-only validation, choose `--authorize-read sandbox` or `--authorize-read production`, supply `--stock` and the matching `--category US_STOCK` or `--category US_ETF`. Use `--local-env` for the private, owner-only project `.env` (mode 0600, one NAME=value per line using the names in `.env.example`). Otherwise it uses the process environment. Never put credentials in command arguments. An application requiring two-factor authentication stops before login unless you also pass `--verify-in-app`. That flag permits one Webull authentication challenge followed by status checks at five-second intervals. Approve only the matching Webull prompt. The session token stays in memory for the probe and is never printed or written to disk. Avoid repeated challenges.
+
+Allow for the 60-second startup quota window. By default the probe selects an observed listed call for availability checks only. An optional `--option` accepts an explicit OCC symbol. `--samples` accepts 1–10 sequential samples. Output contains aggregate diagnostics, no raw books, IDs, secrets or bar values. Access results cannot establish storage or redistribution rights. Do not collect or persist real market data until usage/retention terms are confirmed (mandatory Phase 3 precondition). Unresolved production-readiness gates are listed in [PROGRESS.md](PROGRESS.md) and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 
 ## Development and review
 

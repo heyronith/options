@@ -1,0 +1,13 @@
+---
+description: Trading safety, credentials, and risk invariants
+alwaysApply: true
+---
+
+# Safety and trading
+
+- Default offline replay, paper, or shadow. Real order submission stays disabled.
+- Never submit live orders, enable live mode, or use real credentials during development without explicit owner authorization for that action.
+- Never invent fills, historical observations, predictive edge, benchmarks, or successful tests. Label synthetic data. Never treat a theoretical mark as a realizable bid/ask.
+- Keep secrets out of tracked files; `.env.example` names only; redact logs; never print credentials.
+- Preserve risk limits: settled cash, no leverage, single open position, 5% trade and daily-loss caps, long calls/puts only, no overnight by design. No trades is valid.
+- Authenticated Webull market-data validation requires explicit owner approval per attempt. No persistent unauthorized market-data collection.

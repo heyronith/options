@@ -1,0 +1,13 @@
+---
+description: Engineering, review, and documentation workflow
+alwaysApply: true
+---
+
+# Engineering workflow
+
+- Type hints, small modules, explicit errors, deterministic replay, UTC nanoseconds, Decimal or integer ticks/cents for money, structured logs.
+- Separate model/analytics from the quote/order hot path; bounded queues; immutable timestamped snapshots; single authoritative order/capital writer.
+- Fail closed on stale data, gaps, disconnects, duplicates, timeouts, races, and unknown state. Do not silently substitute models, bypass validation, or weaken gates to force trades.
+- GitHub `heyronith/options` is source of truth. Commit phase work on the phase branch; never merge or auto-merge without explicit owner authorization.
+- Never commit credentials, account IDs, private user data, or restricted market data. Scan before commit/push.
+- Document architectural changes, alternatives, and tradeoffs in `PROGRESS.md` before or with the change.

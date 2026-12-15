@@ -1,0 +1,14 @@
+---
+description: Temporal validity — never conflate quote-change time with observation freshness
+alwaysApply: true
+---
+
+# Temporal validity
+
+- Webull option `quote_time` is last bid/ask change, not provider-confirmed as-of. Do not treat it as observation freshness or proof the book is current.
+- Distinguish: quote-change time, HTTP request start, receipt, processing availability, provider-confirmed as-of (often unavailable), transport health, and timestamp uncertainty.
+- HTTP retrieval recency uses request-start age, never processing `available_ns`. Stream recency uses receipt plus provider-event lag checks.
+- Identical BBO + `quote_time` on a new validated HTTP request is a reobservation of unchanged content: preserve source timestamps; refresh request/receipt provenance only.
+- Candidate decision policy uses observational freshness (2 s) and observational skew (1 s). Quote-change age/skew are diagnostic only.
+- Reject source stamps that lead local receipt/now by more than the justified clock-uncertainty bound (150 ms). Do not rewrite timestamps.
+- Report observational (candidate) and strict event-time metrics separately. Successful HTTP alone does not verify provider-confirmed market freshness. No production-acceptance claim of executable currency from observational pairs alone.

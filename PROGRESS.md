@@ -1,5 +1,646 @@
 # Project progress
 
+## December 15, 2026 — Phase 2 scoped completion and merge
+
+**Scoped Phase 2 ACCEPT and owner-authorized merge.** Independent review [comment 7744231223](https://github.com/heyronith/options/pull/2#issuecomment-7744231223) accepted the observational ingestion foundation at `09df7ee83cecf139bd7dfb4e387e78ef8d239f40` (documentation delta only since approved `380b862`). Owner authorized scoped Phase 2 closure and merging PR #2. This is **not** live execution certification, broad-universe readiness, executable-fill validation, or order authorization.
+
+### Scoped acceptance (what Phase 2 closes)
+
+- Offline Webull-exclusive market-data ingestion (HTTP option snapshots, equity MQTT, discovery, candles, pacing/admission).
+- Candidate observational decision policy: 2 s observation freshness, 1 s observation skew, ≤150 ms clock-uncertainty FUTURE bound; quote-change age/skew diagnostic-only.
+- One authorized five-contract AAPL regular-session pilot meeting observational targets (124/124 availability, 620/620 slots, 122/124 candles, ~1.63 s recovery, zero unexplained reconnects/429s/clock faults).
+- Strict quote-change baseline remains diagnostic and failing (~41% / ~11%); as-of/cache currency unresolved.
+
+### Mandatory carry-forward gates (unresolved; block later claims)
+
+These are **not** resolved by Phase 2 merge. They are mandatory gates for subsequent phases and any production-like use beyond the scoped observational foundation:
+
+| Gate | Requirement |
+|---|---|
+| Data permissions / retention / derived use | Verify Webull (and any OPRA/non-display) storage, retention, and derived-use rights before any real market-data persistence (including private R2). Rights are deferred to a Phase 3 precondition — **not** marked resolved. |
+| Historical BBO / as-of chain | No quote-based fill claims or executable historical evaluation without point-in-time bid/ask and as-of evidence. |
+| Provider currency uncertainty | Observational pairs ≠ provider-confirmed market freshness; as-of remains unavailable. |
+| Wider metadata / calendar / admission | December 18 AAPL monthly scope must be renewed; broader symbols/expirations need independent terms and admission validation. |
+| Sustained market-data reliability | Single five-contract pilot is not sustained multi-session or multi-symbol production reliability. |
+| Live risk monitoring | Production risk/monitoring remains gated; no live order path. |
+| Cloud subscription | No Cloudflare/R2 (or other) subscription without explicit owner approval and cost verification (~$2/mo estimate is planning only). |
+
+### Merge and next step
+
+PR #2 merged under owner authorization after this documentation update. Default remains offline/mock; order submission and live mode stay disabled. Phase 3 implementation must not start until a comprehensive Phase 3 plan passes independent review. Synthetic-only storage/replay design may be planned; real market-data persistence remains blocked until retention rights are established.
+
+## December 15, 2026 — candidate-policy production pilot + owner architecture decisions
+
+**One owner-authorized read-only production pilot** under the candidate observational decision policy (`380b862` / implementation `480489f`). Independent review [comment 7744013959](https://github.com/heyronith/options/pull/2#issuecomment-7744013959) accepted offline work for this limited diagnostic and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3, no cloud subscription setup. Aggregate redacted results only; no raw books, tokens, credentials, or contract identifiers retained in Git.
+
+### Host clock preflight (required before auth)
+
+Unauthenticated public NTP (server−host convention; practical estimate only). Proceed rule: ≥2 credible low-delay (RTT ≤50 ms) samples with `|offset|+uncertainty ≤ 150 ms`. Timestamps not rewritten.
+
+| When | Host | Offset | RTT | Unc | \|o\|+unc | Low-delay | Bound OK |
+|---|---|---:|---:|---:|---:|---|---|
+| Preflight | Google | +71.09 ms | 24.07 ms | ±17.04 ms | 88.13 | yes | yes |
+| Preflight | Google | +71.35 ms | 20.87 ms | ±15.43 ms | 86.78 | yes | yes |
+| Preflight | Google | +74.75 ms | 13.62 ms | ±11.81 ms | 86.56 | yes | yes |
+| Preflight | Cloudflare | +81.14 ms | 21.77 ms | ±15.88 ms | 97.02 | yes | yes |
+| Preflight | Cloudflare | +73.49 ms | 6.62 ms | ±8.31 ms | 81.80 | yes | yes |
+| Preflight | Apple | +74.69 ms | 43.52 ms | ±26.76 ms | 101.45 | no | yes |
+| Preflight | NIST | +87.84 ms | 62.05 ms | ±36.02 ms | 123.87 | no | yes |
+| Post-run | Google | +74.62 ms | 15.39 ms | ±12.70 ms | 87.32 | yes | yes |
+| Post-run | Google | +74.87 ms | 13.43 ms | ±11.71 ms | 86.58 | yes | yes |
+| Post-run | Google | +74.67 ms | 13.67 ms | ±11.83 ms | 86.50 | yes | yes |
+| Post-run | Cloudflare | +73.78 ms | 6.39 ms | ±8.19 ms | 81.98 | yes | yes |
+| Post-run | Cloudflare | +73.39 ms | 6.22 ms | ±8.11 ms | 81.50 | yes | yes |
+| Post-run | Apple | +78.89 ms | 54.04 ms | ±32.02 ms | 110.90 | no | yes |
+| Post-run | NIST | +86.46 ms | 59.51 ms | ±34.76 ms | 121.21 | no | yes |
+
+Credible low-delay bound-OK counts: **5** preflight, **5** post-run. `session_window` True. `max_clock_uncertainty_ns=150_000_000`. Host still lags public NTP by ~70–81 ms; the 150 ms bound is an experimental FUTURE reject ceiling, not measured clock correction.
+
+### Command and authentication
+
+Exact head before run: `380b8625dc8bf0c1edad8a2b1afacbe135d9ec20`. Draft PR #2 unmerged.
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe \
+  --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app
+```
+
+Authentication: one `verification_pending` line, then `session_verified`. No second login attempt. Process wall ~254 s; exercise elapsed 178.403 s including 130.195 s pilot. Chicago wall clock around 11:37–11:41 CST on December 15, 2026.
+
+### Protocol (unchanged scope)
+
+35 isolated equity samples → screen 10 nearby Dec 18 AAPL monthly contracts → freeze five → 130 one-second pilot samples → controlled reconnect after sample 65. Candidate policy `observational_freshness_skew`. `measure()` dual-mode sampling. Provider-confirmed as-of unavailable; event-time baseline remains heuristic and is **not** the decision gate.
+
+### Acceptance metrics (post-warmup excluding recovery; n=124 samples, 620 admitted slots)
+
+| Metric | Observational (candidate gate) | Strict event-time baseline (diagnostic) | Target |
+|---|---:|---:|---|
+| Samples with any pair | 124/124 (**100%**) | 51/124 (**41.13%**) | ≥95% |
+| Synchronized slots | 620/620 (**100%**) | 69/620 (**11.13%**) | ≥80% |
+| Current candle samples | 122/124 (**98.39%**) | same candles | ≥95% |
+
+| Recovery / continuity | Value | Target |
+|---|---:|---|
+| Reconnect → first observational pair | 1_631_121_166 ns (~1.631 s) | ≤20 s |
+| Reconnect → first strict pair | 1_631_122_000 ns (~1.631 s) | ≤20 s |
+| Unexplained reconnects | 0 (1 controlled only) | 0 |
+| HTTP 429 / option request errors | 0 | 0 |
+| `clock_discontinuity_breaks` | 0 | 0 |
+
+Common and independent recovery exclusions both dropped **1** sample. Observational steady on the common recovery window matched the independent observational window (124/124, 620/620).
+
+Full-run observational availability 129/130 (99.23%), slots 645/650 (99.23%); strict 54/130 (41.54%), slots 73/650 (11.23%). Longest empty observational run 1 sample (reconnect slot); strict longest empty 9.
+
+### Pilot gates vs strict diagnostic gates
+
+| Gate | `gates` (observational / pilot) | `strict_diagnostic_gates` |
+|---|---|---|
+| full_run | true | true |
+| availability | **true** | false |
+| synchronized | **true** | false |
+| candles | true | true |
+| recovery | true | true |
+| connections | true | true |
+| budget | true | true |
+
+Runtime `status=exercise_observed`, `final_state=ready`. RTH session seen. Sustainable admission; metadata_qualified 232; staged admitted 5; excluded_capacity 0. Generations 2, gaps 1, overflows 0, paced True. Peak 62/240 option requests per rolling minute; 178 slots remaining at peak. `provider_valid_as_of=unavailable`, `event_time_baseline_is_heuristic=True`, `event_time_baseline_is_decision_gate=False`.
+
+### Equity, stream, and batch diagnostics
+
+Equity-only stage: connected 35/35, fresh 34/35 (29/30 post-warmup); candle tail p50 189. Screen returned 30/30, liquid 9/10, wide_or_thin 4. During option pilot: connected 129/130, fresh equity 129/130.
+
+Stream journal aggregates: accepted 464, conflict 1, quality_block/recovered 1, controlled reconnect 1, network 1, status notices 3, invalidated 2, cancelled 1. Signed age p50 ~28.2 ms / p95 ~340.9 ms / max ~522.3 ms (includes negative leads within uncertainty: gen1 min −25.4 ms, gen2 min −22.0 ms). Delivery lag p50 ~0.30 ms. Gen2 start→first_book ~521 ms. No separate `future` reject counter appeared in this run’s stream counts (contrast prior dual-metric diagnostic with 174 future rejects under zero future tolerance).
+
+| Batch / ingest | Count |
+|---|---:|
+| Source-change accepted | 443 |
+| Unchanged reobservations | 202 |
+| Duplicate receipts | 0 |
+| Usable observational pairs at batch | 645/645 (100%) |
+| Event-time baseline at batch | 235/645 (36.43%) |
+| `not_event_time_baseline` after observational path | 410 |
+| Stale ingest fraction | 0 |
+| Obsolete rows | 0 |
+
+| Distribution | n | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Observation age | 645 | 108 ms | 136 ms | 158 ms | 168 ms |
+| Quote-change age | 645 | 1.481 s | 3.441 s | 4.851 s | 6.840 s |
+| Observation skew | 645 | 86 ms | 281 ms | 369 ms | 482 ms |
+| Quote-change skew | 645 | 1.243 s | 3.067 s | 4.664 s | 6.719 s |
+| HTTP latency | 129 | 108 ms | 136 ms | 158 ms | 168 ms |
+
+Sampled misses (strict decision slots): `not_event_time_baseline` 572, `disconnected` 5. Observational sampled pairs p50/p95/max = 5/5/5; strict sampled pairs p50/p95/max = 0/2/3.
+
+### Interpretation
+
+1. **Candidate observational acceptance targets were met** on this single authorized five-contract regular-session pilot: availability 100%, slots 100%, candles 98.39%, recovery ~1.63 s, zero unexplained reconnects/429s/clock faults.
+2. **Strict event-time baseline still fails** (~41% / ~11% slots). Quiet reobservations (202) and quote-change ages (p50 ~1.5 s, p95 ~3.4 s) continue to explain most of the gap versus the diagnostic 2 s / 1 s quote-change heuristics.
+3. Observational validity remains **not** provider-confirmed executable currency. As-of, cache behavior, retention/usage rights, and historical BBO coverage remain unresolved. Snapshot/READY under this policy are candidate observational gates only.
+4. Passing this limited pilot is **not** automatic merge, broad production certification, order enablement, or Phase 3 start. Independent review of these results is required next.
+5. No further authenticated session without a new explicit owner authorization.
+
+### Owner-approved architectural decisions (subsequent phases; not implemented here)
+
+Documented direction only. Subject to market-data rights verification and cost confirmation. **No cloud account/subscription setup and no Phase 3 implementation in this change.**
+
+| Decision | Intent |
+|---|---|
+| Cumulative integration and production-like validation every phase | Each later phase must carry forward offline + (when authorized) production-like integration evidence; phase completion is not offline-only. |
+| Cloudflare R2 for compressed historical Parquet | Private object storage for partitioned, compressed historical datasets; not on the quote/order hot path. |
+| DuckDB for direct cloud dataset queries | Research/replay queries against R2 Parquet without requiring a full local historical copy. |
+| Minimal local SQLite operational storage | Small authoritative operational journal (orders, capital, risk, system state); not a bulk market-data warehouse. |
+| Asynchronous storage outside the execution path | Writers buffer off the hot path; never block risk/order handling on analytics I/O. |
+| Estimated initial cloud budget ~$2/month | Planning estimate only — not a hard cost guarantee; re-verify before any subscription. |
+
+See `ARCHITECTURE.md` §11 and `IMPLEMENTATION_PLAN.md` Phase 3 row / validation notes for the recorded design direction.
+
+### Safeguards unchanged
+
+Offline/mock defaults, both 5% caps, settled cash, no leverage, single long call/put, no overnight, disabled order submission/live mode. Webull exclusive. PR #2 remains draft and unmerged pending independent review of this pilot evidence.
+
+## December 15, 2026 — candidate observational decision policy
+
+**Owner-authorized simplified temporal policy revision.** No comprehensive calibration framework. Initial thresholds taken from existing production measurements (host lag ~80 ms with NTP uncertainty tens of ms → 150 ms clock-uncertainty bound; observation age/skew remain 2 s / 1 s). Quote-change age/skew demoted to diagnostic-only. No authenticated pilot in this commit — **owner approval requested** after independent offline/CI review.
+
+### Candidate policy
+
+| Parameter | Value | Role |
+|---|---|---|
+| Clock uncertainty tolerance | 150 ms | FUTURE reject only beyond this lead vs receipt/now |
+| Observation freshness | 2 s | Candidate decision gate |
+| Observation synchronization | 1 s | Candidate decision gate |
+| Quote-change age | 2 s magnitudes retained | Diagnostic only |
+| Quote-change skew | 1 s magnitudes retained | Diagnostic only |
+
+Preserved: original source timestamps, monotonic provenance, ContinuityGuard owner-loop samples, receipt/HTTP paired-elapsed checks, transport/risk/credential safeguards. Explicit: observational validity ≠ provider-confirmed market freshness / as-of (still unavailable).
+
+### Code changes
+
+- `snapshot()` / READY status use observational gates; `strict_event_time_view` / `measure().event_time` retain original strict baseline for comparison.
+- `pilot_gates` accept on observational post-warmup + observational recovery; `strict_diagnostic_gates` reported separately.
+- Ingest FUTURE uses `max_clock_uncertainty_ns` (default 150 ms) across MQTT decode, depth, equity stream, and `put_quote`.
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+```
+
+Observed: lock and pip check passed; **156 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Push CI and PR CI passed on `480489f`.
+
+### Requested next step (executed under separate owner authorization)
+
+One owner-authorized read-only regular-session five-contract pilot under this candidate policy was run after independent offline acceptance; results are in the section **candidate-policy production pilot + owner architecture decisions** above. No merge, orders, expansion, or Phase 3 without further authorization.
+
+## December 15, 2026 — dual-metric regular-session diagnostic (`bd09b6d` / `04a23ea`)
+
+**One owner-authorized read-only production diagnostic only.** Independent review [comment 7743347141](https://github.com/heyronith/options/pull/2#issuecomment-7743347141) accepted offline corrections for this limited pilot and held Phase 2 merge. No automatic auth retry, no expansion, no orders, no merge, no Phase 3. Aggregate redacted results only; no raw books, tokens or credentials retained in Git.
+
+### Preconditions
+
+- Exact head before run: `bd09b6db2f7c7ae3bc4da09f31e1214cec709bf8` (implementation `04a23ea`). Draft PR #2 unmerged.
+- Host clock vs public NTP immediately before launch (offset ≈ server−host convention via client NTP math; practical estimate only): Google about +81 ms (RTT ~22 ms, unc ±16 ms), Apple +78 ms, Cloudflare +84 ms. Session window open. Timestamps not rewritten; no future-tolerance change.
+- Command (owner present for one in-app approval):
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe \
+  --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app
+```
+
+- Authentication: one `verification_pending` line, then `session_verified`. No second login attempt. Wall time ~254 s process; exercise elapsed 178.521 s including 130.207 s pilot.
+
+### Protocol (unchanged scope)
+
+35 isolated equity samples → screen 10 nearby Dec 18 AAPL monthly contracts → freeze five → 130 one-second pilot samples → controlled reconnect after sample 65. `measure()` dual-mode sampling. Provider-confirmed as-of unavailable; event-time baseline remains heuristic.
+
+### Dual-metric results (post-warmup excluding recovery; n=124 samples, 620 admitted slots)
+
+| Metric | Observational | Strict event-time baseline | Target |
+|---|---:|---:|---|
+| Samples with any pair | 74/124 (**59.68%**) | 36/124 (**29.03%**) | ≥95% |
+| Synchronized slots | 363/620 (**58.55%**) | 61/620 (**9.84%**) | ≥80% |
+| Current candle samples | 122/124 (**98.39%**) | same candles | ≥95% |
+
+Common and independent recovery exclusions both dropped **1** sample (`recovery_slots_excluded` = `observational_recovery_slots_excluded` = 1). Observational steady on the common window matched the independent observational window at these counts.
+
+| Recovery | Observational | Strict |
+|---|---:|---:|
+| Reconnect → first pair (ns) | 1_638_329_083 (~1.638 s) | 1_638_374_333 (~1.638 s) |
+
+Full-run observational availability 77/130 (59.23%), slots 378/650 (58.15%); strict 36/130 (27.69%), slots 61/650 (9.38%). Longest empty observational run 4 samples; strict 8 (steady) / 10 (full).
+
+### Gates (strict production acceptance still uses event-time baseline)
+
+`full_run` True · `availability` False · `synchronized` False · `candles` True · `recovery` True · `connections` True · `budget` True. Runtime `status=incomplete`, `final_state=degraded`. RTH session seen. Sustainable admission; qualified metadata 232; staged admitted 5; excluded_capacity 0. Generations 2, gaps 1, overflows 0, paced True. Peak 162/240 option requests per rolling minute. `clock_discontinuity_breaks=0`. `provider_valid_as_of=unavailable`, `event_time_baseline_is_heuristic=True`.
+
+### Source-change vs quiet reobservation and ages
+
+| Batch outcomes (option HTTP) | Count |
+|---|---:|
+| Accepted (source-change / new ingest) | 449 |
+| Unchanged reobservations | 186 |
+| Duplicate receipts | 0 |
+| Usable observational pairs at batch | 384/635 (60.47%) |
+| Event-time baseline at batch | 156/635 (24.57%) |
+| `no_stock` at batch | 251 |
+| `not_event_time_baseline` after observational OK | 228 |
+| Incomplete batches | 133 |
+| Stale ingest fraction | 0 |
+
+| Distribution | n | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Observation age (ns) | 635 | 104 ms | 130 ms | 146 ms | 212 ms |
+| Quote-change age (ns) | 635 | 1.495 s | 3.092 s | 4.605 s | 6.173 s |
+| Observation skew (ns) | 384 | 92 ms | 318 ms | 384 ms | 508 ms |
+| Quote-change skew (ns) | 384 | 1.169 s | 2.760 s | 4.172 s | 5.266 s |
+| HTTP latency (ns) | 322 | 104 ms | 130 ms | 146 ms | 213 ms |
+
+Sampled misses (decision slots lacking strict view): `no_stock` 260, `not_event_time_baseline` 317, `observation_skew` 7, `disconnected` 5. Stream journal aggregates: accepted 287, future 174, quality_block/recovered 97, controlled reconnect 1, status notices 3. Equity-only stage: connected 35/35, fresh 23/35 (19/30 post-warmup); screen returned 30/30, liquid 9/10, wide_or_thin 4.
+
+### Isolation (both diagnostic targets failed — no automatic repeat)
+
+1. **Observational shortfall** is dominated by missing fresh stock at sample time (`no_stock`), not observation skew. Fresh equity samples were only 77/130. MQTT `future` rejects (174) remain material with an ~80 ms host lag estimate; delivery lag p50 ~0.26 ms.
+2. **Strict shortfall** is largely quiet/unchanged books: 186 reobservations, quote-change age p50 already ~1.5 s and p95 ~3.1 s against a 2 s heuristic, and quote-change skew p50 ~1.17 s against a 1 s heuristic. After observational OK, 228 batch rows still failed event-time baseline.
+3. Observational coverage (~60%) exceeds strict (~29% / ~10% slots) but **does not** meet the 95%/80% diagnostic targets. HTTP success and observational pairs are **not** validated executable currency; as-of remains unknown.
+4. Recovery, candles, pacing/quota and controlled reconnect behaved as designed. Failure is coverage currency under the revised clocks, not reconnect plumbing.
+5. **No further authenticated session** without a new explicit owner authorization. If a follow-up is authorized, prioritize host-clock tighter sync and stock-stream continuity analysis before any policy change. An owner-approved execution-validity policy discussion is only warranted after observational targets are credible; they are not, on this evidence.
+
+### Safeguards unchanged
+
+Offline/mock defaults, both 5% caps, settled cash, no leverage, single long call/put, no overnight, disabled order submission/live mode. Webull exclusive. PR #2 remains draft.
+
+## December 15, 2026 — targeted measurement/continuity corrections (comment 7742907933)
+
+**HOLD diagnostic launch.** Fixed production-critical defects from [comment 7742907933](https://github.com/heyronith/options/pull/2#issuecomment-7742907933) without architectural redesign. No authenticated retest, merge, orders, or Phase 3.
+
+### Corrections
+
+| Defect | Fix |
+|---|---|
+| Atomic sampling | `MarketRuntime.measure()` captures one paired UTC/mono cutoff and evaluates both modes for all symbols without external equality gates. Public `snapshot`/`observational_view` keep current-only cutoff contract. Validation and reconnect watcher use `measure()`. |
+| Continuity misuse | ContinuityGuard observes owner-loop current samples only. MQTT receipt→processing uses independent `paired_elapsed_ok`. Queued older receipts no longer look like wall reversal. |
+| Clock fault fencing | Fault invalidates state, resets continuity, sets transport failure, revokes in-flight polls, and forces controlled reconnect (or fail-closed). Pre-fault books cannot resurrect without recovery. |
+| Mono provenance | Real `webull.http` / `webull.mqtt` observations require paired monotonic stamps; no silent UTC-only fallback. |
+| Recovery windows | Common/strict recovery window retained for comparable dual metrics; independent observational recovery slots/window also reported with documented denominators. Source-change vs reobservation aggregates included. |
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+```
+
+Observed: lock and pip check passed; **155 passed**, 1 existing Paho TLS warning; probe disabled; offline/risk defaults safe; `scripts/scan.py` passed. Push CI and PR CI passed on `04a23ea`. Regressions: advancing-on-every-read clock (external cutoff fails, `measure` works; strict ⊆ observational), interleaved older receipt after owner sample, wall jump fault + no pre-fault resurrection.
+
+## December 15, 2026 — temporal review corrections (comment 7742303027)
+
+**HOLD for independent re-review on PR #2.** Implemented the five findings from [comment 7742303027](https://github.com/heyronith/options/pull/2#issuecomment-7742303027) against head `d234c21` plus this correction commit. No authenticated retest, merge, orders, or Phase 3.
+
+### Corrections
+
+| Finding | Correction |
+|---|---|
+| (1) `Observation.retrieval_ns` NameError | Import aliased `retrieval_ns`; property regression covers request-start age |
+| (2) Monotonic / discontinuity guard | Paired UTC+mono samples on HTTP attempt and MQTT receipt; mono age/RTT; `ContinuityGuard` invalidates generation on discontinuity; replay-clock regressions |
+| (3) Same-session stamps | `same_session(now, *stamps)` requires current RTH session for quote-change and retrieval stamps; prior-session quiet HTTP books fail observational pairing |
+| (4) Observational runtime guards | `observational_view` shares transport/admission/generation/session fences with `snapshot`; validation samples both at one atomic cutoff; recovery times reported independently |
+| (5) Provenance / labeling | Real HTTP options require request timestamps; MQTT rejects request stamps; reobservation HTTP-only (synthetic fixtures exercise equivalent); `event_time_baseline_is_heuristic=True`; `provider_valid_as_of=unavailable`; no invented as-of |
+
+Also: `_complete_books` / `_select` / `equity()` pass `now_mono_ns` so mono-stamped MQTT books remain selectable.
+
+### Next production diagnostic (prepared; not run)
+
+Objective: establish whether Webull provides sufficiently reliable data for the intended live architecture—not merely pass prior timestamp gates.
+
+Protocol (owner-authorized only; identical five-contract staged pilot):
+
+1. Host clock verified near ±10 ms before start; leave timestamps unchanged.
+2. Same command path as prior pilots: production read-only probe, AAPL, regular session, staged five-contract universe, 130 samples, controlled reconnect after sample 65.
+3. Report independently at each sample cutoff:
+   - observational availability / synchronized slots (`observational_*` fields)
+   - strict event-time baseline availability / slots (`snapshot` / `event_time_baseline_*`)
+   - reobservation vs accepted source-change counts, observation ages, quote-change ages, skews, HTTP latency, quota peak
+   - `reconnect_to_first_observed_pair_ns` vs `reconnect_to_first_pair_ns`
+   - `post_warmup_excluding_recovery` vs `observational_post_warmup_excluding_recovery`
+4. Interpret: if observational passes and strict fails, discuss evidence-based execution data-quality policy with owner—do not silently relax gates or claim validated executable currency from HTTP success. Provider-confirmed as-of remains unknown.
+
+No authenticated run until the owner explicitly authorizes that diagnostic after this offline correction is independently reviewed.
+
+### Offline validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv pip check
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe
+.venv/bin/python scripts/scan.py
+```
+
+Observed: lock and pip check passed; **152 passed**, 1 existing Paho TLS warning; probe `{"status": "disabled"}`; offline/mock/risk assertions passed; `scripts/scan.py` and `.env` ignore check passed. Push CI `49595167982` and PR CI `49595186703` both passed on `a3ff483`.
+
+## December 15, 2026 — temporal validity model (Webull-exclusive)
+
+**Offline implementation on `phase-02-market-data` after independent design review [comment 7741717861](https://github.com/heyronith/options/pull/2#issuecomment-7741717861).** No authenticated retest, merge, orders, Phase 3, or provider change. Owner retains Webull exclusively.
+
+### Finding
+
+Prior gates treated Webull option `quote_time` (last BBO change) as observation freshness and required stock MQTT event time ≈ option `quote_time` within 1 s. Quiet books and non-coincident quote changes were misclassified. Successful HTTP retrieval does not prove provider-confirmed as-of currency; as-of remains unavailable for option snapshots.
+
+### Decision and tradeoffs
+
+| Approach | Outcome |
+|---|---|
+| Keep quote-time age/skew as sole freshness/sync gates | Rejected: conflates change time with retrieval |
+| Add paid OPRA stream / alternate provider | Rejected by owner: Webull exclusive |
+| Amended temporal model | Accepted: separate clocks; dual metrics; trading gates on strict event-time baseline heuristic |
+
+Implemented:
+
+- Observation freshness from HTTP **request start** (after quota wait), else stream **receipt**. Never `available_ns`.
+- HTTP reobservation of unchanged BBO+`quote_time` refreshes request/receipt only; source timestamps preserved; suppression/conflict/future/obsolete rules retained; MQTT retransmission stays duplicate.
+- Observational sync vs strict event-time baseline metrics both reported. `snapshot()` / trading readiness require the event-time baseline heuristic. Pilot gates remain on that coverage; observational coverage is not production acceptance.
+- Equity HTTP depth recovery may use older quote-change as identity context only; subsequent MQTT liveness still required.
+- Cursor rules under `.cursor/rules/` encode AGENTS.md plus temporal validity.
+
+### Validation (superseded by review-corrections section above)
+
+Earlier offline result on `d234c21`: **143 passed**, 1 existing Paho TLS warning.
+
+### Remaining blockers
+
+- No owner-authorized production retest under the amended model.
+- Entitlements, retention/derived-use rights, and historical BBO/as-of chain remain unresolved.
+- Await independent technical review of review corrections before merge or Phase 3.
+- Numeric 2 s / 1 s budgets unchanged in magnitude but not semantically equivalent to prior pilot gates.
+
+## December 15, 2026 — corrected-clock repeat and suitability decision
+
+**Stop the pilot. The tested Webull equity MQTT and option snapshot configuration is unsuitable for the intended short-horizon system under the approved limits.** Equity availability recovered. Option availability and pair synchronization failed again. No further repetitive runs, scaling, trading, merge or Phase 3. See the [independent diagnostic review](https://github.com/heyronith/options/pull/2#issuecomment-7739885497).
+
+### Time verification
+
+The owner refreshed macOS automatic time. The Mac still lagged roughly 58 ms (Google +58.91 ms, RTT 18.99 ms, uncertainty ±9.59 ms, NIST +57.74 ms, RTT 34.77 ms, ±18.00 ms). The owner then ran a one-time system synchronization. No application time corrections, timestamp rewriting or future tolerance. Offsets below are server minus host, in ms. These are unauthenticated public NTP checks. Each round checked reply mode, synchronization, stratum, origin and server timestamps, and local clock continuity. Estimated uncertainty includes half network delay, upstream root distance and local timing allowance. These practical estimates cannot certify UTC accuracy. Path asymmetry can dominate higher-RTT readings.
+
+| Chicago time | Server | Offset ms | RTT ms | Estimated uncertainty ms |
+|---|---|---:|---:|---:|
+| 09:25:24 | Google | −0.16 | 17.96 | ±9.07 |
+| 09:25:31 | Google | +0.10 | 18.58 | ±9.37 |
+| 09:25:37 | Google | +0.12 | 19.05 | ±9.65 |
+| 09:25:48 | Google | −0.05 | 18.81 | ±9.50 |
+| 09:25:48 | Apple | −0.18 | 47.75 | ±24.11 |
+| 09:25:48 | Cloudflare | −1.04 | 7.02 | ±16.22 |
+| 09:25:48 | NIST | +0.84 | 52.00 | ±26.05 |
+| 09:26:16 | Google, warmup | −0.58 | 18.44 | ±9.30 |
+| 09:27:56 | Google, in run | −2.25 | 18.22 | ±9.25 |
+| 09:30:06 | Google, in run | −3.61 | 19.36 | ±9.78 |
+| 09:30:06 | NIST, in run | −4.76 | 33.45 | ±17.34 |
+| 09:30:06 | Cloudflare, in run | −4.73 | 7.11 | ±16.15 |
+
+Multiple low-delay intervals fit within ±10 ms before the pilot. Other individual checks were less precise, including round trips above one second. Near the end, all four point estimates (including Meta at −3.61 ms) were within 5 ms of zero but uncertainties no longer proved a strict 10 ms bound. The last check was approximately 11 seconds before shutdown. Automatic approval review declined a separate post-run NTP check under the instruction to stop testing after failure. No workaround or further attempt.
+
+### Identical protocol, one verified session
+
+Ran the same regular-session command documented below on clean, independently inspected `f9a6710dd9ffbd3f831f7ed1b19920d6ef3a8ad3`, from 09:27:19 to 09:30:16 Chicago. No retry. Unchanged 2 s book age, 1 s source skew, zero future tolerance, 35 isolated stock samples, three screens of ten nearby December 18 AAPL monthly contracts, five frozen selections, 130 pilot samples, one controlled reconnect after sample 65. Same selection procedure, with no retained identifiers to prove identical individual contracts across runs. The stages took 177.092 s including 130.190 s in the pilot. All 30 screening rows returned and ten of 232 qualified contracts passed the screen. No expansion. The exercise completed and ended momentarily ready. That status does not imply reliable coverage.
+
+| Approved gate | Previous | Corrected clock | Result |
+|---|---:|---:|---|
+| ≥95% evaluated samples with a fresh pair | 35.48% | 48/121 (39.67%) | Fail |
+| ≥80% synchronized slots | 11.13% | 71/605 (11.74%) | Fail |
+| ≥95% current candle availability | 97.58% | 119/121 (98.35%) | Pass |
+| Recovery ≤20 s | 1.679 s | 4.655 s | Pass |
+| No unexplained reconnects | 0 | 0 | Pass |
+| Pacing and quota | 156/240 | 62/240 peak per rolling minute | Pass |
+
+| Samples | Any usable pair | Fresh slots | Current candles | Longest available / empty runs |
+|---|---:|---:|---:|---:|
+| First 65 | 17/65 | 21/325 | 64/65 | 3 / 12 |
+| Last 65 | 31/65 | 50/325 | 63/65 | 4 / 7 |
+| Full | 48/130 (36.92%) | 71/650 (10.92%) | 127/130 (97.69%) | 4 / 12 |
+| Recovery only | 0/4 | 0/20 | 3/4 | 0 / 4 |
+| Excluding first five and recovery | 48/121 | 71/605 | 119/121 | 4 / 12 |
+
+- Isolated stock was fresh and connected with candles on 35/35 samples, including 30/30 after warmup. Accepted all 91 messages. Candle tail was 57. Across the session, 465 accepted (293 then 172), zero future rejections versus 180/483 previously. Three zero-drop notices, one controlled interruption, one shutdown cancellation and two lifecycle invalidations. No quality blocks, overflow, unexplained reconnect or other stream rejection. MQTT queue peak one. Signed age ranged from +51.222 to +529.114 ms, with median +105.374 ms versus +13.799 ms previously. Fresh equity and connectivity on 129/130 option samples. Reconnect immediately blocked state. Two generations, one closed gap, first new equity book 526 ms after second generation start. Recovery was measured to the first synchronized pair. Full pilot candle tail p50/p95/p99/max 59/60/60/60 and usable pair count 0/2/4/4.
+- Of 650 sampled slots, 372 lacked a current option, 202 exceeded source skew and five were disconnected. No missing-stock misses while connected. All 645 requested pilot rows returned with no obsolete discards. Of those, 166 (25.74%) were stale, 431 accepted and 48 duplicates. A further 233 failed skew, leaving 246 (38.14%) usable at response processing. A pair can age out before a one-second sample. Of 129 five-symbol batches, 127 had incomplete usable coverage. Zero option request errors or throttles. There were 132 calls including screening, with 178 slots of local headroom at peak. No reported discovery, candle or stream failure.
+
+| Distribution, ms | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| MQTT signed age | 465 | 105.374 | 388.579 | 500.499 | 529.114 |
+| Callback delivery | 465 | 0.362 | 0.479 | 0.761 | 17.587 |
+| Screen option age | 30 | 1882.925 | 3233.017 | 3266.017 | 3266.017 |
+| Pilot HTTP | 129 | 112.639 | 170.650 | 369.645 | 387.365 |
+| Quota wait | 129 | 0.000417 | 0.000541 | 0.000667 | 141.524 |
+| Processing | 129 | 0.400 | 0.576 | 0.669 | 1.112 |
+| Option age at receipt | 645 | 1576.327 | 3086.453 | 3986.569 | 5524.480 |
+| Equity age at usable pair | 246 | 372.171 | 671.365 | 779.723 | 780.506 |
+| Absolute source skew | 645 | 1232 | 2730 | 3607 | 5208 |
+
+### Implications
+
+Clock correction coincided with removal of the equity rejection problem. It did not fix the decision-data gap. The local clock cancels in a comparison of two source timestamps. [Webull quote_time](https://developer.webull.com/apis/docs/reference/option-snapshot/) records the last bid/ask update. HTTP latency measures a separate interval. Repeated polling cannot force a new book. A current snapshot can legitimately describe an unchanged older quote. These aggregates cannot distinguish that case from caching or delivery delay. No backlog was observed at batch completion. Even counting every skew-only miss as usable would yield only 273/650 full-run slots (42%) with the observed books. This diagnostic upper bound leaves the original gate unchanged.
+
+Do not rely on this path for short-horizon decisions, continuous position monitoring or fill simulation. The evidence supports the narrow equity/candle research path and limited option observation, subject to permissions. It does not prove universal Webull infeasibility or represent all series and sessions. [OpenAPI entitlement requirements](https://developer.webull.com/apis/docs/market-data-api/faq/) and the account's actual product, cache behavior, retention rights, historical executable quotes and as-of chain coverage remain separate questions. Before any redesign, obtain written provider clarification and independent review. Narrowing the research objective or evaluating an entitled streaming option feed and costs requires owner direction. Any future multi-symbol proposal also needs per-symbol liveness checks and bounded handling of implausibly future rejection watermarks. No provider change, purchase, persistence of raw data, orders, merge or Phase 3.
+
+## December 15, 2026 — isolated AAPL and fixed five-contract production pilot
+
+**HOLD. No expansion.** Read the [production failure review](https://github.com/heyronith/options/pull/2#issuecomment-7739187215). Changes in `1743801` separate instrument defects from socket failure. `6771dbe3ff9d8df7435f0584cd4050fc2f0f5653` was the clean production test head. Both [push](https://github.com/heyronith/options/actions/runs/49571082003) and [PR](https://github.com/heyronith/options/actions/runs/49571097531) CI passed. The owner approved these pilot thresholds before the run. No trading, subscription, credential storage, raw capture or Phase 3 actions.
+
+### Protocol and decision
+
+The first authorized launch ended without a usable report. The local output reader treated combined output as a single JSON document and discarded it. Its authentication outcome and any measurements are unknown. The owner reported approving that prompt and explicitly authorized one additional challenge. Reading individual redacted status lines resolved the reporting issue. No automatic login retries. One verified in-memory session covered all measured stages using the same SDK and budgets via `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. No further login authorized.
+
+The measured session ran about 09:12–09:15 Chicago time. Duration was 178.589 s from exercise start to shutdown, including isolation and screening, with 130.196 s in the option pilot. The controller finished all 130 samples and reported incomplete with a degraded final state. Only aggregate diagnostics are retained. The gate calculation and its boundary tests were added after the run and checked against its aggregates. They have no execution or scaling authority.
+
+| Approved gate | Measured | Decision |
+|---|---:|---|
+| At least one fresh pair in ≥95% of evaluated samples | 44/124 (35.48%) | Fail |
+| ≥80% synchronized contract slots | 69/620 (11.13%) | Fail |
+| Current candle tail in ≥95% of evaluated samples | 121/124 (97.58%) | Pass |
+| Controlled recovery within 20 s | 1.679146 s to first fresh pair | Pass |
+| No unexplained reconnects | Two generations, one controlled gap | Pass |
+| Pacing and quota | Peak 156/240 option starts per 60 s, 84 spare | Pass |
+
+| One-second samples | Any pair | Synchronized slots | Current candle tail | Longest run with / without a pair | Candle count p50 / p95 / p99 / max |
+|---|---:|---:|---:|---:|---|
+| First 65 | 23/65 | 32/325 | 64/65 | 6 / 9 | 43 / 43 / 43 / 43 |
+| Last 65 | 21/65 | 37/325 | 62/65 | 3 / 5 | 44 / 44 / 44 / 44 |
+| Full pilot | 44/130 (33.85%) | 69/650 (10.62%) | 126/130 (96.92%) | 6 / 9 | 43 / 44 / 44 / 44 |
+| Recovery interval alone | 0/1 | 0/5 | 0/1 | 0 / 1 | 0 / 0 / 0 / 0 |
+| Excluding five warmup samples and recovery | 44/124 | 69/620 | 121/124 | 6 / 8 | 43 / 44 / 44 / 44 |
+
+One sample landed in the measured outage. The outage duration comes from a monotonic observer, independently of the sample count. The controller immediately blocked views on disconnect. The first generation closed after 113.540 s, including isolation, contract discovery and screening. The second started after about 1 s of backoff. Connection / subscription / depth recovery / first accepted book occurred at 234 / 371 / 633 / 1282 ms in generation one and 221 / 339 / 560 / 560 ms in generation two, relative to each start. The second generation lasted 64.096 s until controlled shutdown. Counts of available pairs per full-run sample at p50 / p95 / p99 / max were 0 / 2 / 4 / 4.
+
+### Attribution
+
+- Equity and depth first, with no option requests. Connected 35/35 samples, fresh 26/35 and 24/30 after warmup. Candle tail available 34/35, maximum 42. First 96 messages yielded 57 accepted and 39 future-dated, 21 suppression and 20 recovery transitions, one status notice. Signed ages ranged from −68.406 to 385.164 ms. Median was 10.257 ms and p95 was 254.741 ms. Delivery lag p50 / p95 / p99 / max was 0.274 / 0.532 / 110.126 / 110.126 ms.
+- Screened ten nearby strikes from 232 metadata-qualified December 18 AAPL monthly contracts. Three budgeted batches returned all 30 rows. Three observations were wide or thin. Nine contracts met the two-sided size ≥5 and spread ≤10% of ask rule on at least two screens. Selected five by qualifying count, relative spread and depth, without ranking by timestamp. No screening quote seeded decision state. Screen age p50 / p95 / p99 / max was 1357.377 / 2269.124 / 2604.239 / 2604.239 ms.
+- Across the session, 483 equity messages yielded 303 accepted and **180 future-dated (37.27%)**. This was the only observed equity rejection category. Generation one recorded 189 accepted, 124 future, 67 blocks, 67 local recoveries and two zero-drop status notices. Generation two recorded 114 accepted, 56 future, 40 blocks, 40 recoveries and one zero-drop notice. Minimum / maximum signed age by generation was −68.406 / 401.558 ms and −31.117 / 445.424 ms. The sole network event was the controlled receive interruption. Two invalidations correspond to the drill and final cancellation. No unknown disconnects, overflows, reported drops, identity errors, decode failures or final discovery/stream/bar errors. MQTT queue peak was one. The earlier generic failure cannot be reconstructed retrospectively.
+- During the option pilot the transport was connected in 129/130 samples, but equity was fresh in only 74/130. Of 650 sampled slots, 69 had pairs. The 581 misses comprised 275 without usable stock, 163 without a current option, 138 above one-second skew and five disconnected. These are mutually exclusive first-failing checks at sample time.
+- 320 option calls including the three screening calls. Pilot only: 317 attempts, one cancellation on shutdown, 316 batch reports, 157 multi-symbol received batches. No 429 or other option HTTP failures. The 316 reports comprised 252 incomplete, one obsolete and 63 complete. All 593 requested observations in those reports returned. Two obsolete rows were fenced, leaving 591 current-generation receipts (99.66%). State outcomes were 452 accepted, 45 duplicates, 94 stale (15.91% of 591). Of 497 accepted or duplicate observations, 160 lacked a usable stock, 148 exceeded skew and 189 were usable at processing (31.87% of 593). This is separate from sampled availability.
+
+| Distribution (ms except backlog) | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| MQTT signed receipt age | 483 | 13.799 | 278.348 | 385.164 | 445.424 |
+| MQTT callback to loop | 483 | 0.301 | 0.585 | 5.428 | 110.126 |
+| Pilot HTTP attempt including cancellation | 317 | 108.036 | 230.960 | 367.020 | 470.996 |
+| Budget wait | 317 | 0.000417 | 143.106 | 148.467 | 152.114 |
+| Processing | 316 | 0.189 | 0.394 | 0.455 | 0.543 |
+| Due symbols | 316 | 0 | 2 | 3 | 4 |
+| Option BBO age at receipt | 591 | 1345.117 | 2380.838 | 3192.884 | 4095.487 |
+| Stock age at usable pair | 189 | 327.482 | 616.910 | 721.920 | 758.412 |
+| Absolute source skew when fresh stock available, including stale options | 403 | 1049 | 2254 | 2920 | 3621 |
+
+### Clock and provider limitations
+
+[Webull's stream specification](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) defines the Basic message timestamp and quote levels. SDK 3.1.3 BasicResult converts the integer from milliseconds. Its age is not one-way network latency. [Option quote_time](https://developer.webull.com/apis/docs/reference/option-snapshot/) records the last bid/ask update. Repeating an unchanged book cannot make it newer. All two-second age, one-second skew and zero future tolerance limits remain intact.
+
+Immediately after the run, read-only `sntp -t 4 -n 3 time.apple.com` gave +82.864 ±46.988 ms. Three independent NTP exchanges to Apple time servers gave server-minus-host estimates of +82.982, +82.486 and +83.494 ms with round trips 48.285, 44.302 and 46.491 ms. These unauthenticated post-run checks suggest the Mac lagged enough to explain the apparent future stamps. They cannot establish the exact offset during the run or justify timestamp corrections. The clock was not changed. Source-to-source skew is independent of a common local clock offset, although clock errors can influence which books were available. No claim of permanent provider infeasibility. First verify host synchronization, then seek separate authorization for another same-size test. If skew persists, evaluate whether to restrict research to contemporaneously synchronized observations or stop the Webull-only pilot. No scaling or relaxed limits.
+
+[OpenAPI permissions](https://developer.webull.com/apis/docs/market-data-api/faq/) remain distinct from actual read access. No verified account-specific retention grant, historical bid/ask service or as-of chain query. [Ticks](https://developer.webull.com/apis/docs/reference/option-tick/) are trade prints. Keep raw collection and historical fill evaluation disabled. No merge or Phase 3.
+
+The production head passed 136 offline tests. After adding offline threshold checks the locked suite passed 137 tests, one existing Paho TLS warning. Ran `uv sync --extra dev --locked --python 3.12.13`, `uv lock --check --python 3.12.13`, `uv pip check`, `uv run --locked pytest -q`, disabled probe and risk assertions, diff checks and `.venv/bin/python scripts/scan.py`. New tests cover bounded redacted diagnostics, local suppression and recovery, snapshot conflicts, delayed messages, depth retries, identity failures, obsolete response counts, staged liquidity screening, threshold boundaries and failure to qualify.
+
+## December 15, 2026 regular-session production exercise
+
+**Production gate failed.** The owner requested an early start around 08:44 Chicago time and the redundant 09:00 automation was deleted. The clean checkout and draft PR matched `dc67de5f01b04fdde41cd575e96eb25c1b8fdd75`. Both CI runs passed. Verified Python 3.12.13, SDK 3.1.3 and the offline risk assertions. One owner-approved in-memory Webull session ran `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. No repeat login, order operations or raw data retention.
+
+All 130 samples completed in 130.156 seconds including shutdown. The probe returned incomplete and the final runtime state was degraded. The RTH session marker was observed. Discovery qualified 232 contracts, admitted up to 57 and excluded 175 for capacity. The admission model reported sustainable, but the stream did not sustain coverage.
+
+| Samples | Any fresh pair | Synchronized pairs / admitted slots | Longest run with / without pairs | Current candle samples | Candle count p50 / p95 / p99 / max |
+|---|---:|---:|---:|---:|---:|
+| First 65 | 1/65 (1.54%) | 6/2,679 (0.224%) | 1 / 46 | 1 | 0 / 0 / 16 / 16 |
+| Last 65 | 0/65 | 0/3,705 | 0 / 65 | 0 | 0 / 0 / 0 / 0 |
+| Overall | 1/130 (0.77%) | 6/6,384 (0.094%) | 1 / 111 | 1 | 0 / 0 / 0 / 16 |
+
+Fresh pair counts per sample were 0 at p50, p95 and p99 with a maximum of 6. Nine stream generations and two closed gaps were recorded. The last stream error was `malformed`. The stream was unavailable at sample 65, so no forced reconnect occurred. Controlled invalidation and recovery duration are unmeasured. MQTT queue peak was 1 with no overflow. No final discovery or candle error was reported. This build aggregates several validation errors into the same category. Add per-generation rejection counters before a further authorized run to isolate the failure without logging payloads.
+
+Six option requests, four with multiple received symbols, produced four incomplete and two obsolete reports. Of 117 requested symbol observations, 77 counted as received (65.81%) and 24 were usable at processing (20.51%). Obsolete results are discarded before counting received rows. These counts do not establish provider omissions. No option call errors or throttles were recorded. Pacing passed. Peak was 6 requests in 60 seconds against 240 allowed locally, leaving 234. This low load cannot establish production capacity.
+
+| Metric | n | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|
+| Option request ms | 6 | 121.686 | 128.574 | 128.574 | 128.574 |
+| Budget wait ms | 6 | 0.0005 | 135.563 | 135.563 | 135.563 |
+| Processing ms | 6 | 0.836 | 1.112 | 1.112 | 1.112 |
+| Backlog in symbols | 6 | 17 | 37 | 37 | 37 |
+| Option age at receipt ms | 77 | 1793.595 | 5473.595 | 14638.595 | 14638.595 |
+| Equity age at pairing ms | 24 | 362.077 | 599.264 | 599.298 | 599.298 |
+
+Access alone does not establish retention rights or historical bid/ask coverage. Phase 2 remains on hold for diagnosis, successful regular-session validation and independent review. Keep PR #2 unmerged.
+
+## Phase 2 targeted re-review — December 14, 2026
+
+Read the [complete re-review of 9943974](https://github.com/heyronith/options/pull/2#issuecomment-7720924417). The AAPL pilot remains limited to December 18 monthly contracts. Renew the product rules and 2026 calendar and validate broader symbol and expiration coverage before any strategy evaluation.
+
+- [Webull option snapshots](https://developer.webull.com/apis/docs/reference/option-snapshot/) distinguish quote and last-trade times. The read-only adapter still validates source fields. State retains only a typed bid, ask, sizes, identity, quality and book timestamp with original receipt and availability. Trade, volume, open interest, IV and Greeks are unavailable to decision consumers. No synthetic timestamps or auxiliary history. Future trade times still fail closed. Equal-time price or size changes suppress the book. An omission requires a newer BBO. State and polling regressions cover all four changed book fields, auxiliary-only updates, stale books, omission and recovery.
+- The 130-sample production controller now reports coverage for the first and second 65 samples and overall. Temporal availability counts samples with any decision pair. Synchronized coverage divides total fresh pair observations by total admitted contract slots across samples. Received and usable fractions use requested symbols across completed batch reports. Zero denominators are unavailable. The report includes longest available and empty sample runs, candle availability and tail quantiles. A separate event-driven observer measures monotonic time from forced disconnect to first observed usable pair in a later stream generation. A missing recovery duration cannot establish recovery. Sampled coverage cannot prove continuous readiness between samples.
+- December 15 at 09:00 Chicago is scheduled for a single owner-approved app challenge. No authenticated run during this correction. Report actual coverage, recovery, latency, quote ages, candle counts, rolling peak and errors independently of the exercise status.
+- Rechecked [permissions](https://developer.webull.com/apis/docs/market-data-api/faq/), [subscriptions](https://developer.webull.com/apis/docs/market-data-api/subscribe-quotes/), [option trades](https://developer.webull.com/apis/docs/reference/option-tick/), [bars](https://developer.webull.com/apis/docs/reference/option-historical-bars/) and SDK 3.1.3. No verified historical BBO or as-of chain query, account entitlement lookup or US account-specific storage license found. Check active non-display products in My Permission and applicable signed agreements before retention or replay. Keep raw persistence and historical fill evaluation disabled.
+- Locked Python 3.12.13 validation using the commands below passed with 130 tests and one existing Paho warning. Lock, dependency compatibility, offline safety, diff, index and historical artifact checks passed. Await independent review and owner authorization. No merge or Phase 3.
+
+## Phase 2 independent review corrections — December 14, 2026
+
+**Hold for re-review.** This section supersedes the checkpoint below. Reviewed the [complete changes-required comment](https://github.com/heyronith/options/pull/2#issuecomment-7714034686) on `ac2c82d`. PR #2 stays draft. No change to the provider, safety policy or phase boundary. Production access here means owner-approved, transient market-data diagnostics only.
+
+### Contract qualification and production evidence
+
+- `9655f59` introduced a dated resolver for the December 18, 2026 standard AAPL monthly series. Scope starts December 14, 2026 at midnight Eastern and ends at that series' regular close. All other products, dates, adjustments and unsupported metadata remain excluded. A dated rule narrows coverage and needs renewal. It avoids maintaining a manual table of thousands of instrument IDs. Webull remains the only feed.
+- [Webull's contract schema](https://developer.webull.com/apis/docs/reference/option-contract-list/) supplies OCC identity, root, strike, penny indicator, cycle, rights, status and deliverables. Contract settlement must be physical. The separate delivery leg must be a single full-allocation equity delivery of 100 matching shares, regular T+1. The schema lists CCC as an equity clearing code. Unsupported codes fail closed. `bc252f1` compares exact decimal strike to the OCC suffix in thousandths without rounding, including for long zero-padded representations. Underlying identity must also match the stock snapshot. A matching symbol with a different option ID fails.
+- Reviewed [Cboe's 2026 expiration calendar](https://cdn.cboe.com/resources/options/Cboe2026OPTIONSCalendar.pdf), [Nasdaq's holiday schedule](https://www.nasdaq.com/market-activity/stock-market-holiday-schedule), [Cboe's selected products](https://ir.cboe.com/news/news-details/2026/Cboe-Launches-Extended-Trading-Sessions-for-Select-Single-Stock-and-ETF-Options/default.aspx) and [expiration-day trading hours](https://www.cboe.com/document/tech-spec/document/technical-specifications/equity-options-extended-trading-hours-faq/). For this series the RTH cutoff is 16:00 ET and C1 curb ends 16:15 ET. Only RTH is in scope. Scheduled hours cannot establish broker access or an absence of halts. The calendar handles 2026 holidays, weekends, DST and early closes and fails closed outside 2026.
+- [OCC By-Laws, Article I, Expiration Time](https://www.theocc.com/getcontentasset/3309eceb-56cf-48fc-b3b3-498669a24572/dfc3d011-8f63-43f6-9ed8-4b444333a1d0/occ_bylaws.pdf) gives the standard expiration time of 22:59 Central (23:59 Eastern). [Nasdaq ISE Options 3, sections 1 and 3](https://listingcenter.nasdaq.com/rulebook/ise/rules/ISE%20Options%203) and affirmative Webull penny membership give simple AAPL quoting increments of $0.01 below $3 and $0.05 at or above $3. These rules describe quoting increments only. No broker exercise deadline, fill, affordability or trade approval is inferred.
+- Three additional owner-verified, after-hours checks used `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --samples 1 --verify-in-app --static-check`. The first isolated a leg clearing mismatch. The second confirmed CCC but still excluded every row. After the exact OCC comparison change, the third counted **3,596 records on 18 pages, 232 qualified, 3,364 excluded, zero duplicates**. One qualified contract matched the stock snapshot ID, OCC symbol, option snapshot ID and history group ID. This is aggregate evidence only. The earlier responses were discarded, so their exact strike formatting cannot be reconstructed.
+- The final sampled option request took 116.7205 ms through normalization. The quote was 17,669.98327 seconds old and the equity depth was 4,159.30652 seconds old. Neither was usable. Each corrected historical check validated 200 option M1 rows spanning 269,940 seconds, and 390 completed stock minutes. The option sample spans gaps. This does not measure maximum lookback or sustained throughput. No raw observations or credentials were retained.
+
+### Polling, time and candles
+
+- `6c58faa` adds monotonic spacing in addition to the [per-endpoint limits](https://developer.webull.com/apis/docs/rate-limits/). At 20% headroom 300/min becomes 240/min, or at least 250 ms between option starts. Sandbox spacing is 2.5 s and the default one-second cadence reports degraded there. No idle burst credit. Admission considers recent service time, one spare dispatch where feasible and position capacity, with the configured shortlist as a ceiling. The runtime exposes capacity exclusions, transport status, per-pair availability and bounded coverage histories separately. Failures revoke transport health. A single omission suppresses that book without hiding valid neighbors.
+- Deterministic simulations exercise 100 candidates with 36 or 100 liquid, a position, 530 dispatches per workload, 80 ms virtual latency, an omission and a 429. The tests check every rolling window, spacing, all admitted symbols, position priority, cooldown and recovery. At default pacing 57 candidates plus one position fit this policy. At simulated 400 ms service admission drops to 20 total and at 600 ms to the position alone with degraded status. These are controlled inputs and test assertions.
+- `snapshot(symbol)` is a synchronous current decision. A supplied cutoff must exactly match the owner clock. Provider, receipt and processing time, stream generation, membership revision and state generation travel with the view. Tests cover a queued book, recovery, partial suppression, transport failure, stale cutoff after refresh, and delayed replies after revoked discovery. Time-travel queries require future replay infrastructure.
+- `9655f59` uses the read-only [stock bars POST](https://developer.webull.com/apis/docs/reference/historical-bars/) and the [minute-bar FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/). The SDK 3.1.3 setter drops false, so the request adds the boolean body parameter directly. The runtime checks matching stock identity, unadjusted RTH M1 OHLCV, UTC alignment, request-start finality and contiguous session coverage. Late, missing or conflicting bars withhold the series. It retains 256 bars with receipt, availability and generation. Gaps erase state. Option shortlist changes do not erase independent stock history. Exact request and synthetic concrete-adapter tests cover this path.
+
+### Outstanding production gates
+
+- `bc252f1` adds `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --regular-session --verify-in-app`. Run from the checkout only with an owner present for one app approval and exclusive app-key use. The guard refuses before credential access outside the reviewed session or with ten minutes or less remaining. After authentication the probe runs the actual supervised service for 130 one-second samples, attempts a controlled disconnect halfway, and measures decision pairs before and after a new generation. It reports counts, latency and age quantiles, queue pressure, failures, rolling peak, quota margin and complete candle depth. No raw data or tokens are logged. The [session enumeration](https://developer.webull.com/apis/docs/market-data-api/enumerations/) is checked conservatively. Verify the actual MQTT RTH field during the session.
+- **Regular-session evidence is pending.** The US regular session had ended before these checks. No integrated production readiness, sustainable production capacity, or recovered fresh pair is claimed. The offline exercise and the actual after-hours endpoint checks are distinct.
+- [Webull permissions](https://developer.webull.com/apis/docs/market-data-api/overview/) require separate OpenAPI non-display Nasdaq Basic or TotalView for stocks and OPRA Real-Time Non-Display for option quotations and last sales. Successful reads establish access only. Verify the exact active products in My Permission and obtain the applicable Webull and exchange subscriber terms for retention, internal replay, derived use and redistribution. The public API references do not establish these account-specific rights. Keep persistent collection disabled.
+- [Option ticks](https://developer.webull.com/apis/docs/reference/option-tick/) are executed trades. [Option history](https://developer.webull.com/apis/docs/reference/option-historical-bars/) supplies bars. Neither provides a historical executable book. No verified as-of chain or historical bid/ask interface was established. Realistic fill validation remains blocked without licensed contemporaneous quotes and chain membership. No Phase 3, merge or live activation.
+
+### Local reproduction
+
+- With `UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache`, ran `uv sync --extra dev --locked --python 3.12.13`, `uv lock --check --python 3.12.13`, `uv pip check` and `uv run --locked pytest -q`. All passed, 39 resolved and 38 installed packages compatible, 123 tests passed. One existing Paho 1.6.1 TLS deprecation warning. Webull SDK 3.1.3, protobuf 5.29.6 and requests 2.34.2 unchanged. No added dependencies.
+- `uv run --locked python -m optionsbeta.market_data.probe` returned disabled. Config assertions checked offline replay, mock broker, settled cash, no leverage, one position, 5% trade and daily-loss caps, long calls and puts only, no overnight exposure, disabled submission and live mode. Configuration matches main. `git diff --check origin/main`, `git diff --cached --check`, `git check-ignore .env` and `.venv/bin/python scripts/scan.py` cover whitespace, local credentials exclusion and heuristic index/history scans. Review final CI results on the PR.
+
+## Earlier Phase 2 review candidate — 2026-12-14
+
+Branch `phase-02-market-data`, [draft PR #2](https://github.com/heyronith/options/pull/2). Synchronized with origin at `c91b799` before editing. Both PR checkpoint comments were reviewed. Neither was an independent approval. The approved architecture remains Webull-only. During this task the owner authorized authenticated read-only market-data validation. No paid subscriptions, account changes, order operations, live mode or persistent capture.
+
+### Implementation record
+
+- **2A** — `937afd5` added explicit membership, strict standard contracts, bounded quote/candle histories, positive two-sided books, failure watermarks, source and receipt cutoffs, contract association, freshness and synchronization. The old tests now explicitly construct complete synthetic books and admit contracts. Targeted primitives suite passed 8 tests.
+- **2B** — `9fa55d7` added a typed allowlist of real v3 SDK requests, finite worker slots, cancellation isolation, response cleanup and sanitized failures. SDK and broker tests passed 17 tests at that point. The actual SDK reads use request-level timeouts and disabled automatic retries. The owner supplies a single environment and budget instance.
+- **2C** — `3c400a5` added the SDK thread bridge, actual protobuf decoding, receipt stamping, generation isolation, acknowledgement, recovery, capped backoff, gaps and invalidation on any exit. Targeted stream suites passed 8 tests. A later check added a watchdog per symbol, including when other books keep updating.
+- **2D** — `f03e671` added bounded atomic discovery, DTE filtering in New York calendar days, deduplication and shortlisting. Discovery and SDK suites passed 25 tests. The public HTML initially appeared to omit the schema. Inspection of the first-party rendered [contract reference](https://developer.webull.com/apis/docs/reference/option-contract-list/) asset `a5882931.82551d82.js` established the data array, pagination key, status, style, multiplier and deliverables. Added the production mapping, including OCC symbol consistency checks, in the subsequent probe work. Exact expiration time and tick size remain independent inputs. A date and penny-program flag are insufficient. Without verified terms no production contract can enter decision state.
+- **2E** — `13b0538` integrated adaptive polling, stale or missing suppression, generation checks, one outstanding batch, age and skew checks, per-endpoint rolling windows and bounded metrics. Every fourth batch rotates one due slot, including under sustained liquid demand. Polling, primitives and broker tests passed 21 tests. The first headroom test selected 90%, leaving zero slots for a local six-request configuration guard. The test now uses 80% and verifies exhaustion without weakening capacity checks.
+- **2F** — `bfe74ce` added the opt-in aggregate probe, later extended to separate sandbox and production hosts and owner-only local files. Probe, SDK, discovery and MQTT suites passed 31 tests at that point. The pinned stream initializer ordinarily checks configuration and can create and save access tokens. The probe makes the configuration GET explicitly and rejects ambiguous configurations. When two-factor authentication is required, an extra opt-in allows one in-memory [Webull login challenge](https://developer.webull.com/apis/docs/authentication/token/) and verification checks bounded by 295 seconds. No SDK token file is read or written. The probe disables SDK logging and SDK reconnect, and uses the HTTP subscription solely for market data. This is a version-specific SDK hook to recheck before upgrading.
+- **2G** — `6a639ec` added the TaskGroup runtime, fresh HTTP depth plus MQTT recovery, option discovery, position-aware updates, immutable views, fail-closed shutdown and repeatable integration tests. The first shutdown test expected an extra wait_for task. Python 3.12 ran it inline, so the assertion now requires only the current task to remain. Both Actions runs passed at this intermediate head. The final test also drives actual SDK request objects and message decoding through the whole runtime with synthetic data.
+
+### Sources and limits
+
+- [Webull rate limits](https://developer.webull.com/apis/docs/rate-limits/) specify per-app, per-endpoint quotas. The stock snapshot, stock depth, option snapshots and option bars have 30 sandbox or 300 production requests per minute. Contracts have 30 or 60. Subscription uses the more conservative 30 or 60 listing. Authentication challenge and status checks each have a 10 per 10-second window. The internal configuration check uses a local maximum of six per minute before headroom. No published config quota was assumed. [Permissions and FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/) distinguish OpenAPI Nasdaq stock and OPRA option entitlements and describe delayed data and missing replay. Access does not establish retention or redistribution rights. These remain unresolved. No vendor payloads are stored in the project.
+- [SDK guide and hosts](https://developer.webull.com/apis/docs/market-data-api/getting-started/), [stream format](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/), [stock depth](https://developer.webull.com/apis/docs/reference/quotes/), [option snapshots](https://developer.webull.com/apis/docs/reference/option-snapshot/) and [option bars](https://developer.webull.com/apis/docs/reference/option-historical-bars/) checked against installed SDK 3.1.3. Stock depth and option quote time use UTC epoch ms. MQTT Basic time is the provider message time. Queue and request intervals use monotonic ns. Option history provides bars, no historical executable books. Numerical and latency settings are experimental. The full system may remain degraded when demand exceeds available quota.
+- No additional runtime dependency or architecture change. CPython 3.12.13, Apache-2.0 Webull SDK 3.1.3, Paho MQTT 1.6.1, protobuf 5.29.6 and requests 2.34.2 in the existing lock. The installed Paho client triggers a Python TLS protocol deprecation warning on construction. TLS remains enabled. The SDK owns blocking I/O. Native calls cannot be forcibly stopped and use bounded worker admission, network deadlines and explicit cleanup failure.
+
+### Reproduction and validation
+
+Run from the repository root with `UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache` in this workspace. The checkout initially passed 59 tests.
+
+- `uv sync --extra dev --locked --python 3.12.13`, `uv lock --check --python 3.12.13` and `uv pip check` passed. The lock resolved 39 packages and 38 installed packages checked compatible.
+- `uv run --locked pytest -q` passed 112 tests with one Paho TLS deprecation warning. `uv run --locked python -m optionsbeta.market_data.probe` returned disabled. Loaded `config/system.yaml` and asserted mock offline replay, 5% trade and daily caps, mandatory settled cash, one position, long calls and puts only, no leverage/overnight, and disabled orders/live mode. No risk settings changed.
+- `uv run --locked python scripts/measure_synthetic.py` measured 10,000 synthetic single-book protobuf decodes, normalizations and state writes after 100 warmups. One local run measured p50 5,666 ns, p95 5,875 ns and p99 7,000 ns. This excludes sockets, callback queues, polling, scheduling and application load.
+- `git diff --check origin/main...HEAD`, `git diff --cached --check`, `.venv/bin/python scripts/scan.py` and `git check-ignore .env` check whitespace, indexed files, reachable historical blobs and messages, secret patterns, binaries, restricted artifact names and synthetic fixture labeling. The scan is heuristic and supplements inspection. The local file is ignored. No secrets, account identifiers or market observations belong in Git.
+
+### Authenticated validation and review gate
+
+- The first local attempt found an empty private file and stopped before network access. After the owner saved the production credentials, Webull accepted the signed configuration query. The initial diagnostic refused a token-required configuration. The updated probe used the SDK's login and check requests with one in-memory challenge and a bounded verification window. The request reached pending status, but the probe did not receive an active session before the deadline. A timeout does not establish an entitlement denial.
+- With the owner ready for a second request, the app verified an in-memory session. A single production AAPL probe after the regular close validated stock snapshot and one-level depth fields. The depth was 7.414 seconds old. The chain returned 3,596 records across 18 pages with no repeated IDs. All 3,596 had the ten fields counted by the presence check, which does not validate their values. All were excluded because independent expiration-time and tick-size evidence was absent. A diagnostic listed call was used only to check data access. Three sequential option responses took 100.247, 104.584 and 103.725 ms (SDK through normalization), 308.647 ms total including loop overhead. The observed burst rate was 9.72 samples/s, not a sustainable rate. Provider quote age increased from 224.069 to 224.277 seconds. None passed the two-second freshness gate. Market access during this probe cannot establish real-time licensing, permission to retain data, or regular-session performance.
+- The first verified run received a subscription acknowledgement and successful history HTTP response, but the stream and historical bar validators both reported malformed data. No books or bars were saved. The installed 3.1.3 `NoticeDecoder` confirms status type 1001 and permission preemption type 1002. The follow-up adapter handles explicit zero-drop status separately and fails closed on losses or preemption. Allowlisted diagnostic checks report field presence and identity matches without logging payloads.
+- **Follow-up production result** — The owner approved one additional challenge. After app verification the probe received a subscription acknowledgement, one status notice and a valid MQTT quote matching both the stock symbol and snapshot ID. Its Basic timestamp was 1.584 ms behind the local probe clock when sampled. This is a single observed age, not one-way transport latency. The HTTP depth was 5.727 seconds old. Discovery again counted 3,596 entries over 18 pages with no duplicates. The option calls took 101.281, 110.927 and 120.746 ms, with quote ages of 379.668 to 379.900 seconds. Both probes ran after the regular close. No fresh production pair or continuous healthy session was demonstrated.
+- The option M1 bars query returned a top-level array with one matching contract group and 200 entries in its result array. The first row had OHLCV and an offset-aware ISO time. The [published reference](https://developer.webull.com/apis/docs/reference/option-historical-bars/) specifies an extra outer result object, so the original parser rejected the bare array. Both shapes now have offline tests, including a synthetic 200-bar batch, duplicate times, mismatched identities and malformed prices. The corrected parser has not been rerun on an authenticated response. No samples were retained for offline reprocessing. Time span, completeness of all rows and longer historical lookbacks remain unverified.
+- Reproduction with the owner's explicit approval only: `.venv/bin/python -m optionsbeta.market_data.probe --authorize-read production --local-env --stock AAPL --samples 3 --verify-in-app`. The local file remains ignored. Avoid reissuing unverified login requests. No credentials, identifiers or provider payloads are included in these results.
+- The final offline regression cases bound the number of pending login polls under a virtual clock and confirm readiness is revoked after an empty option batch until a synchronized replacement arrives. A transient polling failure now suppresses the previous book immediately, including during retry backoff. Both Actions events passed at `916a015` and `a82135b`. The PR links the final head checks. The offline subsystem is ready for independent technical review. Phase 2 remains open. Follow up with authorized regular-session freshness and quota measurements, bar validation, contract terms and entitlement/usage evidence. No merge or Phase 3 without independent acceptance and explicit owner authorization.
+
+## Historical checkpoints
+
+The entries below record earlier scopes and results. The review candidate above supersedes their status and permission statements.
+
+## Phase 2 start — 2026-12-14
+
+- Independent review accepted Phase 0/1 at `da63945a0239be8f689dd4a3b47b7696230928af`. The owner authorized merge; PR #1 merged as `40d63488f51a348510e690c3e4f77c3a331459c9`. Phase 2 branch: `phase-02-market-data`.
+- Owner approved Webull exclusively: equity MQTT and prioritized option HTTP snapshots, no alternative providers or new paid subscriptions. No permission was given to access credentials or send authenticated requests.
+- Current official [streaming guide](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) lists equities but not options. The [SDK guide](https://developer.webull.com/apis/docs/market-data-api/getting-started/) documents `DataStreamingClient`, callbacks, `subscribe` and `connect_and_loop_forever`. The [FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/) says reconnect requires resubscription and missed messages are not replayed. Option [snapshot documentation](https://developer.webull.com/apis/docs/reference/option-snapshot/) defines `quote_time` as the bid/ask update time, distinct from response latency, and limits batches to 20 symbols. [Permissions](https://developer.webull.com/apis/docs/market-data-api/overview/) list OpenAPI equity and OPRA non-display permissions; the owner reports existing access, but exact entitlements, rights and retention remain unverified.
+- Phase 2 implementation, SDK compatibility, authenticated connectivity, historical coverage and latency measurements are not complete. No real data, credentials or orders were accessed. Resume by verifying exact SDK methods and response schemas and implementing the approved components with deterministic fixtures; do not claim completion before acceptance tests and independent review.
+
+### Offline primitives checkpoint
+
+- Follow-up: cancellation now invalidates state and clears buffered quotes, including cancellation during backoff; exponential backoff resets only after a configurable stable period. A deterministic unstable-connection regression was added. `uv run --locked pytest -q`: 59 passed; `uv lock --check --python 3.12.13`: passed. **2C remains incomplete:** SDK transport adapter, decoded equity ingestion, concrete snapshot recovery, connection-generation isolation and comprehensive lifecycle tests remain outstanding. No authenticated requests were made.
+
+- Added an injected async equity transport protocol and a preliminary session loop with bounded queue, explicit overflow, disconnect invalidation, resubscription, recovery callback and capped backoff. A synthetic fake exercises disconnect/recovery; locked suite 58 passed. An initial test run had a non-yielding fake and was interrupted, then fixed. **Phase 2C remains incomplete:** no Webull SDK transport adapter or equity message decoder, no complete lifecycle/overflow/backoff integration coverage, and no verified snapshot recovery implementation. Do not use this scaffold as a live integration.
+
+- Phase 2C–2G acceptance criteria are recorded in IMPLEMENTATION_PLAN.md. A preliminary stream lifecycle tracks disconnected, subscribing and recovered states and an open/closed gap; synthetic regression passed. **2C remains incomplete:** MQTT transport, message normalization, bounded ingestion and automatic reconnect/resubscription are not yet implemented. Full locked test suite at this checkpoint: 57 passed. Do not treat the lifecycle helper as an integration.
+
+- Subsequent guidance verified `Basic.timestamp` as epoch milliseconds and the contract request parameters in the published 3.1.3 wheel. Added exact integer conversion and a request parameter boundary. Installed and locked `webull-openapi-python-sdk==3.1.3` and dependencies on macOS ARM64 / Python 3.12; imports of `DataStreamingClient`, `Instrument`, and `GetOptionContractsRequestV2` passed, and the documented method signatures were inspected without credentials or client initialization. This is not an authenticated connectivity test.
+- Fixed as-of selection to reject observations received after the decision cutoff and changed the scheduler's reserved slot to choose the oldest due candidate across all tiers. Seven targeted tests passed, including sustained load across position, liquid and other tiers. These changes are still in progress; actual end-to-end polling, ingestion, reconnection, metadata and connectivity utility are not complete.
+
+- Follow-up SDK verification: downloaded the public `webull-openapi-python-sdk` 3.1.3 wheel, SHA-256 `87ff2af8a7d4a39ae40bde40931a7a37a1bb5367653743ea1572bd79052cbd7b`, matching PyPI. Its `BasicResult` converts `timestamp / 1000` to UTC; its v3 `GetOptionContractsRequestV2` defines the contract-list path and `category`, `underlying_symbols`, and `pagination_key` request fields. Added exact integer epoch-ms conversion and a small request parameter boundary; these do not connect to Webull, page responses, or establish provider timestamp semantics beyond the SDK conversion. The SDK is not yet installed or locked as a runtime dependency.
+- Added a lower-priority polling reservation every fourth position-only batch and a deterministic regression. This does not yet establish end-to-end scheduling fairness under real limits, or implement network polling. New tests for timestamp conversion and request parameters pass. Full locked suite: 54 passed; locked sync and lock check passed. No authenticated calls, credentials, real data, or order submission.
+- MQTT ingestion, chain discovery pagination and response normalization, polling orchestration, centralized multi-endpoint budgets, reconnect/gap handling, contract metadata validation, read-only connectivity utility, SDK dependency compatibility and deterministic end-to-end integration tests are still outstanding. Unknown provider response fields remain isolated. Draft PR #2 is not ready for review or merge.
+
+- Added a single-owner monotonic rolling-window rate limiter with configurable headroom and a conservative full-window startup delay; a bounded priority scheduler; and bounded quote/candle storage with duplicate, conflict, out-of-order and future detection plus freshness/skew checks. These are independent primitives, not a connected ingestion pipeline. Scheduler fairness, network failure orchestration, multi-endpoint centralized budgets, gap lifecycle and metadata validation remain to be implemented.
+- Webull's [published stream definition](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) describes `Basic.timestamp` as a string without specifying its unit; the SDK wheel evidence above establishes milliseconds. The currently rendered [contract-list reference](https://developer.webull.com/apis/docs/reference/option-contract-list/) omits response fields. SDK source confirms `DataStreamingClient.subscribe(symbols, category, sub_types, depth=None, overnight_required=None)`, but SDK installation/import and callback payload compatibility are unverified. No authenticated requests were made.
+- `UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv sync --extra dev --locked` and `uv run --locked pytest -q`: 51 passed. An initial sandboxed rebuild failed due to DNS access; rerunning the locked sync with approved network access succeeded. No real connectivity, performance, data rights or retention validation performed. Draft PR #2 remains incomplete and must not be merged.
+
 Status: Phase 0 audit complete; Phase 1 scaffold complete. No brokerage account access, credentials, real market data, model benchmark, historical performance evaluation, order submission, or live trading has occurred.
 
 ## Phase 0 audit
