@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterator
 
 import pyarrow.parquet as pq
 
@@ -28,10 +27,10 @@ from optionsbeta.storage.records import (
     StoredRecord,
     StoredUnderlyingQuote,
     event_id_for,
-    replay_sort_key,
     validate_snapshot_causality,
 )
 from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.seal_material import seal_material
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +39,33 @@ class ReplayObservation:
 
     record: StoredRecord
     replay_available_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProvenanceAwareEvent:
+    """Bus event plus original provenance fields for decision-time consumers."""
+
+    envelope: EventEnvelope
+    observation: ReplayObservation
+
+    @property
+    def receipt_ns(self) -> int:
+        return self.observation.record.receipt_ns
+
+    @property
+    def request_ns(self) -> int | None:
+        record = self.observation.record
+        if isinstance(record, StoredCandle):
+            return None
+        return record.request_ns
+
+    @property
+    def cutoff_ns(self) -> int:
+        return self.observation.record.cutoff_ns
+
+    @property
+    def provenance(self) -> Provenance:
+        return self.observation.record.provenance
 
 
 def _parse_decimal(value: object) -> Decimal | None:
@@ -52,6 +78,20 @@ def _load_rows(path: Path) -> list[dict]:
     return pq.ParquetFile(path).read().to_pylist()
 
 
+def _count_rows(path: Path) -> int:
+    return int(pq.ParquetFile(path).metadata.num_rows)
+
+
+def replay_available_for(record: StoredRecord) -> int:
+    """Decision-time availability: never before candle completeness."""
+    if isinstance(record, StoredCandle):
+        value = max(record.available_ns, record.availability_ns, record.end_ns)
+        if value < record.end_ns:
+            raise ValueError("candle replay availability precedes end_ns")
+        return value
+    return record.available_ns
+
+
 def load_committed(
     root: Path,
     *,
@@ -59,35 +99,48 @@ def load_committed(
     budgets_max_rows: int = 100_000,
 ) -> list[ReplayObservation]:
     publisher = LocalParquetPublisher(root, fence=fence)
-    observations: list[ReplayObservation] = []
-    for dataset, builder in (
-        ("underlying_quotes", _row_to_underlying),
-        ("option_quotes", _row_to_option),
-        ("candles", _row_to_candle),
-    ):
+    # Bound before materialization using parquet footers only.
+    planned = 0
+    path_plan: list[tuple[str, Path]] = []
+    for dataset in ("underlying_quotes", "option_quotes", "candles"):
         for path in publisher.verified_paths(dataset=dataset):
-            for row in _load_rows(path):
-                if len(observations) >= budgets_max_rows:
-                    raise ValueError("replay row budget exceeded")
-                record = builder(row)
-                fence.allow_persist(
-                    record.provenance,
-                    Sink.DERIVED,
-                    trust_token=record.trust_token,
+            planned += _count_rows(path)
+            if planned > budgets_max_rows:
+                raise ValueError("replay row budget exceeded before materialization")
+            path_plan.append((dataset, path))
+
+    builders = {
+        "underlying_quotes": _row_to_underlying,
+        "option_quotes": _row_to_option,
+        "candles": _row_to_candle,
+    }
+    observations: list[ReplayObservation] = []
+    for dataset, path in path_plan:
+        builder = builders[dataset]
+        for row in _load_rows(path):
+            record = builder(row)
+            fence.allow_persist(
+                record.provenance,
+                Sink.DERIVED,
+                trust_token=record.trust_token,
+                payload=seal_material(record),
+            )
+            if isinstance(record, StoredCandle):
+                if record.availability_ns < record.end_ns:
+                    raise ValueError("incomplete candle in committed dataset")
+            else:
+                validate_snapshot_causality(
+                    request_ns=record.request_ns,
+                    receipt_ns=record.receipt_ns,
+                    available_ns=record.available_ns,
+                    cutoff_ns=record.cutoff_ns,
                 )
-                if isinstance(record, StoredCandle):
-                    if record.availability_ns < record.end_ns:
-                        raise ValueError("incomplete candle in committed dataset")
-                else:
-                    validate_snapshot_causality(
-                        request_ns=record.request_ns,
-                        receipt_ns=record.receipt_ns,
-                        available_ns=record.available_ns,
-                        cutoff_ns=record.cutoff_ns,
-                    )
-                observations.append(
-                    ReplayObservation(record=record, replay_available_ns=record.available_ns)
+            observations.append(
+                ReplayObservation(
+                    record=record,
+                    replay_available_ns=replay_available_for(record),
                 )
+            )
     observations.sort(
         key=lambda item: (
             item.replay_available_ns,
@@ -97,7 +150,6 @@ def load_committed(
             item.record.dataset,
         )
     )
-    # Deterministic identity: reject ambiguous tie-breaks with identical keys.
     seen: set[tuple] = set()
     for item in observations:
         key = (
@@ -155,10 +207,14 @@ def _row_to_option(row: dict) -> StoredOptionQuote:
             "right": row["right"],
             "strike": row["strike"],
             "expiration_ns": int(row["expiration_ns"]),
-            "contract_multiplier": int(row["contract_multiplier"]),
-            "exercise_style": str(row["exercise_style"]),
-            "settlement_type": str(row["settlement_type"]),
-            "terms_effective_ns": int(row["terms_effective_ns"]),
+            "contract_multiplier": (
+                None if row["contract_multiplier"] is None else int(row["contract_multiplier"])
+            ),
+            "exercise_style": row.get("exercise_style"),
+            "settlement_type": row.get("settlement_type"),
+            "terms_effective_ns": (
+                None if row["terms_effective_ns"] is None else int(row["terms_effective_ns"])
+            ),
             "dataset": "option_quotes",
         }
     )
@@ -196,13 +252,13 @@ def _row_to_candle(row: dict) -> StoredCandle:
     )
 
 
-def to_bus_events(observations: list[ReplayObservation]) -> list[EventEnvelope]:
-    """Map to EventEnvelope for the existing engine without inventing market fields.
+def to_provenance_events(observations: list[ReplayObservation]) -> list[ProvenanceAwareEvent]:
+    """Map observations to bus envelopes without inventing market fields.
 
-    ``received_timestamp_ns`` is replay availability. Original receipt/request/cutoff
-    remain on ``ReplayObservation.record`` for callers that need full provenance.
+    ``received_timestamp_ns`` on the envelope is **replay availability** (clock
+    barrier). Original receipt/request/cutoff remain on ``ProvenanceAwareEvent``.
     """
-    events: list[EventEnvelope] = []
+    out: list[ProvenanceAwareEvent] = []
     for item in observations:
         record = item.record
         quality = (
@@ -221,6 +277,7 @@ def to_bus_events(observations: list[ReplayObservation]) -> list[EventEnvelope]:
                 data_quality=quality,
             )
             event_type = EventType.UNDERLYING_QUOTE
+            source_ts = record.source_ns
         elif isinstance(record, StoredOptionQuote):
             payload = OptionQuote(
                 instrument_id=record.instrument_id,
@@ -233,6 +290,7 @@ def to_bus_events(observations: list[ReplayObservation]) -> list[EventEnvelope]:
                 data_quality=quality,
             )
             event_type = EventType.OPTION_QUOTE
+            source_ts = record.source_ns
         else:
             payload = Candle(
                 instrument_id=record.instrument_id,
@@ -247,21 +305,23 @@ def to_bus_events(observations: list[ReplayObservation]) -> list[EventEnvelope]:
                 data_quality=quality,
             )
             event_type = EventType.CANDLE
-        events.append(
-            EventEnvelope(
-                event_id=event_id_for(record),
-                event_type=event_type,
-                schema_version=1,
-                source=f"parquet-replay:{record.run_id}",
-                source_timestamp_ns=record.source_ns
-                if not isinstance(record, StoredCandle)
-                else record.start_ns,
-                received_timestamp_ns=item.replay_available_ns,
-                sequence_number=record.sequence,
-                payload=payload,
-            )
+            source_ts = record.start_ns
+        envelope = EventEnvelope(
+            event_id=event_id_for(record),
+            event_type=event_type,
+            schema_version=1,
+            source=f"parquet-replay:{record.run_id}:{record.provenance.value}",
+            source_timestamp_ns=source_ts,
+            received_timestamp_ns=item.replay_available_ns,
+            sequence_number=record.sequence,
+            payload=payload,
         )
-    return events
+        out.append(ProvenanceAwareEvent(envelope=envelope, observation=item))
+    return out
+
+
+def to_bus_events(observations: list[ReplayObservation]) -> list[EventEnvelope]:
+    return [item.envelope for item in to_provenance_events(observations)]
 
 
 async def replay_committed(
@@ -278,7 +338,6 @@ async def replay_committed(
     return summary, observations
 
 
-# Backward-compatible alias used by earlier tests.
 async def replay_committed_underlying(
     root: Path,
     *,

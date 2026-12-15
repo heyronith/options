@@ -86,10 +86,10 @@ class StoredOptionQuote(ImmutableModel):
     right: OptionRight
     strike: PositiveDecimal
     expiration_ns: TimestampNs
-    contract_multiplier: int = Field(strict=True, gt=0)
-    exercise_style: str = Field(min_length=1)
-    settlement_type: str = Field(min_length=1)
-    terms_effective_ns: TimestampNs
+    contract_multiplier: int | None = Field(default=None, strict=True, gt=0)
+    exercise_style: str | None = None
+    settlement_type: str | None = None
+    terms_effective_ns: TimestampNs | None = None
     source_ns: TimestampNs
     request_ns: TimestampNs | None = None
     receipt_ns: TimestampNs
@@ -117,7 +117,7 @@ class StoredOptionQuote(ImmutableModel):
             available_ns=self.available_ns,
             cutoff_ns=self.cutoff_ns,
         )
-        if self.terms_effective_ns > self.source_ns:
+        if self.terms_effective_ns is not None and self.terms_effective_ns > self.source_ns:
             raise ValueError("contract terms must be effective at or before source_ns")
         if self.bid is not None and self.ask is not None and self.ask < self.bid:
             raise ValueError("ask must not be below bid")
@@ -185,9 +185,11 @@ def validate_snapshot_causality(
         raise ValueError("receipt_ns <= available_ns <= cutoff_ns required")
 
 
-def decimal_to_str(value: Decimal | None) -> str | None:
+def decimal_to_str(value: Decimal | str | None) -> str | None:
     if value is None:
         return None
+    if isinstance(value, str):
+        return format(Decimal(value), "f")
     return format(value, "f")
 
 

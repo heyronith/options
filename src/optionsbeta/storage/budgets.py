@@ -9,7 +9,18 @@ from pathlib import Path
 
 
 class BudgetExceeded(RuntimeError):
-    """A configured storage resource budget was exceeded."""
+    """A configured storage resource budget was exceeded before durable commit."""
+
+
+class DurableCommitPressure(RuntimeError):
+    """Durable commit succeeded but resource pressure was detected afterward.
+
+    Callers must treat the commit as durable; this is not an uncommitted failure.
+    """
+
+    def __init__(self, message: str, *, durable: bool = True) -> None:
+        super().__init__(message)
+        self.durable = durable
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,12 +63,18 @@ def directory_byte_size(path: Path) -> int:
     return total
 
 
-def ensure_free_space(path: Path, budgets: StorageBudgets) -> None:
+def ensure_free_space(
+    path: Path,
+    budgets: StorageBudgets,
+    *,
+    projected_write_bytes: int = 0,
+) -> None:
     path.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(path)
-    if usage.free < budgets.free_space_reserve_bytes:
+    required = budgets.free_space_reserve_bytes + max(0, projected_write_bytes)
+    if usage.free < required:
         raise BudgetExceeded(
-            f"free space {usage.free} below reserve {budgets.free_space_reserve_bytes}"
+            f"free space {usage.free} below reserve+projected {required}"
         )
 
 

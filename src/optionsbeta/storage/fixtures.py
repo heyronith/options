@@ -17,6 +17,8 @@ def make_trusted_underlying(
     symbol: str = "SIM",
     observation_kind: ObservationKind = ObservationKind.SOURCE_CHANGE,
     mono_delta_ns: int | None = 0,
+    bid: str = "1.00",
+    ask: str = "1.05",
 ) -> StoredUnderlyingQuote:
     return TrustedSyntheticProducer(fence).underlying(
         sequence=sequence,
@@ -26,4 +28,6 @@ def make_trusted_underlying(
         symbol=symbol,
         observation_kind=observation_kind,
         mono_delta_ns=mono_delta_ns,
+        bid=bid,
+        ask=ask,
     )

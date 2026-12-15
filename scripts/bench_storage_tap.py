@@ -16,6 +16,7 @@ from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.fixtures import make_trusted_underlying
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.publish_worker import seal_and_publish_partitioned
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -45,14 +46,14 @@ def measure(n: int = 500) -> dict[str, float]:
     pending_starts_ns: list[int] = []
 
     def on_batch(batch) -> None:
-        publisher.publish(batch)
+        sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
         done_ns = time.perf_counter_ns()
-        for _ in batch:
+        for _ in sealed:
             if not pending_starts_ns:
                 break
             start_ns = pending_starts_ns.pop(0)
             integrated.append((done_ns - start_ns) / 1e6)
-        batches.append(len(batch))
+        batches.append(len(sealed))
 
     tap = AnalyticsTap(fence=fence, budgets=budgets, on_batch=on_batch)
     tap.start_worker()

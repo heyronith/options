@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Callable
 
 from optionsbeta.storage.budgets import StorageBudgets
+from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.records import StoredRecord
 from optionsbeta.storage.rights import RightsFence, Sink
+from optionsbeta.storage.seal_material import seal_material
+
+TapItem = PendingCapture | StoredRecord
 
 
 class TapResult(StrEnum):
@@ -23,7 +26,7 @@ class TapResult(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class QueuedRecord:
-    record: StoredRecord
+    item: TapItem
     size_bytes: int
     sequence: int
     symbol: str
@@ -47,13 +50,14 @@ class AnalyticsTap:
 
     Critical EventBus fan-out must not register this tap as a subscriber.
     ``on_batch`` is required — silent no-op consumption is rejected.
+    Owner loop may enqueue ``PendingCapture`` (no catalog IO) or sealed records.
     """
 
     def __init__(
         self,
         *,
         fence: RightsFence,
-        on_batch: Callable[[list[StoredRecord]], None],
+        on_batch: Callable[[list[TapItem]], None],
         budgets: StorageBudgets | None = None,
         max_record_bytes: int = 65536,
     ) -> None:
@@ -96,30 +100,38 @@ class AnalyticsTap:
             self._join_thread = threading.Thread(target=_join, name="analytics-tap-join", daemon=True)
             self._join_thread.start()
 
-    def try_enqueue(self, record: StoredRecord) -> TapResult:
+    def try_enqueue(self, item: TapItem) -> TapResult:
         """Nonblocking enqueue from the owner loop. Never awaits disk IO."""
-        try:
-            self._fence.allow_persist(
-                record.provenance,
-                Sink.STAGING,
-                trust_token=record.trust_token,
-            )
-        except Exception:
-            with self._lock:
-                self.stats.denied += 1
-            return TapResult.DENIED
+        if isinstance(item, PendingCapture):
+            size_bytes = item.estimate_bytes()
+            sequence = item.sequence
+            symbol = item.symbol
+        else:
+            try:
+                self._fence.allow_persist(
+                    item.provenance,
+                    Sink.STAGING,
+                    trust_token=item.trust_token,
+                    payload=seal_material(item),
+                )
+            except Exception:
+                with self._lock:
+                    self.stats.denied += 1
+                return TapResult.DENIED
+            size_bytes = estimate_record_bytes(item)
+            sequence = item.sequence
+            symbol = item.symbol
 
-        size_bytes = estimate_record_bytes(record)
         if size_bytes > self._max_record_bytes:
             with self._lock:
                 self.stats.denied += 1
             return TapResult.DENIED
 
         queued = QueuedRecord(
-            record=record,
+            item=item,
             size_bytes=size_bytes,
-            sequence=record.sequence,
-            symbol=record.symbol,
+            sequence=sequence,
+            symbol=symbol,
         )
         with self._lock:
             if self._closed:
@@ -130,7 +142,7 @@ class AnalyticsTap:
                 or self._bytes + size_bytes > self._budgets.analytics_queue_max_bytes
             ):
                 self.stats.dropped_gap += 1
-                self.stats.gap_sequences.append((record.symbol, record.sequence))
+                self.stats.gap_sequences.append((symbol, sequence))
                 return TapResult.DROPPED_GAP
             self._queue.append(queued)
             self._bytes += size_bytes
@@ -139,11 +151,11 @@ class AnalyticsTap:
         self._wake.set()
         return TapResult.ACCEPTED
 
-    def drain_once(self) -> list[StoredRecord]:
+    def drain_once(self) -> list[TapItem]:
         return self._take_batch()
 
-    def _take_batch(self) -> list[StoredRecord]:
-        batch: list[StoredRecord] = []
+    def _take_batch(self) -> list[TapItem]:
+        batch: list[TapItem] = []
         batch_bytes = 0
         with self._lock:
             while self._queue:
@@ -154,7 +166,6 @@ class AnalyticsTap:
                 ):
                     break
                 if not batch and nxt.size_bytes > self._budgets.batch_max_bytes:
-                    # Single oversized item relative to batch cap: drop with gap accounting.
                     item = self._queue.popleft()
                     self._bytes = max(0, self._bytes - item.size_bytes)
                     self.stats.dropped_gap += 1
@@ -162,7 +173,7 @@ class AnalyticsTap:
                     continue
                 item = self._queue.popleft()
                 self._bytes = max(0, self._bytes - item.size_bytes)
-                batch.append(item.record)
+                batch.append(item.item)
                 batch_bytes += item.size_bytes
         return batch
 
@@ -180,9 +191,11 @@ class AnalyticsTap:
                     with self._lock:
                         self.stats.worker_failed += 1
                         for record in batch:
-                            self.stats.failed_sequences.append((record.symbol, record.sequence))
+                            seq = record.sequence
+                            sym = record.symbol
+                            self.stats.failed_sequences.append((sym, seq))
                             self.stats.dropped_gap += 1
-                            self.stats.gap_sequences.append((record.symbol, record.sequence))
+                            self.stats.gap_sequences.append((sym, seq))
                     continue
             with self._lock:
                 if self._closed and not self._queue:

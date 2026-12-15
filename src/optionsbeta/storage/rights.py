@@ -3,6 +3,8 @@
 Real/unknown provenance is always rejected until a future 3E unlock. Trusted
 synthetic acceptance requires content-bound seals registered in a durable
 catalog that survives process restart — not freely minted reusable tokens.
+Market sinks recompute the seal from the actual payload and reject reuse with
+altered content.
 """
 
 from __future__ import annotations
@@ -34,6 +36,21 @@ class Sink(StrEnum):
     READ = "read"
 
 
+# Sinks that carry market-shaped observation payloads must bind seal ↔ payload.
+_PAYLOAD_BOUND_SINKS = frozenset(
+    {
+        Sink.PARQUET,
+        Sink.MANIFEST,
+        Sink.READ,
+        Sink.DERIVED,
+        Sink.DUCKDB_SPILL,
+        Sink.STAGING,
+        Sink.TEMP,
+        Sink.LOG,
+    }
+)
+
+
 class RightsDenied(PermissionError):
     """Persistence or read refused by the default-deny rights fence."""
 
@@ -48,10 +65,20 @@ def content_seal(payload: Mapping[str, object]) -> str:
 class SyntheticCatalog:
     """Durable allowlist of content seals for trusted-synthetic records."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_seals: int = 100_000) -> None:
         self._path = Path(path)
+        self._max_seals = max_seals
         self._seals: set[str] = set()
+        self._dirty = False
         self._load()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def seal_count(self) -> int:
+        return len(self._seals)
 
     def _load(self) -> None:
         if not self._path.exists():
@@ -65,18 +92,38 @@ class SyntheticCatalog:
         for seal in seals:
             if not seal.startswith("seal:sha256:") or len(seal) != 12 + 64:
                 raise RightsDenied("synthetic catalog contains invalid seal")
+        if len(seals) > self._max_seals:
+            raise RightsDenied("synthetic catalog exceeds seal bound")
         self._seals = set(seals)
 
     def contains(self, seal: str) -> bool:
         return seal in self._seals
 
-    def register(self, seal: str) -> None:
+    def register(self, seal: str, *, persist: bool = True) -> None:
+        """Register a seal. Persist only when requested (worker / producer path)."""
         if not seal.startswith("seal:sha256:") or len(seal) != 12 + 64:
             raise ValueError("invalid content seal")
         if seal in self._seals:
             return
+        if len(self._seals) >= self._max_seals:
+            raise RightsDenied("synthetic catalog seal bound exceeded")
         self._seals.add(seal)
+        self._dirty = True
+        if persist:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._dirty and self._path.exists():
+            return
         self._persist()
+        self._dirty = False
+
+    def projected_persist_bytes(self) -> int:
+        payload = {
+            "schema_version": 1,
+            "seals": sorted(self._seals),
+        }
+        return len(json.dumps(payload, sort_keys=True, indent=2).encode("utf-8")) + 4096
 
     def _persist(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,7 +168,6 @@ class RightsFence:
         rights_evidence_path: str | Path | None = None,
     ) -> None:
         self._catalog = catalog
-        # Retained only so misconfiguration is explicit; never unlocks real data.
         self._allow_real_ignored = allow_real_market_persistence
         self._evidence_ignored = rights_evidence_path
 
@@ -135,14 +181,23 @@ class RightsFence:
         sink: Sink,
         *,
         trust_token: str | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> None:
         if provenance is Provenance.TRUSTED_SYNTHETIC:
             if trust_token is None or not self._catalog.contains(trust_token):
                 raise RightsDenied(
                     f"trusted_synthetic seal missing from durable catalog for sink={sink.value}"
                 )
+            if sink in _PAYLOAD_BOUND_SINKS:
+                if payload is None:
+                    raise RightsDenied(
+                        f"payload required to verify seal for sink={sink.value}"
+                    )
+                if content_seal(payload) != trust_token:
+                    raise RightsDenied(
+                        f"seal does not match payload for sink={sink.value}"
+                    )
             return
-        # Real unlock deferred to Phase 3E — always deny in 3A–3D.
         if provenance is Provenance.REAL:
             raise RightsDenied(
                 f"real provenance denied for sink={sink.value}; 3E unlock not implemented"
@@ -154,5 +209,8 @@ class RightsFence:
         provenance: Provenance,
         *,
         trust_token: str | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> None:
-        self.allow_persist(provenance, Sink.READ, trust_token=trust_token)
+        self.allow_persist(
+            provenance, Sink.READ, trust_token=trust_token, payload=payload
+        )

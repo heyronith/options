@@ -1,5 +1,36 @@
 # Project progress
 
+## December 15, 2026 — Phase 3A–3D re-review corrections (comment 7746973637)
+
+**HOLD merge addressed on PR #4.** Independent re-review [comment 7746973637](https://github.com/heyronith/options/pull/4#issuecomment-7746973637) required remaining concrete defects within the existing architecture. Corrections pushed for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.
+
+| # | Defect | Correction |
+|---|---|---|
+| 1 | Catalog fsync on owner loop; mixed-batch publish; weak integration asserts | `PendingCapture` enqueue only; worker `seal_and_publish_partitioned`; tests assert `published_rows>0`, verified paths, baseline vs enabled p50/p95/p99 |
+| 2 | Seal membership without payload bind; DuckDB LIMIT truncation | `allow_persist` recomputes seal from payload on market sinks; `seal_and_register` rejects non-synthetic; DuckDB validates every row before aggregate |
+| 3 | Fabricated bridge fields; provenance stripped; candle lookahead | Bridge preserves nullables / source vs reobservation / candles; `ProvenanceAwareEvent`; candle `replay_available_ns >= end_ns` |
+| 4 | Cross-batch identity conflict; journal identity; COMMIT→FAILED | Durable identity index; journal exact-identity reconcile + `JournalConflict`; never downgrade COMMITTED |
+| 5 | Post-commit budget exceptions; weak free-space | `DurableCommitPressure` after durable commit; projected free-space + WAL headroom; catalog in staging reservation |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **188 passed**; scan passed; probe `disabled`.
+
+| Metric | Value |
+|---|---:|
+| Integrated publish p50/p95/p99 (n=500) | 18.9 / 30.1 / 37.7 ms |
+| MarketRuntime baseline loop p50/p95/p99 | ~0.010 / ~0.017 / ~0.017 ms |
+| MarketRuntime enabled loop p50/p95/p99 | ~0.30 / ~0.94 / ~0.94 ms |
+| Persisted rows (integration asserts) | 64–97 verified |
+
+G1 remains open.
+
 ## December 15, 2026 — Phase 3A–3D review corrections (comment 7746086878)
 
 **HOLD merge addressed on PR #4.** Independent review [comment 7746086878](https://github.com/heyronith/options/pull/4#issuecomment-7746086878) required five targeted completions within the existing architecture. Corrections pushed to `phase-03-synthetic-storage` for re-review. No merge, R2, real persistence, auth, orders, or Phase 4.

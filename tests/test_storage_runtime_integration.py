@@ -14,6 +14,8 @@ from optionsbeta.storage.analytics_tap import AnalyticsTap
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.publish_worker import seal_and_publish_partitioned
+from optionsbeta.storage.replay_loader import load_committed
 from optionsbeta.storage.runtime_bridge import RuntimeAnalyticsBridge
 
 
@@ -56,8 +58,8 @@ def test_market_runtime_bridge_under_bus_and_slow_worker(tmp_path: Path) -> None
         def slow_publish(batch) -> None:
             nonlocal published_rows
             time.sleep(0.005)
-            publisher.publish(batch)
-            published_rows += len(batch)
+            sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
+            published_rows += len(sealed)
 
         tap = AnalyticsTap(
             fence=fence,
@@ -76,7 +78,7 @@ def test_market_runtime_bridge_under_bus_and_slow_worker(tmp_path: Path) -> None
         for i in range(8):
             t0 = time.perf_counter_ns()
             coverage = engine.measure()
-            bridge.publish_measure(coverage)
+            bridge.publish_measure(coverage, runtime=engine)
             assert await bus.publish(_risk_event(10_000 + i)) is PublishOutcome.PUBLISHED
             got = await risk.get()
             assert got.received_timestamp_ns == 10_000 + i
@@ -84,21 +86,28 @@ def test_market_runtime_bridge_under_bus_and_slow_worker(tmp_path: Path) -> None
             feed.push()
             await asyncio.sleep(0)
 
-        # Bounded drain for worker publishes.
-        for _ in range(50):
-            if published_rows > 0 or bridge.stats.enqueued == 0:
+        for _ in range(100):
+            if published_rows > 0 and tap.stats.worker_failed == 0:
                 break
             await asyncio.sleep(0.05)
         tap.close(wait=True)
 
         assert bridge.stats.samples == 8
         assert bridge.stats.enqueued > 0
+        assert published_rows > 0
+        assert tap.stats.worker_failed == 0
+        loaded = load_committed(tmp_path / "data", fence=fence)
+        assert len(loaded) == published_rows
+        assert publisher.verified_paths()
         ordered = sorted(loop_samples)
         p50 = ordered[len(ordered) // 2]
         p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        p99 = ordered[-1]
         print(f"integrated_loop_p50_ms={p50}")
         print(f"integrated_loop_p95_ms={p95}")
-        assert p50 >= 0 and p95 >= p50
+        print(f"integrated_loop_p99_ms={p99}")
+        print(f"published_rows={published_rows}")
+        assert p50 >= 0 and p95 >= p50 and p99 >= p95
 
         engine.stop()
         await asyncio.wait_for(task, timeout=5)

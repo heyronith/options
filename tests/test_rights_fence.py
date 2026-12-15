@@ -7,6 +7,7 @@ import pytest
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.producer import TrustedSyntheticProducer
 from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink, SyntheticCatalog
+from optionsbeta.storage.seal_material import seal_material
 
 
 def test_default_deny_real_and_unknown(tmp_path: Path) -> None:
@@ -16,18 +17,34 @@ def test_default_deny_real_and_unknown(tmp_path: Path) -> None:
     with pytest.raises(RightsDenied):
         fence.allow_persist(Provenance.UNKNOWN, Sink.PARQUET)
     with pytest.raises(RightsDenied):
-        fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.TEMP, trust_token="seal:sha256:" + "0" * 64)
+        fence.allow_persist(
+            Provenance.TRUSTED_SYNTHETIC,
+            Sink.TEMP,
+            trust_token="seal:sha256:" + "0" * 64,
+            payload={"x": 1},
+        )
 
 
 def test_content_bound_seal_and_fresh_process_restart(tmp_path: Path) -> None:
     catalog_path = tmp_path / "catalog.json"
     fence = make_fence(catalog_path)
     record = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000)
-    fence.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.PARQUET, trust_token=record.trust_token)
+    payload = seal_material(record)
+    fence.allow_persist(
+        Provenance.TRUSTED_SYNTHETIC,
+        Sink.PARQUET,
+        trust_token=record.trust_token,
+        payload=payload,
+    )
 
     # Fresh process: new fence loads durable catalog.
     fence2 = make_fence(catalog_path)
-    fence2.allow_persist(Provenance.TRUSTED_SYNTHETIC, Sink.PARQUET, trust_token=record.trust_token)
+    fence2.allow_persist(
+        Provenance.TRUSTED_SYNTHETIC,
+        Sink.PARQUET,
+        trust_token=record.trust_token,
+        payload=payload,
+    )
 
     # Forged/reusable arbitrary token rejected.
     with pytest.raises(RightsDenied):
@@ -35,6 +52,7 @@ def test_content_bound_seal_and_fresh_process_restart(tmp_path: Path) -> None:
             Provenance.TRUSTED_SYNTHETIC,
             Sink.PARQUET,
             trust_token="seal:sha256:" + "a" * 64,
+            payload=payload,
         )
 
 

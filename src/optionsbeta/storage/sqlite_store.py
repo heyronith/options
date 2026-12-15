@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -12,6 +11,7 @@ from typing import Any
 
 from optionsbeta.storage.budgets import (
     BudgetExceeded,
+    DurableCommitPressure,
     StorageBudgets,
     ensure_free_space,
 )
@@ -66,10 +66,15 @@ _MIGRATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+# Conservative page/WAL headroom multiplier for preventive reservation.
+_WAL_HEADROOM = 8
+_PAGE_SLACK = 8192
+
 
 class JournalStatus(StrEnum):
     COMMITTED = "committed"
     FAILED = "failed"
+    UNKNOWN = "unknown"
 
 
 class OperationalStateKey(StrEnum):
@@ -81,8 +86,8 @@ class OperationalStateKey(StrEnum):
 
 _ALLOWED_STATE: dict[OperationalStateKey, set[str]] = {
     OperationalStateKey.MODE: {"offline_replay", "paper", "shadow"},
-    OperationalStateKey.GENERATION: set(),  # digits only
-    OperationalStateKey.CHECKPOINT: set(),  # opaque short token
+    OperationalStateKey.GENERATION: set(),
+    OperationalStateKey.CHECKPOINT: set(),
     OperationalStateKey.LAST_GAP: set(),
 }
 
@@ -97,6 +102,10 @@ class JournalAck:
 
 class OperationalJournalUnavailable(RuntimeError):
     """Operational journal cannot accept critical records."""
+
+
+class JournalConflict(OperationalJournalUnavailable):
+    """Same event_key with different kind/payload — fail closed."""
 
 
 class SqliteOperationalStore:
@@ -120,7 +129,7 @@ class SqliteOperationalStore:
 
     def open(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        ensure_free_space(self._path.parent, self._budgets)
+        ensure_free_space(self._path.parent, self._budgets, projected_write_bytes=_PAGE_SLACK)
         self._conn = sqlite3.connect(self._path, isolation_level=None)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
@@ -164,8 +173,13 @@ class SqliteOperationalStore:
             )
 
     def _reserve_write(self, approx_bytes: int) -> None:
-        ensure_free_space(self._path.parent, self._budgets)
-        if self._aggregate_size() + approx_bytes > self._budgets.sqlite_max_bytes:
+        projected = approx_bytes * _WAL_HEADROOM + _PAGE_SLACK
+        ensure_free_space(
+            self._path.parent,
+            self._budgets,
+            projected_write_bytes=projected,
+        )
+        if self._aggregate_size() + projected > self._budgets.sqlite_max_bytes:
             raise BudgetExceeded("sqlite write reservation would exceed cap")
 
     def _apply_migrations(self) -> None:
@@ -212,8 +226,8 @@ class SqliteOperationalStore:
     ) -> JournalAck:
         """Persist one critical record and durable-ack before returning.
 
-        Reconciles by stable ``event_key``: a prior COMMITTED row is returned;
-        a prior FAILED row may be retried.
+        Reconciles by exact identity (key + kind + payload). Conflicting reuse
+        fail-closes. Never downgrades a COMMITTED row to FAILED.
         """
         self._fence.allow_persist(provenance, Sink.SQLITE, trust_token=trust_token)
         if len(payload_json) > 4096:
@@ -222,6 +236,13 @@ class SqliteOperationalStore:
         existing = self.get_event(event_key)
         if existing is not None:
             if existing["status"] == JournalStatus.COMMITTED.value:
+                if (
+                    existing["kind"] != kind
+                    or existing["payload_json"] != payload_json
+                ):
+                    raise JournalConflict(
+                        f"event_key {event_key!r} committed with different identity"
+                    )
                 return JournalAck(
                     event_key=event_key,
                     rowid=int(existing["id"]),
@@ -230,6 +251,8 @@ class SqliteOperationalStore:
                 )
         self._reserve_write(len(payload_json) + 512)
         created_ns = time.time_ns()
+        committed = False
+        rowid = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             if existing is not None and existing["status"] == JournalStatus.FAILED.value:
@@ -251,14 +274,8 @@ class SqliteOperationalStore:
                 ),
             )
             conn.execute("COMMIT")
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            self._enforce_size_cap()
-            return JournalAck(
-                event_key=event_key,
-                rowid=int(cur.lastrowid),
-                created_ns=created_ns,
-                status=JournalStatus.COMMITTED,
-            )
+            committed = True
+            rowid = int(cur.lastrowid)
         except BudgetExceeded:
             try:
                 conn.execute("ROLLBACK")
@@ -270,33 +287,85 @@ class SqliteOperationalStore:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
-            # Record failed outcome when possible for unambiguous reconciliation.
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO event_journal(
-                        event_key, kind, payload_json, provenance, trust_token, created_ns, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(event_key) DO UPDATE SET status=excluded.status
-                    """,
-                    (
-                        event_key,
-                        kind,
-                        payload_json,
-                        provenance.value,
-                        trust_token,
-                        created_ns,
-                        JournalStatus.FAILED.value,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except sqlite3.Error:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+            self._record_failed_if_safe(
+                event_key=event_key,
+                kind=kind,
+                payload_json=payload_json,
+                provenance=provenance,
+                trust_token=trust_token,
+                created_ns=created_ns,
+            )
             raise OperationalJournalUnavailable(str(exc)) from exc
+
+        ack = JournalAck(
+            event_key=event_key,
+            rowid=rowid,
+            created_ns=created_ns,
+            status=JournalStatus.COMMITTED,
+        )
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            self._enforce_size_cap()
+        except BudgetExceeded as exc:
+            # Durable commit already happened — report pressure distinctly.
+            raise DurableCommitPressure(str(exc), durable=True) from exc
+        if not committed:
+            return JournalAck(
+                event_key=event_key,
+                rowid=-1,
+                created_ns=created_ns,
+                status=JournalStatus.UNKNOWN,
+            )
+        return ack
+
+    def _record_failed_if_safe(
+        self,
+        *,
+        event_key: str,
+        kind: str,
+        payload_json: str,
+        provenance: Provenance,
+        trust_token: str | None,
+        created_ns: int,
+    ) -> None:
+        """Record FAILED only when no COMMITTED row exists for the key."""
+        conn = self._require()
+        try:
+            current = self.get_event(event_key)
+            if current is not None and current["status"] == JournalStatus.COMMITTED.value:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            current = self.get_event(event_key)
+            if current is not None and current["status"] == JournalStatus.COMMITTED.value:
+                conn.execute("ROLLBACK")
+                return
+            conn.execute(
+                """
+                INSERT INTO event_journal(
+                    event_key, kind, payload_json, provenance, trust_token, created_ns, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_key) DO UPDATE SET
+                    status=excluded.status,
+                    kind=excluded.kind,
+                    payload_json=excluded.payload_json
+                WHERE event_journal.status != 'committed'
+                """,
+                (
+                    event_key,
+                    kind,
+                    payload_json,
+                    provenance.value,
+                    trust_token,
+                    created_ns,
+                    JournalStatus.FAILED.value,
+                ),
+            )
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
 
     def get_event(self, event_key: str) -> dict[str, Any] | None:
         conn = self._require()
@@ -353,7 +422,12 @@ class SqliteOperationalStore:
                 (key.value, value, time.time_ns()),
             )
             conn.execute("COMMIT")
-            self._enforce_size_cap()
+            try:
+                self._enforce_size_cap()
+            except BudgetExceeded as exc:
+                raise DurableCommitPressure(str(exc), durable=True) from exc
+        except DurableCommitPressure:
+            raise
         except Exception:
             try:
                 conn.execute("ROLLBACK")

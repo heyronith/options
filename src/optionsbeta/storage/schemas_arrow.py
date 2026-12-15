@@ -8,79 +8,96 @@ _STRING = pa.string()
 _I64 = pa.int64()
 _I32 = pa.int32()
 
+
+def _f(name: str, typ: pa.DataType, nullable: bool = False) -> pa.Field:
+    return pa.field(name, typ, nullable=nullable)
+
+
 UNDERLYING_SCHEMA = pa.schema(
     [
-        ("schema_version", _I32),
-        ("producer_version", _STRING),
-        ("dataset", _STRING),
-        ("run_id", _STRING),
-        ("clock_domain_id", _STRING),
-        ("sequence", _I64),
-        ("session_date", _STRING),
-        ("symbol", _STRING),
-        ("instrument_id", _STRING),
-        ("source_ns", _I64),
-        ("request_ns", _I64),
-        ("receipt_ns", _I64),
-        ("available_ns", _I64),
-        ("cutoff_ns", _I64),
-        ("provider_as_of_ns", _I64),
-        ("stream_generation", _I64),
-        ("state_generation", _I64),
-        ("polling_revision", _I64),
-        ("bid", _STRING),
-        ("ask", _STRING),
-        ("bid_size", _I64),
-        ("ask_size", _I64),
-        ("observation_kind", _STRING),
-        ("provenance", _STRING),
-        ("trust_token", _STRING),
-        ("mono_delta_ns", _I64),
-        ("gap_id", _STRING),
+        _f("schema_version", _I32),
+        _f("producer_version", _STRING),
+        _f("dataset", _STRING),
+        _f("run_id", _STRING),
+        _f("clock_domain_id", _STRING),
+        _f("sequence", _I64),
+        _f("session_date", _STRING),
+        _f("symbol", _STRING),
+        _f("instrument_id", _STRING),
+        _f("source_ns", _I64),
+        _f("request_ns", _I64, nullable=True),
+        _f("receipt_ns", _I64),
+        _f("available_ns", _I64),
+        _f("cutoff_ns", _I64),
+        _f("provider_as_of_ns", _I64, nullable=True),
+        _f("stream_generation", _I64, nullable=True),
+        _f("state_generation", _I64, nullable=True),
+        _f("polling_revision", _I64, nullable=True),
+        _f("bid", _STRING, nullable=True),
+        _f("ask", _STRING, nullable=True),
+        _f("bid_size", _I64, nullable=True),
+        _f("ask_size", _I64, nullable=True),
+        _f("observation_kind", _STRING),
+        _f("provenance", _STRING),
+        _f("trust_token", _STRING, nullable=True),
+        _f("mono_delta_ns", _I64, nullable=True),
+        _f("gap_id", _STRING, nullable=True),
     ]
 )
 
 OPTION_SCHEMA = pa.schema(
     list(UNDERLYING_SCHEMA)
     + [
-        ("underlying", _STRING),
-        ("right", _STRING),
-        ("strike", _STRING),
-        ("expiration_ns", _I64),
-        ("contract_multiplier", _I32),
-        ("exercise_style", _STRING),
-        ("settlement_type", _STRING),
-        ("terms_effective_ns", _I64),
+        _f("underlying", _STRING),
+        _f("right", _STRING),
+        _f("strike", _STRING),
+        _f("expiration_ns", _I64),
+        _f("contract_multiplier", _I32, nullable=True),
+        _f("exercise_style", _STRING, nullable=True),
+        _f("settlement_type", _STRING, nullable=True),
+        _f("terms_effective_ns", _I64, nullable=True),
     ]
 )
 
 CANDLE_SCHEMA = pa.schema(
     [
-        ("schema_version", _I32),
-        ("producer_version", _STRING),
-        ("dataset", _STRING),
-        ("run_id", _STRING),
-        ("clock_domain_id", _STRING),
-        ("sequence", _I64),
-        ("session_date", _STRING),
-        ("symbol", _STRING),
-        ("instrument_id", _STRING),
-        ("start_ns", _I64),
-        ("end_ns", _I64),
-        ("open", _STRING),
-        ("high", _STRING),
-        ("low", _STRING),
-        ("close", _STRING),
-        ("volume", _STRING),
-        ("revision", _I64),
-        ("availability_ns", _I64),
-        ("receipt_ns", _I64),
-        ("available_ns", _I64),
-        ("cutoff_ns", _I64),
-        ("provider_as_of_ns", _I64),
-        ("observation_kind", _STRING),
-        ("provenance", _STRING),
-        ("trust_token", _STRING),
-        ("gap_id", _STRING),
+        _f("schema_version", _I32),
+        _f("producer_version", _STRING),
+        _f("dataset", _STRING),
+        _f("run_id", _STRING),
+        _f("clock_domain_id", _STRING),
+        _f("sequence", _I64),
+        _f("session_date", _STRING),
+        _f("symbol", _STRING),
+        _f("instrument_id", _STRING),
+        _f("start_ns", _I64),
+        _f("end_ns", _I64),
+        _f("open", _STRING),
+        _f("high", _STRING),
+        _f("low", _STRING),
+        _f("close", _STRING),
+        _f("volume", _STRING),
+        _f("revision", _I64),
+        _f("availability_ns", _I64),
+        _f("receipt_ns", _I64),
+        _f("available_ns", _I64),
+        _f("cutoff_ns", _I64),
+        _f("provider_as_of_ns", _I64, nullable=True),
+        _f("observation_kind", _STRING),
+        _f("provenance", _STRING),
+        _f("trust_token", _STRING, nullable=True),
+        _f("gap_id", _STRING, nullable=True),
     ]
 )
+
+
+def schemas_types_equal(actual: pa.Schema, expected: pa.Schema) -> bool:
+    """Compare field names and types (nullability-tolerant on readers)."""
+    if actual.names != expected.names:
+        return False
+    for name in expected.names:
+        a = actual.field(name).type
+        e = expected.field(name).type
+        if a != e:
+            return False
+    return True

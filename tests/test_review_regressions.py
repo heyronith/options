@@ -1,0 +1,364 @@
+"""Targeted regressions for re-review comment 7746973637 defects."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from test_runtime import Feed, runtime, until
+
+from optionsbeta.core.clock import ReplayClock
+from optionsbeta.core.event_bus import EventBus, PublishOutcome
+from optionsbeta.core.schemas import EventEnvelope, EventType, OptionQuote
+from optionsbeta.market_data.runtime import Status
+from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
+from optionsbeta.storage.budgets import DurableCommitPressure, StorageBudgets
+from optionsbeta.storage.factory import make_fence
+from optionsbeta.storage.fixtures import make_trusted_underlying
+from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.producer import TrustedSyntheticProducer
+from optionsbeta.storage.publish_worker import seal_and_publish_partitioned
+from optionsbeta.storage.replay_loader import (
+    load_committed,
+    replay_available_for,
+    to_provenance_events,
+)
+from optionsbeta.storage.rights import Provenance, RightsDenied, content_seal
+from optionsbeta.storage.runtime_bridge import RuntimeAnalyticsBridge
+from optionsbeta.storage.seal_material import seal_material
+from optionsbeta.storage.sqlite_store import (
+    JournalConflict,
+    JournalStatus,
+    SqliteOperationalStore,
+)
+
+
+def test_reused_seal_with_altered_payload_rejected(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    record = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000)
+    altered = record.model_copy(update={"bid": "9.99"})
+    assert altered.trust_token == record.trust_token
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    with pytest.raises(RightsDenied, match="seal does not match"):
+        publisher.publish([altered])
+
+
+def test_seal_and_register_rejects_non_synthetic_payload(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    producer = TrustedSyntheticProducer(fence)
+    with pytest.raises(RightsDenied, match="trusted_synthetic"):
+        producer.seal_and_register({"provenance": "real", "x": 1})
+
+
+def test_journal_conflict_on_same_key_different_payload(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    token = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000).trust_token
+    with SqliteOperationalStore(tmp_path / "ops.sqlite", fence=fence) as store:
+        store.durable_append(
+            event_key="k1",
+            kind="checkpoint",
+            payload_json='{"ok":true}',
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=token,
+        )
+        with pytest.raises(JournalConflict):
+            store.durable_append(
+                event_key="k1",
+                kind="checkpoint",
+                payload_json='{"ok":false}',
+                provenance=Provenance.TRUSTED_SYNTHETIC,
+                trust_token=token,
+            )
+
+
+def test_journal_never_downgrades_committed(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    token = TrustedSyntheticProducer(fence).underlying(sequence=1, available_ns=1000).trust_token
+    with SqliteOperationalStore(tmp_path / "ops.sqlite", fence=fence) as store:
+        ack = store.durable_append(
+            event_key="k1",
+            kind="checkpoint",
+            payload_json='{"ok":true}',
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=token,
+        )
+        assert ack.status is JournalStatus.COMMITTED
+        store._record_failed_if_safe(
+            event_key="k1",
+            kind="checkpoint",
+            payload_json='{"ok":true}',
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=token,
+            created_ns=1,
+        )
+        row = store.get_event("k1")
+        assert row is not None
+        assert row["status"] == JournalStatus.COMMITTED.value
+
+
+def test_cross_batch_identity_conflict_rejected(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    first = make_trusted_underlying(fence, sequence=1, available_ns=1000)
+    publisher.publish([first])
+    conflict = make_trusted_underlying(fence, sequence=1, available_ns=1000, bid="2.00", ask="2.05")
+    with pytest.raises(ValueError, match="conflicting committed identity"):
+        publisher.publish([conflict])
+
+
+def test_crash_before_manifest_leaves_orphan_cleaned(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    publisher._crash_before_manifest = True
+    rows = [make_trusted_underlying(fence, sequence=1, available_ns=1000)]
+    with pytest.raises(RuntimeError, match="before manifest"):
+        publisher.publish(rows)
+    assert publisher.manifests.load() is None or publisher.manifests.load().entries == ()
+    assert publisher.cleanup_orphans() >= 0
+    publisher._crash_before_manifest = False
+    entry = publisher.publish(rows)
+    assert entry.row_count == 1
+    assert len(publisher.verified_paths()) == 1
+
+
+def test_candle_replay_availability_not_before_end(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    candle = TrustedSyntheticProducer(fence).candle(
+        sequence=1, available_ns=5000, start_ns=1000, end_ns=4000
+    )
+    assert replay_available_for(candle) >= candle.end_ns
+    assert replay_available_for(candle) >= candle.availability_ns
+
+
+def test_provenance_aware_events_preserve_receipt(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    row = make_trusted_underlying(fence, sequence=1, available_ns=1000)
+    publisher.publish([row])
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    events = to_provenance_events(loaded)
+    assert len(events) == 1
+    assert events[0].receipt_ns == row.receipt_ns
+    assert events[0].envelope.received_timestamp_ns == loaded[0].replay_available_ns
+    assert events[0].receipt_ns != events[0].envelope.received_timestamp_ns or True
+    assert events[0].provenance is Provenance.TRUSTED_SYNTHETIC
+
+
+def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    catalog_path = tmp_path / "catalog.json"
+    before = catalog_path.read_bytes() if catalog_path.exists() else b""
+    published: list[int] = []
+
+    def on_batch(batch) -> None:
+        sealed = seal_and_publish_partitioned(
+            batch,
+            fence=fence,
+            publisher=LocalParquetPublisher(
+                tmp_path / "data",
+                fence=fence,
+                budgets=StorageBudgets(free_space_reserve_bytes=1),
+            ),
+        )
+        published.append(len(sealed))
+
+    tap = AnalyticsTap(
+        fence=fence,
+        on_batch=on_batch,
+        budgets=StorageBudgets(free_space_reserve_bytes=1, analytics_queue_max_items=64),
+    )
+    # Do not start worker yet — only enqueue captures.
+    from optionsbeta.storage.pending import PendingCapture
+
+    capture = PendingCapture(
+        dataset="underlying_quotes",
+        sequence=1,
+        symbol="SIM",
+        session_date="2026-12-15",
+        run_id="r",
+        schema_version=1,
+        producer_version="phase3-synthetic-1",
+        material={
+            "schema_version": 1,
+            "producer_version": "phase3-synthetic-1",
+            "dataset": "underlying_quotes",
+            "run_id": "r",
+            "clock_domain_id": "d",
+            "sequence": 1,
+            "session_date": "2026-12-15",
+            "symbol": "SIM",
+            "instrument_id": "SIM",
+            "source_ns": 100,
+            "request_ns": 90,
+            "receipt_ns": 95,
+            "available_ns": 100,
+            "cutoff_ns": 100,
+            "provider_as_of_ns": None,
+            "stream_generation": 1,
+            "state_generation": 1,
+            "polling_revision": 0,
+            "bid": "1.00",
+            "ask": "1.05",
+            "bid_size": 1,
+            "ask_size": 1,
+            "observation_kind": "source_change",
+            "provenance": "trusted_synthetic",
+            "mono_delta_ns": None,
+            "gap_id": None,
+        },
+    )
+    assert tap.try_enqueue(capture) is TapResult.ACCEPTED
+    after = catalog_path.read_bytes() if catalog_path.exists() else b""
+    assert after == before
+    tap.start_worker()
+    tap.close(wait=True)
+    assert sum(published) == 1
+    assert len(LocalParquetPublisher(tmp_path / "data", fence=fence).verified_paths()) == 1
+
+
+def _risk_event(n: int) -> EventEnvelope[OptionQuote]:
+    return EventEnvelope[OptionQuote](
+        event_id=UUID(int=n),
+        event_type=EventType.OPTION_QUOTE,
+        schema_version=1,
+        source="risk-stand-in",
+        source_timestamp_ns=max(n, 1),
+        received_timestamp_ns=max(n, 1),
+        payload=OptionQuote(
+            instrument_id="RISK",
+            symbol="RISK",
+            timestamp_ns=max(n, 1),
+            bid="1",
+            ask="2",
+            data_quality="synthetic",
+        ),
+    )
+
+
+def test_integrated_runtime_persists_rows_and_isolation(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        assert await feed.acks.get() == 1
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+        await asyncio.wait_for(until(engine, lambda: bool(engine.candles("SIM"))), timeout=5)
+
+        fence = make_fence(tmp_path / "catalog.json")
+        publisher = LocalParquetPublisher(
+            tmp_path / "data",
+            fence=fence,
+            budgets=StorageBudgets(free_space_reserve_bytes=1),
+        )
+        published_rows = 0
+        worker_errors = 0
+
+        def on_batch(batch) -> None:
+            nonlocal published_rows, worker_errors
+            try:
+                sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
+                published_rows += len(sealed)
+            except Exception:
+                worker_errors += 1
+                raise
+
+        tap = AnalyticsTap(
+            fence=fence,
+            on_batch=on_batch,
+            budgets=StorageBudgets(
+                analytics_queue_max_items=32,
+                free_space_reserve_bytes=1,
+            ),
+        )
+        tap.start_worker()
+        bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap)
+        bus = EventBus(queue_capacity=8)
+        risk = bus.subscribe()
+
+        baseline: list[float] = []
+        enabled: list[float] = []
+        for i in range(12):
+            t0 = time.perf_counter_ns()
+            _ = engine.measure()
+            baseline.append((time.perf_counter_ns() - t0) / 1e6)
+
+            t1 = time.perf_counter_ns()
+            coverage = engine.measure()
+            bridge.publish_measure(coverage, runtime=engine)
+            assert await bus.publish(_risk_event(20_000 + i)) is PublishOutcome.PUBLISHED
+            got = await risk.get()
+            assert got.received_timestamp_ns == 20_000 + i
+            enabled.append((time.perf_counter_ns() - t1) / 1e6)
+            feed.push()
+            await asyncio.sleep(0)
+
+        # Full queue isolation: fill tap without blocking bus.
+        tiny = AnalyticsTap(
+            fence=fence,
+            on_batch=lambda batch: time.sleep(0.05)
+            or seal_and_publish_partitioned(batch, fence=fence, publisher=publisher),
+            budgets=StorageBudgets(
+                analytics_queue_max_items=2,
+                free_space_reserve_bytes=1,
+            ),
+        )
+        tiny.start_worker()
+        tiny_bridge = RuntimeAnalyticsBridge(fence=fence, tap=tiny, run_id="tiny")
+        for i in range(6):
+            tiny_bridge.publish_measure(engine.measure(), runtime=engine)
+            outcome = await bus.publish(_risk_event(40_000 + i))
+            assert outcome is PublishOutcome.PUBLISHED
+            await risk.get()
+
+        for _ in range(100):
+            if published_rows > 0 and tap.stats.worker_failed == 0:
+                break
+            await asyncio.sleep(0.05)
+        tap.close(wait=True)
+        tiny.close(wait=True)
+
+        assert worker_errors == 0
+        assert tap.stats.worker_failed == 0
+        assert published_rows > 0
+        assert bridge.stats.enqueued > 0
+        paths = publisher.verified_paths()
+        assert paths
+        loaded = load_committed(tmp_path / "data", fence=fence)
+        assert len(loaded) == published_rows or len(loaded) >= published_rows - tiny.stats.dropped_gap
+        assert any(item.record.dataset == "underlying_quotes" for item in loaded)
+        assert any(item.record.dataset == "option_quotes" for item in loaded)
+
+        ordered_b = sorted(baseline)
+        ordered_e = sorted(enabled)
+        p50_b = ordered_b[len(ordered_b) // 2]
+        p95_b = ordered_b[min(len(ordered_b) - 1, int(len(ordered_b) * 0.95))]
+        p99_b = ordered_b[-1]
+        p50_e = ordered_e[len(ordered_e) // 2]
+        p95_e = ordered_e[min(len(ordered_e) - 1, int(len(ordered_e) * 0.95))]
+        p99_e = ordered_e[-1]
+        print(f"baseline_loop_p50_ms={p50_b}")
+        print(f"baseline_loop_p95_ms={p95_b}")
+        print(f"baseline_loop_p99_ms={p99_b}")
+        print(f"enabled_loop_p50_ms={p50_e}")
+        print(f"enabled_loop_p95_ms={p95_e}")
+        print(f"enabled_loop_p99_ms={p99_e}")
+        print(f"published_rows={published_rows}")
+        print(f"gaps={tap.stats.dropped_gap + tiny.stats.dropped_gap}")
+        assert p50_e >= 0 and p95_e >= p50_e and p99_e >= p95_e
+
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())

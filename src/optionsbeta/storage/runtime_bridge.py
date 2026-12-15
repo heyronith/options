@@ -1,19 +1,22 @@
 """Bridge MarketRuntime observational snapshots into the analytics tap.
 
-Owner-loop only: converts immutable Snapshot views into sealed synthetic records
-and nonblocking-enqueues them. Never registers on EventBus fanout.
+Owner-loop only: immutable ``PendingCapture`` enqueue — no catalog fsync,
+sealing, or Parquet. Worker seals and publishes via ``publish_worker``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from optionsbeta.core.schemas import OptionQuote, UnderlyingQuote
-from optionsbeta.market_data.runtime import DualCoverage, Snapshot
+from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime, Snapshot
+from optionsbeta.market_data.state import CandleObservation
 from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
-from optionsbeta.storage.producer import PRODUCER_VERSION, TrustedSyntheticProducer, _base_payload
-from optionsbeta.storage.records import ObservationKind, StoredOptionQuote
+from optionsbeta.storage.pending import PendingCapture
+from optionsbeta.storage.producer import PRODUCER_VERSION
+from optionsbeta.storage.records import ObservationKind
 from optionsbeta.storage.rights import Provenance, RightsFence
 
 
@@ -23,23 +26,41 @@ class BridgeStats:
     dropped: int = 0
     denied: int = 0
     samples: int = 0
+    candles_enqueued: int = 0
 
 
 class RuntimeAnalyticsBridge:
-    def __init__(self, *, fence: RightsFence, tap: AnalyticsTap, run_id: str = "runtime-synth") -> None:
-        self._producer = TrustedSyntheticProducer(fence)
+    def __init__(
+        self,
+        *,
+        fence: RightsFence,
+        tap: AnalyticsTap,
+        run_id: str = "runtime-synth",
+        clock_domain_id: str = "synth-domain",
+    ) -> None:
+        self._fence = fence
         self._tap = tap
         self._run_id = run_id
+        self._clock_domain_id = clock_domain_id
         self._seq = 0
+        self._last_source: dict[str, int] = {}
+        self._seen_candle: set[tuple[str, int, int, int]] = set()
         self.stats = BridgeStats()
 
-    def publish_measure(self, coverage: DualCoverage) -> BridgeStats:
+    def publish_measure(
+        self,
+        coverage: DualCoverage,
+        *,
+        runtime: MarketRuntime | None = None,
+    ) -> BridgeStats:
         """Publish observational snapshots from ``MarketRuntime.measure()``."""
         self.stats.samples += 1
         if not coverage.clock_ok:
             return self.stats
         for snap in coverage.observational:
             self._enqueue_snapshot(snap, cutoff_ns=coverage.cutoff_ns)
+            if runtime is not None and snap.synthetic:
+                self._enqueue_candles(runtime, snap, cutoff_ns=coverage.cutoff_ns)
         return self.stats
 
     def _enqueue_snapshot(self, snap: Snapshot, *, cutoff_ns: int) -> None:
@@ -52,110 +73,199 @@ class RuntimeAnalyticsBridge:
             self.stats.denied += 1
             return
 
-        kind = ObservationKind.SOURCE_CHANGE
+        session_date = _session_date(stock.available_ns or stock.received_ns)
+        stock_kind = self._observation_kind(stock.quote.symbol, stock.quote.timestamp_ns)
         self._seq += 1
-        underlying = self._producer.underlying(
-            sequence=self._seq,
-            available_ns=int(stock.available_ns or stock.received_ns),
-            run_id=self._run_id,
-            symbol=stock.quote.symbol,
-            observation_kind=kind,
-            source_ns=stock.quote.timestamp_ns,
-            request_ns=stock.requested_ns,
-            receipt_ns=stock.received_ns,
-            cutoff_ns=cutoff_ns,
-            bid=_dec(stock.quote.bid),
-            ask=_dec(stock.quote.ask),
-            stream_generation=snap.stream_generation,
-            state_generation=snap.generation,
-            polling_revision=snap.revision,
+        mono = _mono_delta(stock)
+        stock_material = {
+            "schema_version": 1,
+            "producer_version": PRODUCER_VERSION,
+            "dataset": "underlying_quotes",
+            "run_id": self._run_id,
+            "clock_domain_id": self._clock_domain_id,
+            "sequence": self._seq,
+            "session_date": session_date,
+            "symbol": stock.quote.symbol,
+            "instrument_id": stock.provider_id or stock.quote.symbol,
+            "source_ns": stock.quote.timestamp_ns,
+            "request_ns": stock.requested_ns,
+            "receipt_ns": stock.received_ns,
+            "available_ns": int(stock.available_ns or stock.received_ns),
+            "cutoff_ns": cutoff_ns,
+            "provider_as_of_ns": stock.provider_valid_as_of_ns,
+            "stream_generation": snap.stream_generation,
+            "state_generation": snap.generation,
+            "polling_revision": snap.revision,
+            "bid": _dec(stock.quote.bid),
+            "ask": _dec(stock.quote.ask),
+            "bid_size": stock.quote.bid_size,
+            "ask_size": stock.quote.ask_size,
+            "observation_kind": stock_kind.value,
+            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "mono_delta_ns": mono,
+            "gap_id": None,
+        }
+        self._account(
+            self._tap.try_enqueue(
+                PendingCapture(
+                    dataset="underlying_quotes",
+                    sequence=self._seq,
+                    symbol=stock.quote.symbol,
+                    session_date=session_date,
+                    run_id=self._run_id,
+                    schema_version=1,
+                    producer_version=PRODUCER_VERSION,
+                    material=stock_material,
+                )
+            )
         )
-        self._account(self._tap.try_enqueue(underlying))
 
+        # Options: require strike/right/expiration; leave unknown terms nullable.
+        if snap.contract.strike is None or snap.contract.right is None:
+            self.stats.denied += 1
+            return
+        opt_kind = self._observation_kind(option.quote.symbol, option.quote.timestamp_ns)
         self._seq += 1
-        receipt = int(option.received_ns)
-        available = int(option.available_ns or option.received_ns)
-        request = int(option.requested_ns) if option.requested_ns else receipt - 5
-        source = option.quote.timestamp_ns
-        right = "CALL" if option.quote.symbol.upper().endswith("C") or "C-" in option.quote.symbol.upper() else "PUT"
-        # Prefer contract right when available.
-        if snap.contract.right is not None:
-            right = snap.contract.right.value
-        material = _base_payload(
-            schema_version=1,
-            producer_version=PRODUCER_VERSION,
-            dataset="option_quotes",
-            run_id=self._run_id,
-            clock_domain_id="synth-domain",
-            sequence=self._seq,
-            session_date="2026-12-15",
-            symbol=option.quote.symbol,
-            instrument_id=option.quote.instrument_id,
-            underlying=stock.quote.symbol,
-            right=right,
-            strike=_dec(snap.contract.strike) or "100",
-            expiration_ns=snap.contract.expiration_timestamp_ns,
-            contract_multiplier=snap.contract.contract_multiplier or 100,
-            exercise_style=(
-                snap.contract.exercise_style.value if snap.contract.exercise_style else "AMERICAN"
-            ),
-            settlement_type=(
-                snap.contract.settlement_type.value if snap.contract.settlement_type else "PHYSICAL"
-            ),
-            terms_effective_ns=1,
-            source_ns=source,
-            request_ns=request,
-            receipt_ns=receipt,
-            available_ns=available,
-            cutoff_ns=cutoff_ns,
-            provider_as_of_ns=None,
-            stream_generation=snap.stream_generation,
-            state_generation=snap.generation,
-            polling_revision=snap.revision,
-            bid=_dec(option.quote.bid),
-            ask=_dec(option.quote.ask),
-            bid_size=option.quote.bid_size,
-            ask_size=option.quote.ask_size,
-            observation_kind=kind.value,
-            provenance=Provenance.TRUSTED_SYNTHETIC.value,
-            mono_delta_ns=0,
-            gap_id=None,
+        terms_effective = (
+            snap.contract.equity_terms.effective_ns if snap.contract.equity_terms else None
         )
-        seal = self._producer.seal_and_register(material)
-        option_record = StoredOptionQuote(
-            producer_version=PRODUCER_VERSION,
-            run_id=self._run_id,
-            clock_domain_id="synth-domain",
-            sequence=self._seq,
-            session_date="2026-12-15",
-            symbol=option.quote.symbol,
-            instrument_id=option.quote.instrument_id,
-            underlying=stock.quote.symbol,
-            right=right,  # type: ignore[arg-type]
-            strike=material["strike"],  # type: ignore[arg-type]
-            expiration_ns=int(material["expiration_ns"]),  # type: ignore[arg-type]
-            contract_multiplier=int(material["contract_multiplier"]),  # type: ignore[arg-type]
-            exercise_style=str(material["exercise_style"]),
-            settlement_type=str(material["settlement_type"]),
-            terms_effective_ns=1,
-            source_ns=source,
-            request_ns=request,
-            receipt_ns=receipt,
-            available_ns=available,
-            cutoff_ns=cutoff_ns,
-            stream_generation=snap.stream_generation,
-            state_generation=snap.generation,
-            polling_revision=snap.revision,
-            bid=option.quote.bid,
-            ask=option.quote.ask,
-            bid_size=option.quote.bid_size,
-            ask_size=option.quote.ask_size,
-            observation_kind=kind,
-            provenance=Provenance.TRUSTED_SYNTHETIC,
-            trust_token=seal,
-            mono_delta_ns=0,
+        opt_material = {
+            "schema_version": 1,
+            "producer_version": PRODUCER_VERSION,
+            "dataset": "option_quotes",
+            "run_id": self._run_id,
+            "clock_domain_id": self._clock_domain_id,
+            "sequence": self._seq,
+            "session_date": session_date,
+            "symbol": option.quote.symbol,
+            "instrument_id": option.quote.instrument_id,
+            "underlying": snap.contract.underlying,
+            "right": snap.contract.right.value,
+            "strike": _dec(snap.contract.strike),
+            "expiration_ns": snap.contract.expiration_timestamp_ns,
+            "contract_multiplier": snap.contract.contract_multiplier,
+            "exercise_style": (
+                snap.contract.exercise_style.value if snap.contract.exercise_style else None
+            ),
+            "settlement_type": (
+                snap.contract.settlement_type.value if snap.contract.settlement_type else None
+            ),
+            "terms_effective_ns": terms_effective,
+            "source_ns": option.quote.timestamp_ns,
+            "request_ns": option.requested_ns,
+            "receipt_ns": option.received_ns,
+            "available_ns": int(option.available_ns or option.received_ns),
+            "cutoff_ns": cutoff_ns,
+            "provider_as_of_ns": option.provider_valid_as_of_ns,
+            "stream_generation": snap.stream_generation,
+            "state_generation": snap.generation,
+            "polling_revision": snap.revision,
+            "bid": _dec(option.quote.bid),
+            "ask": _dec(option.quote.ask),
+            "bid_size": option.quote.bid_size,
+            "ask_size": option.quote.ask_size,
+            "observation_kind": opt_kind.value,
+            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "mono_delta_ns": _mono_delta(option),
+            "gap_id": None,
+        }
+        self._account(
+            self._tap.try_enqueue(
+                PendingCapture(
+                    dataset="option_quotes",
+                    sequence=self._seq,
+                    symbol=option.quote.symbol,
+                    session_date=session_date,
+                    run_id=self._run_id,
+                    schema_version=1,
+                    producer_version=PRODUCER_VERSION,
+                    material=opt_material,
+                )
+            )
         )
-        self._account(self._tap.try_enqueue(option_record))
+
+    def _enqueue_candles(
+        self,
+        runtime: MarketRuntime,
+        snap: Snapshot,
+        *,
+        cutoff_ns: int,
+    ) -> None:
+        symbol = snap.stock.quote.symbol if isinstance(snap.stock.quote, UnderlyingQuote) else None
+        if symbol is None:
+            return
+        for item in runtime.candles(symbol):
+            self._enqueue_candle(item, cutoff_ns=cutoff_ns, session_date=_session_date(item.available_ns))
+
+    def _enqueue_candle(
+        self,
+        item: CandleObservation,
+        *,
+        cutoff_ns: int,
+        session_date: str,
+    ) -> None:
+        candle = item.candle
+        key = (candle.instrument_id, candle.start_ns, candle.end_ns, getattr(item, "revision", 0))
+        # CandleObservation may not expose revision — use start/end only.
+        key = (candle.instrument_id, candle.start_ns, candle.end_ns, 0)
+        if key in self._seen_candle:
+            kind = ObservationKind.REOBSERVATION
+        else:
+            kind = ObservationKind.CANDLE
+            self._seen_candle.add(key)
+        if item.available_ns < candle.end_ns:
+            self.stats.denied += 1
+            return
+        self._seq += 1
+        material = {
+            "schema_version": 1,
+            "producer_version": PRODUCER_VERSION,
+            "dataset": "candles",
+            "run_id": self._run_id,
+            "clock_domain_id": self._clock_domain_id,
+            "sequence": self._seq,
+            "session_date": session_date,
+            "symbol": candle.instrument_id,
+            "instrument_id": candle.instrument_id,
+            "start_ns": candle.start_ns,
+            "end_ns": candle.end_ns,
+            "open": _dec(candle.open),
+            "high": _dec(candle.high),
+            "low": _dec(candle.low),
+            "close": _dec(candle.close),
+            "volume": _dec(candle.volume),
+            "revision": 0,
+            "availability_ns": item.available_ns,
+            "receipt_ns": item.received_ns,
+            "available_ns": item.available_ns,
+            "cutoff_ns": cutoff_ns,
+            "provider_as_of_ns": None,
+            "observation_kind": kind.value,
+            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "gap_id": None,
+        }
+        result = self._tap.try_enqueue(
+            PendingCapture(
+                dataset="candles",
+                sequence=self._seq,
+                symbol=str(candle.instrument_id),
+                session_date=session_date,
+                run_id=self._run_id,
+                schema_version=1,
+                producer_version=PRODUCER_VERSION,
+                material=material,
+            )
+        )
+        self._account(result)
+        if result is TapResult.ACCEPTED:
+            self.stats.candles_enqueued += 1
+
+    def _observation_kind(self, symbol: str, source_ns: int) -> ObservationKind:
+        prior = self._last_source.get(symbol)
+        self._last_source[symbol] = source_ns
+        if prior is not None and prior == source_ns:
+            return ObservationKind.REOBSERVATION
+        return ObservationKind.SOURCE_CHANGE
 
     def _account(self, result: TapResult) -> None:
         if result is TapResult.ACCEPTED:
@@ -164,6 +274,16 @@ class RuntimeAnalyticsBridge:
             self.stats.dropped += 1
         else:
             self.stats.denied += 1
+
+
+def _session_date(available_ns: int) -> str:
+    return datetime.fromtimestamp(available_ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _mono_delta(obs) -> int | None:
+    if obs.requested_mono_ns is None or obs.received_mono_ns is None:
+        return None
+    return int(obs.received_mono_ns - obs.requested_mono_ns)
 
 
 def _dec(value: Decimal | str | None) -> str | None:

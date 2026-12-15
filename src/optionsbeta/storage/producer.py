@@ -2,32 +2,47 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import Any, Mapping
 
+from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.records import (
     ObservationKind,
     StoredCandle,
     StoredOptionQuote,
+    StoredRecord,
     StoredUnderlyingQuote,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence, content_seal
+from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, content_seal
 
 PRODUCER_VERSION = "phase3-synthetic-1"
 
 
 def _base_payload(**fields: object) -> dict[str, object]:
-    # Exclude trust_token itself from the sealed material.
     return {key: value for key, value in fields.items() if key != "trust_token"}
 
 
 class TrustedSyntheticProducer:
+    """Only seals/registers trusted-synthetic origin payloads."""
+
     def __init__(self, fence: RightsFence) -> None:
         self._fence = fence
 
-    def seal_and_register(self, payload: Mapping[str, object]) -> str:
+    def seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
+        provenance = payload.get("provenance")
+        if provenance != Provenance.TRUSTED_SYNTHETIC.value:
+            raise RightsDenied("seal_and_register only accepts trusted_synthetic provenance")
         seal = content_seal(payload)
-        self._fence.catalog.register(seal)
+        self._fence.catalog.register(seal, persist=persist_catalog)
         return seal
+
+    def materialize(self, capture: PendingCapture, *, persist_catalog: bool = True) -> StoredRecord:
+        """Worker-side: seal capture material and build a stored record."""
+        if capture.material.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
+            raise RightsDenied("pending capture is not trusted_synthetic")
+        if capture.material.get("dataset") != capture.dataset:
+            raise ValueError("capture dataset mismatch")
+        seal = self.seal_and_register(capture.material, persist_catalog=persist_catalog)
+        return _record_from_material(dict(capture.material), seal)
 
     def underlying(
         self,
@@ -49,11 +64,16 @@ class TrustedSyntheticProducer:
         state_generation: int | None = 1,
         polling_revision: int | None = 0,
         gap_id: str | None = None,
+        bid_size: int | None = 1,
+        ask_size: int | None = 1,
+        instrument_id: str | None = None,
+        session_date: str = "2026-12-15",
     ) -> StoredUnderlyingQuote:
         receipt = receipt_ns if receipt_ns is not None else available_ns - 10
         request = request_ns if request_ns is not None else receipt - 5
         source = source_ns if source_ns is not None else available_ns - 50
         cutoff = cutoff_ns if cutoff_ns is not None else available_ns
+        instrument = instrument_id if instrument_id is not None else symbol
         material = _base_payload(
             schema_version=1,
             producer_version=PRODUCER_VERSION,
@@ -61,9 +81,9 @@ class TrustedSyntheticProducer:
             run_id=run_id,
             clock_domain_id=clock_domain_id,
             sequence=sequence,
-            session_date="2026-12-15",
+            session_date=session_date,
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=instrument,
             source_ns=source,
             request_ns=request,
             receipt_ns=receipt,
@@ -75,8 +95,8 @@ class TrustedSyntheticProducer:
             polling_revision=polling_revision,
             bid=bid,
             ask=ask,
-            bid_size=1,
-            ask_size=1,
+            bid_size=bid_size,
+            ask_size=ask_size,
             observation_kind=observation_kind.value,
             provenance=Provenance.TRUSTED_SYNTHETIC.value,
             mono_delta_ns=mono_delta_ns,
@@ -88,9 +108,9 @@ class TrustedSyntheticProducer:
             run_id=run_id,
             clock_domain_id=clock_domain_id,
             sequence=sequence,
-            session_date="2026-12-15",
+            session_date=session_date,
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=instrument,
             source_ns=source,
             request_ns=request,
             receipt_ns=receipt,
@@ -102,8 +122,8 @@ class TrustedSyntheticProducer:
             polling_revision=polling_revision,
             bid=bid,
             ask=ask,
-            bid_size=1,
-            ask_size=1,
+            bid_size=bid_size,
+            ask_size=ask_size,
             observation_kind=observation_kind,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=seal,
@@ -136,7 +156,7 @@ class TrustedSyntheticProducer:
             sequence=sequence,
             session_date="2026-12-15",
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=symbol,
             underlying=underlying,
             right="CALL",
             strike="100",
@@ -144,7 +164,7 @@ class TrustedSyntheticProducer:
             contract_multiplier=100,
             exercise_style="AMERICAN",
             settlement_type="PHYSICAL",
-            terms_effective_ns=1,
+            terms_effective_ns=source,
             source_ns=source,
             request_ns=request,
             receipt_ns=receipt,
@@ -171,7 +191,7 @@ class TrustedSyntheticProducer:
             sequence=sequence,
             session_date="2026-12-15",
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=symbol,
             underlying=underlying,
             right="CALL",
             strike="100",
@@ -179,7 +199,7 @@ class TrustedSyntheticProducer:
             contract_multiplier=100,
             exercise_style="AMERICAN",
             settlement_type="PHYSICAL",
-            terms_effective_ns=1,
+            terms_effective_ns=source,
             source_ns=source,
             request_ns=request,
             receipt_ns=receipt,
@@ -213,6 +233,8 @@ class TrustedSyntheticProducer:
         revision: int = 0,
         gap_id: str | None = None,
     ) -> StoredCandle:
+        if available_ns < end_ns:
+            raise ValueError("candle available_ns must be >= end_ns")
         receipt = available_ns - 10
         material = _base_payload(
             schema_version=1,
@@ -223,7 +245,7 @@ class TrustedSyntheticProducer:
             sequence=sequence,
             session_date="2026-12-15",
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=symbol,
             start_ns=start_ns,
             end_ns=end_ns,
             open="1.00",
@@ -249,7 +271,7 @@ class TrustedSyntheticProducer:
             sequence=sequence,
             session_date="2026-12-15",
             symbol=symbol,
-            instrument_id=f"{symbol}-1",
+            instrument_id=symbol,
             start_ns=start_ns,
             end_ns=end_ns,
             open="1.00",
@@ -268,3 +290,103 @@ class TrustedSyntheticProducer:
             trust_token=seal,
             gap_id=gap_id,
         )
+
+
+def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
+    dataset = str(material["dataset"])
+    if dataset == "candles":
+        return StoredCandle(
+            schema_version=int(material["schema_version"]),
+            producer_version=str(material["producer_version"]),
+            dataset=dataset,
+            run_id=str(material["run_id"]),
+            clock_domain_id=str(material["clock_domain_id"]),
+            sequence=int(material["sequence"]),
+            session_date=str(material["session_date"]),
+            symbol=str(material["symbol"]),
+            instrument_id=str(material["instrument_id"]),
+            start_ns=int(material["start_ns"]),
+            end_ns=int(material["end_ns"]),
+            open=material["open"],
+            high=material["high"],
+            low=material["low"],
+            close=material["close"],
+            volume=material["volume"],
+            revision=int(material["revision"]),
+            availability_ns=int(material["availability_ns"]),
+            receipt_ns=int(material["receipt_ns"]),
+            available_ns=int(material["available_ns"]),
+            cutoff_ns=int(material["cutoff_ns"]),
+            provider_as_of_ns=material.get("provider_as_of_ns"),
+            observation_kind=ObservationKind(str(material["observation_kind"])),
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=seal,
+            gap_id=material.get("gap_id"),
+        )
+    if dataset == "option_quotes":
+        return StoredOptionQuote(
+            schema_version=int(material["schema_version"]),
+            producer_version=str(material["producer_version"]),
+            dataset=dataset,
+            run_id=str(material["run_id"]),
+            clock_domain_id=str(material["clock_domain_id"]),
+            sequence=int(material["sequence"]),
+            session_date=str(material["session_date"]),
+            symbol=str(material["symbol"]),
+            instrument_id=str(material["instrument_id"]),
+            underlying=str(material["underlying"]),
+            right=material["right"],
+            strike=material["strike"],
+            expiration_ns=int(material["expiration_ns"]),
+            contract_multiplier=material.get("contract_multiplier"),
+            exercise_style=material.get("exercise_style"),
+            settlement_type=material.get("settlement_type"),
+            terms_effective_ns=material.get("terms_effective_ns"),
+            source_ns=int(material["source_ns"]),
+            request_ns=material.get("request_ns"),
+            receipt_ns=int(material["receipt_ns"]),
+            available_ns=int(material["available_ns"]),
+            cutoff_ns=int(material["cutoff_ns"]),
+            provider_as_of_ns=material.get("provider_as_of_ns"),
+            stream_generation=material.get("stream_generation"),
+            state_generation=material.get("state_generation"),
+            polling_revision=material.get("polling_revision"),
+            bid=material.get("bid"),
+            ask=material.get("ask"),
+            bid_size=material.get("bid_size"),
+            ask_size=material.get("ask_size"),
+            observation_kind=ObservationKind(str(material["observation_kind"])),
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=seal,
+            mono_delta_ns=material.get("mono_delta_ns"),
+            gap_id=material.get("gap_id"),
+        )
+    return StoredUnderlyingQuote(
+        schema_version=int(material["schema_version"]),
+        producer_version=str(material["producer_version"]),
+        dataset=dataset,
+        run_id=str(material["run_id"]),
+        clock_domain_id=str(material["clock_domain_id"]),
+        sequence=int(material["sequence"]),
+        session_date=str(material["session_date"]),
+        symbol=str(material["symbol"]),
+        instrument_id=str(material["instrument_id"]),
+        source_ns=int(material["source_ns"]),
+        request_ns=material.get("request_ns"),
+        receipt_ns=int(material["receipt_ns"]),
+        available_ns=int(material["available_ns"]),
+        cutoff_ns=int(material["cutoff_ns"]),
+        provider_as_of_ns=material.get("provider_as_of_ns"),
+        stream_generation=material.get("stream_generation"),
+        state_generation=material.get("state_generation"),
+        polling_revision=material.get("polling_revision"),
+        bid=material.get("bid"),
+        ask=material.get("ask"),
+        bid_size=material.get("bid_size"),
+        ask_size=material.get("ask_size"),
+        observation_kind=ObservationKind(str(material["observation_kind"])),
+        provenance=Provenance.TRUSTED_SYNTHETIC,
+        trust_token=seal,
+        mono_delta_ns=material.get("mono_delta_ns"),
+        gap_id=material.get("gap_id"),
+    )

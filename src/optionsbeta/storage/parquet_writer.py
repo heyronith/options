@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 
 from optionsbeta.storage.budgets import (
     BudgetExceeded,
+    DurableCommitPressure,
     StorageBudgets,
     directory_byte_size,
     ensure_free_space,
@@ -27,9 +28,17 @@ from optionsbeta.storage.records import (
     decimal_to_str,
 )
 from optionsbeta.storage.rights import Provenance, RightsFence, Sink
-from optionsbeta.storage.schemas_arrow import CANDLE_SCHEMA, OPTION_SCHEMA, UNDERLYING_SCHEMA
+from optionsbeta.storage.schemas_arrow import (
+    CANDLE_SCHEMA,
+    OPTION_SCHEMA,
+    UNDERLYING_SCHEMA,
+    schemas_types_equal,
+)
+from optionsbeta.storage.seal_material import seal_material
 
 PRODUCER_VERSION = "phase3-synthetic-1"
+
+RowIdentity = tuple[str, str, str, int]  # dataset, run_id, symbol, sequence
 
 
 def batch_content_hash(records: Sequence[StoredRecord]) -> str:
@@ -44,6 +53,17 @@ def batch_content_hash(records: Sequence[StoredRecord]) -> str:
         )
     digests.sort()
     return hashlib.sha256("|".join(digests).encode("utf-8")).hexdigest()
+
+
+def row_identity(record: StoredRecord) -> RowIdentity:
+    return (record.dataset, record.run_id, record.symbol, int(record.sequence))
+
+
+def row_content_digest(record: StoredRecord) -> str:
+    payload = record.model_dump(mode="json")
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _safe_join(root: Path, object_key: str) -> Path:
@@ -155,6 +175,7 @@ class LocalParquetPublisher:
         self._budgets = budgets or StorageBudgets()
         self._manifests = ManifestStore(self._root)
         self._root.mkdir(parents=True, exist_ok=True)
+        self._identity_index = self._load_identity_index()
 
     @property
     def root(self) -> Path:
@@ -164,9 +185,42 @@ class LocalParquetPublisher:
     def manifests(self) -> ManifestStore:
         return self._manifests
 
+    def _identity_path(self) -> Path:
+        return self._root / "identity_index.json"
+
+    def _load_identity_index(self) -> dict[str, str]:
+        path = self._identity_path()
+        if not path.exists():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("identity index corrupt")
+        return {str(k): str(v) for k, v in raw.items()}
+
+    def _persist_identity_index(self) -> None:
+        path = self._identity_path()
+        data = json.dumps(self._identity_index, sort_keys=True, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".identity.", suffix=".tmp", dir=str(self._root))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+
+    @staticmethod
+    def _identity_key(identity: RowIdentity) -> str:
+        return "|".join(str(part) for part in identity)
+
     def cleanup_orphans(self) -> int:
         """Remove temp/partial parts not listed in the committed manifest."""
-        committed = {entry.object_key for entry in (self._manifests.load().entries if self._manifests.load() else ())}
+        committed = {
+            entry.object_key
+            for entry in (self._manifests.load().entries if self._manifests.load() else ())
+        }
         removed = 0
         datasets = self._root / "datasets"
         if not datasets.exists():
@@ -210,7 +264,18 @@ class LocalParquetPublisher:
             if key in seen_seq:
                 raise ValueError(f"conflicting sequence reuse in batch: {key}")
             seen_seq.add(key)
-            self._fence.allow_persist(item.provenance, Sink.PARQUET, trust_token=item.trust_token)
+            material = seal_material(item)
+            self._fence.allow_persist(
+                item.provenance,
+                Sink.PARQUET,
+                trust_token=item.trust_token,
+                payload=material,
+            )
+            identity = row_identity(item)
+            digest = row_content_digest(item)
+            prior = self._identity_index.get(self._identity_key(identity))
+            if prior is not None and prior != digest:
+                raise ValueError(f"conflicting committed identity: {identity}")
 
         content_hash = batch_content_hash(records)
         object_key = (
@@ -219,7 +284,6 @@ class LocalParquetPublisher:
         )
         existing = self._manifests.find(object_key)
         if existing is not None:
-            # Idempotent retry: same content hash/key already committed.
             final_path = _safe_join(self._root, object_key)
             if not final_path.exists():
                 raise ValueError("manifest entry missing on disk; run orphan recovery")
@@ -228,9 +292,22 @@ class LocalParquetPublisher:
                 raise ValueError("committed object checksum mismatch")
             return existing
 
-        ensure_free_space(self._root, self._budgets)
-        current = directory_byte_size(self._root)
-        # Preventive reservation: refuse if remaining headroom is under batch max bytes.
+        # Identical overlapping rows already committed under another batch: no-op dedup.
+        if all(
+            self._identity_index.get(self._identity_key(row_identity(item)))
+            == row_content_digest(item)
+            for item in records
+        ) and all(self._identity_key(row_identity(item)) in self._identity_index for item in records):
+            # All rows already durable; synthesize return from first matching entry if any.
+            for entry in self._manifests.load().entries if self._manifests.load() else ():
+                if entry.dataset == dataset and entry.producer_run_id == run_id:
+                    return entry
+            raise ValueError("identity index claims rows committed but manifest missing")
+
+        catalog_bytes = self._fence.catalog.projected_persist_bytes()
+        projected = self._budgets.batch_max_bytes + catalog_bytes + 65_536
+        ensure_free_space(self._root, self._budgets, projected_write_bytes=projected)
+        current = directory_byte_size(self._root) + catalog_bytes
         if current + self._budgets.batch_max_bytes > self._budgets.staging_max_bytes:
             raise BudgetExceeded(
                 f"parquet staging reservation would exceed cap "
@@ -249,7 +326,7 @@ class LocalParquetPublisher:
             assert all(isinstance(item, StoredUnderlyingQuote) for item in records)
             table = _underlying_table(records)  # type: ignore[arg-type]
             expected_schema = UNDERLYING_SCHEMA
-        if table.schema != expected_schema:
+        if not schemas_types_equal(table.schema, expected_schema):
             raise ValueError("arrow schema mismatch against explicit dataset schema")
 
         final_path = _safe_join(self._root, object_key)
@@ -264,17 +341,14 @@ class LocalParquetPublisher:
         try:
             pq.write_table(table, tmp_path, compression="zstd")
             reopened = pq.ParquetFile(tmp_path)
-            if reopened.schema_arrow != expected_schema and set(reopened.schema_arrow.names) != set(
-                expected_schema.names
-            ):
-                # PyArrow may normalize nullability; require names + row count.
-                raise ValueError("parquet footer schema validation failed")
+            if not schemas_types_equal(reopened.schema_arrow, expected_schema):
+                raise ValueError("parquet footer schema type validation failed")
             if reopened.metadata.num_rows != len(records):
                 raise ValueError("parquet row count mismatch after write")
             raw = tmp_path.read_bytes()
             if current + len(raw) > self._budgets.staging_max_bytes:
                 raise BudgetExceeded("parquet part exceeds staging cap before commit")
-            digest = hashlib.sha256(raw).hexdigest()
+            file_digest = hashlib.sha256(raw).hexdigest()
             with open(tmp_path, "rb") as handle:
                 os.fsync(handle.fileno())
             os.replace(tmp_path, final_path)
@@ -286,9 +360,6 @@ class LocalParquetPublisher:
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
-            if final_path.exists() and existing is None:
-                # Ambiguous failure before manifest: leave orphan for cleanup.
-                pass
             raise
         finally:
             if tmp_path.exists():
@@ -296,7 +367,7 @@ class LocalParquetPublisher:
 
         entry = ManifestEntry(
             object_key=object_key,
-            checksum_sha256=digest,
+            checksum_sha256=file_digest,
             schema_version=int(schema_version),
             dataset=dataset,
             session_date=session_date,
@@ -309,11 +380,16 @@ class LocalParquetPublisher:
             Provenance.TRUSTED_SYNTHETIC,
             Sink.MANIFEST,
             trust_token=records[0].trust_token,
+            payload=seal_material(records[0]),
         )
-        # Estimate manifest growth before commit.
-        if directory_byte_size(self._root) > self._budgets.staging_max_bytes:
+        if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             final_path.unlink(missing_ok=True)
             raise BudgetExceeded("staging cap exceeded before manifest commit")
+
+        # Crash injection hooks for tests (no-ops unless attributes set).
+        if getattr(self, "_crash_before_manifest", False):
+            raise RuntimeError("injected crash before manifest")
+
         self._manifests.publish(
             CommitManifest(
                 manifest_id=f"commit-{content_hash}",
@@ -321,15 +397,25 @@ class LocalParquetPublisher:
                 entries=(entry,),
             )
         )
+        for item in records:
+            self._identity_index[self._identity_key(row_identity(item))] = row_content_digest(item)
+        self._persist_identity_index()
         (final_path.with_suffix(final_path.suffix + ".sha256")).write_text(
             json.dumps(
-                {"sha256": digest, "rows": len(records), "content_hash": content_hash},
+                {"sha256": file_digest, "rows": len(records), "content_hash": content_hash},
                 sort_keys=True,
             ),
             encoding="utf-8",
         )
-        if directory_byte_size(self._root) > self._budgets.staging_max_bytes:
-            raise BudgetExceeded("staging cap exceeded after durable commit")
+
+        if getattr(self, "_crash_after_manifest", False):
+            raise RuntimeError("injected crash after manifest")
+
+        if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
+            raise DurableCommitPressure(
+                "staging pressure after durable manifest commit",
+                durable=True,
+            )
         return entry
 
     def verified_paths(self, dataset: str | None = None) -> list[Path]:
@@ -347,6 +433,13 @@ class LocalParquetPublisher:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             if digest != entry.checksum_sha256:
                 raise ValueError(f"checksum mismatch for {entry.object_key}")
-            pq.ParquetFile(path)  # footer validation
+            opened = pq.ParquetFile(path)
+            expected = {
+                "underlying_quotes": UNDERLYING_SCHEMA,
+                "option_quotes": OPTION_SCHEMA,
+                "candles": CANDLE_SCHEMA,
+            }.get(entry.dataset)
+            if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
+                raise ValueError(f"footer schema type mismatch for {entry.object_key}")
             out.append(path)
         return out
