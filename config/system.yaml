@@ -37,3 +37,28 @@ execution:
   entry_order_type: LIMIT
   order_submission_enabled: false
   live_trading_enabled: false
+
+storage:
+  enabled: false
+  allow_real_market_persistence: false
+  rights_evidence_path: ""
+  sqlite_path: data/operational.sqlite
+  parquet_local_root: data/parquet
+  budgets:
+    analytics_queue_max_items: 1024
+    analytics_queue_max_bytes: 33554432
+    staging_max_bytes: 268435456
+    sqlite_max_bytes: 67108864
+    duckdb_spill_max_bytes: 268435456
+    free_space_reserve_bytes: 1073741824
+    shutdown_drain_timeout_ms: 5000
+    batch_max_rows: 2048
+    batch_max_bytes: 8388608
+  r2:
+    enabled: false
+    allow_synthetic_connectivity_test: false
+    bucket: ""
+    endpoint_url: ""
+  duckdb:
+    threads: 2
+    memory_limit: "2GB"

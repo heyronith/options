@@ -53,7 +53,7 @@ Later phases require **cumulative** offline and, when authorized, production-lik
 
 ## Phase 3 status
 
-Phase 3 **implementation has not started**. The comprehensive plan is in [PHASE3_PLAN.md](PHASE3_PLAN.md) and is submitted for independent review before any implementation. Synthetic-only storage and replay design may proceed only after that plan is accepted and the owner authorizes implementation. Real market-data persistence remains blocked until retention rights are established (gates G1–G2 in the Phase 3 plan).
+Plan accepted and merged (PR #3). **Synthetic foundation 3A–3D implemented** on `phase-03-synthetic-storage` pending independent review — see [PHASE3_PLAN.md](PHASE3_PLAN.md) and [PROGRESS.md](PROGRESS.md). Real market-data persistence remains blocked (G1 open; public-doc investigation in `docs/G1_RIGHTS_INVESTIGATION.md`). G2 unapproved; no R2 provisioning. Phase 3 real-persistence readiness and Phase 4 have not started.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

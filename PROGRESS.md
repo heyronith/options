@@ -1,5 +1,60 @@
 # Project progress
 
+## December 15, 2026 — Phase 3A–3D synthetic foundation implementation
+
+**Implementation PR (synthetic foundation only).** Plan PR #3 merged at `b8a5a82` after acceptance [comment 7744776088](https://github.com/heyronith/options/pull/3#issuecomment-7744776088). Branch `phase-03-synthetic-storage` implements 3A–3D per approved [PHASE3_PLAN.md](PHASE3_PLAN.md).
+
+### Ordered commits
+
+| Subphase | Scope |
+|---|---|
+| 3A | Rights fence (default-deny), storage budgets, minimal SQLite operational journal |
+| 3B | Versioned observation records, local Parquet publisher (`fsync`+atomic rename), commit manifests |
+| 3C | `AnalyticsTap` nonblocking owner-loop enqueue; **not** an EventBus subscriber; isolation tests with risk/OMS stand-ins |
+| 3D | DuckDB manifest-backed queries, replay loader through existing `EventBus`/`ReplayClock`, latency bench, config defaults, G1 public-docs investigation |
+
+### Validation commands and results
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv sync --extra dev --extra storage --locked
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv lock --check --python 3.12.13
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python -m optionsbeta.market_data.probe
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage python scripts/bench_storage_tap.py
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Observed: **177 passed**, 1 existing Paho TLS warning; probe `disabled`; storage defaults `enabled=false`, `allow_real_market_persistence=false`, `r2.enabled=false`; scan passed.
+
+### Latency baseline (synthetic tap, n=2000, local)
+
+| Metric | Value (ms) |
+|---|---:|
+| baseline p50 / p95 / p99 | ~0.000042 / ~0.000084 / ~0.000084 |
+| tap enqueue p50 / p95 / p99 | ~0.0046 / ~0.0059 / ~0.0088 |
+| tap mean | ~0.0049 |
+
+Accepted enqueues capped by queue budget (1024/2000) as designed; remaining attempts accounted as gaps. Not a claim about MarketRuntime production loop latency.
+
+### Dependencies
+
+Optional extra `storage`: `pyarrow==21.0.0`, `duckdb==1.3.2` (ARM64 wheels). CI installs `--extra storage`.
+
+### G1 rights (parallel investigation — not cleared)
+
+Public-doc review in [docs/G1_RIGHTS_INVESTIGATION.md](docs/G1_RIGHTS_INVESTIGATION.md). OpenAPI non-display entitlements and ToS IPR language reviewed; **no affirmative retention/derived-use/cloud-archive grant** found. G1 remains open. Fence stays default-deny. No Webull contact. No real persistence.
+
+### Explicitly not done / still gated
+
+- No Cloudflare bucket, API credentials, or R2 network access (signup ≠ G2).
+- No authenticated Webull sessions; no real market-data persistence.
+- No orders, live trading, or Phase 4.
+- Synthetic foundation ≠ real-persistence readiness.
+
+### Next step
+
+Independent review of this implementation PR. Do not merge without owner authorization after review.
+
 ## December 15, 2026 — Phase 3 plan amended for review findings 1–5
 
 **Plan only — no Phase 3 implementation or cloud provisioning.** Independent review [comment 7744351599](https://github.com/heyronith/options/pull/3#issuecomment-7744351599) accepted the architecture in principle and required targeted amendments. [PHASE3_PLAN.md](PHASE3_PLAN.md) revised on `phase-03-storage-plan` (`dd78baa`+).
