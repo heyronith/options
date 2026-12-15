@@ -26,7 +26,7 @@ from optionsbeta.storage.replay_loader import (
     replay_available_for,
     to_provenance_events,
 )
-from optionsbeta.storage.rights import Provenance, RightsDenied, content_seal
+from optionsbeta.storage.rights import Provenance, RightsDenied, Sink, content_seal
 from optionsbeta.storage.runtime_bridge import RuntimeAnalyticsBridge
 from optionsbeta.storage.seal_material import seal_material
 from optionsbeta.storage.sqlite_store import (
@@ -509,12 +509,131 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
     assert capture.material["bid"] == "1.00"
 
 
-def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:
-    """Event-envelope export preserves receipt≠availability via ProvenanceAwareEvent.
+def test_a2_real_observation_content_relabel_rejected(tmp_path: Path) -> None:
+    """A2: REAL observation content later relabeled trusted_synthetic is rejected."""
+    from optionsbeta.storage.records import ObservationKind, StoredUnderlyingQuote
 
-    Full MarketRuntime decision-frame / snapshot-equivalence replay is an
-    explicit deferred acceptance gate (documented in PROGRESS.md) — not claimed here.
-    """
+    fence = make_fence(tmp_path / "catalog.json")
+    real = StoredUnderlyingQuote(
+        producer_version="phase3-synthetic-1",
+        run_id="real-run",
+        clock_domain_id="real-domain",
+        sequence=1,
+        session_date="2026-12-15",
+        symbol="REAL",
+        instrument_id="REAL",
+        source_ns=900,
+        request_ns=950,
+        receipt_ns=980,
+        available_ns=1000,
+        cutoff_ns=1000,
+        bid="42.00",
+        ask="42.10",
+        bid_size=1,
+        ask_size=1,
+        observation_kind=ObservationKind.SOURCE_CHANGE,
+        provenance=Provenance.REAL,
+        trust_token=None,
+    )
+    real_payload = seal_material(real)
+    with pytest.raises(RightsDenied, match="real provenance denied"):
+        fence.allow_persist(Provenance.REAL, Sink.PARQUET, payload=real_payload)
+
+    relabeled_payload = dict(real_payload)
+    relabeled_payload["provenance"] = Provenance.TRUSTED_SYNTHETIC.value
+    forged_seal = content_seal(relabeled_payload)
+    fence.catalog.register(forged_seal)
+    with pytest.raises(RightsDenied, match="relabeled real/unknown"):
+        fence.allow_persist(
+            Provenance.TRUSTED_SYNTHETIC,
+            Sink.PARQUET,
+            trust_token=forged_seal,
+            payload=relabeled_payload,
+        )
+
+
+def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
+    """B3: sustained synthetic publish asserts committed counts and unique identities."""
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data",
+        fence=fence,
+        budgets=StorageBudgets(
+            free_space_reserve_bytes=1,
+            analytics_queue_max_items=16,
+            staging_max_bytes=50_000_000,
+        ),
+    )
+    committed = 0
+    failed = 0
+    seen_identities: set[tuple] = set()
+
+    def on_batch(batch) -> None:
+        nonlocal committed, failed
+        try:
+            sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
+            committed += len(sealed)
+            for record in sealed:
+                key = (record.dataset, record.run_id, record.symbol, int(record.sequence))
+                assert key not in seen_identities
+                seen_identities.add(key)
+        except Exception:
+            failed += 1
+            raise
+
+    tap = AnalyticsTap(
+        fence=fence,
+        on_batch=on_batch,
+        budgets=StorageBudgets(
+            analytics_queue_max_items=16,
+            free_space_reserve_bytes=1,
+            staging_max_bytes=50_000_000,
+        ),
+    )
+    tap.start_worker()
+    bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap, run_id="b3-run")
+
+    async def scenario() -> None:
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        assert await feed.acks.get() == 1
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+        for _ in range(24):
+            coverage = engine.measure()
+            bridge.publish_measure(coverage, runtime=engine)
+            # Re-observation path: same books, new measure cutoffs.
+            feed.push()
+            await asyncio.sleep(0)
+        for _ in range(200):
+            if tap.stats.worker_failed == 0 and bridge.stats.frames_enqueued >= 24:
+                break
+            await asyncio.sleep(0.02)
+        tap.close(wait=True)
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    assert bridge.stats.samples == 24
+    # Bounded queue: drops are expected under sustained load; accounting must stay coherent.
+    assert bridge.stats.dropped > 0
+    assert bridge.stats.frames_enqueued >= 1
+    assert bridge.stats.enqueued + bridge.stats.dropped >= bridge.stats.samples
+    assert committed > 0
+    assert failed == 0
+    assert tap.stats.worker_failed == 0
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    identities = {
+        (item.record.dataset, item.record.run_id, item.record.symbol, int(item.record.sequence))
+        for item in loaded
+    }
+    assert len(identities) == len(loaded)
+    assert len(identities) == committed
+
+
+def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:
+    """Event-envelope export preserves receipt≠availability via ProvenanceAwareEvent."""
     fence = make_fence(tmp_path / "catalog.json")
     publisher = LocalParquetPublisher(
         tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)

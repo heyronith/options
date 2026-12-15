@@ -1,6 +1,36 @@
 # Project progress
 
-## December 15, 2026 — Follow-up PR: deferred correctness + replay
+## December 15, 2026 — PR #5: A–C synthetic foundation + G1/G2 owner packages
+
+**Branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
+**Owner authorization:** complete Phase 3 plan with independent-review clarifications [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381).  
+**Charter:** [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
+
+| Gate | Status |
+|---|---|
+| A Origin boundary | A1–A3: authorized origins; REAL/UNKNOWN content relabel fingerprint denylist (`RightsFence`) |
+| B Publisher/worker durability | B1–B3: same-publisher rebuild; partition accounting; sustained synthetic under budgets |
+| C Decision-frame replay | `StoredDecisionFrame` + bridge on every `measure()`; independent reconstruction via `decision_replay`; frame_seq order; missing refs invalidate; candle content-digest revision |
+
+### Parallel owner packages (no provisioning)
+
+- [docs/G1_OWNER_EVIDENCE_PACKAGE.md](docs/G1_OWNER_EVIDENCE_PACKAGE.md) — scope-specific fail-closed evidence contract
+- [docs/G2_R2_SETUP_PACKAGE.md](docs/G2_R2_SETUP_PACKAGE.md) — cost estimate + setup steps; G2-synth independent of G1
+
+### Hard stops still in force
+
+No R2 credentials/bucket, no real market-data persistence, no authenticated Webull, no orders, no Phase 4 until separate owner authorization after independent review of this PR and (for real/cloud) G1/G2 gates.
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+Defaults remain off: `storage.enabled=false`, `allow_real_market_persistence=false`.
+
+## December 15, 2026 — Follow-up PR: deferred correctness + replay (partial)
 
 **Branch:** `phase-03-deferred-correctness-replay` (post scoped merge of PR #4). Charter: [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
 
@@ -8,7 +38,7 @@
 |---|---|
 | A Origin boundary | Authorized capture origins; public `seal_and_register` closed; unauthorized origin rejected |
 | B Publisher/worker durability | Same-publisher identity rebuild after post-manifest failure; `PartitionPublishError` preserves committed vs failed identities for tap accounting |
-| C Decision-frame replay | **Still open** — mandatory pre–Phase 4 (identical synthetic snapshots, no-pair/reconnect/clock-fault/changed-candle) |
+| C Decision-frame replay | Superseded by A–C completion section above |
 
 No R2, real persistence, auth Webull, orders, or Phase 4 in this PR.
 

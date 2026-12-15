@@ -21,8 +21,10 @@ from optionsbeta.core.schemas import (
 )
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.records import (
+    FrameKind,
     ObservationKind,
     StoredCandle,
+    StoredDecisionFrame,
     StoredOptionQuote,
     StoredRecord,
     StoredUnderlyingQuote,
@@ -89,6 +91,8 @@ def replay_available_for(record: StoredRecord) -> int:
         if value < record.end_ns:
             raise ValueError("candle replay availability precedes end_ns")
         return value
+    if isinstance(record, StoredDecisionFrame):
+        return record.available_ns
     return record.available_ns
 
 
@@ -102,7 +106,7 @@ def load_committed(
     # Bound before materialization using parquet footers only.
     planned = 0
     path_plan: list[tuple[str, Path]] = []
-    for dataset in ("underlying_quotes", "option_quotes", "candles"):
+    for dataset in ("underlying_quotes", "option_quotes", "candles", "decision_frames"):
         for path in publisher.verified_paths(dataset=dataset):
             planned += _count_rows(path)
             if planned > budgets_max_rows:
@@ -113,6 +117,7 @@ def load_committed(
         "underlying_quotes": _row_to_underlying,
         "option_quotes": _row_to_option,
         "candles": _row_to_candle,
+        "decision_frames": _row_to_decision_frame,
     }
     observations: list[ReplayObservation] = []
     for dataset, path in path_plan:
@@ -128,6 +133,9 @@ def load_committed(
             if isinstance(record, StoredCandle):
                 if record.availability_ns < record.end_ns:
                     raise ValueError("incomplete candle in committed dataset")
+            elif isinstance(record, StoredDecisionFrame):
+                if not (record.receipt_ns <= record.available_ns <= record.cutoff_ns):
+                    raise ValueError("decision frame causality violated")
             else:
                 validate_snapshot_causality(
                     request_ns=record.request_ns,
@@ -252,6 +260,41 @@ def _row_to_candle(row: dict) -> StoredCandle:
     )
 
 
+def _row_to_decision_frame(row: dict) -> StoredDecisionFrame:
+    provenance = Provenance(row["provenance"])
+    return StoredDecisionFrame(
+        schema_version=int(row["schema_version"]),
+        producer_version=str(row["producer_version"]),
+        dataset=str(row["dataset"]),
+        run_id=str(row["run_id"]),
+        clock_domain_id=str(row["clock_domain_id"]),
+        sequence=int(row["sequence"]),
+        session_date=str(row["session_date"]),
+        symbol=str(row["symbol"]),
+        instrument_id=str(row["instrument_id"]),
+        frame_kind=FrameKind(str(row["frame_kind"])),
+        cutoff_ns=int(row["cutoff_ns"]),
+        mono_ns=int(row["mono_ns"]),
+        clock_ok=bool(row["clock_ok"]),
+        receipt_ns=int(row["receipt_ns"]),
+        available_ns=int(row["available_ns"]),
+        stream_generation=(
+            None if row["stream_generation"] is None else int(row["stream_generation"])
+        ),
+        state_generation=(
+            None if row["state_generation"] is None else int(row["state_generation"])
+        ),
+        gap_id=row.get("gap_id"),
+        expected_json=str(row["expected_json"]),
+        admitted_json=str(row["admitted_json"]),
+        missing_json=str(row["missing_json"]),
+        candle_refs_json=str(row["candle_refs_json"]),
+        observation_kind=ObservationKind.DECISION_FRAME,
+        provenance=provenance,
+        trust_token=row.get("trust_token"),
+    )
+
+
 def to_provenance_events(observations: list[ReplayObservation]) -> list[ProvenanceAwareEvent]:
     """Map observations to bus envelopes without inventing market fields.
 
@@ -261,6 +304,9 @@ def to_provenance_events(observations: list[ReplayObservation]) -> list[Provenan
     out: list[ProvenanceAwareEvent] = []
     for item in observations:
         record = item.record
+        # Decision frames are reconstructed via decision_replay, not bus envelopes.
+        if isinstance(record, StoredDecisionFrame):
+            continue
         quality = (
             DataQuality.SYNTHETIC
             if record.provenance is Provenance.TRUSTED_SYNTHETIC
@@ -291,7 +337,7 @@ def to_provenance_events(observations: list[ReplayObservation]) -> list[Provenan
             )
             event_type = EventType.OPTION_QUOTE
             source_ts = record.source_ns
-        else:
+        elif isinstance(record, StoredCandle):
             payload = Candle(
                 instrument_id=record.instrument_id,
                 start_ns=record.start_ns,
@@ -306,6 +352,8 @@ def to_provenance_events(observations: list[ReplayObservation]) -> list[Provenan
             )
             event_type = EventType.CANDLE
             source_ts = record.start_ns
+        else:
+            raise TypeError(f"unsupported observation record: {type(record)!r}")
         envelope = EventEnvelope(
             event_id=event_id_for(record),
             event_type=event_type,

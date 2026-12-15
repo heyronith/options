@@ -6,8 +6,10 @@ from typing import Any, Mapping
 
 from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.records import (
+    FrameKind,
     ObservationKind,
     StoredCandle,
+    StoredDecisionFrame,
     StoredOptionQuote,
     StoredRecord,
     StoredUnderlyingQuote,
@@ -36,10 +38,10 @@ class TrustedSyntheticProducer:
         return seal
 
     def seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
-        """Public entry is closed — use underlying/option/candle or materialize(PendingCapture)."""
+        """Public entry is closed — use typed helpers or materialize(PendingCapture)."""
         raise RightsDenied(
             "arbitrary seal_and_register closed; use TrustedSyntheticProducer "
-            "underlying/option/candle or materialize(authorized PendingCapture)"
+            "underlying/option/candle/decision_frame or materialize(authorized PendingCapture)"
         )
 
     def materialize(self, capture: PendingCapture, *, persist_catalog: bool = True) -> StoredRecord:
@@ -300,9 +302,109 @@ class TrustedSyntheticProducer:
             gap_id=gap_id,
         )
 
+    def decision_frame(
+        self,
+        *,
+        sequence: int,
+        cutoff_ns: int,
+        mono_ns: int,
+        frame_kind: FrameKind = FrameKind.NO_PAIR,
+        clock_ok: bool = True,
+        run_id: str = "synth-run",
+        clock_domain_id: str = "synth-domain",
+        expected_json: str = "[]",
+        admitted_json: str = "[]",
+        missing_json: str = "[]",
+        candle_refs_json: str = "[]",
+        stream_generation: int | None = None,
+        state_generation: int | None = None,
+        gap_id: str | None = None,
+        session_date: str = "2026-12-15",
+    ) -> StoredDecisionFrame:
+        material = _base_payload(
+            schema_version=1,
+            producer_version=PRODUCER_VERSION,
+            dataset="decision_frames",
+            run_id=run_id,
+            clock_domain_id=clock_domain_id,
+            sequence=sequence,
+            session_date=session_date,
+            symbol="__frame__",
+            instrument_id=f"frame-{sequence}",
+            frame_kind=frame_kind.value,
+            cutoff_ns=cutoff_ns,
+            mono_ns=mono_ns,
+            clock_ok=clock_ok,
+            receipt_ns=cutoff_ns,
+            available_ns=cutoff_ns,
+            stream_generation=stream_generation,
+            state_generation=state_generation,
+            gap_id=gap_id,
+            expected_json=expected_json,
+            admitted_json=admitted_json,
+            missing_json=missing_json,
+            candle_refs_json=candle_refs_json,
+            observation_kind=ObservationKind.DECISION_FRAME.value,
+            provenance=Provenance.TRUSTED_SYNTHETIC.value,
+        )
+        seal = self._seal_and_register(material)
+        return StoredDecisionFrame(
+            producer_version=PRODUCER_VERSION,
+            run_id=run_id,
+            clock_domain_id=clock_domain_id,
+            sequence=sequence,
+            session_date=session_date,
+            symbol="__frame__",
+            instrument_id=f"frame-{sequence}",
+            frame_kind=frame_kind,
+            cutoff_ns=cutoff_ns,
+            mono_ns=mono_ns,
+            clock_ok=clock_ok,
+            receipt_ns=cutoff_ns,
+            available_ns=cutoff_ns,
+            stream_generation=stream_generation,
+            state_generation=state_generation,
+            gap_id=gap_id,
+            expected_json=expected_json,
+            admitted_json=admitted_json,
+            missing_json=missing_json,
+            candle_refs_json=candle_refs_json,
+            observation_kind=ObservationKind.DECISION_FRAME,
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=seal,
+        )
+
 
 def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
     dataset = str(material["dataset"])
+    if dataset == "decision_frames":
+        return StoredDecisionFrame(
+            schema_version=int(material["schema_version"]),
+            producer_version=str(material["producer_version"]),
+            dataset=dataset,
+            run_id=str(material["run_id"]),
+            clock_domain_id=str(material["clock_domain_id"]),
+            sequence=int(material["sequence"]),
+            session_date=str(material["session_date"]),
+            symbol=str(material["symbol"]),
+            instrument_id=str(material["instrument_id"]),
+            frame_kind=FrameKind(str(material["frame_kind"])),
+            cutoff_ns=int(material["cutoff_ns"]),
+            mono_ns=int(material["mono_ns"]),
+            clock_ok=bool(material["clock_ok"]),
+            receipt_ns=int(material["receipt_ns"]),
+            available_ns=int(material["available_ns"]),
+            stream_generation=material.get("stream_generation"),
+            state_generation=material.get("state_generation"),
+            gap_id=material.get("gap_id"),
+            expected_json=str(material["expected_json"]),
+            admitted_json=str(material["admitted_json"]),
+            missing_json=str(material["missing_json"]),
+            candle_refs_json=str(material["candle_refs_json"]),
+            observation_kind=ObservationKind.DECISION_FRAME,
+            provenance=Provenance.TRUSTED_SYNTHETIC,
+            trust_token=seal,
+        )
     if dataset == "candles":
         return StoredCandle(
             schema_version=int(material["schema_version"]),
