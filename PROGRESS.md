@@ -15,9 +15,27 @@
 | Orphan cleanup (offline) + DuckDB materialize + replay load | Implemented |
 | Committed YAML `storage.r2.enabled` | Remains **false** |
 | Offline unit tests | Green |
-| Live network validation | **Blocked** — local `.env` `R2_ACCESS_KEY_ID` length is 64; R2 requires 32-char Access Key ID (not Secret / not CF API token). Fix `.env` then re-run `OPTIONSBETA_R2_LIVE=1 pytest tests/test_r2_synthetic_live.py` |
+| Live network validation | **Passed** after owner fixed Access Key ID (32) and Object Read & Write on existing token |
 
-Credentials never logged. `.env` ignored/untracked.
+### Live synthetic evidence (no secrets)
+
+```text
+OPTIONSBETA_R2_LIVE=1 uv run --locked --extra storage pytest tests/test_r2_synthetic_live.py -q
+# 1 passed
+```
+
+Measured usage (this-run publish of 1 underlying + 1 option + 1 decision frame; see `artifacts/r2_g2_synth_usage.json`):
+
+| Metric | Value |
+|---|---|
+| bytes_put | 40,405 |
+| Class A | 9 |
+| Class B | 45 |
+| latency_ms | ~7,129 |
+| estimated Standard USD | 0.0 (inside free tier) |
+| ceilings | within 2 GB / 50k A / 500k B / $2 soft / $5 hard |
+
+Credentials never logged. `.env` ignored/untracked. G1 still pending.
 
 ## December 15, 2026 — PR #6 merged; G2 synthetic R2 prep (G1 pending)
 

@@ -1,0 +1,20 @@
+{
+  "bytes_put": 40405,
+  "class_a": 9,
+  "class_b": 45,
+  "committed_entries_this_run": 3,
+  "estimated_standard_usd": 0.0,
+  "gets": 20,
+  "heads": 13,
+  "idempotent_reuse": true,
+  "latency_ms": 7128.539,
+  "minimal_bytes_put_lt_512kb": true,
+  "puts": 9,
+  "retries": 0,
+  "run_id": "g2-synth-evidence-1797382165",
+  "within_class_a": true,
+  "within_class_b": true,
+  "within_hard_review": true,
+  "within_soft_alert": true,
+  "within_storage_2gb": true
+}
