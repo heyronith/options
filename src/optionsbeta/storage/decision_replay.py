@@ -406,21 +406,19 @@ def reconstruct_frame(
     )
 
 
-def reconstruct_all(
-    root: Path,
+def reconstruct_from_observations(
+    observations: Sequence[ReplayObservation],
     *,
-    fence: RightsFence,
     frames_attempted: int | None = None,
     run_id: str | None = None,
     clock_domain_id: str | None = None,
 ) -> ReconstructionReport:
-    """Reconstruct one run/domain continuum.
+    """Reconstruct one run/domain continuum from already-loaded observations.
 
     Multi-run/domain stores are rejected unless ``run_id`` and
     ``clock_domain_id`` select a single group — a later closed group must not
     mask an earlier unclosed one via a flat termination flag.
     """
-    observations = load_committed(root, fence=fence)
     index = observation_index(observations)
     frames = [
         item.record
@@ -538,6 +536,24 @@ def reconstruct_all(
         lost_intervals=lost_intervals(missing_sorted),
         frames_attempted=attempted_resolved,
         termination=termination,
+    )
+
+
+def reconstruct_all(
+    root: Path,
+    *,
+    fence: RightsFence,
+    frames_attempted: int | None = None,
+    run_id: str | None = None,
+    clock_domain_id: str | None = None,
+) -> ReconstructionReport:
+    """Reconstruct one run/domain continuum from a local committed store."""
+    observations = load_committed(root, fence=fence)
+    return reconstruct_from_observations(
+        observations,
+        frames_attempted=frames_attempted,
+        run_id=run_id,
+        clock_domain_id=clock_domain_id,
     )
 
 

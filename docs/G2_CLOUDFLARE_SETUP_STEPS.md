@@ -59,9 +59,10 @@ Official docs: [R2 get started](https://developers.cloudflare.com/r2/get-started
    - Do **not** grant permission to all buckets.
 5. **TTL / expiration (recommended):** set an expiration you will renew consciously (e.g. 90 days), or document “no expiry” and a review date in your G2 reply.
 6. Create the token.
-7. **Immediately** copy:
-   - Access Key ID → `R2_ACCESS_KEY_ID`
-   - Secret Access Key → `R2_SECRET_ACCESS_KEY`  
+7. **Immediately** copy the **R2 S3 API** pair (not a general Cloudflare API token):
+   - **Access Key ID** (exactly **32** characters) → `R2_ACCESS_KEY_ID`
+   - **Secret Access Key** (longer) → `R2_SECRET_ACCESS_KEY`  
+   Do **not** put the Secret into `R2_ACCESS_KEY_ID` (a common mistake; R2 rejects Access Key ID length ≠ 32).  
    The secret is shown **once**. Store it only in a local untracked `.env`.
 
 ---
