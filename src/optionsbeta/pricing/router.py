@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from optionsbeta.config import PricingConfig
-from optionsbeta.core.schemas import ExerciseStyle, OptionContract, OptionRight
+from optionsbeta.core.schemas import ExerciseStyle, OptionContract, OptionRight, SettlementType
 from optionsbeta.pricing.crr_engine import price_crr_american
 from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_supported_dividend_schedule
 from optionsbeta.pricing.errors import PricingRejected
@@ -35,8 +35,10 @@ def build_pricing_input(
         raise PricingRejected("risk-free rate assumption missing")
     if contract.exercise_style is None:
         raise PricingRejected("exercise style missing")
-    if contract.contract_multiplier is None:
-        raise PricingRejected("contract multiplier missing")
+    if contract.settlement_type is not SettlementType.PHYSICAL:
+        raise PricingRejected("unsupported settlement type")
+    if contract.contract_multiplier != 100:
+        raise PricingRejected("unsupported contract multiplier")
     expiration = contractual_expiration_ns or (
         contract.equity_terms.expiration_ns if contract.equity_terms else contract.expiration_timestamp_ns
     )

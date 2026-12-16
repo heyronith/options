@@ -221,6 +221,9 @@ class PricingBatch(ImmutableModel):
     underlying_id: str = Field(min_length=1)
     contract_terms_digest: str = Field(min_length=1)
     forecast_ids: tuple[str, ...]
+    kronos_model: str = Field(min_length=1)
+    chronos_model: str = Field(min_length=1)
+    expected_horizons: tuple[int, ...] = ()
     inference_policy: InferencePolicy
     max_path_length: int = Field(strict=True, ge=1)
     cutoff_ns: TimestampNs
@@ -298,6 +301,8 @@ class PricingBatch(ImmutableModel):
                 raise ValueError("comparison inputs must match the joined scenario")
             if comparison.direct_forecast_id not in self.forecast_ids:
                 raise ValueError("comparison direct forecast identity is not in the priced forecast set")
+            if comparison.instrument_id != self.contract_id:
+                raise ValueError("comparison contract identity mismatch")
             priced = prices_by_id.get(scenario.scenario_id)
             if (
                 self.valid
@@ -312,16 +317,23 @@ class PricingBatch(ImmutableModel):
         if not self.base.valid or self.base.theoretical_price is None:
             raise ValueError("valid pricing batch requires a valid base mark")
         if self.scenarios:
+            if not self.expected_horizons:
+                raise ValueError("valid scenario batch requires the expected horizon set")
+            if set(horizons) != set(self.expected_horizons) or tuple(sorted(self.expected_horizons)) != self.expected_horizons:
+                raise ValueError("valid pricing batch requires the complete expected horizon set")
             if not self.scenario_prices or not self.comparisons:
                 raise ValueError("valid scenario batch requires complete scenario prices and comparisons")
             if set(priced_ids) != set(scenario_ids) or len(priced_ids) != len(scenario_ids):
                 raise ValueError("valid pricing batch requires the exact scenario price set")
             expected_grid = {(spot, iv) for spot in SCENARIO_GRID for iv in SCENARIO_GRID}
-            for horizon in horizons:
+            for horizon in self.expected_horizons:
                 horizon_scenarios = [item for item in self.scenarios if item.horizon_seconds == horizon]
                 grid = {(item.spot_quantile, item.iv_quantile) for item in horizon_scenarios}
                 if len(horizon_scenarios) != len(SCENARIO_GRID) * len(SCENARIO_GRID) or grid != expected_grid:
                     raise ValueError("valid pricing batch requires the complete scenario grid")
+                for scenario in horizon_scenarios:
+                    if len(scenario.forecast_ids) != 2 or any(item not in self.forecast_ids for item in scenario.forecast_ids):
+                        raise ValueError("scenario source forecast IDs must be the priced Kronos and Chronos records")
             if any(not item.valid or item.theoretical_premium is None for item in self.scenario_prices):
                 raise ValueError("valid pricing batch requires every required scenario mark")
             if len(self.comparisons) != len(horizons):

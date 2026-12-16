@@ -20,7 +20,7 @@ from decimal import Decimal
 
 import numpy as np
 
-from optionsbeta.core.schemas import OptionRight
+from optionsbeta.core.schemas import ExerciseStyle, OptionRight
 from optionsbeta.pricing.convert import contract_money, extrinsic_money, money
 from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_supported_dividend_schedule
 from optionsbeta.pricing.errors import PricingRejected, PricingUnavailable
@@ -64,8 +64,16 @@ def _prepare(inp: PricingInput, steps: int) -> tuple[float, float, float, float,
         decision_end_ns=inp.decision_end_ns,
         contractual_expiration_ns=inp.contractual_expiration_ns,
     )
+    if inp.exercise_style is not ExerciseStyle.AMERICAN:
+        raise PricingRejected("CRR American engine rejects non-American exercise")
     if inp.dividend_yield is not None and inp.dividend_schedule:
         raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
+    if inp.dividend_schedule_kind == "discrete_schedule" and inp.dividend_yield not in (None, Decimal("0")):
+        raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
+    if inp.dividend_schedule_kind == "continuous_yield" and inp.dividend_schedule:
+        raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
+    if inp.dividend_schedule_kind == "unknown":
+        raise PricingRejected("unknown dividend schedule fails closed")
     require_supported_dividend_schedule(
         inp.dividend_schedule, contractual_expiration_ns=inp.contractual_expiration_ns
     )
@@ -75,9 +83,14 @@ def _prepare(inp: PricingInput, steps: int) -> tuple[float, float, float, float,
     if time_years <= 0:
         raise PricingRejected("non-positive economic maturity")
     vol = float(inp.iv)
-    if vol <= 0:
+    if vol <= 0 or not math.isfinite(vol):
         raise PricingRejected("invalid IV")
     rate = float(inp.risk_free_rate)
+    if not math.isfinite(rate) or rate < 0:
+        raise PricingRejected("unsupported risk-free rate")
+    yield_probe = 0.0 if inp.dividend_schedule else float(inp.dividend_yield or 0.0)
+    if not math.isfinite(yield_probe) or yield_probe < 0:
+        raise PricingRejected("unsupported dividend yield")
     yield_ = 0.0 if inp.dividend_schedule else float(inp.dividend_yield or 0.0)
     spot0, dividends = _escrowed_spot(inp, inp.valuation_timestamp_ns)
     return time_years, vol, rate, yield_, spot0, dividends, inp.option_type is OptionRight.CALL, float(inp.strike)

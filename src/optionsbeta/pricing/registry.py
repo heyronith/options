@@ -8,6 +8,7 @@ from collections.abc import Callable
 from optionsbeta.core.clock import Clock, SystemClock
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.pricing.errors import PricingRejected
+from optionsbeta.pricing.publication import require_publication_forecast_identity
 from optionsbeta.pricing.types import PricingBatch
 from optionsbeta.intelligence.forecast_types import Forecast
 
@@ -209,19 +210,47 @@ class PricingRegistry:
             )
             if self._commit_hook is not None:
                 self._commit_hook()
+            callback_ns, callback_mono = self._sample_clock()
+            current = self._current_health_locked()
+            if current is None or not self._readable_locked():
+                raise PricingRejected("health changed before pricing commit")
+            forecasts = self._recheck_commit(
+                batch,
+                health,
+                current,
+                now_ns=callback_ns,
+                now_mono_ns=callback_mono,
+                request_mono_ns=request_mono_ns,
+                revalidate=revalidate,
+            )
             sampled_ns, sampled_mono = self._sample_clock()
             current = self._current_health_locked()
             if current is None or not self._readable_locked():
                 raise PricingRejected("health changed before pricing commit")
-            self._recheck_commit(
+            if health.epoch != current.epoch or health.continuity() != current.continuity():
+                raise PricingRejected("stale generation fences pricing publication")
+            if (
+                batch.health_epoch != current.epoch
+                or batch.run_id != current.run_id
+                or batch.clock_domain != current.clock_domain
+                or batch.generation != current.generation
+                or batch.stream_generation != current.stream_generation
+                or batch.revision != current.revision
+            ):
+                raise PricingRejected("pricing batch health mismatch")
+            if batch.request_mono_ns != request_mono_ns:
+                raise PricingRejected("pricing batch request clock mismatch")
+            if forecasts is None:
+                raise PricingRejected("pricing publication requires forecast revalidation")
+            self._fresh(
                 batch,
-                health,
-                current,
                 now_ns=sampled_ns,
                 now_mono_ns=sampled_mono,
                 request_mono_ns=request_mono_ns,
-                revalidate=revalidate,
+                forecasts=forecasts,
             )
+            if batch.valid:
+                require_publication_forecast_identity(batch, forecasts)
             stamped = batch.model_copy(
                 update={
                     "publication_timestamp_ns": sampled_ns,
@@ -259,6 +288,8 @@ class PricingRegistry:
             sampled_ns, sampled_mono = self._sample_clock()
             try:
                 forecasts = None if revalidate is None else revalidate(sampled_ns, sampled_mono)
+                if revalidate is not None:
+                    sampled_ns, sampled_mono = self._sample_clock()
                 self._fresh(
                     item,
                     now_ns=sampled_ns,
@@ -266,6 +297,8 @@ class PricingRegistry:
                     request_mono_ns=request_mono_ns,
                     forecasts=forecasts,
                 )
+                if item.valid and forecasts is not None:
+                    require_publication_forecast_identity(item, forecasts)
             except PricingRejected:
                 return None
             return item

@@ -27,6 +27,7 @@ from pricing_support import (
 
 from optionsbeta.config import load_config
 from optionsbeta.core.clock import ReplayClock
+from optionsbeta.core.schemas import SettlementType
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_tap import ForecastTap
 from optionsbeta.intelligence.forecast_types import (
@@ -1683,3 +1684,131 @@ def test_deadline_aware_conservative_admission() -> None:
         pricing_worker.try_enqueue(request, late, observed=observed_inputs(request, late)) is False
     )
     assert "pricing deadline cannot cover remaining work" in pricing_worker.stats.rejection_reasons
+
+
+def test_crr_and_router_reject_unsupported_pricing_conditions() -> None:
+    with pytest.raises(PricingRejected, match="non-American"):
+        price_crr_american(european_input())
+    with pytest.raises(PricingRejected, match="unsupported risk-free rate"):
+        price_crr_american(american_input(risk_free_rate=Decimal("-0.01")))
+    with pytest.raises(PricingRejected, match="unsupported settlement"):
+        build_pricing_input(
+            contract=american_contract(settlement_type=SettlementType.CASH),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            valuation_timestamp_ns=VALUATION,
+            config=pricing_config(),
+        )
+    with pytest.raises(PricingRejected, match="unsupported contract multiplier"):
+        build_pricing_input(
+            contract=american_contract(contract_multiplier=10),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            valuation_timestamp_ns=VALUATION,
+            config=pricing_config(),
+        )
+
+
+def _identity_batch():
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    clock = ReplayClock(request.cutoff_ns)
+    health = _health_for(request)
+    _publish_complete(request, forecasting, health, fence, registry, clock)
+    pricing_worker, published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=clock,
+    )
+    batch = pricing_worker.compute_batch(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+        kronos=True,
+        chronos=True,
+    )
+    return forecasting, request, health, clock, pricing_worker, published, batch
+
+
+def test_valid_batch_rejects_omitted_horizon() -> None:
+    _forecasting, _request, _health, _clock, _worker, _published, batch = _identity_batch()
+    assert batch.valid
+    dropped = batch.expected_horizons[-1]
+    payload = batch.model_dump()
+    payload["scenarios"] = tuple(item for item in batch.scenarios if item.horizon_seconds != dropped)
+    payload["scenario_prices"] = tuple(
+        item
+        for item in batch.scenario_prices
+        if item.scenario_id in {scenario.scenario_id for scenario in payload["scenarios"]}
+    )
+    payload["comparisons"] = tuple(item for item in batch.comparisons if item.horizon_seconds != dropped)
+    with pytest.raises(ValidationError, match="complete expected horizon"):
+        PricingBatch.model_validate(payload)
+
+
+def test_publication_rejects_wrong_existing_direct_forecast() -> None:
+    _forecasting, request, health, _clock, pricing_worker, published, batch = _identity_batch()
+    wrong_id = next(item for item in batch.forecast_ids if item != batch.comparisons[0].direct_forecast_id)
+    mutated = batch.model_copy(
+        update={
+            "comparisons": tuple(
+                item.model_copy(update={"direct_forecast_id": wrong_id}) if item.horizon_seconds == batch.comparisons[0].horizon_seconds else item
+                for item in batch.comparisons
+            )
+        }
+    )
+    with pytest.raises(PricingRejected, match="direct forecast identity"):
+        pricing_worker.publish_batch(
+            request, mutated, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+    assert published.get(mutated.batch_id, request_mono_ns=request.mono_ns) is None
+
+
+def _advance_on_final_revalidation(pricing_worker, clock, advance_to_ns: int) -> None:
+    original = pricing_worker._revalidate_forecasts
+
+    def wrapped(*args, **kwargs):
+        inner = original(*args, **kwargs)
+        calls = {"n": 0}
+
+        def check(now_ns: int, now_mono_ns: int):
+            calls["n"] += 1
+            result = inner(now_ns, now_mono_ns)
+            if calls["n"] == 2:
+                clock.advance_to(advance_to_ns)
+            return result
+
+        return check
+
+    pricing_worker._revalidate_forecasts = wrapped  # type: ignore[method-assign]
+
+
+def test_publication_rejects_clock_advance_during_final_revalidation() -> None:
+    forecasting, request, health, clock, pricing_worker, published, batch = _identity_batch()
+    _ = (forecasting, health)
+    _advance_on_final_revalidation(pricing_worker, clock, request.cutoff_ns + 2_000_000_001)
+    with pytest.raises(PricingRejected, match="stale|decision_end|expired"):
+        pricing_worker.publish_batch(
+            request, batch, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+    assert published.get(batch.batch_id, request_mono_ns=request.mono_ns) is None
+
+
+def test_publication_rejects_decision_end_during_final_revalidation() -> None:
+    forecasting, request, health, clock, pricing_worker, published, batch = _identity_batch()
+    _ = (forecasting, health)
+    _advance_on_final_revalidation(pricing_worker, clock, american_contract().decision_end_ns)
+    with pytest.raises(PricingRejected, match="stale|decision_end|expired"):
+        pricing_worker.publish_batch(
+            request, batch, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+    assert published.get(batch.batch_id, request_mono_ns=request.mono_ns) is None
+

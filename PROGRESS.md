@@ -1,6 +1,50 @@
 # Project progress
 
+## December 16, 2026 — Phase 5 final targeted HOLD corrections submitted
+
+**Owner authorization:** proceed with the remaining Phase 5 corrections in independent review [PR #13 comment 7774890788](https://github.com/heyronith/options/pull/13#issuecomment-7774890788). Complete the remaining atomic publication, freshness, and forecast-identity corrections. Retain previously accepted functionality. Preserve the two-second freshness gate and existing risk controls. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
+
+This submission is not the independent production-engineering acceptance review. The author cannot count this record as that review. The remaining-calendar CRR American engine remains a candidate for the scoped V1 universe pending independent acceptance. Owner structural-engine approval is still required before merge. This correction does not authorize live orders, real persistence, or a production-acceptance claim of executable currency.
+
+### Final targeted HOLD findings resolved in this correction
+
+1. `PricingRegistry.publish` still holds the shared health lock. After the final forecast revalidation callback it resamples the paired clock, rechecks current health, and runs `_fresh` against the returned immutable forecasts and the new time. It does not invoke another expensive revalidation callback before stamp/commit. Deterministic tests advance the replay clock only during that final revalidation past the 2 s gate or `decision_end` and require no consumable publication.
+2. The same final commit validation uses the returned exact forecast records. Scenario horizons must match the expected set and complete 3x3 grid. Each scenario must carry the Kronos underlying-close and Chronos IV source IDs for that horizon. Each comparison must bind the Chronos observed-mid record’s target, model, contract, horizon, and premium. Membership of a wrong in-batch forecast ID is rejected. The model validator rejects a valid batch that omits a whole expected horizon.
+3. CRR remains the accepted remaining-calendar American candidate for V1 synthetic evaluation: 0DTE remaining contractual time, escrowed discrete-dividend approximation, lattice delta/gamma/theta, and nullable unstable Vega. Unsupported conditions fail closed: non-American CRR exercise, negative or non-finite rate, unknown dividends, double-counted yield/schedule, non-physical settlement, and multiplier other than 100. These checks do not change the accepted Vega algorithm. QuantLib date-level American remains reference-only. Theoretical marks are not executable bid/ask.
+
+### Scope retained
+
+Accepted Vega, occupancy cap 2 at 256 bars, deadline-aware admission, diagnostic-invalid storage, worker lifecycle fencing, lattice Gamma, and the 2 s gate are unchanged. No new numerical, model, or capacity sweep was run for the unchanged algorithm. Previously reported repeats remain the capacity evidence: 32-bar fully valid `8/8/8` and 256-bar fully valid `2/2/2` on the submitted narrowed-HOLD measurement, with earlier same-session variability and a 256-bar owner enqueue p95 of `212.919 ms`. Those figures are not capacity or hot-path certification. Carry-forward gates remain owner enqueue tail, real health/as-of, actual dividend-approximation validation, and real predictive/live gates.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 294 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 303 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 production-engineering acceptance is requested for this focused correction head. Do not merge. G1, real-data accuracy, real persistence, real-money execution, and Phase 6 remain deferred.
+
 ## December 16, 2026 — Phase 5 narrowed HOLD corrections submitted
+
 
 **Owner authorization:** resolve the three remaining findings in independent Phase 5 narrowed HOLD [PR #13 comment 7773644569](https://github.com/heyronith/options/pull/13#issuecomment-7773644569). Preserve existing dependencies, models, risk limits, and the two-second freshness gate. Do not reopen the accepted Gamma or worker-lifecycle work. **No merge, G1 investigation, real-data persistence, live trading, or Phase 6.**
 
