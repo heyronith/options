@@ -68,7 +68,11 @@ The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthe
 
 ## Phase 4 status
 
-Plan accepted by independent review [comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865) at `dc1d07a`. The quality-first amendment was independently accepted at [PR #11 comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532) and merged (`08ca119`). Expanded candidate feasibility was accepted at [PR #10 comment 7758427643](https://github.com/heyronith/options/pull/10#issuecomment-7758427643). Operational 4K selection is submitted on `phase-04-forecast-impl` / [PR #10](https://github.com/heyronith/options/pull/10) for final Phase 4 acceptance; it is not independently accepted by this status line. Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`. G1 remains deferred. No real-data persistence, live trading, or Phase 5. Measured pins, hashes, leakage tests, CPU/MPS numbers, and the 2 s publication benchmark are in [PROGRESS.md](PROGRESS.md) and [PHASE4_PLAN.md](PHASE4_PLAN.md).
+**Phase 4 synthetic engineering COMPLETE** — independently accepted at [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) on exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09` and merged (`0c50618`) after owner authorization. Plan ACCEPT remains [PR #9 comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865); amendment ACCEPT remains [PR #11 comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532). Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`. G1 and real-data accuracy remain deferred. No real-data persistence or live trading. Measured pins, hashes, leakage tests, CPU/MPS numbers, and the 2 s publication benchmark are in [PROGRESS.md](PROGRESS.md) and [PHASE4_PLAN.md](PHASE4_PLAN.md).
+
+## Phase 5 status
+
+[PHASE5_PLAN.md](PHASE5_PLAN.md) is submitted for independent review. Plan only: OpenGreeks / QuantLib pricing, Greeks, and joint scenarios on synthetic inputs, plus Phase 4 review carry-forwards before pricing consumers. No implementation until plan ACCEPT and explicit owner authorization. G1 and real-data accuracy remain deferred. No real-data persistence, live trading, or Phase 6.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

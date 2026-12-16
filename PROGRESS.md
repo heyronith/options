@@ -1,5 +1,53 @@
 # Project progress
 
+## December 15, 2026 — Phase 4 merged; Phase 5 pricing/scenario plan submitted
+
+**Owner authorization:** accept independent Phase 4 review [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889); merge PR #10 at exact accepted head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`; mark Phase 4 synthetic engineering complete; prepare the Phase 5 OpenGreeks / QuantLib / pricing / Greeks / joint-scenario plan; incorporate review carry-forwards; preserve cumulative integration validation; submit the Phase 5 plan for independent review **before** implementation. **G1 and real-data accuracy remain deferred. No real-data persistence or live trading.**
+
+### Phase 4 close
+
+PR #10 merged at `0c5061892d904e05c5f1ef1ac47af59208c15195`. The merge parents are `08ca119` and accepted head `0e313a0`. Independent review accepted scoped Phase 4 synthetic engineering (4A–4K) and recommended owner-authorized merge. Kronos-mini MPS + Chronos-2 MPS remains the provisional feasible operational baseline, not a globally optimal or predictive claim. Larger retained research challengers stay local. Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`.
+
+Carry-forwards from the accepted review, binding before pricing consumers:
+
+- version inference policy, including requested max path length; do not mix single-horizon and 15-step identities
+- evaluate the operational multi-horizon path with the identical policy on committed replay
+- treat a request as complete only after every expected forecast record is present
+- keep original compute provenance separate from reuse/publication
+- real use later needs paired as-of timestamps and fresh owner health
+- measure full pipeline/admission under load; Phase 4 `n=8` is not capacity certification
+
+### Phase 5 plan
+
+This branch is **plan only**. [PHASE5_PLAN.md](PHASE5_PLAN.md) is submitted for independent review. No OpenGreeks/QuantLib install, lock change, or pricing implementation.
+
+Read-only public-source check (2026-12-15):
+
+- OpenGreeks PyPI `0.2.0`, MIT, Python `>=3.9`, ARM64 wheel `opengreeks-0.2.0-cp39-abi3-macosx_11_0_arm64.whl` SHA-256 `7379af064ace12513a9a945ea8757e5a2fe231f6b77abf175994f2353a457b8e`. European Black-76 / BS / BSM only. Source HEAD observed `844f3175cf72ef228ae880cc86e936344161339b`. Vendor speed/parity claims are not local measurements.
+- QuantLib Python PyPI `1.44`, BSD-3-Clause, tag `v1.44` commit `ab4cb476d35f7275834bc05b47d1324403d1823b`, ARM64 wheel `quantlib-1.44-cp39-abi3-macosx_11_0_arm64.whl` SHA-256 `202a97b6363718d4dcb6b0e5727a9f6c309ddeafb1a1d02f3e1d30060f187da3`. Evaluation date is date-level. Intraday remaining-time fidelity is unverified. Pricing must stay off the quote/order hot path.
+
+### Plan-branch validation
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast pytest -q
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage --extra forecast pytest -q
+# 259 passed, 10 skipped (8 local-weight tests + 2 live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+# defaults: forecasting.enabled=false, Kronos-mini, chronos-2, orders/live/real persistence off
+```
+
+No OpenGreeks or QuantLib install. No Phase 5 implementation. Independent review is required before merge of this plan PR.
+
 ## December 15, 2026 — Phase 4 operational selection submitted for final acceptance
 
 **Owner authorization:** accept expanded candidate compatibility and 4H–4J benchmark evidence; complete remaining Phase 4 requirements in [PR #10 comment 7758427643](https://github.com/heyronith/options/pull/10#issuecomment-7758427643). Evaluate single-pass multi-horizon inference and underlying-forecast reuse. Benchmark only Kronos-base MPS + Chronos-3 Large CPU, Kronos-base MPS + Chronos-3 Base CPU, and Kronos-base MPS + Chronos-2 MPS. After provisional selection, delete unused/disqualified weights, redundant caches and temporary benchmark files. Submit for final Phase 4 acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
