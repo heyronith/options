@@ -15,12 +15,15 @@ from optionsbeta.core.clock import Clock, SystemClock
 from optionsbeta.intelligence.baselines import baseline_forecasts, underlying_closes
 from optionsbeta.intelligence.chronos_engine import ChronosEngine
 from optionsbeta.intelligence.errors import ForecastError, ForecastRejected, ForecastUnavailable
+from optionsbeta.intelligence.forecast_batch import require_complete_operational_batch
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_tap import ForecastTap
 from optionsbeta.intelligence.forecast_types import (
     Forecast,
     ForecastRequest,
     TargetKind,
+    apply_operational_policy,
+    operational_max_path_length,
     require_trusted_fixture_request,
 )
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
@@ -146,6 +149,8 @@ class ForecastWorker:
                         update={
                             "generated_timestamp_ns": generated_ns,
                             "generated_mono_ns": generated_mono_ns,
+                            "reuse_timestamp_ns": generated_ns,
+                            "reuse_mono_ns": generated_mono_ns,
                         }
                     )
                     for item in rebind_underlying_forecasts(cached, request)
@@ -264,7 +269,19 @@ class ForecastWorker:
                     )
                     for item in premium_outputs
                 )
-        return tuple(outputs)
+        max_path = operational_max_path_length(
+            self._config.horizons_seconds, self._config.candle_interval_seconds
+        )
+        stamped = tuple(
+            apply_operational_policy(item, request, max_path_length=max_path) for item in outputs
+        )
+        return require_complete_operational_batch(
+            stamped,
+            request,
+            self._config,
+            kronos=self._kronos is not None,
+            chronos=self._chronos is not None,
+        )
 
     def _kronos_horizons(
         self,
@@ -360,15 +377,14 @@ class ForecastWorker:
         now_ns = self._clock.utc_now_ns()
         now_mono_ns = self._clock.monotonic_ns()
         digest = request.input_digest()
-        for forecast in forecasts:
-            self._registry.publish(
-                forecast,
-                health=health,
-                now_ns=now_ns,
-                now_mono_ns=now_mono_ns,
-                expected_digest=digest,
-                request=request,
-            )
+        self._registry.publish_batch(
+            forecasts,
+            health=health,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+            expected_digest=digest,
+            request=request,
+        )
 
     def _run(self) -> None:
         while not self._stop.is_set():

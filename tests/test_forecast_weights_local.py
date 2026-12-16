@@ -64,6 +64,7 @@ def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
         k1 = kronos.forecast(
             request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
         )
+        assert k1.inference_policy.value == "single_horizon_v1"
         k2 = kronos.forecast(
             request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
         )
@@ -132,6 +133,12 @@ def test_single_pass_multi_horizon_timestamps_and_repeat_consistency() -> None:
         request, grids, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
     )
     assert {item.horizon_seconds for item in first} == set(config.horizons_seconds)
+    single = kronos.forecast(
+        request, grids[0], generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
+    assert first[0].inference_policy.value == "operational_max_path_v1"
+    assert first[0].max_path_length == 15
+    assert single.forecast_id != first[0].forecast_id
     for left, right, grid in zip(first, second, grids, strict=True):
         assert left.target_timestamp_ns == grid.target_timestamp_ns
         assert left.forecast_id == right.forecast_id

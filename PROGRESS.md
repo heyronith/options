@@ -1,5 +1,81 @@
 # Project progress
 
+## December 15, 2026 — Phase 5 5A–5H submitted for independent acceptance
+
+**Owner authorization:** accept independent Phase 5 plan review [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378); merge PR #12 at exact accepted head `acfb4b7185e41903542f248270829b538bf91c28`; implement 5A–5H with the review clarifications; authorize pinned OpenGreeks/QuantLib installs; complete numerical, Greek, American/dividend, intraday time, joint-scenario, and cumulative benchmark validation; submit for independent Phase 5 acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 6.**
+
+### Plan merge
+
+PR #12 merged at `0aef8510b83440b1d87cdeab3e93f58567b10808`. Merge parents are `0c50618` and accepted plan head `acfb4b7`. Implementation is on `phase-05-pricing`. Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, Kronos-mini / Chronos-2, and `pricing.risk_free_rate=null`.
+
+### Binding review clarifications implemented
+
+1. Economic maturity uses Actual365Fixed remaining **calendar** nanoseconds, including nights/weekends. `decision_end_ns` is a trading/repricing eligibility boundary, not contractual maturity. No price at or after `decision_end`. Remaining-session time is a labeled proxy, not the year fraction.
+2. QuantLib Python 1.44 wheel: `ql.Date(14, 12, 2026, 10, 0, 0)` raises `QuantLib was not compiled with intraday support`. Same-calendar-day American 0DTE fails closed. Multi-day American uses QuantLib date-level Actual365Fixed and persists independent remaining-calendar T separately. European OpenGreeks is comparison only and is not substituted for American contracts.
+3. Inference identity now versions `single_horizon_v1` vs `operational_max_path_v1` and max path length. Mixed-policy registry publication fails closed. Operational worker publishes an atomic complete batch. Pricing handoff requires the exact expected model/target/horizon/contract/policy set, same run/domain/health epoch/cutoff, and actual monotonic freshness at handoff and publication. Compute, reuse, and publication stamps are stored separately. Weighted committed replay uses the operational 15-step worker path.
+4. Joint scenarios are an unweighted 3×3 spot/IV cross-grid at the actual shared target timestamp. Scenario prices use remaining economic maturity and the remaining dated dividend schedule at the target. Direct Chronos observed-mid stays a separate comparison. No probability weights, averaging, or invented bid/ask. Queue item/byte bounds, scenario-count bound, and a bounded result cache are configured.
+5. Pins/licenses/ARM64 wheels installed and measured locally. CI has a pricing-enabled offline lane. Default pricing stays off.
+
+### Pins and install
+
+```text
+uv lock --python 3.12.13
+uv sync --extra dev --extra storage --extra forecast --extra pricing --locked
+```
+
+Observed local CPython 3.12.13 ARM64:
+
+| Package | Version | License | Wheel | SHA-256 |
+|---|---|---|---|---|
+| opengreeks | 0.2.0 | MIT | `opengreeks-0.2.0-cp39-abi3-macosx_11_0_arm64.whl` | `7379af064ace12513a9a945ea8757e5a2fe231f6b77abf175994f2353a457b8e` |
+| QuantLib | 1.44 | BSD-3-Clause | `quantlib-1.44-cp39-abi3-macosx_11_0_arm64.whl` | `202a97b6363718d4dcb6b0e5727a9f6c309ddeafb1a1d02f3e1d30060f187da3` |
+
+Linux CI wheels are also locked: OpenGreeks manylinux x86_64 `bb832b3bfeaa89d9b4bd698d738d44a69eff1e7006ee84ec9cc49f3cd3d8bd21`; QuantLib manylinux x86_64 `60394d8c7f39a9c84a96da509c099e5f84fee50bf6b660fcf9515703fa4abb9b`. See [config/pricing_pins.yaml](config/pricing_pins.yaml).
+
+### Measured numerical evidence (synthetic; not vendor claims)
+
+Independent Hull-style call `S=42,K=40,T=0.5,r=0.10,σ=0.20,q=0`: `4.759422392871535`. OpenGreeks matched the independent remaining-calendar European reference and converted Greeks on the synthetic multi-day fixture: delta `0.5145247555484618`, raw vega `4.46718032681304`, raw theta/year `-46.99067174347016`.
+
+American FD ATM call, valuation 2026-12-14 10:00 ET, contractual expiry 2026-12-18 23:59 ET, `r=0.05`, `σ=0.25`, zero yield: NPV `1.0714969342712122`. Grid 50/200/400: `1.0732723644057047` / `1.0714969342712122` / `1.0714109071374422`; `|200-400|=8.60e-05`. Same-date QuantLib European analytic comparison is within `0.01`. OpenGreeks remaining-calendar European mark on the same inputs was `1.1488072307276715` because remaining-calendar T `0.01255517503805175` differs from QuantLib date-level T `0.010958904109589041`. Remaining-session proxy T is `0.000684931506849315`. American FD delta/gamma/theta: `0.5136419199091768` / `0.1523678219693681` / `-53.51014069946035`. American vega/rho from documented bump-and-reprice: `4.1743599996513225` / `0.5511642751754309`. Independent American spot/vol/rate bumps match those delta/gamma/vega/rho signs and values within recorded test tolerances. Deep ITM American put remains at least the same-date QuantLib European put. Discrete `$1` dividend on 2026-12-16 lowered the American call. Scenario remaining-schedule drops a dividend whose ex-time is after cutoff and before the 60 s target. Near-zero IV `0.0001` prices on both engines. 0DTE American raised `QuantLib American 0DTE/intraday remaining time is unsupported`.
+
+### Cumulative / pipeline measurements
+
+Weighted freeze→forecast→price, 32 bars, one contract: 45 forecasts, 45 unweighted scenarios, full-batch price `61.58 ms`, owner enqueue+bus `2.95 ms`, RSS `1097.67 MB`, theoretical mark `1.5312368840120636`. Kronos-mini MPS + Chronos-2 MPS. Structural mark and direct Chronos observed-mid remain separate.
+
+`scripts/benchmark_pricing_pipeline.py`, 8-contract refresh, 2 s handoff and publication gate, scenario NPV without per-scenario Greek bumps; base mark still computes Greeks:
+
+| Context | Forecast batch | Forecast completed/stale | Pricing n / stale | Pricing p50 | RSS |
+|---|---|---|---|---|---|
+| 32 | 420.06 ms | 8 / 0 | 8 / 0 | 115.25 ms | 1045 MB |
+| 256 | 670.77 ms | 8 / 0 | 2 / 6 | 542.86 ms | 1047 MB |
+
+256-bar 8-contract full scenario pricing did **not** keep all contracts inside the 2 s handoff/publication gate. That is a measured capacity limit, not a certification. Proposed architecture latency targets remain unmeasured as targets. These numbers are this submission’s local measurement, not a capacity claim.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 276 passed, 11 skipped (9 weighted + 2 live R2)
+weighted local suite including operational replay and freeze→forecast→price
+# 285 passed, 2 skipped (live R2)
+index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Independent Phase 5 acceptance is requested. This implementation is not that review. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
 ## December 15, 2026 — Phase 4 merged; Phase 5 pricing/scenario plan submitted
 
 **Owner authorization:** accept independent Phase 4 review [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889); merge PR #10 at exact accepted head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`; mark Phase 4 synthetic engineering complete; prepare the Phase 5 OpenGreeks / QuantLib / pricing / Greeks / joint-scenario plan; incorporate review carry-forwards; preserve cumulative integration validation; submit the Phase 5 plan for independent review **before** implementation. **G1 and real-data accuracy remain deferred. No real-data persistence or live trading.**

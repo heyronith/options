@@ -1,0 +1,697 @@
+"""Phase 5 numerical, Greek, American, dividend, 0DTE, and scenario tests. Synthetic only."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+import QuantLib as ql
+from forecast_support import synthetic_request
+from pricing_support import (
+    DECISION_END,
+    MULTI_DAY_EXPIRY,
+    VALUATION,
+    ZERO_DTE_EXPIRY,
+    american_contract,
+    american_input,
+    european_input,
+    pricing_config,
+)
+
+from optionsbeta.config import load_config
+from optionsbeta.core.clock import ReplayClock
+from optionsbeta.intelligence.forecast_registry import ForecastRegistry
+from optionsbeta.intelligence.forecast_tap import ForecastTap
+from optionsbeta.intelligence.forecast_types import (
+    Forecast,
+    InferencePolicy,
+    PointKind,
+    QuantileKind,
+    TargetKind,
+)
+from optionsbeta.intelligence.forecast_worker import ForecastWorker
+from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
+from optionsbeta.market_data.sessions import instant
+from optionsbeta.pricing.errors import PricingRejected
+from optionsbeta.pricing.greeks import bump_greeks
+from optionsbeta.pricing.handoff import take_complete_forecast_batch
+from optionsbeta.pricing.opengreeks_engine import price_european
+from optionsbeta.pricing.quantlib_engine import american_price, price_american, quantlib_session
+from optionsbeta.pricing.reference import black_scholes_merton_greeks, black_scholes_merton_price
+from optionsbeta.pricing.router import build_pricing_input, price_contract
+from optionsbeta.pricing.scenarios import generate_joint_scenarios
+from optionsbeta.pricing.timeconv import actual365_year_fraction, time_to_expiry
+from optionsbeta.pricing.types import DividendEvent, PricingInput
+from pydantic import ValidationError
+from optionsbeta.pricing.worker import PricingWorker
+
+ROOT = Path(__file__).resolve().parents[1]
+HULL = dict(spot=42.0, strike=40.0, time_years=0.5, rate=0.10, volatility=0.20, dividend_yield=0.0)
+
+
+def test_independent_hull_reference_and_opengreeks_parity() -> None:
+    reference = black_scholes_merton_price("c", **HULL)
+    assert abs(reference - 4.759422) < 1e-5
+    clocks = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+    )
+    result = price_european(european_input(spot="42", strike="40", iv="0.20", risk_free_rate="0.10"))
+    # The live fixture uses remaining calendar T, not Hull's 0.5 year example.
+    live_ref = black_scholes_merton_price(
+        "c",
+        42.0,
+        40.0,
+        float(clocks.economic_maturity_years),
+        0.10,
+        0.20,
+        0.0,
+    )
+    assert result.valid
+    assert abs(float(result.theoretical_price) - live_ref) < 1e-8
+    put = black_scholes_merton_price("p", **HULL)
+    call = reference
+    parity = call - put
+    expected = HULL["spot"] * (2.718281828459045 ** (-HULL["dividend_yield"] * HULL["time_years"])) - HULL[
+        "strike"
+    ] * (2.718281828459045 ** (-HULL["rate"] * HULL["time_years"]))
+    assert abs(parity - expected) < 1e-10
+    assert call >= max(HULL["spot"] - HULL["strike"], 0.0)
+    assert put >= max(HULL["strike"] - HULL["spot"], 0.0)
+
+
+def test_opengreeks_greeks_match_independent_bumps_and_units() -> None:
+    inp = european_input()
+    result = price_european(inp)
+    ref = black_scholes_merton_greeks(
+        "c",
+        float(inp.spot),
+        float(inp.strike),
+        float(inp.economic_maturity_years),
+        float(inp.risk_free_rate),
+        float(inp.iv),
+        0.0,
+    )
+    bumps = bump_greeks(
+        lambda **kw: black_scholes_merton_price("c", kw["spot"], kw["strike"], kw["time_years"], kw["rate"], kw["volatility"], kw["dividend_yield"]),
+        spot=float(inp.spot),
+        strike=float(inp.strike),
+        time_years=float(inp.economic_maturity_years),
+        rate=float(inp.risk_free_rate),
+        volatility=float(inp.iv),
+        dividend_yield=0.0,
+    )
+    assert result.delta.unit == "per_1.00_underlying"
+    assert result.gamma.unit == "per_1.00_underlying_squared"
+    assert abs(float(result.delta.value) - ref["delta"]) < 1e-8
+    assert abs(float(result.gamma.value) - ref["gamma"]) < 1e-8
+    assert abs(float(result.vega_per_unit_vol.value) - ref["vega"]) < 1e-6
+    assert abs(float(result.vega_per_vol_point.value) - ref["vega"] * 0.01) < 1e-8
+    assert abs(float(result.rho_per_unit_rate.value) - ref["rho"]) < 1e-6
+    assert abs(float(result.rho_per_percent.value) - ref["rho"] * 0.01) < 1e-8
+    assert abs(float(result.theta_per_year.value) - ref["theta"]) < 1e-5
+    assert abs(float(result.theta_per_calendar_day.value) - ref["theta"] / 365.0) < 1e-7
+    assert bumps["delta"] is not None and abs(bumps["delta"] - ref["delta"]) < 1e-4
+    assert bumps["gamma"] is not None and abs(bumps["gamma"] - ref["gamma"]) < 1e-3
+    assert bumps["vega"] is not None and abs(bumps["vega"] - ref["vega"]) < 1e-3
+    assert bumps["theta_year"] is not None
+    # Passage of time: remaining maturity shrinks, call value falls for this ATM case.
+    assert bumps["theta_year"] < 0
+    assert ref["theta"] < 0
+
+
+def test_invalid_iv_and_elapsed_time_fail_closed() -> None:
+    with pytest.raises(Exception):
+        european_input(iv="0")
+    with pytest.raises(PricingRejected, match="decision_end"):
+        time_to_expiry(
+            valuation_timestamp_ns=DECISION_END,
+            decision_end_ns=DECISION_END,
+            contractual_expiration_ns=MULTI_DAY_EXPIRY,
+        )
+    with pytest.raises(PricingRejected, match="elapsed"):
+        actual365_year_fraction(VALUATION, VALUATION)
+
+
+def test_calendar_year_fraction_includes_weekend_not_session_seconds() -> None:
+    friday = instant(date(2026, 12, 18), 16, 0)
+    monday = instant(date(2026, 12, 21), 16, 0)
+    years = actual365_year_fraction(friday, monday)
+    assert years == Decimal(3) / Decimal(365)
+    session_seconds = Decimal(6 * 3600 + 30 * 60)  # not used
+    assert years != session_seconds / Decimal(365 * 24 * 3600)
+    clocks = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+    )
+    assert clocks.economic_maturity_years != clocks.remaining_session_proxy_years
+    assert clocks.remaining_session_proxy_id.startswith("remaining_session")
+    assert clocks.quantlib_date_level_years != clocks.economic_maturity_years
+
+
+def test_american_bounds_dividends_and_zero_dte_fail_closed() -> None:
+    call = price_american(american_input())
+    euro = price_european(american_input())
+    assert call.valid
+    assert call.theoretical_price >= call.intrinsic
+    assert call.delta.value is not None
+    assert call.gamma.value is not None
+    assert call.theta_per_year.value is not None
+    assert call.vega_per_unit_vol.value is not None
+    assert call.rho_per_unit_rate.value is not None
+    assert call.vega_per_unit_vol.source == "documented_bump_and_reprice"
+    with quantlib_session(date(2026, 12, 14)):
+        spot = ql.SimpleQuote(100.0)
+        rate = ql.FlatForward(ql.Date(14, 12, 2026), 0.05, ql.Actual365Fixed())
+        dividend = ql.FlatForward(ql.Date(14, 12, 2026), 0.0, ql.Actual365Fixed())
+        vol = ql.BlackConstantVol(ql.Date(14, 12, 2026), ql.NullCalendar(), 0.25, ql.Actual365Fixed())
+        process = ql.BlackScholesMertonProcess(
+            ql.QuoteHandle(spot),
+            ql.YieldTermStructureHandle(dividend),
+            ql.YieldTermStructureHandle(rate),
+            ql.BlackVolTermStructureHandle(vol),
+        )
+        european = ql.VanillaOption(
+            ql.PlainVanillaPayoff(ql.Option.Call, 100.0),
+            ql.EuropeanExercise(ql.Date(18, 12, 2026)),
+        )
+        european.setPricingEngine(ql.AnalyticEuropeanEngine(process))
+        ql_european = european.NPV()
+    # Same QuantLib date-level maturity: no-dividend American call ≈ European.
+    assert abs(float(call.theoretical_price) - ql_european) < 0.01
+    # OpenGreeks remaining-calendar T is a different documented convention.
+    assert abs(float(call.theoretical_price) - float(euro.theoretical_price)) > 0.01
+    assert euro.engine_role == "european_comparison"
+    put = price_american(american_input(option_type="PUT", spot="80", strike="100"))
+    assert put.theoretical_price >= put.intrinsic
+    discrete = american_input(
+        dividend_yield=None,
+        dividend_schedule=(
+            DividendEvent(ex_timestamp_ns=instant(date(2026, 12, 16), 9, 30), amount="1.00"),
+        ),
+        dividend_assumption_version="synthetic-discrete-v1",
+    )
+    with_div = price_american(discrete)
+    assert with_div.theoretical_price < call.theoretical_price
+    payload = discrete.model_dump()
+    payload["dividend_yield"] = Decimal("0.01")
+    with pytest.raises(ValidationError, match="double-counted"):
+        PricingInput.model_validate(payload)
+    with pytest.raises(PricingRejected, match="double-counted"):
+        price_american(discrete.model_copy(update={"dividend_yield": Decimal("0.01")}))
+    zero = american_input(contractual_expiration_ns=ZERO_DTE_EXPIRY)
+    clocks = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=ZERO_DTE_EXPIRY,
+    )
+    assert clocks.same_calendar_day
+    with pytest.raises(PricingRejected, match="intraday"):
+        price_american(zero)
+    euro_0dte = price_european(
+        european_input(
+            contractual_expiration_ns=ZERO_DTE_EXPIRY,
+            time_to_expiry_years=clocks.economic_maturity_years,
+            economic_maturity_years=clocks.economic_maturity_years,
+            remaining_session_proxy_years=clocks.remaining_session_proxy_years,
+            remaining_session_ns=clocks.remaining_session_ns,
+        )
+    )
+    assert euro_0dte.valid
+    assert euro_0dte.engine_role == "european_comparison"
+
+
+def test_quantlib_settings_restore_and_grid_convergence() -> None:
+    before = ql.Settings.instance().evaluationDate
+    with pytest.raises(RuntimeError, match="boom"):
+        with quantlib_session(date(2026, 12, 14)):
+            raise RuntimeError("boom")
+    assert ql.Settings.instance().evaluationDate == before
+    coarse = american_price(american_input(), t_grid=50, x_grid=50)
+    fine = american_price(american_input(), t_grid=200, x_grid=200)
+    finer = american_price(american_input(), t_grid=400, x_grid=400)
+    assert abs(fine - finer) < abs(coarse - finer) or abs(fine - finer) < 1e-3
+    deep = price_american(american_input(spot="150", strike="100"))
+    otm = price_american(american_input(spot="50", strike="100"))
+    assert deep.theoretical_price >= deep.intrinsic
+    assert otm.theoretical_price >= 0
+    near_clocks = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=VALUATION + 2_000_000_000,
+        contractual_expiration_ns=VALUATION + 3_000_000_000,
+    )
+    near = price_european(
+        european_input(
+            contractual_expiration_ns=VALUATION + 3_000_000_000,
+            decision_end_ns=VALUATION + 2_000_000_000,
+            time_to_expiry_years=near_clocks.economic_maturity_years,
+            economic_maturity_years=near_clocks.economic_maturity_years,
+            remaining_session_proxy_years=near_clocks.remaining_session_proxy_years,
+            remaining_session_ns=near_clocks.remaining_session_ns,
+        )
+    )
+    assert near.valid
+
+
+def test_router_fail_closed_without_rate_or_dividends() -> None:
+    disabled = load_config(ROOT / "config" / "system.yaml").pricing
+    with pytest.raises(PricingRejected, match="disabled"):
+        build_pricing_input(
+            contract=american_contract(),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            valuation_timestamp_ns=VALUATION,
+            config=disabled,
+        )
+    missing_rate = pricing_config(risk_free_rate=None, rate_assumption_version=None)
+    with pytest.raises(PricingRejected, match="rate"):
+        build_pricing_input(
+            contract=american_contract(),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            valuation_timestamp_ns=VALUATION,
+            config=missing_rate,
+        )
+    missing_div = pricing_config(dividend_yield=None, dividend_assumption_version=None)
+    with pytest.raises(PricingRejected, match="dividend"):
+        build_pricing_input(
+            contract=american_contract(),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            valuation_timestamp_ns=VALUATION,
+            config=missing_div,
+        )
+    inp = build_pricing_input(
+        contract=american_contract(),
+        spot=Decimal("100"),
+        iv=Decimal("0.25"),
+        valuation_timestamp_ns=VALUATION,
+        config=pricing_config(),
+    )
+    structural, comparison = price_contract(inp)
+    assert structural.engine_role == "american_structural"
+    assert comparison is not None and comparison.engine_role == "european_comparison"
+    assert structural.contract_theoretical_price == structural.theoretical_price * 100
+
+
+def _quantile_forecast(request, *, model, target, instrument, horizon, values) -> Forecast:
+    from optionsbeta.intelligence.horizons import build_horizon_grid
+
+    grid = build_horizon_grid(
+        cutoff_ns=request.cutoff_ns,
+        candles=request.candles,
+        horizon_seconds=horizon,
+        interval_seconds=60,
+        expiration_ns=request.option_expiration_ns,
+    )
+    return Forecast(
+        forecast_id=f"{model}-{target.value}-{horizon}",
+        model_name=model,
+        model_version="synthetic",
+        model_revision="synthetic",
+        instrument_id=instrument,
+        contract_id=request.contract_id,
+        target_variable=target,
+        generated_timestamp_ns=request.cutoff_ns,
+        generated_mono_ns=request.mono_ns,
+        inference_policy=InferencePolicy.OPERATIONAL_MAX_PATH,
+        max_path_length=15,
+        compute_timestamp_ns=request.cutoff_ns,
+        compute_mono_ns=request.mono_ns,
+        input_cutoff_timestamp_ns=request.cutoff_ns,
+        input_bar_end_ns=grid.input_bar_end_ns,
+        target_timestamp_ns=grid.target_timestamp_ns,
+        horizon_seconds=horizon,
+        elapsed_to_target_ns=grid.elapsed_to_target_ns,
+        predicted_mean=values[1] if target is TargetKind.UNDERLYING_CLOSE else None,
+        predicted_median=values[1],
+        predicted_point=values[1],
+        point_kind=PointKind.SAMPLE_MEAN if target is TargetKind.UNDERLYING_CLOSE else PointKind.QUANTILE_0_5,
+        quantile_levels=(Decimal("0.1"), Decimal("0.5"), Decimal("0.9")),
+        quantile_values=values,
+        quantile_kind=QuantileKind.UNCALIBRATED_EMPIRICAL
+        if target is TargetKind.UNDERLYING_CLOSE
+        else QuantileKind.MODEL_QUANTILE,
+        inference_latency_ms=Decimal("0"),
+        valid_until_ns=grid.target_timestamp_ns,
+        valid_until_mono_ns=request.mono_ns + grid.elapsed_to_target_ns,
+        input_digest=request.input_digest(),
+        device="cpu",
+        option_expiration_ns=request.option_expiration_ns,
+        iv_unit=request.iv_unit,
+        synthetic=True,
+    )
+
+
+def test_joint_scenarios_are_unweighted_and_joined_on_target() -> None:
+    request = synthetic_request()
+    forecasts = []
+    for horizon in (60, 180, 300, 600, 900):
+        forecasts.append(
+            _quantile_forecast(
+                request,
+                model="Kronos-mini",
+                target=TargetKind.UNDERLYING_CLOSE,
+                instrument="SIM",
+                horizon=horizon,
+                values=(Decimal("99"), Decimal("100"), Decimal("101")),
+            )
+        )
+        forecasts.append(
+            _quantile_forecast(
+                request,
+                model="chronos-2",
+                target=TargetKind.IMPLIED_VOLATILITY,
+                instrument=request.contract_id,
+                horizon=horizon,
+                values=(Decimal("0.20"), Decimal("0.25"), Decimal("0.30")),
+            )
+        )
+    scenarios = generate_joint_scenarios(
+        tuple(forecasts),
+        symbol="SIM",
+        contract_id=request.contract_id,
+        kronos_model="Kronos-mini",
+        chronos_model="chronos-2",
+        horizon_seconds=60,
+    )
+    assert len(scenarios) == 9
+    assert all(item.probability_weight is None for item in scenarios)
+    assert {item.target_timestamp_ns for item in scenarios} == {forecasts[0].target_timestamp_ns}
+    future = american_input(
+        valuation_timestamp_ns=scenarios[0].target_timestamp_ns,
+        spot=scenarios[0].future_spot,
+        iv=scenarios[0].future_iv,
+    )
+    # Target remains before decision_end and contractual maturity.
+    priced = price_american(future)
+    assert priced.valid
+    remaining = time_to_expiry(
+        valuation_timestamp_ns=scenarios[0].target_timestamp_ns,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+    )
+    base = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+    )
+    assert remaining.economic_maturity_years < base.economic_maturity_years
+
+
+def test_pricing_handoff_requires_complete_fresh_batch() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = ForecastHealth(
+        epoch=1,
+        generation=request.generation,
+        stream_generation=request.stream_generation,
+        revision=request.revision,
+        clock_ok=True,
+        clock_domain=request.clock_domain,
+        run_id=request.run_id,
+        utc_ns=request.cutoff_ns,
+        mono_ns=request.mono_ns,
+    )
+    fence.publish(health)
+    worker = ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+        registry=registry,
+        health=fence,
+        kronos=None,
+        chronos=None,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    forecasts = worker.process_request(request)
+    registry.publish_batch(
+        forecasts[:-1],
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    with pytest.raises(PricingRejected, match="incomplete"):
+        take_complete_forecast_batch(
+            registry,
+            request,
+            forecasting=forecasting,
+            pricing=pricing,
+            kronos=False,
+            chronos=False,
+            now_ns=request.cutoff_ns,
+            now_mono_ns=request.mono_ns,
+        )
+    registry.publish_batch(
+        forecasts,
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    complete = take_complete_forecast_batch(
+        registry,
+        request,
+        forecasting=forecasting,
+        pricing=pricing,
+        kronos=False,
+        chronos=False,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+    )
+    assert len(complete) == len(forecasts)
+    pricing_worker = PricingWorker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    structural, comparison, scenarios, comparisons = pricing_worker.price_request(
+        request,
+        american_contract(),
+        spot=Decimal("100"),
+        iv=Decimal("0.25"),
+        kronos=False,
+        chronos=False,
+    )
+    assert structural.valid
+    assert comparison is not None
+    assert scenarios == ()
+    assert comparisons == ()
+    assert structural.theoretical_price is not None
+
+
+def test_american_greeks_match_independent_bumps() -> None:
+    inp = american_input()
+    result = price_american(inp)
+
+    def reprice(**kw: float) -> float:
+        return american_price(
+            inp.model_copy(
+                update={
+                    "spot": Decimal(str(kw["spot"])),
+                    "iv": Decimal(str(kw["volatility"])),
+                    "risk_free_rate": Decimal(str(kw["rate"])),
+                }
+            )
+        )
+
+    bumps = bump_greeks(
+        reprice,
+        spot=float(inp.spot),
+        strike=float(inp.strike),
+        time_years=float(
+            time_to_expiry(
+                valuation_timestamp_ns=inp.valuation_timestamp_ns,
+                decision_end_ns=inp.decision_end_ns,
+                contractual_expiration_ns=inp.contractual_expiration_ns,
+            ).quantlib_date_level_years
+        ),
+        rate=float(inp.risk_free_rate),
+        volatility=float(inp.iv),
+        dividend_yield=0.0,
+    )
+    assert bumps["delta"] is not None and abs(float(result.delta.value) - bumps["delta"]) < 5e-3
+    assert bumps["gamma"] is not None and abs(float(result.gamma.value) - bumps["gamma"]) < 5e-2
+    assert bumps["vega"] is not None and abs(float(result.vega_per_unit_vol.value) - bumps["vega"]) < 1e-6
+    assert bumps["rho"] is not None and abs(float(result.rho_per_unit_rate.value) - bumps["rho"]) < 1e-6
+    assert float(result.delta.value) > 0
+    assert float(result.gamma.value) > 0
+    assert float(result.vega_per_unit_vol.value) > 0
+    assert float(result.theta_per_year.value) < 0
+    assert result.vega_per_vol_point.unit == "per_0.01_volatility"
+    assert result.rho_per_percent.unit == "per_0.01_rate"
+
+
+def test_near_zero_iv_and_american_put_early_exercise() -> None:
+    euro = price_european(european_input(iv="0.0001"))
+    assert euro.valid
+    assert euro.theoretical_price is not None
+    american = price_american(american_input(iv="0.0001"))
+    assert american.valid
+    put = american_input(option_type="PUT", spot="70", strike="100")
+    american_put = price_american(put)
+    with quantlib_session(date(2026, 12, 14)):
+        spot = ql.SimpleQuote(70.0)
+        rate = ql.FlatForward(ql.Date(14, 12, 2026), 0.05, ql.Actual365Fixed())
+        dividend = ql.FlatForward(ql.Date(14, 12, 2026), 0.0, ql.Actual365Fixed())
+        vol = ql.BlackConstantVol(ql.Date(14, 12, 2026), ql.NullCalendar(), 0.25, ql.Actual365Fixed())
+        process = ql.BlackScholesMertonProcess(
+            ql.QuoteHandle(spot),
+            ql.YieldTermStructureHandle(dividend),
+            ql.YieldTermStructureHandle(rate),
+            ql.BlackVolTermStructureHandle(vol),
+        )
+        european = ql.VanillaOption(
+            ql.PlainVanillaPayoff(ql.Option.Put, 100.0),
+            ql.EuropeanExercise(ql.Date(18, 12, 2026)),
+        )
+        european.setPricingEngine(ql.AnalyticEuropeanEngine(process))
+        ql_european_put = european.NPV()
+    assert american_put.theoretical_price >= american_put.intrinsic
+    assert float(american_put.theoretical_price) + 1e-8 >= ql_european_put
+
+
+def test_scenario_path_drops_dividends_already_ex_at_target() -> None:
+    request = synthetic_request()
+    forecasts = []
+    for horizon in (60, 180, 300, 600, 900):
+        forecasts.append(
+            _quantile_forecast(
+                request,
+                model="Kronos-mini",
+                target=TargetKind.UNDERLYING_CLOSE,
+                instrument="SIM",
+                horizon=horizon,
+                values=(Decimal("99"), Decimal("100"), Decimal("101")),
+            )
+        )
+        forecasts.append(
+            _quantile_forecast(
+                request,
+                model="chronos-2",
+                target=TargetKind.IMPLIED_VOLATILITY,
+                instrument=request.contract_id,
+                horizon=horizon,
+                values=(Decimal("0.20"), Decimal("0.25"), Decimal("0.30")),
+            )
+        )
+        forecasts.append(
+            _quantile_forecast(
+                request,
+                model="chronos-2",
+                target=TargetKind.OBSERVED_MID,
+                instrument=request.contract_id,
+                horizon=horizon,
+                values=(Decimal("1.10"), Decimal("1.20"), Decimal("1.30")),
+            )
+        )
+    scenarios = generate_joint_scenarios(
+        tuple(forecasts),
+        symbol="SIM",
+        contract_id=request.contract_id,
+        kronos_model="Kronos-mini",
+        chronos_model="chronos-2",
+        horizon_seconds=60,
+    )
+    from optionsbeta.pricing.dividends import remaining_dividend_schedule
+    from optionsbeta.pricing.scenarios import direct_comparison
+
+    schedule = (
+        DividendEvent(ex_timestamp_ns=VALUATION + 30_000_000_000, amount="1.00"),
+        DividendEvent(ex_timestamp_ns=MULTI_DAY_EXPIRY - 1, amount="0.50"),
+    )
+    remaining_now = remaining_dividend_schedule(schedule, as_of_ns=VALUATION)
+    remaining_target = remaining_dividend_schedule(schedule, as_of_ns=scenarios[0].target_timestamp_ns)
+    assert len(remaining_now) == 2
+    assert remaining_target == (schedule[1],)
+    comparison = direct_comparison(
+        tuple(forecasts),
+        contract_id=request.contract_id,
+        chronos_model="chronos-2",
+        horizon_seconds=60,
+        structural=Decimal("1.07"),
+    )
+    assert comparison.averaged is False
+    assert comparison.direct_chronos_premium == Decimal("1.20")
+    assert comparison.structural_theoretical == Decimal("1.07")
+
+
+def test_pricing_publication_rechecks_freshness() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = ForecastHealth(
+        epoch=1,
+        generation=request.generation,
+        stream_generation=request.stream_generation,
+        revision=request.revision,
+        clock_ok=True,
+        clock_domain=request.clock_domain,
+        run_id=request.run_id,
+        utc_ns=request.cutoff_ns,
+        mono_ns=request.mono_ns,
+    )
+    fence.publish(health)
+    worker = ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+        registry=registry,
+        health=fence,
+        kronos=None,
+        chronos=None,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    registry.publish_batch(
+        worker.process_request(request),
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+
+    class StepClock:
+        def __init__(self, start_utc: int) -> None:
+            self._utc = start_utc
+            self._mono = 0
+            self._calls = 0
+
+        def utc_now_ns(self) -> int:
+            self._calls += 1
+            if self._calls > 2:
+                return self._utc
+            return self._utc
+
+        def monotonic_ns(self) -> int:
+            self._calls += 1
+            if self._calls >= 4:
+                return 3_000_000_000
+            return 0
+
+    pricing_worker = PricingWorker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        clock=StepClock(request.cutoff_ns),
+    )
+    with pytest.raises(PricingRejected, match="stale"):
+        pricing_worker.price_request(
+            request,
+            american_contract(),
+            spot=Decimal("100"),
+            iv=Decimal("0.25"),
+            kronos=False,
+            chronos=False,
+        )

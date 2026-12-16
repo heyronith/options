@@ -73,6 +73,8 @@ def rebind_underlying_forecasts(
             contract_id=request.contract_id,
             clock_domain=request.clock_domain,
             revision=request.revision,
+            inference_policy=forecast.inference_policy,
+            max_path_length=forecast.max_path_length,
         )
         rebound.append(
             forecast.model_copy(

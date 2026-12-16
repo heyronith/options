@@ -1,13 +1,13 @@
 # Phase 5 plan — OpenGreeks, QuantLib, pricing, Greeks, joint scenarios
 
-**Status:** submitted for independent review. Plan only.  
-**Phase 4 close:** independent ACCEPT [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) at exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`. Owner authorized merge. Merge commit `0c5061892d904e05c5f1ef1ac47af59208c15195`. Phase 4 synthetic engineering is complete.  
-**This PR:** Phase 5 implementation plan only. No pricing code, no lock change, no library install.  
+**Status:** independently accepted at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378) on `acfb4b7` and merged (`0aef851`). 5A–5H synthetic implementation is submitted for independent acceptance.
+**Phase 4 close:** independent ACCEPT [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) at exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`. Owner authorized merge. Merge commit `0c5061892d904e05c5f1ef1ac47af59208c15195`. Phase 4 synthetic engineering is complete.
+**Implementation:** 5A–5H on `phase-05-pricing`. Defaults remain `pricing.enabled=false` and `risk_free_rate=null`.
 **G1 and real-data accuracy remain deferred.** No real-data persistence, live trading, or Phase 6.
 
 This plan does not authorize opportunity scoring, paper orders, real persistence, authenticated Webull collection, calibrated trade probabilities, or default-model changes. `forecasting.enabled` stays `false`. Defaults remain Kronos-mini / Chronos-2.
 
-Read-only public-source check: **2026-12-15**. No OpenGreeks or QuantLib package was installed for this plan.
+Read-only public-source check: **2026-12-15**. Implementation later installed the pinned OpenGreeks and QuantLib wheels under explicit owner authorization. Measured hashes and numerical evidence are in [PROGRESS.md](PROGRESS.md).
 
 ---
 
@@ -130,7 +130,7 @@ pricing:
   engine_preference: quantlib_american
   european_comparison: opengreeks_bsm
   day_count: Actual365Fixed
-  year_fraction_basis: remaining_session_ns
+  year_fraction_basis: actual365fixed_remaining_calendar_ns
   risk_free_rate: null
   dividend_assumption: fail_closed
 ```
@@ -223,4 +223,4 @@ No Phase 6 work.
 
 ## 10. Review request
 
-Independent review is requested on this plan only. Implementation starts only after ACCEPT and explicit owner authorization. This document is not that review.
+Independent plan review accepted this document at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378). Owner authorized merge of the exact plan head and 5A–5H implementation. Independent Phase 5 acceptance is now requested for the implementation. This document is not that review. Measured results, the QuantLib 0DTE fail-closed result, and the 256-bar 2 s handoff limitation are in [PROGRESS.md](PROGRESS.md).

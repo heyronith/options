@@ -29,6 +29,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.forecasting.enabled is False
     assert config.forecasting.kronos_model == "Kronos-mini"
     assert config.forecasting.chronos_model == "chronos-2"
+    assert config.pricing.enabled is False
+    assert config.pricing.risk_free_rate is None
 
 
 @pytest.mark.parametrize(
