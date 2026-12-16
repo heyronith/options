@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -14,10 +14,16 @@ from optionsbeta.config import ForecastingConfig
 from optionsbeta.core.clock import Clock, SystemClock
 from optionsbeta.intelligence.baselines import baseline_forecasts, underlying_closes
 from optionsbeta.intelligence.chronos_engine import ChronosEngine
-from optionsbeta.intelligence.errors import ForecastError, ForecastRejected
+from optionsbeta.intelligence.errors import ForecastError, ForecastRejected, ForecastUnavailable
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_tap import ForecastTap
-from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, TargetKind
+from optionsbeta.intelligence.forecast_types import (
+    Forecast,
+    ForecastRequest,
+    TargetKind,
+    revalidate_request,
+)
+from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.intelligence.horizons import build_horizon_grid
 from optionsbeta.intelligence.kronos_engine import KronosEngine
 from optionsbeta.intelligence.leakage import reject_leaky_request
@@ -30,8 +36,9 @@ class WorkerStats:
     timed_out: int = 0
     failed: int = 0
     stale_fenced: int = 0
-    queue_wait_ms: list[float] = field(default_factory=list)
-    inference_ms: list[float] = field(default_factory=list)
+    unavailable: int = 0
+    queue_wait_ms: deque[float] = field(default_factory=lambda: deque(maxlen=256))
+    inference_ms: deque[float] = field(default_factory=lambda: deque(maxlen=256))
 
 
 class ForecastWorker:
@@ -41,41 +48,53 @@ class ForecastWorker:
         config: ForecastingConfig,
         tap: ForecastTap,
         registry: ForecastRegistry,
+        health: ForecastHealthFence,
         kronos: KronosEngine | None,
         chronos: ChronosEngine | None,
         clock: Clock | None = None,
-        generation_probe: Callable[[], tuple[int, int, bool]] | None = None,
     ) -> None:
         self._config = config
         self._tap = tap
         self._registry = registry
+        self._health = health
         self._kronos = kronos
         self._chronos = chronos
         self._clock = clock or SystemClock()
-        self._generation_probe = generation_probe
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.stats = WorkerStats()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forecast-infer")
+        self._inflight: Future[tuple[Forecast, ...]] | None = None
+        self._closed = False
 
     def start(self) -> None:
         if self._thread is not None:
             return
+        self._closed = False
         self._thread = threading.Thread(target=self._run, name="forecast-worker", daemon=True)
         self._thread.start()
 
     def close(self, *, wait: bool = True) -> None:
+        self._closed = True
         self._stop.set()
         self._tap.close()
         if wait and self._thread is not None:
             self._thread.join(timeout=self._config.inference_timeout_ms / 1000 + 1)
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        if self._inflight is not None and wait:
+            try:
+                self._inflight.result(timeout=self._config.inference_timeout_ms / 1000 + 1)
+            except Exception:
+                pass
+        self._pool.shutdown(wait=wait, cancel_futures=False)
 
     def process_request(self, request: ForecastRequest) -> tuple[Forecast, ...]:
+        try:
+            request = revalidate_request(request)
+        except ValueError as exc:
+            raise ForecastRejected(str(exc)) from exc
         if len(request.candles) > self._config.context_bars:
             raise ForecastRejected("context exceeds configured context_bars")
         reject_leaky_request(request, min_context_bars=self._config.min_context_bars)
-        generated_ns = self._clock.utc_now_ns()
         outputs: list[Forecast] = []
         closes = underlying_closes(request)
         for horizon in self._config.horizons_seconds:
@@ -85,6 +104,8 @@ class ForecastWorker:
                 horizon_seconds=horizon,
                 interval_seconds=self._config.candle_interval_seconds,
             )
+            generated_ns = self._clock.utc_now_ns()
+            generated_mono_ns = self._clock.monotonic_ns()
             outputs.extend(
                 baseline_forecasts(
                     request,
@@ -92,11 +113,19 @@ class ForecastWorker:
                     target=TargetKind.UNDERLYING_CLOSE,
                     values=closes,
                     generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
                     instrument_id=request.symbol,
                 )
             )
             if self._kronos is not None:
-                outputs.append(self._kronos.forecast(request, grid, generated_ns=generated_ns))
+                outputs.append(
+                    self._kronos.forecast(
+                        request,
+                        grid,
+                        generated_ns=self._clock.utc_now_ns(),
+                        generated_mono_ns=self._clock.monotonic_ns(),
+                    )
+                )
             if request.iv_series:
                 option_grid = build_horizon_grid(
                     cutoff_ns=request.cutoff_ns,
@@ -112,13 +141,19 @@ class ForecastWorker:
                         option_grid,
                         target=TargetKind.IMPLIED_VOLATILITY,
                         values=iv_values,
-                        generated_ns=generated_ns,
+                        generated_ns=self._clock.utc_now_ns(),
+                        generated_mono_ns=self._clock.monotonic_ns(),
                         instrument_id=request.contract_id or request.symbol,
                     )
                 )
                 if self._chronos is not None:
                     outputs.append(
-                        self._chronos.forecast_iv(request, option_grid, generated_ns=generated_ns)
+                        self._chronos.forecast_iv(
+                            request,
+                            option_grid,
+                            generated_ns=self._clock.utc_now_ns(),
+                            generated_mono_ns=self._clock.monotonic_ns(),
+                        )
                     )
             if request.premium_series:
                 option_grid = build_horizon_grid(
@@ -135,75 +170,113 @@ class ForecastWorker:
                         option_grid,
                         target=TargetKind.OBSERVED_MID,
                         values=premium_values,
-                        generated_ns=generated_ns,
+                        generated_ns=self._clock.utc_now_ns(),
+                        generated_mono_ns=self._clock.monotonic_ns(),
                         instrument_id=request.contract_id or request.symbol,
                     )
                 )
                 if self._chronos is not None:
                     outputs.append(
                         self._chronos.forecast_premium(
-                            request, option_grid, generated_ns=generated_ns
+                            request,
+                            option_grid,
+                            generated_ns=self._clock.utc_now_ns(),
+                            generated_mono_ns=self._clock.monotonic_ns(),
                         )
                     )
         return tuple(outputs)
 
+    def _current_health(self) -> ForecastHealth:
+        health = self._health.snapshot()
+        if health is None:
+            raise ForecastUnavailable("owner health fence unpublished")
+        return health
+
+    def _obsolete(self, request: ForecastRequest, health: ForecastHealth) -> bool:
+        age_ns = self._clock.monotonic_ns() - request.mono_ns
+        return (
+            health.shutdown
+            or not health.clock_ok
+            or health.generation != request.generation
+            or health.stream_generation != request.stream_generation
+            or health.revision != request.revision
+            or health.run_id != request.run_id
+            or health.clock_domain != request.clock_domain
+            or age_ns < 0
+            or age_ns > self._config.request_max_age_ms * 1_000_000
+            or self._closed
+        )
+
     def _publish(self, request: ForecastRequest, forecasts: tuple[Forecast, ...]) -> None:
-        generation, stream_generation, clock_ok = (
-            self._generation_probe()
-            if self._generation_probe is not None
-            else (request.generation, request.stream_generation, True)
-        )
-        self._registry.observe_runtime(
-            generation=generation, stream_generation=stream_generation, clock_ok=clock_ok
-        )
-        if (
-            generation != request.generation
-            or stream_generation != request.stream_generation
-            or not clock_ok
-        ):
+        health = self._current_health()
+        self._registry.observe_health(health)
+        if self._obsolete(request, health):
             self.stats.stale_fenced += 1
             return
         now_ns = self._clock.utc_now_ns()
+        now_mono_ns = self._clock.monotonic_ns()
         digest = request.input_digest()
         for forecast in forecasts:
             self._registry.publish(
                 forecast,
-                generation=generation,
-                stream_generation=stream_generation,
+                health=health,
                 now_ns=now_ns,
+                now_mono_ns=now_mono_ns,
                 expected_digest=digest,
             )
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            queued_at = time.perf_counter()
-            request = self._tap.take(timeout=0.05)
-            if request is None:
+            if self._inflight is not None:
+                if not self._inflight.done():
+                    self.stats.unavailable += 1
+                    time.sleep(0.01)
+                    continue
+                self._inflight = None
+            queued = self._tap.take(timeout=0.05)
+            if queued is None:
                 continue
-            wait_ms = (time.perf_counter() - queued_at) * 1000
-            self.stats.queue_wait_ms.append(wait_ms)
+            self.stats.queue_wait_ms.append(queued.wait_ms)
+            try:
+                health = self._current_health()
+            except ForecastUnavailable:
+                self.stats.failed += 1
+                continue
+            if self._obsolete(queued.request, health):
+                self.stats.stale_fenced += 1
+                continue
             started = time.perf_counter()
-            future = self._pool.submit(self.process_request, request)
+            future = self._pool.submit(self.process_request, queued.request)
+            self._inflight = future
             try:
                 forecasts = future.result(timeout=self._config.inference_timeout_ms / 1000)
             except FuturesTimeout:
                 self.stats.timed_out += 1
-                future.cancel()
                 continue
             except ForecastRejected:
+                self._inflight = None
                 self.stats.rejected += 1
                 continue
             except ForecastError:
+                self._inflight = None
                 self.stats.failed += 1
                 continue
             except Exception:
+                self._inflight = None
                 self.stats.failed += 1
                 continue
+            self._inflight = None
             self.stats.inference_ms.append((time.perf_counter() - started) * 1000)
+            if self._closed or self._stop.is_set():
+                self.stats.stale_fenced += 1
+                continue
             try:
-                self._publish(request, forecasts)
+                self._publish(queued.request, forecasts)
             except ForecastRejected:
                 self.stats.stale_fenced += 1
+                continue
+            except ForecastUnavailable:
+                self.stats.failed += 1
                 continue
             self.stats.completed += 1
 
@@ -226,5 +299,4 @@ def summarize_ms(samples: list[float]) -> dict[str, float]:
     }
 
 
-# Keep Decimal imported for typed latency aggregation in benchmarks.
 _ = Decimal

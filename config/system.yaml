@@ -30,6 +30,7 @@ forecasting:
   kronos_top_p: 0.9
   seed: 7
   inference_timeout_ms: 120000
+  request_max_age_ms: 2000
   queue_max_items: 32
   queue_max_bytes: 8388608
   max_request_bytes: 1048576

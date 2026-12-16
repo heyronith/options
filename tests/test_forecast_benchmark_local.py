@@ -34,12 +34,16 @@ def _rss_mb() -> float:
 def _measure(engine_factory, request, grid, repeats: int = 5) -> dict:
     cold_started = time.perf_counter()
     engine = engine_factory()
-    first = engine.forecast(request, grid, generated_ns=request.cutoff_ns)
+    first = engine.forecast(
+        request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
     cold_ms = (time.perf_counter() - cold_started) * 1000
     warm = []
     for _ in range(repeats):
         started = time.perf_counter()
-        engine.forecast(request, grid, generated_ns=request.cutoff_ns)
+        engine.forecast(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
         warm.append((time.perf_counter() - started) * 1000)
     return {
         "cold_ms": cold_ms,
@@ -111,7 +115,11 @@ class _ChronosTarget:
         self._kind = kind
         self.device = engine.device
 
-    def forecast(self, request, grid, *, generated_ns: int):
+    def forecast(self, request, grid, *, generated_ns: int, generated_mono_ns: int):
         if self._kind == "iv":
-            return self._engine.forecast_iv(request, grid, generated_ns=generated_ns)
-        return self._engine.forecast_premium(request, grid, generated_ns=generated_ns)
+            return self._engine.forecast_iv(
+                request, grid, generated_ns=generated_ns, generated_mono_ns=generated_mono_ns
+            )
+        return self._engine.forecast_premium(
+            request, grid, generated_ns=generated_ns, generated_mono_ns=generated_mono_ns
+        )

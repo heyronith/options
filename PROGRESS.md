@@ -1,5 +1,46 @@
 # Project progress
 
+## December 15, 2026 — PR #10 HOLD engineering corrections
+
+Independent review [comment 7757281602](https://github.com/heyronith/options/pull/10#issuecomment-7757281602) held Phase 4 engineering acceptance at `8357031522208db841844eb5f9f3e7fef05afe59`. This revision addresses those concrete defects on `phase-04-forecast-impl`. It does **not** add Chronos-3, download new weights, persist real data, enable live trading, or start Phase 5. G1 remains deferred. `forecasting.enabled` stays `false`. This correction is **not** independently accepted.
+
+### Corrections
+
+1. **Horizon / series.** Non-aligned cutoffs keep the nominal bar horizon and record exact `elapsed_to_target_ns`. `valid_until` is the target timestamp and cannot extend past it. Elapsed targets are rejected. Leakage now requires M1 duration on every candle, matching symbol, synthetic quality, current candle generation, session membership, and chronological availability. Option series require contract identity, trusted synthetic fixture provenance, exact M1 alignment to the candle grid, and a last endpoint equal to the last candle end. Chronos verifies returned length, `item_id`, timestamps, finite nonnegative values, and quantile order.
+2. **Synthetic provenance.** Runtime freeze rejects non-synthetic runtimes and candle quality before freeze. Series points use an explicit trusted synthetic fixture provenance. Freeze records run/clock domain, generations, revision, and an exact contract snapshot; multiple observational contracts without `contract_id` fail closed. The worker revalidates dumped requests so `model_copy` cannot bypass schema checks. Phase 3 committed/reconstructed frames and candles can freeze the same forecast input/identity on local synthetic replay.
+3. **Worker / registry.** Workers read an owner-published monotonic health fence instead of probing mutable runtime state. Registry health cannot reset backward. Snapshot/get hide expired items and prune. Diagnostics are bounded. Obsolete queued/in-flight work is rejected on reconnect, clock fault, revision change, and shutdown. A timeout latches the in-flight future until it finishes; there is no overlapping submit and no late publication after close. Coalesce keys include run, clock domain, symbol, and contract. Queue wait is enqueue→dequeue monotonic time.
+4. **Reproducibility.** Forecast identity includes sampling temperature/top_p, tokenizer/model hashes, device, target timestamp, option expiry/units, contract, clock domain, and revision. Same-id conflicting outputs are rejected; baseline points must match exactly and model points use the declared `0.05` tolerance. Generated timestamps are actual completion times. Monotonic expiry is checked.
+
+### Validation commands and observed results
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage --extra forecast pytest -q
+# 250 passed, 8 skipped (6 local-weight tests + 2 live R2)
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
+# 256 passed, 2 skipped (live R2; not re-run)
+```
+
+Actual local Kronos-mini and Chronos-2 inference still ran on all five horizons after the HOLD fixes. These are synthetic engineering measurements, not predictive accuracy.
+
+Warm/cold harness after HOLD fixes: 32-bar synthetic context, `sample_count=8`, batch 1, five warm repeats. With `n=5`, recorded p95 and p99 equal the slowest of those five samples.
+
+| Path | Device | Cold ms | Warm p50 / p95 / p99 ms | RSS MB after path |
+|---|---|---|---|---|
+| Kronos-mini | CPU | 596.98 | 24.22 / 24.77 / 24.77 | 338.23 |
+| Chronos-2 IV | CPU | 2673.54 | 34.02 / 37.83 / 37.83 | 918.83 |
+| Chronos-2 premium | CPU | 366.66 | 40.64 / 47.58 / 47.58 | 918.83 |
+| Kronos-mini | MPS | 471.84 | 10.16 / 11.20 / 11.20 | 918.83 |
+| Chronos-2 IV | MPS | 387.77 | 17.02 / 19.90 / 19.90 | 962.27 |
+| Chronos-2 premium | MPS | 370.84 | 15.02 / 15.77 / 15.77 | 962.27 |
+
+Disk at this benchmark: free `9865355264` bytes; gitignored models `510250594` bytes.
+
+Cumulative owner-loop enqueue+bus (n=20, MPS worker in flight): p50 `0.067` ms, p95 `0.123` ms, p99 `1.299` ms. One cumulative job after runtime stop to freeze the replay clock: queue wait `0.043` ms; worker inference `386.21` ms; 45 forecasts; process RSS `965.63` MB.
+
+Expanded Kronos-small/base and Chronos-3 downloads/benchmarks have **not** started. They wait for independent review of the amended Phase 4 plan.
+
 ## December 15, 2026 — PR #9 merged; Phase 4A–4G synthetic forecasting submitted
 
 **Owner-authorized merge of PR #9** at independently accepted plan head `dc1d07a8962a098471c2b8714f2d21fc9d275af1` (independent ACCEPT [comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865)). Merge commit `6ed881d10edc202d163d70bb39a8373cec5036c0`. Implementation branch: `phase-04-forecast-impl`.

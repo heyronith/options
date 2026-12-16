@@ -19,9 +19,10 @@ from optionsbeta.intelligence.chronos_engine import ChronosEngine
 from optionsbeta.intelligence.device import resolve_device
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_tap import ForecastTap, ForecastTapResult
-from optionsbeta.intelligence.forecast_types import IvUnit, SeriesPoint
+from optionsbeta.intelligence.forecast_types import IvUnit, SeriesPoint, SeriesProvenance
 from optionsbeta.intelligence.forecast_worker import ForecastWorker, summarize_ms
 from optionsbeta.intelligence.freeze import freeze_runtime_request
+from optionsbeta.intelligence.health import ForecastHealthFence, health_from_runtime
 from optionsbeta.intelligence.kronos_engine import KronosEngine
 from optionsbeta.market_data.runtime import Status
 from test_storage_runtime_integration import _risk_event
@@ -69,16 +70,17 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
             max_request_bytes=config.max_request_bytes,
         )
         registry = ForecastRegistry()
+        fence = ForecastHealthFence()
         kronos = KronosEngine(config, models_root=ROOT)
         chronos = ChronosEngine(config, models_root=ROOT)
         worker = ForecastWorker(
             config=config,
             tap=tap,
             registry=registry,
+            health=fence,
             kronos=kronos,
             chronos=chronos,
             clock=feed.t,
-            generation_probe=lambda: (engine.state.generation, engine.stream.generation, True),
         )
         bus = EventBus(queue_capacity=8)
         risk = bus.subscribe()
@@ -91,6 +93,7 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
             engine,
             coverage,
             run_id="synth-runtime",
+            clock_domain="synth-domain",
             symbol="SIM",
             context_bars=min(config.context_bars, len(engine.candles("SIM"))),
             contract_id=None if snapshot is None else snapshot.contract.instrument_id,
@@ -109,6 +112,7 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
                         value=Decimal("0.25") + Decimal(index) * Decimal("0.001"),
                         instrument_id=snapshot.contract.instrument_id,
                         contract_id=snapshot.contract.instrument_id,
+                        provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
                     )
                 )
                 premium.append(
@@ -118,18 +122,33 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
                         value=Decimal("1.20") + Decimal(index) * Decimal("0.01"),
                         instrument_id=snapshot.contract.instrument_id,
                         contract_id=snapshot.contract.instrument_id,
+                        provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
                     )
                 )
-            request = request.model_copy(
-                update={
-                    "iv_series": tuple(iv),
-                    "premium_series": tuple(premium),
-                    "iv_unit": IvUnit.ANNUALIZED_DECIMAL,
-                    "contract_id": snapshot.contract.instrument_id,
-                    "option_expiration_ns": snapshot.contract.decision_end_ns,
-                }
+            request = freeze_runtime_request(
+                engine,
+                coverage,
+                run_id="synth-runtime",
+                clock_domain="synth-domain",
+                symbol="SIM",
+                context_bars=min(config.context_bars, len(engine.candles("SIM"))),
+                contract_id=snapshot.contract.instrument_id,
+                option_expiration_ns=snapshot.contract.decision_end_ns,
+                iv_series=tuple(iv),
+                premium_series=tuple(premium),
             )
             frozen_digest = request.input_digest()
+        fence.publish(
+            health_from_runtime(
+                engine,
+                coverage,
+                epoch=1,
+                run_id="synth-runtime",
+                clock_domain="synth-domain",
+            )
+        )
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
         worker.start()
         for sample in range(20):
             t0 = time.perf_counter_ns()
@@ -142,11 +161,9 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
         deadline = time.time() + 180
         while worker.stats.completed < 1 and time.time() < deadline:
             await asyncio.sleep(0.05)
-        produced = registry.snapshot()
+        produced = registry.snapshot(now_ns=feed.t.utc_now_ns(), now_mono_ns=feed.t.monotonic_ns())
         assert request.input_digest() == frozen_digest
         worker.close()
-        engine.stop()
-        await asyncio.wait_for(task, timeout=5)
         return {
             "forecasts": produced,
             "loop_samples": loop_samples,

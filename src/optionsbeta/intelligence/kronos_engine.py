@@ -64,7 +64,12 @@ class KronosEngine:
         return self._device
 
     def forecast(
-        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
     ) -> Forecast:
         frame, amount_source = _prepare_frame(
             request, allow_amount_proxy=self._config.allow_amount_proxy
@@ -91,6 +96,8 @@ class KronosEngine:
         close_paths = samples[:, -1, 3]  # last horizon step, close column
         if not np.isfinite(close_paths).all():
             raise ForecastUnavailable("Kronos produced non-finite close samples")
+        if np.any(close_paths < 0):
+            raise ForecastUnavailable("Kronos produced a negative close sample")
         sample_mean = finite_decimal(float(np.mean(close_paths)))
         digest = request.input_digest()
         quantile_values: tuple[Decimal, ...] = ()
@@ -115,6 +122,18 @@ class KronosEngine:
                 input_digest=digest,
                 seed=self._config.seed,
                 sample_count=self._config.sample_count,
+                temperature=Decimal(str(self._config.kronos_temperature)),
+                top_p=Decimal(str(self._config.kronos_top_p)),
+                tokenizer_revision=TOKENIZER_REVISION,
+                model_hash=self._model_hash,
+                tokenizer_hash=self._tokenizer_hash,
+                device=self._device,
+                target_timestamp_ns=grid.target_timestamp_ns,
+                option_expiration_ns=request.option_expiration_ns,
+                iv_unit=None if request.iv_unit is None else request.iv_unit.value,
+                contract_id=request.contract_id,
+                clock_domain=request.clock_domain,
+                revision=request.revision,
             ),
             model_name="Kronos-mini",
             model_version=SOURCE_COMMIT,
@@ -123,10 +142,12 @@ class KronosEngine:
             instrument_id=request.symbol,
             target_variable=TargetKind.UNDERLYING_CLOSE,
             generated_timestamp_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
             input_cutoff_timestamp_ns=request.cutoff_ns,
             input_bar_end_ns=grid.input_bar_end_ns,
             target_timestamp_ns=grid.target_timestamp_ns,
             horizon_seconds=grid.horizon_seconds,
+            elapsed_to_target_ns=grid.elapsed_to_target_ns,
             predicted_mean=sample_mean,
             predicted_median=median,
             predicted_point=sample_mean,
@@ -135,7 +156,8 @@ class KronosEngine:
             quantile_values=quantile_values,
             quantile_kind=kind,
             inference_latency_ms=latency_ms,
-            valid_until_ns=request.cutoff_ns + grid.horizon_seconds * 1_000_000_000,
+            valid_until_ns=grid.target_timestamp_ns,
+            valid_until_mono_ns=request.mono_ns + grid.elapsed_to_target_ns,
             sample_count=self._config.sample_count,
             sampling_temperature=Decimal(str(self._config.kronos_temperature)),
             sampling_top_p=Decimal(str(self._config.kronos_top_p)),
@@ -145,6 +167,8 @@ class KronosEngine:
             model_weight_sha256=self._model_hash,
             tokenizer_weight_sha256=self._tokenizer_hash,
             amount_source=amount_source,
+            option_expiration_ns=request.option_expiration_ns,
+            iv_unit=request.iv_unit,
             synthetic=True,
         )
 

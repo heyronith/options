@@ -6,7 +6,12 @@ from datetime import date
 from decimal import Decimal
 
 from optionsbeta.core.schemas import Candle, DataQuality
-from optionsbeta.intelligence.forecast_types import ForecastRequest, FrozenCandle, SeriesPoint
+from optionsbeta.intelligence.forecast_types import (
+    ForecastRequest,
+    FrozenCandle,
+    SeriesPoint,
+    SeriesProvenance,
+)
 from optionsbeta.market_data.sessions import MINUTE, instant
 
 
@@ -69,6 +74,7 @@ def synthetic_series(
                 value=start_value + step * Decimal(index),
                 instrument_id=instrument_id,
                 contract_id=contract_id,
+                provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
             )
         )
     return tuple(points)
@@ -109,11 +115,12 @@ def synthetic_request(
     return ForecastRequest(
         request_id="synthetic-forecast-1",
         cutoff_ns=cutoff,
-        mono_ns=1_000,
+        mono_ns=0,
         generation=1,
         stream_generation=1,
         revision=1,
         run_id="synth-run",
+        clock_domain="synth-domain",
         symbol="SIM",
         candles=candles,
         iv_series=iv,

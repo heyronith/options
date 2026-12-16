@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from optionsbeta.intelligence.errors import ForecastRejected
-from optionsbeta.market_data.sessions import MINUTE, SECOND, in_session, regular_session, market_date
 from optionsbeta.intelligence.forecast_types import FrozenCandle
+from optionsbeta.market_data.sessions import MINUTE, SECOND, in_session, market_date, regular_session
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +14,7 @@ class HorizonGrid:
     cutoff_ns: int
     input_bar_end_ns: int
     horizon_seconds: int
+    elapsed_to_target_ns: int
     prediction_length: int
     target_timestamp_ns: int
     y_end_ns: tuple[int, ...]
@@ -47,8 +48,10 @@ def build_horizon_grid(
         raise ForecastRejected("cutoff is outside a verified regular session")
     pred_len = horizon_seconds // interval_seconds
     y_end = tuple(input_bar_end_ns + (step * interval_ns) for step in range(1, pred_len + 1))
+    target = y_end[-1]
+    if target <= cutoff_ns:
+        raise ForecastRejected("forecast target has already elapsed")
     for stamp in y_end:
-        # Session close is exclusive; a target at or after close crosses the session.
         if stamp > session.close_ns or not in_session(min(stamp - 1, session.close_ns - 1)):
             raise ForecastRejected("forecast horizon crosses the regular session")
         if expiration_ns is not None and stamp > expiration_ns:
@@ -57,7 +60,8 @@ def build_horizon_grid(
         cutoff_ns=cutoff_ns,
         input_bar_end_ns=input_bar_end_ns,
         horizon_seconds=horizon_seconds,
+        elapsed_to_target_ns=target - cutoff_ns,
         prediction_length=pred_len,
-        target_timestamp_ns=y_end[-1],
+        target_timestamp_ns=target,
         y_end_ns=y_end,
     )

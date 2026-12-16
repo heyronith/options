@@ -2,51 +2,113 @@
 
 from __future__ import annotations
 
+from optionsbeta.core.schemas import DataQuality
 from optionsbeta.intelligence.errors import ForecastRejected
-from optionsbeta.intelligence.forecast_types import ForecastRequest, SeriesPoint
-from optionsbeta.market_data.sessions import MINUTE
-from optionsbeta.intelligence.forecast_types import FrozenCandle
+from optionsbeta.intelligence.forecast_types import (
+    ForecastRequest,
+    FrozenCandle,
+    SeriesPoint,
+    SeriesProvenance,
+)
+from optionsbeta.market_data.sessions import MINUTE, in_session, market_date, regular_session
 
 ALLOWED_FUTURE_COVARIATES = frozenset({"minute", "hour", "weekday", "day", "month", "session"})
 
 
 def reject_leaky_request(request: ForecastRequest, *, min_context_bars: int) -> None:
+    if not request.synthetic:
+        raise ForecastRejected("non-synthetic forecast request denied")
     if request.known_future_covariates and set(request.known_future_covariates) - ALLOWED_FUTURE_COVARIATES:
         raise ForecastRejected("future covariates may include only known-in-advance calendar fields")
     if len(request.candles) < min_context_bars:
         raise ForecastRejected("insufficient complete candle context")
-    _reject_candles(request.candles, request.cutoff_ns)
-    _reject_series(request.iv_series, request.cutoff_ns, request.contract_id)
-    _reject_series(request.premium_series, request.cutoff_ns, request.contract_id)
+    session = regular_session(market_date(request.cutoff_ns))
+    if session is None or not session.contains(request.cutoff_ns):
+        raise ForecastRejected("cutoff is outside a verified regular session")
+    _reject_candles(request, session.contains)
+    expected_end = request.candles[-1].candle.end_ns
+    _reject_series(
+        request.iv_series,
+        request,
+        expected_end=expected_end,
+        min_context_bars=min_context_bars,
+    )
+    _reject_series(
+        request.premium_series,
+        request,
+        expected_end=expected_end,
+        min_context_bars=min_context_bars,
+    )
 
 
-def _reject_candles(candles: tuple[FrozenCandle, ...], cutoff_ns: int) -> None:
+def _reject_candles(request: ForecastRequest, in_cutoff_session) -> None:
     previous_end: int | None = None
-    for item in candles:
+    previous_available: int | None = None
+    generation = request.candles[0].generation
+    for item in request.candles:
+        if item.candle.instrument_id != request.symbol:
+            raise ForecastRejected("candle symbol mismatch")
+        if item.candle.data_quality is not DataQuality.SYNTHETIC:
+            raise ForecastRejected("non-synthetic candle quality denied")
         if not item.candle.is_complete:
             raise ForecastRejected("incomplete candles are excluded")
-        if item.available_ns > cutoff_ns:
+        if item.candle.end_ns - item.candle.start_ns != MINUTE:
+            raise ForecastRejected("candles must be complete M1 bars")
+        if item.generation != generation:
+            raise ForecastRejected("candle generation mismatch")
+        if item.available_ns > request.cutoff_ns:
             raise ForecastRejected("candle availability leaks past the cutoff")
-        if item.candle.end_ns > cutoff_ns:
+        if item.candle.end_ns > request.cutoff_ns:
             raise ForecastRejected("candle end leaks past the cutoff")
-        if item.received_ns > cutoff_ns:
+        if item.received_ns > request.cutoff_ns:
             raise ForecastRejected("candle receipt leaks past the cutoff")
+        if item.available_ns < item.candle.end_ns:
+            raise ForecastRejected("candle availability precedes bar completion")
+        if previous_available is not None and item.available_ns < previous_available:
+            raise ForecastRejected("candle availability must be chronological")
         if previous_end is not None and item.candle.start_ns != previous_end:
             raise ForecastRejected("candle gap or overlap")
-        if previous_end is not None and item.candle.end_ns - item.candle.start_ns != MINUTE:
-            raise ForecastRejected("candles must be complete M1 bars")
+        if not in_cutoff_session(item.candle.end_ns - 1):
+            raise ForecastRejected("candle is outside the cutoff session")
         previous_end = item.candle.end_ns
+        previous_available = item.available_ns
 
 
 def _reject_series(
-    points: tuple[SeriesPoint, ...], cutoff_ns: int, contract_id: str | None
+    points: tuple[SeriesPoint, ...],
+    request: ForecastRequest,
+    *,
+    expected_end: int,
+    min_context_bars: int,
 ) -> None:
+    if not points:
+        return
+    if request.contract_id is None:
+        raise ForecastRejected("option series require contract identity")
+    if len(points) < min_context_bars:
+        raise ForecastRejected("insufficient option context")
     previous: int | None = None
+    previous_available: int | None = None
     for point in points:
-        if point.available_ns > cutoff_ns or point.timestamp_ns > cutoff_ns:
+        if point.available_ns > request.cutoff_ns or point.timestamp_ns > request.cutoff_ns:
             raise ForecastRejected("series point leaks past the cutoff")
-        if contract_id is not None and point.contract_id not in {None, contract_id}:
+        if point.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
+            raise ForecastRejected("series provenance is not a trusted synthetic fixture")
+        if point.contract_id != request.contract_id:
             raise ForecastRejected("series contract identity mismatch")
-        if previous is not None and point.timestamp_ns <= previous:
-            raise ForecastRejected("series timestamps must be strictly increasing")
+        if point.instrument_id != request.contract_id:
+            raise ForecastRejected("series instrument identity mismatch")
+        if previous is not None and point.timestamp_ns != previous + MINUTE:
+            raise ForecastRejected("series gap or non-M1 spacing")
+        if previous_available is not None and point.available_ns < previous_available:
+            raise ForecastRejected("series availability must be chronological")
         previous = point.timestamp_ns
+        previous_available = point.available_ns
+    candle_ends = tuple(item.candle.end_ns for item in request.candles)
+    series_stamps = tuple(point.timestamp_ns for point in points)
+    if series_stamps != candle_ends[-len(points) :]:
+        raise ForecastRejected("option series is not aligned to the M1 candle grid")
+    if points[-1].timestamp_ns != expected_end:
+        raise ForecastRejected("option series last point is stale or misaligned")
+    if not in_session(points[-1].timestamp_ns - 1):
+        raise ForecastRejected("option series endpoint is outside the session")

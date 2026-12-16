@@ -49,7 +49,12 @@ class ChronosEngine:
         return self._device
 
     def forecast_iv(
-        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
     ) -> Forecast:
         if not request.iv_series:
             raise ForecastRejected("IV series unavailable; refusing to reconstruct IV")
@@ -57,13 +62,19 @@ class ChronosEngine:
             request,
             grid,
             generated_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
             target=TargetKind.IMPLIED_VOLATILITY,
             points=request.iv_series,
             instrument_id=request.contract_id or request.symbol,
         )
 
     def forecast_premium(
-        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
     ) -> Forecast:
         if not request.premium_series:
             raise ForecastRejected("observed mid series unavailable")
@@ -71,6 +82,7 @@ class ChronosEngine:
             request,
             grid,
             generated_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
             target=TargetKind.OBSERVED_MID,
             points=request.premium_series,
             instrument_id=request.contract_id or request.symbol,
@@ -82,6 +94,7 @@ class ChronosEngine:
         grid: HorizonGrid,
         *,
         generated_ns: int,
+        generated_mono_ns: int,
         target: TargetKind,
         points: tuple[SeriesPoint, ...],
         instrument_id: str,
@@ -113,10 +126,21 @@ class ChronosEngine:
         latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
         if pred.empty:
             raise ForecastUnavailable("Chronos-2 returned no rows")
+        if len(pred) != grid.prediction_length:
+            raise ForecastUnavailable("Chronos-2 prediction length mismatch")
+        if "item_id" in pred.columns and any(str(value) != instrument_id for value in pred["item_id"]):
+            raise ForecastUnavailable("Chronos-2 item_id mismatch")
+        stamps = tuple(_timestamp_ns(value) for value in pred["timestamp"])
+        if stamps != grid.y_end_ns:
+            raise ForecastUnavailable("Chronos-2 forecast timestamps mismatch")
         last = pred.iloc[-1]
         # Library maps `predictions` to the 0.5 quantile, not an arithmetic mean.
         median = finite_decimal(last["0.5"] if "0.5" in pred.columns else last["predictions"])
         quantile_values = tuple(finite_decimal(last[str(level)]) for level in QUANTILES)
+        if any(value < 0 for value in quantile_values) or median < 0:
+            raise ForecastUnavailable("Chronos-2 produced a negative forecast")
+        if not (quantile_values[0] <= quantile_values[1] <= quantile_values[2]):
+            raise ForecastUnavailable("Chronos-2 quantile order invalid")
         digest = request.input_digest()
         return Forecast(
             forecast_id=forecast_identity(
@@ -129,6 +153,14 @@ class ChronosEngine:
                 input_digest=digest,
                 seed=None,
                 sample_count=None,
+                model_hash=self._model_hash,
+                device=self._device,
+                target_timestamp_ns=grid.target_timestamp_ns,
+                option_expiration_ns=request.option_expiration_ns,
+                iv_unit=None if request.iv_unit is None else request.iv_unit.value,
+                contract_id=request.contract_id,
+                clock_domain=request.clock_domain,
+                revision=request.revision,
             ),
             model_name="chronos-2",
             model_version=PACKAGE_VERSION,
@@ -137,10 +169,12 @@ class ChronosEngine:
             contract_id=request.contract_id,
             target_variable=target,
             generated_timestamp_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
             input_cutoff_timestamp_ns=request.cutoff_ns,
             input_bar_end_ns=grid.input_bar_end_ns,
             target_timestamp_ns=grid.target_timestamp_ns,
             horizon_seconds=grid.horizon_seconds,
+            elapsed_to_target_ns=grid.elapsed_to_target_ns,
             predicted_mean=None,
             predicted_median=median,
             predicted_point=median,
@@ -149,9 +183,21 @@ class ChronosEngine:
             quantile_values=quantile_values,
             quantile_kind=QuantileKind.MODEL_QUANTILE,
             inference_latency_ms=latency_ms,
-            valid_until_ns=request.cutoff_ns + grid.horizon_seconds * 1_000_000_000,
+            valid_until_ns=grid.target_timestamp_ns,
+            valid_until_mono_ns=request.mono_ns + grid.elapsed_to_target_ns,
             input_digest=digest,
             device=self._device,
             model_weight_sha256=self._model_hash,
+            option_expiration_ns=request.option_expiration_ns,
+            iv_unit=request.iv_unit,
             synthetic=True,
         )
+
+
+def _timestamp_ns(value: object) -> int:
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    else:
+        stamp = stamp.tz_convert("UTC")
+    return int(stamp.value)

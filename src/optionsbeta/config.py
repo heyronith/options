@@ -170,6 +170,7 @@ class ForecastingConfig(StrictConfig):
     kronos_top_p: float = Field(default=0.9, gt=0, le=1)
     seed: int = Field(default=7, ge=0)
     inference_timeout_ms: int = Field(default=120_000, gt=0)
+    request_max_age_ms: int = Field(default=2_000, gt=0)
     queue_max_items: int = Field(default=32, gt=0)
     queue_max_bytes: int = Field(default=8_388_608, gt=0)
     max_request_bytes: int = Field(default=1_048_576, gt=0)

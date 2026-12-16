@@ -42,8 +42,12 @@ def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
             interval_seconds=config.candle_interval_seconds,
             expiration_ns=request.option_expiration_ns,
         )
-        k1 = kronos.forecast(request, grid, generated_ns=request.cutoff_ns)
-        k2 = kronos.forecast(request, grid, generated_ns=request.cutoff_ns)
+        k1 = kronos.forecast(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
+        k2 = kronos.forecast(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
         assert k1.forecast_id == k2.forecast_id
         assert k1.point_kind.value == "sample_mean"
         assert k1.predicted_point is not None
@@ -54,8 +58,12 @@ def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
         assert k1.seed == config.seed
         assert k1.sample_count == config.sample_count
         assert abs(k1.predicted_point - k2.predicted_point) <= Decimal("0.05")
-        iv = chronos.forecast_iv(request, grid, generated_ns=request.cutoff_ns)
-        premium = chronos.forecast_premium(request, grid, generated_ns=request.cutoff_ns)
+        iv = chronos.forecast_iv(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
+        premium = chronos.forecast_premium(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
         assert iv.target_variable.value == "implied_volatility"
         assert premium.target_variable.value == "observed_mid_not_executable"
         assert iv.predicted_mean is None
@@ -77,7 +85,9 @@ def test_missing_amount_rejected_without_proxy() -> None:
         interval_seconds=60,
     )
     with pytest.raises(ForecastRejected, match="missing amount"):
-        engine.forecast(request, grid, generated_ns=request.cutoff_ns)
+        engine.forecast(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
 
 
 def test_missing_iv_is_not_reconstructed() -> None:
@@ -91,4 +101,6 @@ def test_missing_iv_is_not_reconstructed() -> None:
         interval_seconds=60,
     )
     with pytest.raises(ForecastRejected, match="IV series unavailable"):
-        engine.forecast_iv(request, grid, generated_ns=request.cutoff_ns)
+        engine.forecast_iv(
+            request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+        )
