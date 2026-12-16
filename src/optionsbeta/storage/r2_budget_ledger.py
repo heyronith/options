@@ -26,7 +26,8 @@ class R2BudgetLedger:
     """Conservative allocation for one authorized bucket (fail closed on hard caps).
 
     Class A/B counters roll with the UTC month. Retained ``bytes_put`` does not
-    reset on month rollover because objects remain stored.
+    reset on month rollover because objects remain stored. Ledger figures are
+    durable reservations used for fail-closed gating, not Cloudflare invoices.
     """
 
     def __init__(
@@ -39,6 +40,7 @@ class R2BudgetLedger:
         soft_cost_usd: float,
         hard_cost_usd: float,
         estimate_cost,
+        retained_floor_bytes: int = 0,
     ) -> None:
         self._path = Path(path)
         self._lock_path = self._path.with_suffix(self._path.suffix + ".lock")
@@ -48,9 +50,12 @@ class R2BudgetLedger:
         self._soft_cost_usd = soft_cost_usd
         self._hard_cost_usd = hard_cost_usd
         self._estimate_cost = estimate_cost
+        self._retained_floor_bytes = max(0, int(retained_floor_bytes))
         self.soft_alert = False
         self._thread_lock = threading.Lock()
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        if self._retained_floor_bytes:
+            self.ensure_retained_floor(self._retained_floor_bytes)
 
     def _month(self) -> str:
         return date.today().isoformat()[:7]
@@ -72,8 +77,35 @@ class R2BudgetLedger:
 
     def load(self) -> LedgerSnapshot:
         with self._thread_lock:
-            with self._file_lock():
+            handle = self._file_lock()
+            try:
                 return self._read_unlocked()
+            finally:
+                self._unlock(handle)
+
+    def ensure_retained_floor(self, floor_bytes: int) -> LedgerSnapshot:
+        """Raise retained bytes to a conservative floor; never decrease allocation."""
+        floor = max(0, int(floor_bytes))
+        with self._thread_lock:
+            handle = self._file_lock()
+            try:
+                snap = self._read_unlocked()
+                if snap.bytes_put >= floor:
+                    if not self._path.exists():
+                        self._write(snap)
+                    return snap
+                nxt = LedgerSnapshot(
+                    month=snap.month,
+                    class_a=snap.class_a,
+                    class_b=snap.class_b,
+                    bytes_put=floor,
+                )
+                if nxt.bytes_put > self._max_bytes:
+                    raise RightsDenied("persistent R2 storage monthly budget exceeded")
+                self._write(nxt)
+                return nxt
+            finally:
+                self._unlock(handle)
 
     def _file_lock(self):
         self._lock_path.touch(exist_ok=True)

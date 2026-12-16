@@ -26,6 +26,9 @@ _AUTHORIZED_BUCKET = "optionsbeta-synth-dev"
 _DEFAULT_MAX_WORKERS = 2
 _DEFAULT_MAX_ATTEMPTS = 3
 _DEFAULT_LIST_PAGE = 100
+# Sum of documented pre-ledger live synthetic puts, rounded up (reservation, not bill).
+PRE_LEDGER_SYNTHETIC_RETAINED_BYTES = 1 * 1024 * 1024
+_STABLE_LEDGER_NAME = "r2_usage_ledger.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +55,9 @@ class R2Budgets:
     max_object_bytes: int = 8 * 1024 * 1024
     max_list_keys: int = 500
     ledger_path: str = ".local/r2_usage_ledger.json"
+    # Conservative retained-byte floor for synthetic objects uploaded before the
+    # persistent ledger existed. Counts are reservations, not Cloudflare billing.
+    retained_floor_bytes: int = 0
 
 
 @dataclass
@@ -273,6 +279,7 @@ class LiveR2Client:
             soft_cost_usd=self._budgets.soft_cost_usd,
             hard_cost_usd=self._budgets.hard_cost_usd,
             estimate_cost=estimate_standard_cost_usd,
+            retained_floor_bytes=_retained_floor_for(self._budgets),
         )
         self._client = boto3.client(
             "s3",
@@ -282,8 +289,8 @@ class LiveR2Client:
             region_name="auto",
             config=BotoConfig(
                 signature_version="s3v4",
-                # One SDK attempt; this client reserves budget per explicit retry.
-                retries={"max_attempts": 1, "mode": "standard"},
+                # total_max_attempts includes the initial call (Config max_attempts does not).
+                retries={"total_max_attempts": 1, "mode": "standard"},
                 connect_timeout=10,
                 read_timeout=60,
             ),
@@ -588,6 +595,14 @@ def load_dotenv_presence(path: str | None = ".env") -> dict[str, str]:
         key, value = raw.split("=", 1)
         out[key.strip()] = value.strip().strip('"').strip("'")
     return out
+
+
+def _retained_floor_for(budgets: R2Budgets) -> int:
+    """Apply the pre-ledger synthetic floor only to the stable authorized-bucket ledger."""
+    path = Path(budgets.ledger_path)
+    if path.name == _STABLE_LEDGER_NAME and path.parent.name == ".local":
+        return max(int(budgets.retained_floor_bytes), PRE_LEDGER_SYNTHETIC_RETAINED_BYTES)
+    return max(0, int(budgets.retained_floor_bytes))
 
 
 def estimate_standard_cost_usd(*, storage_bytes: int, class_a: int, class_b: int) -> float:

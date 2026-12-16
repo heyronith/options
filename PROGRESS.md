@@ -1,5 +1,32 @@
 # Project progress
 
+## December 15, 2026 — PR #8 final narrow corrections (comment 7755956082)
+
+**Two narrow residuals** from [comment 7755956082](https://github.com/heyronith/options/pull/8#issuecomment-7755956082). No live Cloudflare rerun. Submitted for final 3F-synthetic acceptance. G1 licensing still unresolved. No Phase 4.
+
+| # | Residual | Fix |
+|---|---|---|
+| 1 | `BotoConfig(retries={'max_attempts': 1})` allows one retry after the initial call | `retries={'total_max_attempts': 1, 'mode': 'standard'}`; regression asserts effective client config |
+| 2 | Row cap checked after full Parquet decode | Footer `metadata.num_rows` vs remaining cap **before** `.read()` / `to_pylist` on selected DuckDB and replay paths |
+
+Stable `.local/r2_usage_ledger.json` retained bytes are raised to a **1 MiB** floor so allocation conservatively covers pre-ledger synthetic objects (documented live puts summed under that bound). Ledger Class A/B/`bytes_put` are **reservations for fail-closed gating, not Cloudflare billing**.
+
+### Validation
+
+```text
+uv run --locked --extra storage pytest tests/test_r2_publisher_offline.py tests/test_r2_client_prep.py -q
+# 19 passed
+uv run --locked --extra storage pytest -q
+# 227 passed, 2 skipped (live; not re-run)
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+# config defaults: offline_replay, mock broker, storage/r2 disabled, orders/live off
+```
+
+GitHub Actions on the new head is the cumulative CI check. Full decoded-byte/memory capacity and scalable direct remote range scans remain production-real readiness items, not 3F-synthetic scope.
+
 ## December 15, 2026 — PR #8 remaining safeguards (comment 7755798521)
 
 **Cumulative live evidence accepted.** Remaining HOLD items from [comment 7755798521](https://github.com/heyronith/options/pull/8#issuecomment-7755798521) addressed with no architectural expansion. Owner storage authorization noted; **G1 licensing still outstanding**. No real market data / Phase 4.

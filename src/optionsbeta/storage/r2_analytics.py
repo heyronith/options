@@ -94,12 +94,16 @@ class R2DuckDBAnalytics:
             out.append(entry)
         return out
 
-    def _verified_arrow(self, entry):
+    def _verified_arrow(self, entry, *, remaining_rows: int):
         raw = fetch_verified_object(self._store, entry, max_bytes=self._max_object_bytes)
         self._verified_bytes += len(raw)
         if self._verified_bytes > self._budgets.duckdb_spill_max_bytes:
             raise BudgetExceeded("r2 analytics verified-read memory exceeds configured cap")
-        return pq.ParquetFile(io.BytesIO(raw)).read()
+        parquet = pq.ParquetFile(io.BytesIO(raw))
+        footer_rows = int(parquet.metadata.num_rows)
+        if footer_rows > remaining_rows:
+            raise ValueError("duckdb row budget exceeded before aggregate")
+        return parquet.read()
 
     def _rights_scan(self, dataset: str, arrow) -> int:
         rows = arrow.to_pylist()
@@ -116,7 +120,7 @@ class R2DuckDBAnalytics:
     def count_committed_rows(self, dataset: str, *, run_id: str | None = None) -> int:
         total = 0
         for entry in self._selected_entries(dataset=dataset, run_id=run_id):
-            arrow = self._verified_arrow(entry)
+            arrow = self._verified_arrow(entry, remaining_rows=self._max_rows - total)
             total += self._rights_scan(dataset, arrow)
             if total > self._max_rows:
                 raise ValueError("duckdb row budget exceeded before aggregate")
@@ -129,7 +133,7 @@ class R2DuckDBAnalytics:
         lo: int | None = None
         hi: int | None = None
         for entry in self._selected_entries(dataset=dataset, run_id=run_id):
-            arrow = self._verified_arrow(entry)
+            arrow = self._verified_arrow(entry, remaining_rows=self._max_rows - total_rows)
             n = self._rights_scan(dataset, arrow)
             total_rows += n
             if total_rows > self._max_rows:
@@ -181,7 +185,10 @@ def load_r2_committed(
         verified_bytes += len(raw)
         if verified_bytes > max_spill_bytes:
             raise BudgetExceeded("r2 replay verified-read memory exceeds configured cap")
-        table = pq.ParquetFile(io.BytesIO(raw)).read()
+        parquet = pq.ParquetFile(io.BytesIO(raw))
+        if len(out) + int(parquet.metadata.num_rows) > max_rows:
+            raise ValueError("replay row budget exceeded")
+        table = parquet.read()
         for row in table.to_pylist():
             record = _row_to_record(entry.dataset, row)
             fence.allow_read(

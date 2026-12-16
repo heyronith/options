@@ -408,3 +408,100 @@ def test_analytics_and_replay_row_caps(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     assert list(cache.rglob("*.parquet")) == []
 
+
+def test_sdk_retry_config_is_one_total_attempt(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_client import LiveR2Client, R2Budgets
+
+    client = LiveR2Client(
+        endpoint="https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        bucket="optionsbeta-synth-dev",
+        key_id="k" * 32,
+        key_secret="s" * 64,
+        budgets=R2Budgets(ledger_path=str(tmp_path / "ledger.json")),
+    )
+    retries = dict(client._client.meta.config.retries or {})
+    assert retries.get("total_max_attempts") == 1
+    # Config max_attempts is retries-after-initial; must not be the sole limiter.
+    assert retries.get("max_attempts") in (None, 0) or retries.get("total_max_attempts") == 1
+    client.close()
+
+
+def test_row_cap_rejects_before_parquet_decode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow.parquet as pq
+
+    fence = make_fence(tmp_path / "catalog.json")
+    store = FakeObjectStore()
+    publisher = SyntheticR2Publisher(store, fence=fence, lock_path=tmp_path / "lock")
+    producer = TrustedSyntheticProducer(fence)
+    publisher.publish(
+        [
+            producer.underlying(sequence=1, available_ns=1_000, run_id="footer"),
+            producer.underlying(sequence=2, available_ns=2_000, run_id="footer"),
+        ]
+    )
+
+    def boom(self, *args, **kwargs):
+        del self, args, kwargs
+        raise AssertionError("decoded parquet before footer row-cap check")
+
+    monkeypatch.setattr(pq.ParquetFile, "read", boom)
+    with R2DuckDBAnalytics(
+        store, cache_dir=tmp_path / "cache", fence=fence, max_rows=1
+    ) as analytics:
+        with pytest.raises(ValueError, match="row budget"):
+            analytics.count_committed_rows("underlying_quotes", run_id="footer")
+        with pytest.raises(ValueError, match="row budget"):
+            analytics.available_ns_bounds("underlying_quotes", run_id="footer")
+    with pytest.raises(ValueError, match="row budget"):
+        load_r2_committed(store, fence=fence, run_id="footer", max_rows=1)
+
+
+def test_stable_ledger_floor_covers_pre_ledger_objects(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_budget_ledger import R2BudgetLedger
+    from optionsbeta.storage.r2_client import (
+        PRE_LEDGER_SYNTHETIC_RETAINED_BYTES,
+        LiveR2Client,
+        R2Budgets,
+    )
+
+    path = tmp_path / ".local" / "r2_usage_ledger.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({"month": "2026-12", "class_a": 4, "class_b": 5, "bytes_put": 320977}),
+        encoding="utf-8",
+    )
+    ledger = R2BudgetLedger(
+        path,
+        max_class_a=50_000,
+        max_class_b=500_000,
+        max_bytes=2 * 1024 * 1024 * 1024,
+        soft_cost_usd=2.0,
+        hard_cost_usd=5.0,
+        estimate_cost=lambda **_: 0.0,
+        retained_floor_bytes=PRE_LEDGER_SYNTHETIC_RETAINED_BYTES,
+    )
+    snap = ledger.load()
+    assert snap.bytes_put == PRE_LEDGER_SYNTHETIC_RETAINED_BYTES
+    assert snap.class_a == 4
+    client = LiveR2Client(
+        endpoint="https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        bucket="optionsbeta-synth-dev",
+        key_id="k" * 32,
+        key_secret="s" * 64,
+        budgets=R2Budgets(ledger_path=str(path)),
+    )
+    assert client._ledger.load().bytes_put >= PRE_LEDGER_SYNTHETIC_RETAINED_BYTES
+    client.close()
+    # Isolated tmp ledgers stay unfloored so exact-limit tests remain valid.
+    isolated = R2BudgetLedger(
+        tmp_path / "isolated.json",
+        max_class_a=10,
+        max_class_b=10,
+        max_bytes=1000,
+        soft_cost_usd=2.0,
+        hard_cost_usd=5.0,
+        estimate_cost=lambda **_: 0.0,
+    )
+    assert isolated.load().bytes_put == 0
+
+
