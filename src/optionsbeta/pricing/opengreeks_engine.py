@@ -15,7 +15,7 @@ from opengreeks.black_scholes_merton import (
 )
 
 from optionsbeta.core.schemas import OptionRight
-from optionsbeta.pricing.convert import money
+from optionsbeta.pricing.convert import contract_money, extrinsic_money, money
 from optionsbeta.pricing.errors import PricingRejected, PricingUnavailable
 from optionsbeta.pricing.greeks import convert_opengreeks_greeks
 from optionsbeta.pricing.types import LabeledGreek, PricingInput, PricingResult
@@ -70,9 +70,9 @@ def price_european(inp: PricingInput, *, role: str = "european_comparison") -> P
     return PricingResult(
         instrument_id=inp.instrument_id,
         theoretical_price=theoretical,
-        contract_theoretical_price=money(float(theoretical) * inp.multiplier),
+        contract_theoretical_price=contract_money(theoretical, inp.multiplier),
         intrinsic=intrinsic,
-        extrinsic=money(float(theoretical) - float(intrinsic)),
+        extrinsic=extrinsic_money(theoretical, intrinsic),
         delta=greeks["delta"],
         gamma=greeks["gamma"],
         theta_per_calendar_day=greeks["theta_per_calendar_day"],

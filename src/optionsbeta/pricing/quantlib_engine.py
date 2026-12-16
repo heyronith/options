@@ -12,7 +12,7 @@ from collections.abc import Iterator
 import QuantLib as ql
 
 from optionsbeta.core.schemas import OptionRight
-from optionsbeta.pricing.convert import money
+from optionsbeta.pricing.convert import contract_money, extrinsic_money, money
 from optionsbeta.pricing.errors import PricingRejected, PricingUnavailable
 from optionsbeta.pricing.greeks import bump_greeks
 from optionsbeta.pricing.timeconv import ny_date, require_quantlib_american_time, time_to_expiry
@@ -196,9 +196,9 @@ def price_american(inp: PricingInput, *, t_grid: int = 200, x_grid: int = 200) -
     return PricingResult(
         instrument_id=inp.instrument_id,
         theoretical_price=theoretical,
-        contract_theoretical_price=money(float(theoretical) * inp.multiplier),
+        contract_theoretical_price=contract_money(theoretical, inp.multiplier),
         intrinsic=intrinsic,
-        extrinsic=money(float(theoretical) - float(intrinsic)),
+        extrinsic=extrinsic_money(theoretical, intrinsic),
         delta=labeled(delta, "per_1.00_underlying", "quantlib_fd_or_bump"),
         gamma=labeled(gamma, "per_1.00_underlying_squared", "quantlib_fd_or_bump"),
         theta_per_calendar_day=labeled(

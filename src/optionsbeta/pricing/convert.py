@@ -36,3 +36,19 @@ def maybe_money(value: object | None) -> Decimal | None:
     if value is None:
         return None
     return money(value)
+
+
+def contract_money(per_share: Decimal, multiplier: int) -> Decimal:
+    if multiplier <= 0:
+        raise PricingUnavailable("contract multiplier must be positive")
+    result = per_share * Decimal(multiplier)
+    if not result.is_finite():
+        raise PricingUnavailable("non-finite pricing value")
+    return result
+
+
+def extrinsic_money(theoretical: Decimal, intrinsic: Decimal) -> Decimal:
+    result = theoretical - intrinsic
+    if not result.is_finite():
+        raise PricingUnavailable("non-finite pricing value")
+    return result

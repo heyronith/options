@@ -295,7 +295,8 @@ def test_router_fail_closed_without_rate_or_dividends() -> None:
     structural, comparison = price_contract(inp)
     assert structural.engine_role == "american_structural"
     assert comparison is not None and comparison.engine_role == "european_comparison"
-    assert structural.contract_theoretical_price == structural.theoretical_price * 100
+    assert structural.contract_theoretical_price == structural.theoretical_price * Decimal(100)
+    assert structural.extrinsic == structural.theoretical_price - structural.intrinsic
 
 
 def _quantile_forecast(request, *, model, target, instrument, horizon, values) -> Forecast:

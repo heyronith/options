@@ -74,6 +74,10 @@ index and reachable history scan passed
 defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
 ```
 
+### CI follow-up
+
+PR #13 head `de87116` failed GitHub Actions `validate` on Linux: `test_router_fail_closed_without_rate_or_dividends` compared `contract_theoretical_price` to a float-roundtripped `theoretical_price * 100`. Persisted contract money is now Decimal multiplier scaling of the persisted per-share mark. Follow-up local offline suite: 276 passed, 11 skipped.
+
 Independent Phase 5 acceptance is requested. This implementation is not that review. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
 
 ## December 15, 2026 — Phase 4 merged; Phase 5 pricing/scenario plan submitted
