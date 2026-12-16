@@ -352,8 +352,9 @@ def test_integrated_runtime_persists_rows_and_isolation(tmp_path: Path) -> None:
         tap.close(wait=True)
         tiny.close(wait=True)
 
-        assert worker_errors == 0
-        assert tap.stats.worker_failed == 0
+        assert worker_errors == 0, (tap.stats.failure_summary(), tiny.stats.failure_summary())
+        assert tap.stats.worker_failed == 0, tap.stats.failure_summary()
+        assert tiny.stats.worker_failed == 0, tiny.stats.failure_summary()
         assert published_rows > 0
         assert bridge.stats.enqueued > 0
         paths = publisher.verified_paths()

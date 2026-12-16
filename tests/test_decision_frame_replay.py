@@ -129,7 +129,7 @@ def test_decision_frame_independent_reconstruction_matches_live(tmp_path: Path) 
 
         bridge.close_run(runtime=engine, cutoff_ns=live_views[-1].cutoff_ns + 1)
         tap.close(wait=True)
-        assert tap.stats.worker_failed == 0
+        assert tap.stats.worker_failed == 0, tap.stats.failure_summary()
         assert len(published) > 0
         assert bridge.stats.frames_attempted == 4
 

@@ -353,5 +353,14 @@ class PricingBatch(ImmutableModel):
                 ]
                 if len(medians) != 1 or comparison.structural_scenario_id != medians[0].scenario_id:
                     raise ValueError("comparison must use the median spot/IV scenario")
+        remaining_cash = tuple(
+            item
+            for item in self.dividend_schedule
+            if self.cutoff_ns < item.ex_timestamp_ns <= self.contractual_expiration_ns
+        )
+        if remaining_cash:
+            raise ValueError(
+                "valid pricing batch cannot include a scheduled cash ex-date in remaining contractual life"
+            )
         return self
 

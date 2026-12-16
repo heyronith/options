@@ -95,7 +95,7 @@ def test_market_runtime_bridge_under_bus_and_slow_worker(tmp_path: Path) -> None
         assert bridge.stats.samples == 8
         assert bridge.stats.enqueued > 0
         assert published_rows > 0
-        assert tap.stats.worker_failed == 0
+        assert tap.stats.worker_failed == 0, tap.stats.failure_summary()
         loaded = load_committed(tmp_path / "data", fence=fence)
         assert len(loaded) == published_rows
         assert publisher.verified_paths()

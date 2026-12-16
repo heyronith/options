@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import traceback
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -15,6 +16,9 @@ from optionsbeta.storage.rights import RightsFence, Sink
 from optionsbeta.storage.seal_material import seal_material
 
 TapItem = PendingCapture | StoredRecord
+_MAX_FAILURE_MESSAGE = 512
+_MAX_FAILURE_TRACEBACK = 4096
+_MAX_FAILURE_RECORDS = 8
 
 
 def _is_decision_frame(item: TapItem) -> bool:
@@ -28,6 +32,23 @@ class TapResult(StrEnum):
     DROPPED_GAP = "dropped_gap"
     CLOSED = "closed"
     DENIED = "denied"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerFailure:
+    error_type: str
+    message: str
+    traceback: str
+
+
+def capture_worker_failure(exc: BaseException) -> WorkerFailure:
+    """Bounded non-sensitive worker diagnostics. Does not include row payloads."""
+    rendered = "".join(traceback.format_exception(exc))
+    return WorkerFailure(
+        error_type=type(exc).__qualname__,
+        message=str(exc)[:_MAX_FAILURE_MESSAGE],
+        traceback=rendered[:_MAX_FAILURE_TRACEBACK],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +70,16 @@ class TapStats:
     undrained: int = 0
     gap_sequences: deque[tuple[str, int]] = field(default_factory=lambda: deque(maxlen=256))
     failed_sequences: deque[tuple[str, int]] = field(default_factory=lambda: deque(maxlen=256))
+    last_worker_failure: WorkerFailure | None = None
+    worker_failures: deque[WorkerFailure] = field(
+        default_factory=lambda: deque(maxlen=_MAX_FAILURE_RECORDS)
+    )
+
+    def failure_summary(self) -> str:
+        if self.last_worker_failure is None:
+            return "no captured worker failure"
+        failure = self.last_worker_failure
+        return f"{failure.error_type}: {failure.message}"
 
 
 class AnalyticsTap:
@@ -204,8 +235,11 @@ class AnalyticsTap:
                 except Exception as exc:
                     from optionsbeta.storage.publish_worker import PartitionPublishError
 
+                    failure = capture_worker_failure(exc)
                     with self._lock:
                         self.stats.worker_failed += 1
+                        self.stats.last_worker_failure = failure
+                        self.stats.worker_failures.append(failure)
                         if isinstance(exc, PartitionPublishError):
                             # Only count partitions that did not commit.
                             for sym, seq in exc.result.failed_identities:

@@ -51,7 +51,7 @@ from optionsbeta.pricing.reference import black_scholes_merton_greeks, black_sch
 from optionsbeta.pricing.router import build_pricing_input, price_contract
 from optionsbeta.pricing.scenarios import generate_joint_scenarios
 from optionsbeta.pricing.timeconv import actual365_year_fraction, time_to_expiry
-from optionsbeta.pricing.dividends import remaining_dividend_schedule
+from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_v1_trade_eligible_dividends
 from optionsbeta.pricing.types import DividendEvent, PricingBatch, PricingInput
 from optionsbeta.pricing.worker import PricingWorker
 from pydantic import ValidationError
@@ -1301,7 +1301,7 @@ def test_worker_discrete_schedule_crosses_last_ex_date() -> None:
         health=fence,
         clock=ReplayClock(request.cutoff_ns),
     )
-    batch = pricing_worker.price_request(
+    batch = pricing_worker.compute_batch(
         request,
         american_contract(),
         observed=observed_inputs(request, american_contract()),
@@ -1309,23 +1309,29 @@ def test_worker_discrete_schedule_crosses_last_ex_date() -> None:
         chronos=True,
         dividend_schedule=schedule,
     )
-    assert batch.valid
+    assert not batch.valid
+    assert "cash ex-date" in " ".join(batch.rejection_reasons)
     assert batch.dividend_schedule_kind == "discrete_schedule"
     assert batch.dividend_assumption_version == "synthetic-discrete-v1"
+    assert batch.base.valid
     assert batch.scenarios
     assert all(item.target_timestamp_ns > ex_ns for item in batch.scenarios)
     assert batch.comparisons
-    assert {item.target_timestamp_ns for item in batch.comparisons} == {
-        item.target_timestamp_ns for item in batch.scenarios if item.spot_quantile == Decimal("0.5") and item.iv_quantile == Decimal("0.5")
-    }
     remaining = remaining_dividend_schedule(schedule, as_of_ns=batch.scenarios[0].target_timestamp_ns)
     assert remaining == ()
+    with pytest.raises(PricingRejected, match="diagnostic-only"):
+        pricing_worker.publish_batch(
+            request, batch, contract=american_contract(), kronos=True, chronos=True
+        )
     assert published.get(
         batch.batch_id,
         now_ns=request.cutoff_ns,
         now_mono_ns=request.mono_ns,
         request_mono_ns=request.mono_ns,
-    ) is not None
+    ) is None
+    diagnostic = published.diagnostic_get(batch.batch_id, request_mono_ns=request.mono_ns)
+    assert diagnostic is not None
+    assert not diagnostic.valid
 
 
 def _health_for(request) -> ForecastHealth:
@@ -1768,6 +1774,79 @@ def test_publication_rejects_wrong_existing_direct_forecast() -> None:
         )
     assert published.snapshot() == ()
     assert published.get(mutated.batch_id, request_mono_ns=request.mono_ns) is None
+
+
+def test_publication_rejects_mutated_scenario_quantile_values() -> None:
+    _forecasting, request, _health, _clock, pricing_worker, published, batch = _identity_batch()
+    non_median = next(
+        item
+        for item in batch.scenarios
+        if not (item.spot_quantile == Decimal("0.5") and item.iv_quantile == Decimal("0.5"))
+    )
+    mutated = batch.model_copy(
+        update={
+            "scenarios": tuple(
+                item.model_copy(update={"future_spot": item.future_spot + Decimal("1")})
+                if item.scenario_id == non_median.scenario_id
+                else item
+                for item in batch.scenarios
+            )
+        }
+    )
+    with pytest.raises(PricingRejected, match="source Kronos quantile"):
+        pricing_worker.publish_batch(
+            request, mutated, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+    assert published.get(mutated.batch_id, request_mono_ns=request.mono_ns) is None
+
+
+def test_publication_rejects_self_declared_request_policy() -> None:
+    _forecasting, request, _health, _clock, pricing_worker, published, batch = _identity_batch()
+    mutated = batch.model_copy(update={"max_path_length": batch.max_path_length + 1})
+    with pytest.raises(PricingRejected, match="max path length"):
+        pricing_worker.publish_batch(
+            request, mutated, contract=american_contract(), kronos=True, chronos=True
+        )
+    policy = batch.model_copy(update={"inference_policy": InferencePolicy.SINGLE_HORIZON})
+    with pytest.raises(PricingRejected, match="inference policy"):
+        pricing_worker.publish_batch(
+            request, policy, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+
+
+def test_v1_trade_eligibility_rejects_remaining_cash_ex_date() -> None:
+    schedule = (DividendEvent(ex_timestamp_ns=VALUATION + 30_000_000_000, amount="1.00"),)
+    with pytest.raises(PricingRejected, match="cash ex-date"):
+        require_v1_trade_eligible_dividends(
+            schedule,
+            as_of_ns=VALUATION,
+            contractual_expiration_ns=MULTI_DAY_EXPIRY,
+            schedule_kind="discrete_schedule",
+        )
+    require_v1_trade_eligible_dividends(
+        (),
+        as_of_ns=VALUATION,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+        schedule_kind="discrete_schedule",
+    )
+    with pytest.raises(PricingRejected, match="unknown"):
+        require_v1_trade_eligible_dividends(
+            (),
+            as_of_ns=VALUATION,
+            contractual_expiration_ns=MULTI_DAY_EXPIRY,
+            schedule_kind="unknown",
+        )
+    diagnostic = price_crr_american(
+        american_input(
+            dividend_yield=None,
+            dividend_schedule=schedule,
+            dividend_schedule_kind="discrete_schedule",
+            dividend_assumption_version="synthetic-discrete-v1",
+        )
+    )
+    assert diagnostic.valid
 
 
 def _advance_on_final_revalidation(pricing_worker, clock, advance_to_ns: int) -> None:

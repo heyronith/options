@@ -37,6 +37,7 @@ from optionsbeta.storage.schemas_arrow import (
     schemas_types_equal,
 )
 from optionsbeta.storage.seal_material import seal_material
+from optionsbeta.storage.writer_authority import hold_writer
 
 PRODUCER_VERSION = "phase3-synthetic-1"
 
@@ -213,8 +214,9 @@ class LocalParquetPublisher:
         self._manifests = ManifestStore(self._root)
         self._root.mkdir(parents=True, exist_ok=True)
         # Manifests are authoritative; rebuild identity from committed parts on every open.
-        self._identity_index = self._rebuild_identity_index()
-        self._identity_dirty = False
+        with hold_writer(self._root):
+            self._identity_index = self._rebuild_identity_index()
+            self._identity_dirty = False
 
     @property
     def root(self) -> Path:
@@ -255,7 +257,7 @@ class LocalParquetPublisher:
             "decision_frames": _row_to_decision_frame,
         }
         for dataset, builder in builders.items():
-            for path in self.verified_paths(dataset=dataset):
+            for path in self._verified_paths_locked(dataset=dataset):
                 for row in pq.ParquetFile(path).read().to_pylist():
                     record = builder(row)
                     index[self._identity_key(row_identity(record))] = row_content_digest(record)
@@ -263,6 +265,10 @@ class LocalParquetPublisher:
 
     def cleanup_orphans(self) -> int:
         """Remove temp/partial parts not listed in the committed manifest."""
+        with hold_writer(self._root):
+            return self._cleanup_orphans_locked()
+
+    def _cleanup_orphans_locked(self) -> int:
         committed = {
             entry.object_key
             for entry in (self._manifests.load().entries if self._manifests.load() else ())
@@ -288,6 +294,10 @@ class LocalParquetPublisher:
         return removed
 
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
+        with hold_writer(self._root):
+            return self._publish_locked(records)
+
+    def _publish_locked(self, records: Sequence[StoredRecord]) -> ManifestEntry:
         if not records:
             raise ValueError("records must be non-empty")
         self._ensure_identity_fresh()
@@ -487,6 +497,10 @@ class LocalParquetPublisher:
 
     def verified_paths(self, dataset: str | None = None) -> list[Path]:
         """Return committed paths after checksum/schema/path validation."""
+        with hold_writer(self._root):
+            return self._verified_paths_locked(dataset)
+
+    def _verified_paths_locked(self, dataset: str | None = None) -> list[Path]:
         manifest = self._manifests.load()
         if manifest is None:
             return []

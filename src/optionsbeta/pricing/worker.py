@@ -15,7 +15,8 @@ from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest
 from optionsbeta.intelligence.health import ForecastHealthFence
 from optionsbeta.pricing.crr_engine import crr_american_price
-from optionsbeta.pricing.dividends import remaining_dividend_schedule
+from optionsbeta.pricing.dividends import remaining_cash_ex_dates, remaining_dividend_schedule
+from optionsbeta.pricing.publication import require_publication_request_binding
 from optionsbeta.pricing.errors import PricingError, PricingRejected, PricingUnavailable
 from optionsbeta.pricing.handoff import take_complete_forecast_batch
 from optionsbeta.pricing.identity import contract_terms_digest, pricing_batch_id, pricing_input_identity
@@ -271,6 +272,7 @@ class PricingWorker:
         kronos: bool,
         chronos: bool,
         expected_ids: tuple[str, ...],
+        batch: PricingBatch | None = None,
     ):
         def _check(now_ns: int, now_mono_ns: int) -> tuple[Forecast, ...]:
             complete = self._require_fresh_handoff(
@@ -283,6 +285,16 @@ class PricingWorker:
             )
             if tuple(item.forecast_id for item in complete) != expected_ids:
                 raise PricingRejected("forecast batch changed before pricing publication")
+            if batch is not None:
+                require_publication_request_binding(
+                    batch,
+                    request,
+                    complete,
+                    kronos_model=self._forecasting.kronos_model,
+                    chronos_model=self._forecasting.chronos_model,
+                    horizons_seconds=tuple(self._forecasting.horizons_seconds),
+                    candle_interval_seconds=self._forecasting.candle_interval_seconds,
+                )
             return complete
 
         return _check
@@ -443,6 +455,15 @@ class PricingWorker:
         if priced and len(priced) != len(scenario_records):
             batch_valid = False
             reasons.append("scenario price set incomplete")
+        if remaining_cash_ex_dates(
+            tuple(inp.dividend_schedule),
+            as_of_ns=request.cutoff_ns,
+            contractual_expiration_ns=inp.contractual_expiration_ns,
+        ):
+            batch_valid = False
+            reasons.append(
+                "scheduled cash ex-date during remaining contractual life is not V1 trade-eligible"
+            )
         return PricingBatch(
             batch_id=pricing_batch_id(input_identity),
             request_id=request.request_id,
@@ -520,6 +541,7 @@ class PricingWorker:
                     kronos=kronos,
                     chronos=chronos,
                     expected_ids=batch.forecast_ids,
+                    batch=batch,
                 ),
             )
             if not published.valid:

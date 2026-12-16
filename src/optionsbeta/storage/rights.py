@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 from enum import StrEnum
 from pathlib import Path
 from typing import Mapping
@@ -73,7 +74,9 @@ class SyntheticCatalog:
         self._path = Path(path)
         self._max_seals = max_seals
         self._seals: set[str] = set()
+        self._seal_view: frozenset[str] = frozenset()
         self._dirty = False
+        self._persist_lock = threading.RLock()
         self._load()
 
     @property
@@ -99,35 +102,43 @@ class SyntheticCatalog:
         if len(seals) > self._max_seals:
             raise RightsDenied("synthetic catalog exceeds seal bound")
         self._seals = set(seals)
+        self._seal_view = frozenset(self._seals)
 
     def contains(self, seal: str) -> bool:
-        return seal in self._seals
+        # Owner-loop reads use the immutable snapshot and never wait on catalog fsync.
+        return seal in self._seal_view
 
     def register(self, seal: str, *, persist: bool = True) -> None:
         """Register a seal. Persist only when requested (worker / producer path)."""
         if not seal.startswith("seal:sha256:") or len(seal) != 12 + 64:
             raise ValueError("invalid content seal")
-        if seal in self._seals:
-            return
-        if len(self._seals) >= self._max_seals:
-            raise RightsDenied("synthetic catalog seal bound exceeded")
-        self._seals.add(seal)
-        self._dirty = True
-        if persist:
-            self.flush()
+        with self._persist_lock:
+            if seal in self._seals:
+                return
+            if len(self._seals) >= self._max_seals:
+                raise RightsDenied("synthetic catalog seal bound exceeded")
+            self._seals.add(seal)
+            self._seal_view = frozenset(self._seals)
+            self._dirty = True
+            if persist:
+                self._persist_locked()
 
     def flush(self) -> None:
-        if not self._dirty and self._path.exists():
-            return
-        self._persist()
-        self._dirty = False
+        with self._persist_lock:
+            if not self._dirty and self._path.exists():
+                return
+            self._persist_locked()
 
     def projected_persist_bytes(self) -> int:
         payload = {
             "schema_version": 1,
-            "seals": sorted(self._seals),
+            "seals": sorted(self._seal_view),
         }
         return len(json.dumps(payload, sort_keys=True, indent=2).encode("utf-8")) + 4096
+
+    def _persist_locked(self) -> None:
+        self._persist()
+        self._dirty = False
 
     def _persist(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)

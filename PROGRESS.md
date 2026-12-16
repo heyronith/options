@@ -1,5 +1,48 @@
 # Project progress
 
+## December 16, 2026 — Phase 5 cumulative runtime reliability HOLD corrections submitted
+
+**Owner authorization:** resolve the cumulative runtime reliability findings in independent review [PR #13 comment 7779786898](https://github.com/heyronith/options/pull/13#issuecomment-7779786898). Investigate the intermittent storage-worker failure and capture actionable exception diagnostics. Serialize catalog, manifest, and Parquet publication. Complete remaining forecast-value provenance checks. Document and enforce the proposed CRR production eligibility restrictions, subject to owner approval. Run cumulative offline and weighted validation. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
+
+This submission is not the independent production-engineering acceptance review. The author cannot count this record as that review. Owner structural-engine approval and owner approval of the CRR eligibility restriction remain required before merge.
+
+### Findings resolved in this correction
+
+1. The prior CI failure `worker_errors == 1` in `test_integrated_runtime_persists_rows_and_isolation` still has no captured underlying exception. Forty local repeats of that test before this correction did not reproduce the flake. The isolation test shares one `LocalParquetPublisher` and `RightsFence` across two `AnalyticsTap` workers. AnalyticsTap now records bounded worker exception type, message, and traceback, and the isolation assertions include that summary. This record does not claim the shared-writer race was the proven root cause of the CI failure.
+2. Background seal, catalog persistence, budget checks, dedup, identity, manifest, and Parquet commits for one storage root now run under a process-local reentrant writer authority. Catalog persist/register/flush is serialized on the catalog. Owner-loop enqueue reads an immutable catalog snapshot and does not acquire the writer fence. Nested same-thread acquires are allowed; concurrent threads for the same root are serialized.
+3. Deterministic overlapping disjoint and duplicate publication tests wait on a barrier, then require both commits or idempotent identity, catalog seals, checksums, close/drain, and concurrent writer occupancy of 1. The targeted isolation/concurrency tests were repeated locally.
+4. Publication binds scenario numeric spot/IV to the exact Kronos/Chronos source quantiles. Expected horizons, model names, inference policy, and max path length are bound to the revalidated request and operational forecast config, not solely to self-declared batch metadata.
+5. CRR remains the intended engine for supported physically settled 100-multiplier American contracts. V1 trade eligibility fail-closes on any scheduled cash ex-date during remaining contractual life. A known empty schedule is allowed. Unknown schedules remain rejected. Nonempty discrete-schedule CRR marks remain diagnostic/reference only. This is a scope restriction pending owner approval, not a temporary algorithm replacement. The accepted Vega, admission, and lifecycle behavior is unchanged.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 302 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 311 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+pre-correction local isolation repeats: 40/40 passed
+post-correction isolation + writer-authority repeats: 20/20 passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+No new numerical, model, or capacity sweep was run. Previously reported 32-bar `8/8/8` and 256-bar `2/2/2` repeats remain capacity evidence, not certification. Carry-forward gates remain owner enqueue tail, real health/as-of, actual dividend-approximation validation, and real predictive/live gates.
+
+Independent Phase 5 production-engineering acceptance is requested for this correction head. Do not merge. G1, real-data accuracy, real persistence, real-money execution, and Phase 6 remain deferred.
+
 ## December 16, 2026 — Phase 5 final targeted HOLD corrections submitted
 
 **Owner authorization:** proceed with the remaining Phase 5 corrections in independent review [PR #13 comment 7774890788](https://github.com/heyronith/options/pull/13#issuecomment-7774890788). Complete the remaining atomic publication, freshness, and forecast-identity corrections. Retain previously accepted functionality. Preserve the two-second freshness gate and existing risk controls. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
