@@ -139,6 +139,7 @@ def make_pricing_worker(
         health=health,
         max_items=max(pricing.cache_max_items, 1),
         request_max_age_ms=pricing.request_max_age_ms,
+        clock=clock,
     )
     worker = PricingWorker(
         pricing=pricing,

@@ -234,6 +234,15 @@ class PricingBatch(ImmutableModel):
     dividend_assumption: str = Field(min_length=1)
     dividend_schedule_kind: str = Field(min_length=1)
     dividend_assumption_version: str = Field(min_length=1)
+    input_identity: str = Field(min_length=64, max_length=64)
+    decision_end_ns: TimestampNs
+    contractual_expiration_ns: TimestampNs
+    earliest_forecast_valid_until_ns: TimestampNs
+    earliest_forecast_valid_until_mono_ns: int = Field(strict=True, ge=0)
+    engine_steps: int = Field(strict=True, ge=1)
+    risk_free_rate: DecimalValue
+    dividend_yield: NonNegativeDecimal | None = None
+    dividend_schedule: tuple[DividendEvent, ...] = ()
     base: PricingResult
     european_comparison: PricingResult | None = None
     date_level_reference: PricingResult | None = None
@@ -253,9 +262,48 @@ class PricingBatch(ImmutableModel):
     def complete_and_synthetic(self) -> PricingBatch:
         if not self.synthetic:
             raise ValueError("Phase 5 pricing batches must be marked synthetic")
-        if self.valid and not self.base.valid:
-            raise ValueError("valid pricing batch requires a valid base mark")
         if (self.publication_timestamp_ns is None) != (self.publication_mono_ns is None):
             raise ValueError("publication timestamps must both be present or both absent")
+        if self.decision_end_ns > self.contractual_expiration_ns:
+            raise ValueError("decision_end cannot follow contractual expiration")
+        scenario_ids = [item.scenario_id for item in self.scenarios]
+        if len(scenario_ids) != len(set(scenario_ids)):
+            raise ValueError("scenario IDs must be unique")
+        priced_ids = [item.scenario_id for item in self.scenario_prices]
+        if priced_ids and priced_ids != scenario_ids and set(priced_ids) != set(scenario_ids):
+            raise ValueError("scenario prices must cover the exact scenario set")
+        if len(priced_ids) != len(set(priced_ids)):
+            raise ValueError("scenario price IDs must be unique")
+        if self.scenario_prices and len(self.scenario_prices) != len(self.scenarios):
+            raise ValueError("scenario price count must match the scenario set")
+        horizons = {item.horizon_seconds for item in self.scenarios}
+        comparison_horizons = [item.horizon_seconds for item in self.comparisons]
+        if comparison_horizons and set(comparison_horizons) != horizons:
+            raise ValueError("comparisons must cover every scenario horizon")
+        if len(comparison_horizons) != len(set(comparison_horizons)):
+            raise ValueError("comparisons must have unique horizons")
+        for comparison in self.comparisons:
+            matches = [
+                item
+                for item in self.scenarios
+                if item.scenario_id == comparison.structural_scenario_id
+            ]
+            if len(matches) != 1:
+                raise ValueError("comparison scenario ID is not in the priced set")
+            if matches[0].target_timestamp_ns != comparison.target_timestamp_ns:
+                raise ValueError("comparison target does not match the scenario target")
+            if matches[0].horizon_seconds != comparison.horizon_seconds:
+                raise ValueError("comparison horizon does not match the scenario horizon")
+        if not self.valid:
+            if not self.rejection_reasons and self.base.valid and all(item.valid for item in self.scenario_prices):
+                raise ValueError("invalid pricing batch requires an explicit invalid status")
+            return self
+        if not self.base.valid or self.base.theoretical_price is None:
+            raise ValueError("valid pricing batch requires a valid base mark")
+        if any(not item.valid or item.theoretical_premium is None for item in self.scenario_prices):
+            raise ValueError("valid pricing batch requires every required scenario mark")
+        if any(item.structural_theoretical is None for item in self.comparisons):
+            raise ValueError("valid pricing batch requires every structural comparison mark")
+        if self.scenarios and not self.comparisons:
+            raise ValueError("valid scenario batch requires horizon comparisons")
         return self
-

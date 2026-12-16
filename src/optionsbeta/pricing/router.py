@@ -9,6 +9,7 @@ from optionsbeta.core.schemas import ExerciseStyle, OptionContract, OptionRight
 from optionsbeta.pricing.crr_engine import price_crr_american
 from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_supported_dividend_schedule
 from optionsbeta.pricing.errors import PricingRejected
+from optionsbeta.pricing.identity import contract_terms_digest
 from optionsbeta.pricing.opengreeks_engine import price_european
 from optionsbeta.pricing.quantlib_engine import price_american
 from optionsbeta.pricing.timeconv import TIME_CONVENTION_ID, REMAINING_SESSION_PROXY_ID, time_to_expiry
@@ -82,7 +83,7 @@ def build_pricing_input(
         dividend_schedule_kind=config.dividend_schedule_kind,
         dividend_assumption_version=dividend_version,
         multiplier=contract.contract_multiplier,
-        contract_terms_digest=contract.equity_terms.source_revision if contract.equity_terms else contract.instrument_id,
+        contract_terms_digest=contract_terms_digest(contract),
         forecast_ids=forecast_ids,
         inference_policy_id=inference_policy_id,
         max_path_length=max_path_length,
@@ -97,7 +98,10 @@ def price_contract(
         structural = price_crr_american(inp, steps=crr_steps)
         comparison = None
         if inp.dividend_schedule_kind != "discrete_schedule" or not inp.dividend_schedule:
-            comparison = price_european(inp, role="european_comparison")
+            comparison_input = inp
+            if inp.dividend_yield is None:
+                comparison_input = inp.model_copy(update={"dividend_yield": Decimal("0")})
+            comparison = price_european(comparison_input, role="european_comparison")
         date_level = None
         date_level_rejection = None
         try:

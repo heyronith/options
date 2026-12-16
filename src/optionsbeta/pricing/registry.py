@@ -5,9 +5,13 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 
+from optionsbeta.core.clock import Clock, SystemClock
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.pricing.errors import PricingRejected
 from optionsbeta.pricing.types import PricingBatch
+from optionsbeta.intelligence.forecast_types import Forecast
+
+ForecastRevalidator = Callable[[int, int], tuple[Forecast, ...]]
 
 
 class PricingRegistry:
@@ -17,6 +21,7 @@ class PricingRegistry:
         max_items: int = 32,
         health: ForecastHealthFence | None = None,
         request_max_age_ms: int = 2000,
+        clock: Clock | None = None,
     ) -> None:
         if max_items < 1:
             raise ValueError("pricing registry max_items must be positive")
@@ -25,6 +30,7 @@ class PricingRegistry:
         self._items: dict[str, PricingBatch] = {}
         self._max_items = max_items
         self._request_max_age_ms = request_max_age_ms
+        self._clock = clock or SystemClock()
         self._epoch = 0
         self._generation = 0
         self._stream_generation = 0
@@ -59,6 +65,13 @@ class PricingRegistry:
         self._run_id = health.run_id
         self._shutdown = health.shutdown
 
+    def invalidate(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+    def _sample_clock(self) -> tuple[int, int]:
+        return self._clock.utc_now_ns(), self._clock.monotonic_ns()
+
     def _current_health_locked(self) -> ForecastHealth | None:
         if self._fence is not None:
             return self._fence.snapshot_locked()
@@ -92,67 +105,122 @@ class PricingRegistry:
             and not self._shutdown
         )
 
-    def _fresh(self, batch: PricingBatch, *, now_ns: int, now_mono_ns: int, request_mono_ns: int) -> None:
+    def _fresh(
+        self,
+        batch: PricingBatch,
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        request_mono_ns: int,
+        forecasts: tuple[Forecast, ...] | None = None,
+    ) -> None:
         age_ns = now_mono_ns - request_mono_ns
         if age_ns < 0 or age_ns > self._request_max_age_ms * 1_000_000:
             raise PricingRejected("forecast batch is stale")
+        if now_ns >= batch.decision_end_ns:
+            raise PricingRejected("no price at or after decision_end")
+        if now_ns >= batch.contractual_expiration_ns:
+            raise PricingRejected("contract is expired")
+        if now_ns >= batch.earliest_forecast_valid_until_ns or now_mono_ns >= batch.earliest_forecast_valid_until_mono_ns:
+            raise PricingRejected("expired forecast")
+        if forecasts is not None:
+            actual_ids = tuple(item.forecast_id for item in forecasts)
+            if actual_ids != batch.forecast_ids:
+                raise PricingRejected("forecast batch changed before pricing publication")
+            for item in forecasts:
+                if now_ns >= item.valid_until_ns or now_mono_ns >= item.valid_until_mono_ns:
+                    raise PricingRejected("expired forecast")
         if batch.publication_mono_ns is not None:
-            if now_mono_ns - batch.publication_mono_ns > self._request_max_age_ms * 1_000_000:
+            pub_age = now_mono_ns - batch.publication_mono_ns
+            if pub_age < 0:
+                raise PricingRejected("pricing publication clock is in the future")
+            if pub_age > self._request_max_age_ms * 1_000_000:
                 raise PricingRejected("pricing batch is stale")
             if now_mono_ns - batch.request_mono_ns > self._request_max_age_ms * 1_000_000:
                 raise PricingRejected("pricing batch is stale")
-        if now_ns >= batch.observed.cutoff_ns + self._request_max_age_ms * 1_000_000:
-            # UTC cutoff age is diagnostic; monotonic request age is the gate.
-            pass
+            if batch.publication_timestamp_ns is not None and now_ns < batch.publication_timestamp_ns:
+                raise PricingRejected("pricing publication clock is in the future")
+
+    def _recheck_commit(
+        self,
+        batch: PricingBatch,
+        health: ForecastHealth,
+        current: ForecastHealth,
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        request_mono_ns: int,
+        revalidate: ForecastRevalidator | None,
+    ) -> tuple[Forecast, ...] | None:
+        if health.epoch != current.epoch or health.continuity() != current.continuity():
+            raise PricingRejected("stale generation fences pricing publication")
+        if not self._readable_locked():
+            raise PricingRejected("pricing registry is not readable")
+        if (
+            batch.health_epoch != current.epoch
+            or batch.run_id != current.run_id
+            or batch.clock_domain != current.clock_domain
+            or batch.generation != current.generation
+            or batch.stream_generation != current.stream_generation
+            or batch.revision != current.revision
+        ):
+            raise PricingRejected("pricing batch health mismatch")
+        if batch.request_mono_ns != request_mono_ns:
+            raise PricingRejected("pricing batch request clock mismatch")
+        forecasts = None if revalidate is None else revalidate(now_ns, now_mono_ns)
+        self._fresh(
+            batch,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+            request_mono_ns=request_mono_ns,
+            forecasts=forecasts,
+        )
+        return forecasts
 
     def publish(
         self,
         batch: PricingBatch,
         *,
         health: ForecastHealth,
-        now_ns: int,
-        now_mono_ns: int,
         request_mono_ns: int,
+        revalidate: ForecastRevalidator | None = None,
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
     ) -> PricingBatch:
+        _ = (now_ns, now_mono_ns)
         with self._lock:
+            sampled_ns, sampled_mono = self._sample_clock()
             current = self._current_health_locked()
             if current is None:
                 raise PricingRejected("owner health fence unpublished")
-            if health.epoch != current.epoch or health.continuity() != current.continuity():
-                raise PricingRejected("stale generation fences pricing publication")
-            if not self._readable_locked():
-                raise PricingRejected("pricing registry is not readable")
-            if (
-                batch.health_epoch != current.epoch
-                or batch.run_id != current.run_id
-                or batch.clock_domain != current.clock_domain
-                or batch.generation != current.generation
-                or batch.stream_generation != current.stream_generation
-                or batch.revision != current.revision
-            ):
-                raise PricingRejected("pricing batch health mismatch")
-            if batch.request_mono_ns != request_mono_ns:
-                raise PricingRejected("pricing batch request clock mismatch")
-            self._fresh(batch, now_ns=now_ns, now_mono_ns=now_mono_ns, request_mono_ns=request_mono_ns)
+            self._recheck_commit(
+                batch,
+                health,
+                current,
+                now_ns=sampled_ns,
+                now_mono_ns=sampled_mono,
+                request_mono_ns=request_mono_ns,
+                revalidate=revalidate,
+            )
             if self._commit_hook is not None:
                 self._commit_hook()
+                sampled_ns, sampled_mono = self._sample_clock()
                 current = self._current_health_locked()
                 if current is None or not self._readable_locked():
                     raise PricingRejected("health changed before pricing commit")
-                if (
-                    batch.health_epoch != current.epoch
-                    or batch.run_id != current.run_id
-                    or batch.clock_domain != current.clock_domain
-                    or batch.generation != current.generation
-                    or batch.stream_generation != current.stream_generation
-                    or batch.revision != current.revision
-                ):
-                    raise PricingRejected("health changed before pricing commit")
-                self._fresh(batch, now_ns=now_ns, now_mono_ns=now_mono_ns, request_mono_ns=request_mono_ns)
+                self._recheck_commit(
+                    batch,
+                    health,
+                    current,
+                    now_ns=sampled_ns,
+                    now_mono_ns=sampled_mono,
+                    request_mono_ns=request_mono_ns,
+                    revalidate=revalidate,
+                )
             stamped = batch.model_copy(
                 update={
-                    "publication_timestamp_ns": now_ns,
-                    "publication_mono_ns": now_mono_ns,
+                    "publication_timestamp_ns": sampled_ns,
+                    "publication_mono_ns": sampled_mono,
                 }
             )
             if stamped.batch_id not in self._items and len(self._items) >= self._max_items:
@@ -161,30 +229,61 @@ class PricingRegistry:
             self._items[stamped.batch_id] = stamped
             return stamped
 
-    def get(self, batch_id: str, *, now_ns: int, now_mono_ns: int, request_mono_ns: int) -> PricingBatch | None:
+    def get(
+        self,
+        batch_id: str,
+        *,
+        request_mono_ns: int,
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
+        revalidate: ForecastRevalidator | None = None,
+    ) -> PricingBatch | None:
+        _ = (now_ns, now_mono_ns)
         with self._lock:
             if not self._readable_locked():
                 return None
             item = self._items.get(batch_id)
             if item is None:
                 return None
+            sampled_ns, sampled_mono = self._sample_clock()
             try:
-                self._fresh(item, now_ns=now_ns, now_mono_ns=now_mono_ns, request_mono_ns=request_mono_ns)
+                forecasts = None if revalidate is None else revalidate(sampled_ns, sampled_mono)
+                self._fresh(
+                    item,
+                    now_ns=sampled_ns,
+                    now_mono_ns=sampled_mono,
+                    request_mono_ns=request_mono_ns,
+                    forecasts=forecasts,
+                )
             except PricingRejected:
                 return None
             return item
 
-    def snapshot(self, *, now_ns: int, now_mono_ns: int) -> tuple[PricingBatch, ...]:
+    def snapshot(
+        self,
+        *,
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
+    ) -> tuple[PricingBatch, ...]:
+        _ = (now_ns, now_mono_ns)
         with self._lock:
             if not self._readable_locked():
                 return ()
+            sampled_ns, sampled_mono = self._sample_clock()
             live = []
             for item in self._items.values():
-                if item.publication_mono_ns is None:
+                if item.publication_mono_ns is None or item.publication_timestamp_ns is None:
                     continue
-                if now_mono_ns - item.publication_mono_ns > self._request_max_age_ms * 1_000_000:
+                if sampled_mono - item.publication_mono_ns < 0:
                     continue
-                if now_mono_ns - item.request_mono_ns > self._request_max_age_ms * 1_000_000:
+                try:
+                    self._fresh(
+                        item,
+                        now_ns=sampled_ns,
+                        now_mono_ns=sampled_mono,
+                        request_mono_ns=item.request_mono_ns,
+                    )
+                except PricingRejected:
                     continue
                 live.append(item)
             return tuple(live)

@@ -3,6 +3,13 @@
 QuantLib 1.44 date-level American prices remain a labeled reference. This engine
 uses remaining calendar nanoseconds, including nights, weekends, and 0DTE
 remaining contractual time. It does not substitute a European formula.
+
+Discrete dividends use an escrowed approximation: the spot is reduced by the
+present value of remaining cash dividends, and the prepaid dividend cash is
+added back on nodes whose elapsed time is still before each ex-date. This is
+not an exact dividend jump or exact early-exercise surface. Off-grid ex-dates
+are assigned to the enclosing CRR step. Greeks are lattice-consistent on that
+escrowed tree; they are not claimed as exact American derivatives.
 """
 
 from __future__ import annotations
@@ -17,11 +24,12 @@ from optionsbeta.core.schemas import OptionRight
 from optionsbeta.pricing.convert import contract_money, extrinsic_money, money
 from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_supported_dividend_schedule
 from optionsbeta.pricing.errors import PricingRejected, PricingUnavailable
-from optionsbeta.pricing.greeks import bump_greeks
 from optionsbeta.pricing.timeconv import time_to_expiry
 from optionsbeta.pricing.types import LabeledGreek, PricingInput, PricingResult
 
-ENGINE_VERSION = "crr_american_remaining_calendar_v1"
+ENGINE_VERSION = "crr_american_remaining_calendar_v2"
+GREEK_SOURCE = "crr_lattice_consistent"
+VEGA_RHO_SOURCE = "crr_reprice_converged_bump"
 
 
 def _year_fraction(start_ns: int, end_ns: int) -> float:
@@ -46,7 +54,7 @@ def _escrowed_spot(inp: PricingInput, as_of_ns: int) -> tuple[float, tuple[tuple
     return spot, tuple(events)
 
 
-def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
+def _prepare(inp: PricingInput, steps: int) -> tuple[float, float, float, float, float, tuple[tuple[float, float], ...], bool, float]:
     clocks = time_to_expiry(
         valuation_timestamp_ns=inp.valuation_timestamp_ns,
         decision_end_ns=inp.decision_end_ns,
@@ -57,8 +65,8 @@ def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
     require_supported_dividend_schedule(
         inp.dividend_schedule, contractual_expiration_ns=inp.contractual_expiration_ns
     )
-    if steps < 1:
-        raise PricingRejected("CRR steps must be positive")
+    if steps < 2:
+        raise PricingRejected("CRR lattice Greeks require at least two steps")
     time_years = float(clocks.economic_maturity_years)
     if time_years <= 0:
         raise PricingRejected("non-positive economic maturity")
@@ -68,6 +76,11 @@ def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
     rate = float(inp.risk_free_rate)
     yield_ = 0.0 if inp.dividend_schedule else float(inp.dividend_yield or 0.0)
     spot0, dividends = _escrowed_spot(inp, inp.valuation_timestamp_ns)
+    return time_years, vol, rate, yield_, spot0, dividends, inp.option_type is OptionRight.CALL, float(inp.strike)
+
+
+def _crr_tree(inp: PricingInput, *, steps: int) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    time_years, vol, rate, yield_, spot0, dividends, call, strike = _prepare(inp, steps)
     dt = time_years / steps
     up = math.exp(vol * math.sqrt(dt))
     down = 1.0 / up
@@ -76,8 +89,6 @@ def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
         raise PricingRejected("CRR risk-neutral probability is out of range")
     prob = (growth - down) / (up - down)
     discount = math.exp(-rate * dt)
-    call = inp.option_type is OptionRight.CALL
-    strike = float(inp.strike)
 
     def remaining_prepaid(elapsed: float) -> float:
         total = 0.0
@@ -86,57 +97,112 @@ def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
                 total += amount * math.exp(-rate * (t_ex - elapsed))
         return total
 
-    spots = spot0 * up ** np.arange(steps, -1, -1) * down ** np.arange(0, steps + 1)
-    cum = spots + remaining_prepaid(time_years)
-    values = np.maximum(cum - strike, 0.0) if call else np.maximum(strike - cum, 0.0)
+    def node_cum(step: int) -> np.ndarray:
+        node_spots = spot0 * up ** np.arange(step, -1, -1) * down ** np.arange(0, step + 1)
+        return node_spots + remaining_prepaid(step * dt)
+
+    spots = node_cum(steps)
+    values = np.maximum(spots - strike, 0.0) if call else np.maximum(strike - spots, 0.0)
+    layer2_values = np.array([])
+    layer2_spots = np.array([])
+    layer1_values = np.array([])
+    layer1_spots = np.array([])
     for step in range(steps - 1, -1, -1):
         values = discount * (prob * values[:-1] + (1.0 - prob) * values[1:])
-        elapsed = step * dt
-        node_spots = spot0 * up ** np.arange(step, -1, -1) * down ** np.arange(0, step + 1)
-        cum = node_spots + remaining_prepaid(elapsed)
+        cum = node_cum(step)
         exercise = np.maximum(cum - strike, 0.0) if call else np.maximum(strike - cum, 0.0)
         values = np.maximum(values, exercise)
+        if step == 2:
+            layer2_values = values.copy()
+            layer2_spots = cum.copy()
+        if step == 1:
+            layer1_values = values.copy()
+            layer1_spots = cum.copy()
     price = float(values[0])
     if not math.isfinite(price) or price < 0:
         raise PricingUnavailable("CRR American price is negative or non-finite")
+    return price, layer1_values, layer1_spots, layer2_values, layer2_spots
+
+
+def crr_american_price(inp: PricingInput, *, steps: int = 200) -> float:
+    price, *_rest = _crr_tree(inp, steps=steps)
     return price
 
 
-def _crr_with_bumps(inp: PricingInput, steps: int) -> dict[str, float | None]:
+def _finite(value: float | None) -> float | None:
+    if value is None or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def crr_lattice_greeks(inp: PricingInput, *, steps: int = 200) -> dict[str, float | None]:
+    price, layer1_values, layer1_spots, layer2_values, layer2_spots = _crr_tree(inp, steps=steps)
+    delta = gamma = None
+    if layer1_values.size == 2 and layer1_spots.size == 2:
+        span = float(layer1_spots[0] - layer1_spots[1])
+        if span != 0:
+            delta = _finite((float(layer1_values[0]) - float(layer1_values[1])) / span)
+    if layer2_values.size == 3 and layer2_spots.size == 3:
+        up_span = float(layer2_spots[0] - layer2_spots[1])
+        down_span = float(layer2_spots[1] - layer2_spots[2])
+        width = float(layer2_spots[0] - layer2_spots[2]) / 2.0
+        if up_span != 0 and down_span != 0 and width != 0:
+            delta_up = (float(layer2_values[0]) - float(layer2_values[1])) / up_span
+            delta_down = (float(layer2_values[1]) - float(layer2_values[2])) / down_span
+            gamma = _finite((delta_up - delta_down) / width)
     clocks = time_to_expiry(
         valuation_timestamp_ns=inp.valuation_timestamp_ns,
         decision_end_ns=inp.decision_end_ns,
         contractual_expiration_ns=inp.contractual_expiration_ns,
     )
-
-    def pricer(**changes: float) -> float:
-        updated = inp.model_copy(
-            update={
-                "spot": Decimal(str(changes.get("spot", float(inp.spot)))),
-                "iv": Decimal(str(changes.get("volatility", float(inp.iv)))),
-                "risk_free_rate": Decimal(str(changes.get("rate", float(inp.risk_free_rate)))),
-            }
+    time_years = float(clocks.economic_maturity_years)
+    dt = time_years / steps
+    theta_year = None
+    step_ns = max(int(round(dt * 365 * 86_400 * 1_000_000_000)), 1)
+    if inp.valuation_timestamp_ns + step_ns < inp.decision_end_ns:
+        try:
+            later = crr_american_price(
+                inp.model_copy(update={"valuation_timestamp_ns": inp.valuation_timestamp_ns + step_ns}),
+                steps=steps,
+            )
+            theta_year = _finite((later - price) / (step_ns / (365 * 86_400 * 1_000_000_000)))
+        except (PricingRejected, PricingUnavailable):
+            theta_year = None
+    vol = float(inp.iv)
+    vol_bump = max(0.01, 0.5 * vol)
+    vega = None
+    try:
+        up_vol = crr_american_price(inp.model_copy(update={"iv": Decimal(str(vol + vol_bump))}), steps=steps)
+        down_vol = crr_american_price(
+            inp.model_copy(update={"iv": Decimal(str(max(vol - vol_bump, 1e-6)))}),
+            steps=steps,
         )
-        if "time_years" in changes:
-            target = changes["time_years"]
-            current = float(clocks.economic_maturity_years)
-            if abs(target - current) > 1e-15:
-                delta_ns = int(round((current - target) * 365 * 86_400 * 1_000_000_000))
-                new_val = inp.valuation_timestamp_ns + max(delta_ns, 1)
-                if new_val >= inp.decision_end_ns or new_val >= inp.contractual_expiration_ns:
-                    raise PricingRejected("CRR time bump leaves the pricing eligibility window")
-                updated = updated.model_copy(update={"valuation_timestamp_ns": new_val})
-        return crr_american_price(updated, steps=steps)
-
-    return bump_greeks(
-        pricer,
-        spot=float(inp.spot),
-        strike=float(inp.strike),
-        time_years=float(clocks.economic_maturity_years),
-        rate=float(inp.risk_free_rate),
-        volatility=float(inp.iv),
-        dividend_yield=float(inp.dividend_yield or 0.0),
-    )
+        vega = _finite((up_vol - down_vol) / (2.0 * vol_bump if vol - vol_bump > 1e-6 else vol_bump))
+    except (PricingRejected, PricingUnavailable, ValueError):
+        vega = None
+    rate = float(inp.risk_free_rate)
+    rate_bump = 1e-3
+    rho = None
+    try:
+        up_rate = crr_american_price(
+            inp.model_copy(update={"risk_free_rate": Decimal(str(rate + rate_bump))}),
+            steps=steps,
+        )
+        down_rate = crr_american_price(
+            inp.model_copy(update={"risk_free_rate": Decimal(str(rate - rate_bump))}),
+            steps=steps,
+        )
+        rho = _finite((up_rate - down_rate) / (2.0 * rate_bump))
+    except (PricingRejected, PricingUnavailable, ValueError):
+        rho = None
+    return {
+        "delta": delta,
+        "gamma": gamma,
+        "vega": vega,
+        "rho": rho,
+        "theta_year": theta_year,
+        "theta_day": None if theta_year is None else theta_year / 365.0,
+    }
 
 
 def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
@@ -147,17 +213,7 @@ def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
         contractual_expiration_ns=inp.contractual_expiration_ns,
     )
     value = crr_american_price(inp, steps=steps)
-    bumps = _crr_with_bumps(inp, steps)
-    remaining_to_end = inp.decision_end_ns - inp.valuation_timestamp_ns
-    time_bump_ns = min(60 * 1_000_000_000, max(remaining_to_end // 4, 1))
-    if inp.valuation_timestamp_ns + time_bump_ns < inp.decision_end_ns:
-        later = crr_american_price(
-            inp.model_copy(update={"valuation_timestamp_ns": inp.valuation_timestamp_ns + time_bump_ns}),
-            steps=steps,
-        )
-        dt_years = time_bump_ns / (365 * 86_400 * 1_000_000_000)
-        bumps["theta_year"] = (later - value) / dt_years
-        bumps["theta_day"] = bumps["theta_year"] / 365.0
+    greeks = crr_lattice_greeks(inp, steps=steps)
     theoretical = money(value)
     if inp.option_type is OptionRight.CALL:
         intrinsic = money(max(float(inp.spot) - float(inp.strike), 0.0))
@@ -174,21 +230,21 @@ def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
         contract_theoretical_price=contract_money(theoretical, inp.multiplier),
         intrinsic=intrinsic,
         extrinsic=extrinsic_money(theoretical, intrinsic),
-        delta=labeled(bumps["delta"], "per_1.00_underlying", "crr_bump_and_reprice"),
-        gamma=labeled(bumps["gamma"], "per_1.00_underlying_squared", "crr_bump_and_reprice"),
-        theta_per_calendar_day=labeled(bumps["theta_day"], "per_calendar_day", "crr_passage_of_time"),
-        theta_per_year=labeled(bumps["theta_year"], "per_year", "crr_passage_of_time"),
-        vega_per_unit_vol=labeled(bumps["vega"], "per_1.00_volatility", "crr_bump_and_reprice"),
+        delta=labeled(greeks["delta"], "per_1.00_underlying", GREEK_SOURCE),
+        gamma=labeled(greeks["gamma"], "per_1.00_underlying_squared", GREEK_SOURCE),
+        theta_per_calendar_day=labeled(greeks["theta_day"], "per_calendar_day", GREEK_SOURCE),
+        theta_per_year=labeled(greeks["theta_year"], "per_year", GREEK_SOURCE),
+        vega_per_unit_vol=labeled(greeks["vega"], "per_1.00_volatility", VEGA_RHO_SOURCE),
         vega_per_vol_point=labeled(
-            None if bumps["vega"] is None else bumps["vega"] * 0.01,
+            None if greeks["vega"] is None else greeks["vega"] * 0.01,
             "per_0.01_volatility",
-            "crr_bump_and_reprice",
+            VEGA_RHO_SOURCE,
         ),
-        rho_per_unit_rate=labeled(bumps["rho"], "per_1.00_rate", "crr_bump_and_reprice"),
+        rho_per_unit_rate=labeled(greeks["rho"], "per_1.00_rate", VEGA_RHO_SOURCE),
         rho_per_percent=labeled(
-            None if bumps["rho"] is None else bumps["rho"] * 0.01,
+            None if greeks["rho"] is None else greeks["rho"] * 0.01,
             "per_0.01_rate",
-            "crr_bump_and_reprice",
+            VEGA_RHO_SOURCE,
         ),
         pricing_model="crr_american_remaining_calendar",
         engine_version=ENGINE_VERSION,
@@ -200,6 +256,8 @@ def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
         limitations=(
             "theoretical mark is not an executable bid or ask",
             "exact-time American CRR uses remaining calendar Actual365Fixed maturity",
+            "discrete dividends use an escrowed approximation, not exact ex-date jumps",
+            "lattice Greeks are tree-consistent on the escrowed process, not exact American derivatives",
             "QuantLib date-level American remains a separate reference",
             "synthetic engineering output",
         ),

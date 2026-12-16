@@ -305,11 +305,15 @@ def test_cumulative_queued_forecast_price_under_owner_loop() -> None:
     assert result["queued_price"]
     batch = result["priced"]
     assert batch.valid
+    assert batch.base.valid
     assert batch.base.engine_role == "american_structural"
     assert batch.european_comparison is not None
     assert batch.scenario_prices
+    assert len(batch.scenario_prices) == len(batch.scenarios)
+    assert all(item.valid and item.theoretical_premium is not None for item in batch.scenario_prices)
     assert all(item.estimated_future_bid is None for item in batch.scenario_prices)
     assert batch.comparisons
+    assert all(item.structural_theoretical is not None for item in batch.comparisons)
     assert all(item.averaged is False for item in batch.comparisons)
     assert all(item.comparison_kind == "median_spot_median_iv_scenario_v1" for item in batch.comparisons)
     assert {item.horizon_seconds for item in batch.comparisons} == {60, 180, 300, 600, 900}

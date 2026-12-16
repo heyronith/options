@@ -87,6 +87,20 @@ def _health(request) -> ForecastHealth:
     )
 
 
+def _fully_valid(batch) -> bool:
+    if not batch.valid or not batch.base.valid or batch.base.theoretical_price is None:
+        return False
+    if not batch.scenario_prices or not batch.comparisons:
+        return False
+    if len(batch.scenario_prices) != len(batch.scenarios):
+        return False
+    if any(not item.valid or item.theoretical_premium is None for item in batch.scenario_prices):
+        return False
+    if any(item.structural_theoretical is None for item in batch.comparisons):
+        return False
+    return True
+
+
 def run_context(context_bars: int) -> dict:
     forecasting = load_config(ROOT / "config" / "system.yaml").forecasting.model_copy(
         update={
@@ -172,9 +186,7 @@ def run_context(context_bars: int) -> dict:
                 skipped_pricing.add(item.request_id)
                 admission_rejected += 1
         live = published.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
-        complete_now = tuple(
-            batch for batch in live if batch.valid and batch.scenario_prices and batch.comparisons
-        )
+        complete_now = tuple(batch for batch in live if _fully_valid(batch))
         if len(complete_now) > peak_complete:
             peak_complete = len(complete_now)
             peak_live = complete_now
@@ -206,6 +218,17 @@ def run_context(context_bars: int) -> dict:
     complete_valid = peak_complete
     live = peak_live
     ages = peak_ages
+    published_ids = {batch.request_id for batch in live}
+    terminal_outcomes = {}
+    for item in requests:
+        if item.request_id in published_ids:
+            terminal_outcomes[item.request_id] = "published_fully_valid"
+        elif item.request_id in skipped_pricing:
+            terminal_outcomes[item.request_id] = "not_admitted_or_stale"
+        elif item.request_id in queued_pricing:
+            terminal_outcomes[item.request_id] = "queued_without_fully_valid_publication"
+        else:
+            terminal_outcomes[item.request_id] = "not_enqueued"
     return {
         "synthetic": True,
         "context_bars": context_bars,
@@ -219,6 +242,9 @@ def run_context(context_bars: int) -> dict:
         "owner_enqueue_ms": summarize_ms(owner_samples),
         "pricing_completed_batches": pricing_worker.stats.completed,
         "complete_valid_batches": complete_valid,
+        "terminal_outcomes": terminal_outcomes,
+        "occupancy_admission": pricing.admission_max_contracts,
+        "fully_valid_publications": complete_valid,
         "pricing_ms": summarize_ms(list(pricing_worker.stats.latency_ms)),
         "pricing_queue_wait_ms": summarize_ms(list(pricing_worker.stats.queue_wait_ms)),
         "pricing_rejected": pricing_worker.stats.rejected,

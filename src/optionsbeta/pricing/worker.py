@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import threading
 import time
 from collections import deque
@@ -13,17 +12,18 @@ from optionsbeta.config import ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock, SystemClock
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
-from optionsbeta.intelligence.forecast_types import ForecastRequest
+from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest
 from optionsbeta.intelligence.health import ForecastHealthFence
 from optionsbeta.pricing.crr_engine import crr_american_price
 from optionsbeta.pricing.dividends import remaining_dividend_schedule
 from optionsbeta.pricing.errors import PricingError, PricingRejected, PricingUnavailable
 from optionsbeta.pricing.handoff import take_complete_forecast_batch
+from optionsbeta.pricing.identity import contract_terms_digest, pricing_batch_id, pricing_input_identity
 from optionsbeta.pricing.opengreeks_engine import price_european
 from optionsbeta.pricing.registry import PricingRegistry
 from optionsbeta.pricing.router import build_pricing_input, price_contract
 from optionsbeta.pricing.scenarios import direct_comparison, generate_joint_scenarios, median_scenario
-from optionsbeta.pricing.types import DividendEvent, ObservedPricingInputs, PricingBatch
+from optionsbeta.pricing.types import DividendEvent, ObservedPricingInputs, PricingBatch, ScenarioPrice
 
 
 @dataclass(slots=True)
@@ -93,6 +93,19 @@ class PricingWorker:
         )
         return len(payload.encode("utf-8"))
 
+    def _terminal(self) -> bool:
+        return self._closed or self._failed_closed or self._stop.is_set()
+
+    def _discard_pending_locked(self, reason: str) -> None:
+        while self._queue:
+            item = self._queue.popleft()
+            self._queued_bytes = max(0, self._queued_bytes - item.payload_bytes)
+            self.stats.rejected += 1
+            self.stats.rejection_reasons.append(reason)
+
+    def _invalidate_publications(self) -> None:
+        self._published.invalidate()
+
     def try_enqueue(
         self,
         request: ForecastRequest,
@@ -101,21 +114,21 @@ class PricingWorker:
         observed: ObservedPricingInputs,
         dividend_schedule: tuple[DividendEvent, ...] = (),
     ) -> bool:
-        if self._closed or self._failed_closed or self._stop.is_set():
-            self.stats.admission_rejected += 1
-            self.stats.rejection_reasons.append(
-                "pricing worker failed closed" if self._failed_closed else "pricing worker is closed"
-            )
-            return False
         now_mono = self._clock.monotonic_ns()
         age_ns = now_mono - request.mono_ns
-        if age_ns < 0 or age_ns > self._pricing.request_max_age_ms * 1_000_000:
-            self.stats.admission_rejected += 1
-            self.stats.stale += 1
-            self.stats.rejection_reasons.append("forecast batch is stale")
-            return False
         payload_bytes = self._payload_bytes(request, contract, observed, dividend_schedule)
         with self._lock:
+            if self._terminal():
+                self.stats.admission_rejected += 1
+                self.stats.rejection_reasons.append(
+                    "pricing worker failed closed" if self._failed_closed else "pricing worker is closed"
+                )
+                return False
+            if age_ns < 0 or age_ns > self._pricing.request_max_age_ms * 1_000_000:
+                self.stats.admission_rejected += 1
+                self.stats.stale += 1
+                self.stats.rejection_reasons.append("forecast batch is stale")
+                return False
             occupied = len(self._queue) + self._inflight
             if occupied >= min(self._pricing.queue_max_items, self._pricing.admission_max_contracts):
                 self.stats.admission_rejected += 1
@@ -141,21 +154,21 @@ class PricingWorker:
     def start(self) -> None:
         if self._thread is not None:
             return
-        self._closed = False
-        self._stop.clear()
+        with self._lock:
+            if self._thread is not None:
+                return
+            self._closed = False
+            self._failed_closed = False
+            self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="pricing-worker", daemon=True)
         self._thread.start()
 
     def close(self) -> None:
-        self._closed = True
-        self._stop.set()
         with self._lock:
-            while self._queue:
-                item = self._queue.popleft()
-                self._queued_bytes = max(0, self._queued_bytes - item.payload_bytes)
-                self.stats.rejected += 1
-                self.stats.rejection_reasons.append("pricing worker is closed")
-            self._queued_bytes = 0
+            self._closed = True
+            self._stop.set()
+            self._discard_pending_locked("pricing worker is closed")
+            self._invalidate_publications()
         if self._thread is not None:
             self._thread.join(timeout=30)
             if self._thread.is_alive():
@@ -184,11 +197,19 @@ class PricingWorker:
         *,
         kronos: bool,
         chronos: bool,
-    ) -> tuple:
-        now_ns = self._clock.utc_now_ns()
-        now_mono = self._clock.monotonic_ns()
-        if now_ns >= contract.decision_end_ns:
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
+    ) -> tuple[Forecast, ...]:
+        sampled_ns = self._clock.utc_now_ns() if now_ns is None else now_ns
+        sampled_mono = self._clock.monotonic_ns() if now_mono_ns is None else now_mono_ns
+        if sampled_ns >= contract.decision_end_ns:
             raise PricingRejected("no price at or after decision_end")
+        if sampled_ns >= (
+            contract.equity_terms.expiration_ns
+            if contract.equity_terms is not None
+            else contract.expiration_timestamp_ns
+        ):
+            raise PricingRejected("contract is expired")
         if request.contract_id is not None and request.contract_id != contract.instrument_id:
             raise PricingRejected("priced contract identity mismatch")
         if (
@@ -203,9 +224,33 @@ class PricingWorker:
             pricing=self._pricing,
             kronos=kronos,
             chronos=chronos,
-            now_ns=now_ns,
-            now_mono_ns=now_mono,
+            now_ns=sampled_ns,
+            now_mono_ns=sampled_mono,
         )
+
+    def _revalidate_forecasts(
+        self,
+        request: ForecastRequest,
+        contract: OptionContract,
+        *,
+        kronos: bool,
+        chronos: bool,
+        expected_ids: tuple[str, ...],
+    ):
+        def _check(now_ns: int, now_mono_ns: int) -> tuple[Forecast, ...]:
+            complete = self._require_fresh_handoff(
+                request,
+                contract,
+                kronos=kronos,
+                chronos=chronos,
+                now_ns=now_ns,
+                now_mono_ns=now_mono_ns,
+            )
+            if tuple(item.forecast_id for item in complete) != expected_ids:
+                raise PricingRejected("forecast batch changed before pricing publication")
+            return complete
+
+        return _check
 
     def compute_batch(
         self,
@@ -217,6 +262,9 @@ class PricingWorker:
         chronos: bool,
         dividend_schedule: tuple[DividendEvent, ...] = (),
     ) -> PricingBatch:
+        with self._lock:
+            if self._terminal():
+                raise PricingRejected("pricing worker is closed" if self._closed else "pricing worker failed closed")
         self._bind_observed(request, contract, observed)
         batch = self._require_fresh_handoff(request, contract, kronos=kronos, chronos=chronos)
         compute_ns = self._clock.utc_now_ns()
@@ -301,8 +349,6 @@ class PricingWorker:
                         structural=horizon_prices.get(median.scenario_id),
                     )
                 )
-        from optionsbeta.pricing.types import ScenarioPrice
-
         priced = tuple(
             ScenarioPrice(
                 scenario_id=item["scenario"].scenario_id,
@@ -320,16 +366,43 @@ class PricingWorker:
         health = self._health.snapshot()
         if health is None:
             raise PricingRejected("owner health fence unpublished")
-        batch_id = hashlib.sha256(
-            f"{request.request_id}|{request.input_digest()}|{contract.instrument_id}".encode()
-        ).hexdigest()
+        input_identity = pricing_input_identity(
+            request_id=request.request_id,
+            request_digest=request.input_digest(),
+            contract=contract,
+            observed=observed,
+            risk_free_rate=self._pricing.risk_free_rate if self._pricing.risk_free_rate is not None else inp.risk_free_rate,
+            rate_assumption_version=self._pricing.rate_assumption_version or inp.rate_assumption_version,
+            dividend_assumption=self._pricing.dividend_assumption,
+            dividend_schedule_kind=self._pricing.dividend_schedule_kind,
+            dividend_yield=inp.dividend_yield,
+            dividend_schedule=tuple(inp.dividend_schedule),
+            dividend_assumption_version=self._pricing.dividend_assumption_version or "",
+            engine_steps=self._pricing.american_crr_steps,
+            inference_policy=batch[0].inference_policy,
+            max_path_length=batch[0].max_path_length,
+            engine_preference=self._pricing.engine_preference,
+        )
+        reasons: list[str] = []
+        batch_valid = structural.valid and all(item.valid and item.theoretical_premium is not None for item in priced)
+        if not structural.valid:
+            reasons.extend(structural.rejection_reasons or ("base mark invalid",))
+        if any(not item.valid or item.theoretical_premium is None for item in priced):
+            batch_valid = False
+            reasons.append("required scenario mark invalid")
+        if any(item.structural_theoretical is None for item in comparisons):
+            batch_valid = False
+            reasons.append("required structural comparison mark invalid")
+        if priced and len(priced) != len(scenario_records):
+            batch_valid = False
+            reasons.append("scenario price set incomplete")
         return PricingBatch(
-            batch_id=batch_id,
+            batch_id=pricing_batch_id(input_identity),
             request_id=request.request_id,
             request_digest=request.input_digest(),
             contract_id=contract.instrument_id,
             underlying_id=contract.underlying,
-            contract_terms_digest=inp.contract_terms_digest,
+            contract_terms_digest=contract_terms_digest(contract),
             forecast_ids=tuple(item.forecast_id for item in batch),
             inference_policy=batch[0].inference_policy,
             max_path_length=batch[0].max_path_length,
@@ -346,6 +419,19 @@ class PricingWorker:
             dividend_assumption=self._pricing.dividend_assumption,
             dividend_schedule_kind=self._pricing.dividend_schedule_kind,
             dividend_assumption_version=self._pricing.dividend_assumption_version or "",
+            input_identity=input_identity,
+            decision_end_ns=contract.decision_end_ns,
+            contractual_expiration_ns=(
+                contract.equity_terms.expiration_ns
+                if contract.equity_terms is not None
+                else contract.expiration_timestamp_ns
+            ),
+            earliest_forecast_valid_until_ns=min(item.valid_until_ns for item in batch),
+            earliest_forecast_valid_until_mono_ns=min(item.valid_until_mono_ns for item in batch),
+            engine_steps=self._pricing.american_crr_steps,
+            risk_free_rate=inp.risk_free_rate,
+            dividend_yield=inp.dividend_yield,
+            dividend_schedule=tuple(inp.dividend_schedule),
             base=structural,
             european_comparison=comparison,
             date_level_reference=date_level,
@@ -355,22 +441,37 @@ class PricingWorker:
             comparisons=tuple(comparisons),
             compute_timestamp_ns=compute_ns,
             compute_mono_ns=compute_mono,
-            valid=structural.valid,
+            valid=batch_valid,
+            rejection_reasons=tuple(reasons),
         )
 
-    def publish_batch(self, request: ForecastRequest, batch: PricingBatch) -> PricingBatch:
-        if self._closed or self._stop.is_set():
-            raise PricingRejected("pricing worker is closed")
-        health = self._health.snapshot()
-        if health is None:
-            raise PricingRejected("owner health fence unpublished")
-        return self._published.publish(
-            batch,
-            health=health,
-            now_ns=self._clock.utc_now_ns(),
-            now_mono_ns=self._clock.monotonic_ns(),
-            request_mono_ns=request.mono_ns,
-        )
+    def publish_batch(
+        self,
+        request: ForecastRequest,
+        batch: PricingBatch,
+        *,
+        contract: OptionContract,
+        kronos: bool,
+        chronos: bool,
+    ) -> PricingBatch:
+        with self._lock:
+            if self._terminal():
+                raise PricingRejected("pricing worker is closed" if self._closed else "pricing worker failed closed")
+            health = self._health.snapshot()
+            if health is None:
+                raise PricingRejected("owner health fence unpublished")
+            return self._published.publish(
+                batch,
+                health=health,
+                request_mono_ns=request.mono_ns,
+                revalidate=self._revalidate_forecasts(
+                    request,
+                    contract,
+                    kronos=kronos,
+                    chronos=chronos,
+                    expected_ids=batch.forecast_ids,
+                ),
+            )
 
     def price_request(
         self,
@@ -390,15 +491,20 @@ class PricingWorker:
             chronos=chronos,
             dividend_schedule=dividend_schedule,
         )
-        return self.publish_batch(request, batch)
+        return self.publish_batch(request, batch, contract=contract, kronos=kronos, chronos=chronos)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             item = None
             with self._lock:
+                if self._terminal():
+                    self._discard_pending_locked(
+                        "pricing worker failed closed" if self._failed_closed else "pricing worker is closed"
+                    )
+                    if self._closed:
+                        break
                 if self._queue:
                     item = self._queue.popleft()
-                    self._queued_bytes = max(0, self._queued_bytes - item.payload_bytes)
                     self._inflight += 1
             if item is None:
                 time.sleep(0.01)
@@ -406,8 +512,11 @@ class PricingWorker:
             self.stats.queue_wait_ms.append((self._clock.monotonic_ns() - item.enqueued_mono_ns) / 1_000_000)
             started = time.perf_counter()
             try:
-                if self._closed or self._stop.is_set():
-                    raise PricingRejected("pricing worker is closed")
+                with self._lock:
+                    if self._terminal():
+                        raise PricingRejected(
+                            "pricing worker is closed" if self._closed else "pricing worker failed closed"
+                        )
                 batch = self.compute_batch(
                     item.request,
                     item.contract,
@@ -416,7 +525,13 @@ class PricingWorker:
                     chronos=True,
                     dividend_schedule=item.dividend_schedule,
                 )
-                self.publish_batch(item.request, batch)
+                self.publish_batch(
+                    item.request,
+                    batch,
+                    contract=item.contract,
+                    kronos=True,
+                    chronos=True,
+                )
                 self.stats.completed += 1
                 self._consecutive_failures = 0
             except PricingRejected as exc:
@@ -436,8 +551,20 @@ class PricingWorker:
                 self._consecutive_failures += 1
             finally:
                 with self._lock:
+                    self._queued_bytes = max(0, self._queued_bytes - item.payload_bytes)
                     self._inflight = max(0, self._inflight - 1)
+                    if self._consecutive_failures >= self._pricing.max_consecutive_failures:
+                        self._failed_closed = True
+                        self._stop.set()
+                        self._discard_pending_locked("pricing worker failed closed after bounded failures")
+                        self._invalidate_publications()
+                        self.stats.rejection_reasons.append("pricing worker failed closed after bounded failures")
                 self.stats.latency_ms.append((time.perf_counter() - started) * 1000)
-                if self._consecutive_failures >= self._pricing.max_consecutive_failures:
-                    self._failed_closed = True
-                    self.stats.rejection_reasons.append("pricing worker failed closed after bounded failures")
+            if self._failed_closed:
+                break
+        with self._lock:
+            if self._closed:
+                self._discard_pending_locked("pricing worker is closed")
+                self._invalidate_publications()
+            elif self._failed_closed:
+                self._invalidate_publications()
