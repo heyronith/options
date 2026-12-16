@@ -1,9 +1,9 @@
 # Quantitative Options Scalping Engine — V1 architecture
 
-Phases 0–1 are reviewed. Phase 2 is closed as a **scoped observational Webull ingestion foundation** (merged PR #2; not live-execution or fill certification). Phase 3 synthetic foundation (3A–3D, PR #5) and G2 synthetic R2 (3F-synth, PR #8) are merged and default-disabled. Owner sequencing amendment (2026-12-15) defers 3E and 3F-real until licensing is resolved; G1 remains unsatisfied. Phase 4 is plan-only pending independent review. Later phases remain proposals pending gated plans and review. Unresolved data permissions, retention/derived use, historical BBO/as-of, provider currency uncertainty, wider contract scope, sustained reliability and live risk monitoring remain mandatory carry-forward gates — see [PROGRESS.md](PROGRESS.md) and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Objective: evaluate short-lived, cost-adjusted statistical opportunities in options across configurable tickers and expirations, while adapting to capital and preserving strict risk controls. Initial $100 is a paper/research starting balance, not a performance target. No obligation to trade. No overnight exposure intended; liquidation cannot be guaranteed. Runtime is deterministic software and statistical models, not agents.
+Phases 0–1 are reviewed. Phase 2 is closed as a **scoped observational Webull ingestion foundation** (merged PR #2; not live-execution or fill certification). Phase 3 synthetic foundation (3A–3D, PR #5) and G2 synthetic R2 (3F-synth, PR #8) are merged and default-disabled. Owner sequencing amendment (2026-12-15) defers 3E and 3F-real until licensing is resolved; G1 remains unsatisfied. Phase 4 synthetic forecasting is implemented on PR #10 and submitted for final acceptance; it is not merged. Later phases remain proposals pending gated plans and review. Unresolved data permissions, retention/derived use, historical BBO/as-of, provider currency uncertainty, wider contract scope, sustained reliability and live risk monitoring remain mandatory carry-forward gates — see [PROGRESS.md](PROGRESS.md) and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Objective: evaluate short-lived, cost-adjusted statistical opportunities in options across configurable tickers and expirations, while adapting to capital and preserving strict risk controls. Initial $100 is a paper/research starting balance, not a performance target. No obligation to trade. No overnight exposure intended; liquidation cannot be guaranteed. Runtime is deterministic software and statistical models, not agents.
 
 ## 1. Stack and boundaries
-Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorch, official Webull SDK, Kronos-mini/small, Chronos-2, OpenGreeks, QuantLib, SQLite, PyArrow/Parquet, DuckDB, pytest. Verify versions, weight licenses, dependencies, ARM64/MPS/CPU compatibility and actual APIs. Repositories: https://github.com/shiyu-coder/Kronos ; https://github.com/amazon-science/chronos-forecasting ; https://huggingface.co/amazon/chronos-2 ; https://github.com/marketcalls/opengreeks ; https://www.quantlib.org/ ; https://developer.webull.com/ . These are candidate integrations, not guaranteed interoperable or profitable. Use free local components; broker data entitlements, storage permissions and trading fees are separate. NautilusTrader deferred; custom order management is a significant engineering burden.
+Python (prefer 3.12 if compatibility verified), asyncio, Pydantic, NumPy, PyTorch, official Webull SDK, Kronos-mini/small/base, Chronos-2, Chronos-3 Small/Base/Large without text steering, OpenGreeks, QuantLib, SQLite, PyArrow/Parquet, DuckDB, pytest. Verify versions, weight licenses, dependencies, ARM64/MPS/CPU compatibility and actual APIs. Repositories: https://github.com/shiyu-coder/Kronos ; https://github.com/amazon-science/chronos-forecasting ; https://huggingface.co/amazon/chronos-2 ; https://github.com/marketcalls/opengreeks ; https://www.quantlib.org/ ; https://developer.webull.com/ . These are candidate integrations, not guaranteed interoperable or profitable. Use free local components; broker data entitlements, storage permissions and trading fees are separate. NautilusTrader deferred; custom order management is a significant engineering burden.
 
 ## 2. Architecture and runtime flow
 
@@ -73,12 +73,15 @@ universe:
   allow_short_options: false
   allow_overnight: false
 forecasting:
+  enabled: false
   horizons_seconds: [60, 180, 300, 600, 900]
   candle_interval_seconds: 60
   context_bars: 256
   kronos_model: Kronos-mini
   chronos_model: chronos-2
   inference_device: auto
+  kronos_device: null
+  chronos_device: null
 risk:
   max_trade_risk_pct: 5
   max_daily_loss_pct: 5
@@ -118,10 +121,10 @@ Discover chains periodically, shortlist tradable supported contracts across expi
 - ContractCandidate: instrument_id, underlying, dte, seconds_to_expiration, log_moneyness, estimated_entry_cost, maximum_possible_loss, spread_pct, liquidity_score, eligible, rejection_reasons[].
 
 ### 05 Forecasting
-Kronos: batched underlying OHLCV/amount forecasting. Chronos-2: multivariate IV and direct premium forecasts; past covariates can include underlying/option quotes, IV, Greeks, volume and spreads. Only genuinely known-in-advance covariates may be supplied in the future. Test missing history, session boundaries, stale quotes and model input assumptions. Benchmark CPU/MPS; no model training required to start, but statistical calibration requires real historical data. Model outputs are hypotheses, not validated signals.
+Kronos: batched underlying OHLCV/amount forecasting. Chronos-2 and Chronos-3: IV and direct premium forecasts. Chronos-3 runs with `text=None` and `cross_learning=False`; the text extra is forbidden. Past covariates can include underlying/option quotes, IV, Greeks, volume and spreads. Only genuinely known-in-advance covariates may be supplied in the future. Candidate models load sequentially. Defaults remain Kronos-mini / Chronos-2 until a later selection review. Test missing history, session boundaries, stale quotes and model input assumptions. Benchmark CPU/MPS; no model training required to start, but statistical calibration requires real historical data. Model outputs are hypotheses, not validated signals.
 - KronosInput: symbol, timestamps[T], ohlcv_amount[T,6], future_timestamps, prediction_length, sample_count. Verify actual library-required fields and sampling output.
 - ChronosInput: instrument_id, timestamps, targets dict[array], past_covariates dict[array], known_future_covariates dict[array], prediction_length, quantile_levels[].
-- Forecast: forecast_id, model_name/version, instrument_id, target_variable, generated_timestamp_ns, input_cutoff_timestamp_ns, horizon_seconds, predicted_mean?, predicted_median, quantile_levels[], quantile_values[], calibration_version?, inference_latency_ms, valid_until_ns.
+- Forecast: forecast_id, model_name/version, instrument_id, target_variable, generated_timestamp_ns, input_cutoff_timestamp_ns, input_bar_end_ns, target_timestamp_ns, horizon_seconds, predicted_mean?, predicted_median?, predicted_point?, point_kind, quantile_levels[], quantile_values[], quantile_kind?, calibration_version?, inference_latency_ms, valid_until_ns, input_digest, sample_count?, seed?, device, model/tokenizer hashes. Kronos point forecasts are sample means; Chronos-2 point forecasts are the library 0.5 quantile. Quantiles stay nullable or explicitly uncalibrated.
 - JointScenario: scenario_id, forecast_ids[], as_of_ns, horizon_seconds, future_spot, future_iv, probability_weight, dependence_model_version.
 Joint spot/IV scenarios require empirically estimated dependence (paired residuals or validated copula), not independent multiplication of quantile probabilities. If insufficient data, use clearly labeled scenario sensitivity only; no calibrated trade probabilities. Direct Chronos premium forecast is a comparison path, not automatically averaged with structural forecasts. Avoid unsupported interpolations or seconds-level predictions from minute data.
 
@@ -174,7 +177,7 @@ config/        system.yaml, risk.yaml, universe.yaml
 core/          schemas.py, events.py, event_bus.py, scheduler.py, clock.py
 broker/        base.py, webull_adapter.py, market_stream.py, order_stream.py, rate_limiter.py, reconciliation.py
 market/        state_engine.py, candle_builder.py, option_chain.py, feature_engine.py, volatility_surface.py, contract_filter.py
-intelligence/  kronos_engine.py, chronos_engine.py, scenario_generator.py, forecast_calibration.py, forecast_registry.py
+intelligence/  kronos_engine.py, chronos_engine.py, forecast_tap.py, forecast_worker.py, forecast_registry.py, freeze.py, horizons.py, leakage.py, baselines.py. Scenario generation and calibration remain later-phase work.
 pricing/       opengreeks_engine.py, quantlib_engine.py, scenario_pricing.py, pricing_router.py
 strategy/      opportunity_engine.py, opportunity_ranker.py, entry_policy.py, exit_policy.py
 risk/          risk_engine.py, position_sizer.py, capital_ledger.py, exposure_limits.py

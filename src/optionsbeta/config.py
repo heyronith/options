@@ -157,12 +157,27 @@ class UniverseConfig(StrictConfig):
 
 
 class ForecastingConfig(StrictConfig):
+    enabled: bool = False
     horizons_seconds: tuple[int, ...] = (60, 180, 300, 600, 900)
     candle_interval_seconds: int = Field(default=60, gt=0)
     context_bars: int = Field(default=256, gt=0)
+    min_context_bars: int = Field(default=32, gt=0)
     kronos_model: str = "Kronos-mini"
     chronos_model: str = "chronos-2"
     inference_device: InferenceDevice = InferenceDevice.AUTO
+    kronos_device: InferenceDevice | None = None
+    chronos_device: InferenceDevice | None = None
+    sample_count: int = Field(default=8, ge=1, le=16)
+    kronos_temperature: float = Field(default=1.0, gt=0)
+    kronos_top_p: float = Field(default=0.9, gt=0, le=1)
+    seed: int = Field(default=7, ge=0)
+    inference_timeout_ms: int = Field(default=120_000, gt=0)
+    request_max_age_ms: int = Field(default=2_000, gt=0)
+    queue_max_items: int = Field(default=32, gt=0)
+    queue_max_bytes: int = Field(default=8_388_608, gt=0)
+    max_request_bytes: int = Field(default=1_048_576, gt=0)
+    models_root: str = "models"
+    allow_amount_proxy: bool = False
 
     @field_validator("horizons_seconds")
     @classmethod
@@ -177,7 +192,21 @@ class ForecastingConfig(StrictConfig):
     def horizons_align_to_candle_interval(self) -> ForecastingConfig:
         if any(horizon % self.candle_interval_seconds for horizon in self.horizons_seconds):
             raise ValueError("forecast horizons must align to candle_interval_seconds")
+        if self.min_context_bars > self.context_bars:
+            raise ValueError("min_context_bars cannot exceed context_bars")
+        from optionsbeta.intelligence.candidates import ALLOWED_CHRONOS_MODELS, ALLOWED_KRONOS_MODELS
+
+        if self.kronos_model not in ALLOWED_KRONOS_MODELS:
+            raise ValueError("unsupported Kronos candidate")
+        if self.chronos_model not in ALLOWED_CHRONOS_MODELS:
+            raise ValueError("unsupported Chronos candidate")
         return self
+
+    def kronos_inference_device(self) -> InferenceDevice:
+        return self.inference_device if self.kronos_device is None else self.kronos_device
+
+    def chronos_inference_device(self) -> InferenceDevice:
+        return self.inference_device if self.chronos_device is None else self.chronos_device
 
 
 class RiskConfig(StrictConfig):

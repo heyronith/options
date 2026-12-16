@@ -21,6 +21,18 @@ storage = [
     "duckdb==1.3.2",
     "boto3==1.38.46",
 ]
+forecast = [
+    "chronos-forecasting==3.0.0",
+    "torch==2.15.0",
+    "transformers==5.27.1",
+    "accelerate==1.16.0",
+    "numpy==2.5.5",
+    "pandas==2.2.2",
+    "einops==0.8.1",
+    "safetensors==0.8.0",
+    "huggingface-hub==2.7.0",
+    "tqdm==4.67.1",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/optionsbeta"]

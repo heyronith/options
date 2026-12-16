@@ -45,5 +45,6 @@ market_data/
 *.db
 
 models/
+artifacts/
 logs/
 *.log

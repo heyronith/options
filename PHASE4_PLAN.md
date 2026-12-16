@@ -1,12 +1,13 @@
 # Phase 4 plan — quality-first forecasting amendment
 
-**Status:** amended plan only — awaiting independent review. **No expanded model download or benchmark in this PR.**  
+**Status:** 4H–4J feasibility evidence accepted. Operational 4K selection against the existing 2 s publication gate is submitted on `phase-04-forecast-impl` for final Phase 4 acceptance review. Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`.  
+**Amendment ACCEPT:** independent review [comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532) at `86ad46b`. Owner authorized merge of PR #11 (merge `08ca119`) and the expanded download/benchmark under the approved resource constraints.  
 **Prior plan ACCEPT:** [PR #9 comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865) at `dc1d07a8962a098471c2b8714f2d21fc9d275af1`; merge `6ed881d10edc202d163d70bb39a8373cec5036c0`.  
-**Current implementation:** [PR #10](https://github.com/heyronith/options/pull/10) on `phase-04-forecast-impl`. Independent HOLD at `8357031` ([comment 7757281602](https://github.com/heyronith/options/pull/10#issuecomment-7757281602)); HOLD corrections submitted at `5f680ce`. This amendment does **not** accept PR #10 and does **not** merge it.  
-**Owner amendment (2026-12-15):** prioritize forecasting quality over unnecessarily minimizing resource consumption. Benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large. Verify official docs, published benchmarks, licensing, and compatibility. Measure CPU and MPS inference on the M4 MacBook Air. Submit this amended plan for independent review **before** implementing the expanded benchmark.  
+**Current implementation:** [PR #10](https://github.com/heyronith/options/pull/10) on `phase-04-forecast-impl`. Remaining HOLD at `5f680ce` ([comment 7757793005](https://github.com/heyronith/options/pull/10#issuecomment-7757793005)) was addressed before expanded adapters. PR #10 is **not** merged.  
+**Owner amendment (2026-12-15):** prioritize forecasting quality over unnecessarily minimizing resource consumption. Benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large on CPU and MPS.  
 **G1 remains deferred.** No real-data persistence, live trading, or Phase 5.
 
-This PR is plan-only. It does not authorize silent downloads, Chronos-3 text/LLM steering, paid inference, real persistence, orders, or live trading. Expanded weights and the quality-first benchmark start only after independent ACCEPT of this amendment **and** explicit owner authorization to implement it.
+This implementation does not authorize Chronos-3 text/LLM steering, paid inference, real persistence, orders, live trading, default-model changes, or Phase 5.
 
 Read-only public-source check for this amendment: **2026-12-15**. No expanded candidate weights were downloaded for this plan.
 

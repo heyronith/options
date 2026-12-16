@@ -66,8 +66,12 @@ def test_full_queue_gaps_without_blocking_owner_loop(tmp_path: Path) -> None:
         free_space_reserve_bytes=1,
     )
 
+    occupied = threading.Event()
+
     def slow_batch(batch) -> None:
-        time.sleep(0.05)
+        # Hold the worker so a fast CI runner cannot drain the bounded queue
+        # before the owner loop finishes a nonblocking enqueue burst.
+        occupied.wait(timeout=5)
 
     tap = AnalyticsTap(fence=fence, budgets=budgets, on_batch=slow_batch)
     tap.start_worker()
@@ -78,6 +82,7 @@ def test_full_queue_gaps_without_blocking_owner_loop(tmp_path: Path) -> None:
     assert TapResult.DROPPED_GAP in results
     assert tap.stats.dropped_gap >= 1
     assert len(tap.stats.gap_sequences) <= 256
+    occupied.set()
     tap.close(wait=False)
     assert tap.stats.undrained >= 0
 

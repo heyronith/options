@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from optionsbeta.config import (
     ConfigurationError,
     ForecastingConfig,
+    InferenceDevice,
     OperatingMode,
     UniverseConfig,
     load_config,
@@ -25,6 +26,9 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.execution.order_submission_enabled is False
     assert config.execution.live_trading_enabled is False
     assert config.risk.max_trade_risk_pct == 5
+    assert config.forecasting.enabled is False
+    assert config.forecasting.kronos_model == "Kronos-mini"
+    assert config.forecasting.chronos_model == "chronos-2"
 
 
 @pytest.mark.parametrize(
@@ -38,6 +42,9 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
         "  max_daily_loss_pct: '6.00'\n",
         "  order_submission_enabled: true\n",
         "  live_trading_enabled: true\n",
+        "  chronos_model: chronos-3\n",
+        "  kronos_model: Kronos-large\n",
+        "  chronos_model: chronos-3-tiny\n",
     ],
 )
 def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) -> None:
@@ -58,6 +65,10 @@ def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) 
         valid = valid.replace("  order_submission_enabled: false", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  live_trading"):
         valid = valid.replace("  live_trading_enabled: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  chronos_model"):
+        valid = valid.replace("  chronos_model: chronos-2", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  kronos_model"):
+        valid = valid.replace("  kronos_model: Kronos-mini", unsafe_fragment.rstrip())
 
     path = tmp_path / "unsafe.yaml"
     path.write_text(valid, encoding="utf-8")
@@ -90,6 +101,18 @@ def test_tickers_are_normalized_before_duplicate_validation() -> None:
 def test_forecast_horizons_must_align_to_candle_interval() -> None:
     with pytest.raises(ValidationError, match="align to candle_interval_seconds"):
         ForecastingConfig(horizons_seconds=(30, 60), candle_interval_seconds=60)
+
+
+def test_per_engine_devices_inherit_and_allow_mixed_pairing() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    assert config.kronos_device is None
+    assert config.chronos_device is None
+    assert config.kronos_inference_device() is config.inference_device
+    mixed = config.model_copy(
+        update={"kronos_device": InferenceDevice.MPS, "chronos_device": InferenceDevice.CPU}
+    )
+    assert mixed.kronos_inference_device() is InferenceDevice.MPS
+    assert mixed.chronos_inference_device() is InferenceDevice.CPU
 
 
 def test_duplicate_yaml_mapping_keys_are_rejected(tmp_path: Path) -> None:
