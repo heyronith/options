@@ -28,6 +28,7 @@ class PricingRegistry:
         self._lock: threading.RLock | threading.Lock = threading.RLock()
         self._fence = health
         self._items: dict[str, PricingBatch] = {}
+        self._diagnostics: dict[str, PricingBatch] = {}
         self._max_items = max_items
         self._request_max_age_ms = request_max_age_ms
         self._clock = clock or SystemClock()
@@ -56,6 +57,7 @@ class PricingRegistry:
         )
         if changed:
             self._items.clear()
+            self._diagnostics.clear()
         self._epoch = health.epoch
         self._generation = health.generation
         self._stream_generation = health.stream_generation
@@ -68,6 +70,7 @@ class PricingRegistry:
     def invalidate(self) -> None:
         with self._lock:
             self._items.clear()
+            self._diagnostics.clear()
 
     def _sample_clock(self) -> tuple[int, int]:
         return self._clock.utc_now_ns(), self._clock.monotonic_ns()
@@ -188,11 +191,28 @@ class PricingRegistry:
         now_mono_ns: int | None = None,
     ) -> PricingBatch:
         _ = (now_ns, now_mono_ns)
+        if revalidate is None:
+            raise PricingRejected("pricing publication requires forecast revalidation")
         with self._lock:
-            sampled_ns, sampled_mono = self._sample_clock()
             current = self._current_health_locked()
             if current is None:
                 raise PricingRejected("owner health fence unpublished")
+            pre_ns, pre_mono = self._sample_clock()
+            self._recheck_commit(
+                batch,
+                health,
+                current,
+                now_ns=pre_ns,
+                now_mono_ns=pre_mono,
+                request_mono_ns=request_mono_ns,
+                revalidate=revalidate,
+            )
+            if self._commit_hook is not None:
+                self._commit_hook()
+            sampled_ns, sampled_mono = self._sample_clock()
+            current = self._current_health_locked()
+            if current is None or not self._readable_locked():
+                raise PricingRejected("health changed before pricing commit")
             self._recheck_commit(
                 batch,
                 health,
@@ -202,27 +222,18 @@ class PricingRegistry:
                 request_mono_ns=request_mono_ns,
                 revalidate=revalidate,
             )
-            if self._commit_hook is not None:
-                self._commit_hook()
-                sampled_ns, sampled_mono = self._sample_clock()
-                current = self._current_health_locked()
-                if current is None or not self._readable_locked():
-                    raise PricingRejected("health changed before pricing commit")
-                self._recheck_commit(
-                    batch,
-                    health,
-                    current,
-                    now_ns=sampled_ns,
-                    now_mono_ns=sampled_mono,
-                    request_mono_ns=request_mono_ns,
-                    revalidate=revalidate,
-                )
             stamped = batch.model_copy(
                 update={
                     "publication_timestamp_ns": sampled_ns,
                     "publication_mono_ns": sampled_mono,
                 }
             )
+            if not stamped.valid:
+                if stamped.batch_id not in self._diagnostics and len(self._diagnostics) >= self._max_items:
+                    oldest = next(iter(self._diagnostics))
+                    del self._diagnostics[oldest]
+                self._diagnostics[stamped.batch_id] = stamped
+                return stamped
             if stamped.batch_id not in self._items and len(self._items) >= self._max_items:
                 oldest = next(iter(self._items))
                 del self._items[oldest]
@@ -275,6 +286,60 @@ class PricingRegistry:
                 if item.publication_mono_ns is None or item.publication_timestamp_ns is None:
                     continue
                 if sampled_mono - item.publication_mono_ns < 0:
+                    continue
+                try:
+                    self._fresh(
+                        item,
+                        now_ns=sampled_ns,
+                        now_mono_ns=sampled_mono,
+                        request_mono_ns=item.request_mono_ns,
+                    )
+                except PricingRejected:
+                    continue
+                live.append(item)
+            return tuple(live)
+
+    def diagnostic_get(
+        self,
+        batch_id: str,
+        *,
+        request_mono_ns: int,
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
+    ) -> PricingBatch | None:
+        _ = (now_ns, now_mono_ns)
+        with self._lock:
+            if not self._readable_locked():
+                return None
+            item = self._diagnostics.get(batch_id)
+            if item is None:
+                return None
+            sampled_ns, sampled_mono = self._sample_clock()
+            try:
+                self._fresh(
+                    item,
+                    now_ns=sampled_ns,
+                    now_mono_ns=sampled_mono,
+                    request_mono_ns=request_mono_ns,
+                )
+            except PricingRejected:
+                return None
+            return item
+
+    def diagnostic_snapshot(
+        self,
+        *,
+        now_ns: int | None = None,
+        now_mono_ns: int | None = None,
+    ) -> tuple[PricingBatch, ...]:
+        _ = (now_ns, now_mono_ns)
+        with self._lock:
+            if not self._readable_locked():
+                return ()
+            sampled_ns, sampled_mono = self._sample_clock()
+            live = []
+            for item in self._diagnostics.values():
+                if item.publication_mono_ns is None or item.publication_timestamp_ns is None:
                     continue
                 try:
                     self._fresh(

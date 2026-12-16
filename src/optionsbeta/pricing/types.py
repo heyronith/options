@@ -17,6 +17,8 @@ from optionsbeta.core.schemas import (
 )
 from optionsbeta.intelligence.forecast_types import InferencePolicy
 
+SCENARIO_GRID = (Decimal("0.1"), Decimal("0.5"), Decimal("0.9"))
+
 
 class DividendEvent(ImmutableModel):
     ex_timestamp_ns: TimestampNs
@@ -270,18 +272,15 @@ class PricingBatch(ImmutableModel):
         if len(scenario_ids) != len(set(scenario_ids)):
             raise ValueError("scenario IDs must be unique")
         priced_ids = [item.scenario_id for item in self.scenario_prices]
-        if priced_ids and priced_ids != scenario_ids and set(priced_ids) != set(scenario_ids):
-            raise ValueError("scenario prices must cover the exact scenario set")
         if len(priced_ids) != len(set(priced_ids)):
             raise ValueError("scenario price IDs must be unique")
-        if self.scenario_prices and len(self.scenario_prices) != len(self.scenarios):
-            raise ValueError("scenario price count must match the scenario set")
         horizons = {item.horizon_seconds for item in self.scenarios}
         comparison_horizons = [item.horizon_seconds for item in self.comparisons]
         if comparison_horizons and set(comparison_horizons) != horizons:
             raise ValueError("comparisons must cover every scenario horizon")
         if len(comparison_horizons) != len(set(comparison_horizons)):
             raise ValueError("comparisons must have unique horizons")
+        prices_by_id = {item.scenario_id: item for item in self.scenario_prices}
         for comparison in self.comparisons:
             matches = [
                 item
@@ -290,20 +289,57 @@ class PricingBatch(ImmutableModel):
             ]
             if len(matches) != 1:
                 raise ValueError("comparison scenario ID is not in the priced set")
-            if matches[0].target_timestamp_ns != comparison.target_timestamp_ns:
+            scenario = matches[0]
+            if scenario.target_timestamp_ns != comparison.target_timestamp_ns:
                 raise ValueError("comparison target does not match the scenario target")
-            if matches[0].horizon_seconds != comparison.horizon_seconds:
+            if scenario.horizon_seconds != comparison.horizon_seconds:
                 raise ValueError("comparison horizon does not match the scenario horizon")
+            if comparison.structural_spot != scenario.future_spot or comparison.structural_iv != scenario.future_iv:
+                raise ValueError("comparison inputs must match the joined scenario")
+            if comparison.direct_forecast_id not in self.forecast_ids:
+                raise ValueError("comparison direct forecast identity is not in the priced forecast set")
+            priced = prices_by_id.get(scenario.scenario_id)
+            if (
+                self.valid
+                and priced is not None
+                and priced.theoretical_premium != comparison.structural_theoretical
+            ):
+                raise ValueError("comparison structural mark must match the median scenario price")
         if not self.valid:
             if not self.rejection_reasons and self.base.valid and all(item.valid for item in self.scenario_prices):
                 raise ValueError("invalid pricing batch requires an explicit invalid status")
             return self
         if not self.base.valid or self.base.theoretical_price is None:
             raise ValueError("valid pricing batch requires a valid base mark")
-        if any(not item.valid or item.theoretical_premium is None for item in self.scenario_prices):
-            raise ValueError("valid pricing batch requires every required scenario mark")
-        if any(item.structural_theoretical is None for item in self.comparisons):
-            raise ValueError("valid pricing batch requires every structural comparison mark")
-        if self.scenarios and not self.comparisons:
-            raise ValueError("valid scenario batch requires horizon comparisons")
+        if self.scenarios:
+            if not self.scenario_prices or not self.comparisons:
+                raise ValueError("valid scenario batch requires complete scenario prices and comparisons")
+            if set(priced_ids) != set(scenario_ids) or len(priced_ids) != len(scenario_ids):
+                raise ValueError("valid pricing batch requires the exact scenario price set")
+            expected_grid = {(spot, iv) for spot in SCENARIO_GRID for iv in SCENARIO_GRID}
+            for horizon in horizons:
+                horizon_scenarios = [item for item in self.scenarios if item.horizon_seconds == horizon]
+                grid = {(item.spot_quantile, item.iv_quantile) for item in horizon_scenarios}
+                if len(horizon_scenarios) != len(SCENARIO_GRID) * len(SCENARIO_GRID) or grid != expected_grid:
+                    raise ValueError("valid pricing batch requires the complete scenario grid")
+            if any(not item.valid or item.theoretical_premium is None for item in self.scenario_prices):
+                raise ValueError("valid pricing batch requires every required scenario mark")
+            if len(self.comparisons) != len(horizons):
+                raise ValueError("valid pricing batch requires a comparison for every scenario horizon")
+            if any(
+                item.structural_theoretical is None or item.direct_chronos_premium is None
+                for item in self.comparisons
+            ):
+                raise ValueError("valid pricing batch requires every structural and direct comparison mark")
+            for comparison in self.comparisons:
+                medians = [
+                    item
+                    for item in self.scenarios
+                    if item.horizon_seconds == comparison.horizon_seconds
+                    and item.spot_quantile == Decimal("0.5")
+                    and item.iv_quantile == Decimal("0.5")
+                ]
+                if len(medians) != 1 or comparison.structural_scenario_id != medians[0].scenario_id:
+                    raise ValueError("comparison must use the median spot/IV scenario")
         return self
+

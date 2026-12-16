@@ -47,29 +47,43 @@ def independent_crr_greeks(inp: PricingInput, *, steps: int) -> dict[str, float 
         )
         theta_year = (later - price) / (step_ns / _YEAR_NS)
     vol = float(inp.iv)
-    vol_bump = max(0.01, 0.5 * vol)
-    up_vol = independent_crr_price(
-        inp.model_copy(update={"iv": Decimal(str(vol + vol_bump))}),
-        steps=steps,
-    )
-    down_iv = max(vol - vol_bump, 1e-6)
-    down_vol = independent_crr_price(
-        inp.model_copy(update={"iv": Decimal(str(down_iv))}),
-        steps=steps,
-    )
-    vega_den = 2.0 * vol_bump if vol - vol_bump > 1e-6 else vol_bump
-    vega = (up_vol - down_vol) / vega_den
+    vega = None
+    estimates: list[float] = []
+    for bump in (0.02, 0.01, 0.005):
+        try:
+            up_iv = vol + bump
+            if vol - bump > 1e-8:
+                down_iv = vol - bump
+                up = independent_crr_price(inp.model_copy(update={"iv": Decimal(str(up_iv))}), steps=steps)
+                down = independent_crr_price(inp.model_copy(update={"iv": Decimal(str(down_iv))}), steps=steps)
+                estimate = (up - down) / (up_iv - down_iv)
+            else:
+                up = independent_crr_price(inp.model_copy(update={"iv": Decimal(str(up_iv))}), steps=steps)
+                estimate = (up - price) / (up_iv - vol)
+        except Exception:
+            continue
+        if estimates and abs(estimates[-1] - estimate) <= max(2e-6, 0.05 * max(abs(estimates[-1]), abs(estimate))):
+            vega = estimate
+            break
+        estimates.append(estimate)
     rate = float(inp.risk_free_rate)
     rate_bump = 1e-3
-    up_rate = independent_crr_price(
-        inp.model_copy(update={"risk_free_rate": Decimal(str(rate + rate_bump))}),
-        steps=steps,
-    )
-    down_rate = independent_crr_price(
-        inp.model_copy(update={"risk_free_rate": Decimal(str(rate - rate_bump))}),
-        steps=steps,
-    )
-    rho = (up_rate - down_rate) / (2.0 * rate_bump)
+    if rate - rate_bump >= 0:
+        up_rate = independent_crr_price(
+            inp.model_copy(update={"risk_free_rate": Decimal(str(rate + rate_bump))}),
+            steps=steps,
+        )
+        down_rate = independent_crr_price(
+            inp.model_copy(update={"risk_free_rate": Decimal(str(rate - rate_bump))}),
+            steps=steps,
+        )
+        rho = (up_rate - down_rate) / ((rate + rate_bump) - (rate - rate_bump))
+    else:
+        up_rate = independent_crr_price(
+            inp.model_copy(update={"risk_free_rate": Decimal(str(rate + rate_bump))}),
+            steps=steps,
+        )
+        rho = (up_rate - price) / rate_bump
     return {
         "price": price,
         "delta": delta,

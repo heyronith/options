@@ -27,9 +27,13 @@ from optionsbeta.pricing.errors import PricingRejected, PricingUnavailable
 from optionsbeta.pricing.timeconv import time_to_expiry
 from optionsbeta.pricing.types import LabeledGreek, PricingInput, PricingResult
 
-ENGINE_VERSION = "crr_american_remaining_calendar_v2"
+ENGINE_VERSION = "crr_american_remaining_calendar_v3"
 GREEK_SOURCE = "crr_lattice_consistent"
-VEGA_RHO_SOURCE = "crr_reprice_converged_bump"
+VEGA_RHO_SOURCE = "crr_reprice_local_converged_bump"
+VEGA_BUMPS = (0.02, 0.01, 0.005)
+VEGA_ABS_TOL = 2e-6
+VEGA_REL_TOL = 0.05
+RHO_BUMP = 1e-3
 
 
 def _year_fraction(start_ns: int, end_ns: int) -> float:
@@ -135,8 +139,55 @@ def _finite(value: float | None) -> float | None:
     return float(value)
 
 
-def crr_lattice_greeks(inp: PricingInput, *, steps: int = 200) -> dict[str, float | None]:
-    price, layer1_values, layer1_spots, layer2_values, layer2_spots = _crr_tree(inp, steps=steps)
+def _agree(left: float, right: float) -> bool:
+    scale = max(abs(left), abs(right))
+    return abs(left - right) <= max(VEGA_ABS_TOL, VEGA_REL_TOL * scale)
+
+
+def _reprice_vol(inp: PricingInput, volatility: float, *, steps: int) -> float:
+    return crr_american_price(inp.model_copy(update={"iv": Decimal(str(volatility))}), steps=steps)
+
+
+def _local_vega(inp: PricingInput, *, price: float, steps: int) -> float | None:
+    vol = float(inp.iv)
+    estimates: list[float] = []
+    for bump in VEGA_BUMPS:
+        try:
+            up_vol = vol + bump
+            if vol - bump > 1e-8:
+                down_vol = vol - bump
+                up = _reprice_vol(inp, up_vol, steps=steps)
+                down = _reprice_vol(inp, down_vol, steps=steps)
+                denom = up_vol - down_vol
+                if denom == 0:
+                    continue
+                estimate = _finite((up - down) / denom)
+            else:
+                up = _reprice_vol(inp, up_vol, steps=steps)
+                denom = up_vol - vol
+                if denom <= 0:
+                    continue
+                estimate = _finite((up - price) / denom)
+        except (PricingRejected, PricingUnavailable, ValueError):
+            continue
+        if estimate is None:
+            continue
+        if estimates and _agree(estimates[-1], estimate):
+            return estimate
+        estimates.append(estimate)
+    return None
+
+
+def _lattice_greeks_from_tree(
+    inp: PricingInput,
+    *,
+    price: float,
+    layer1_values: np.ndarray,
+    layer1_spots: np.ndarray,
+    layer2_values: np.ndarray,
+    layer2_spots: np.ndarray,
+    steps: int,
+) -> dict[str, float | None]:
     delta = gamma = None
     if layer1_values.size == 2 and layer1_spots.size == 2:
         span = float(layer1_spots[0] - layer1_spots[1])
@@ -168,31 +219,30 @@ def crr_lattice_greeks(inp: PricingInput, *, steps: int = 200) -> dict[str, floa
             theta_year = _finite((later - price) / (step_ns / (365 * 86_400 * 1_000_000_000)))
         except (PricingRejected, PricingUnavailable):
             theta_year = None
-    vol = float(inp.iv)
-    vol_bump = max(0.01, 0.5 * vol)
-    vega = None
-    try:
-        up_vol = crr_american_price(inp.model_copy(update={"iv": Decimal(str(vol + vol_bump))}), steps=steps)
-        down_vol = crr_american_price(
-            inp.model_copy(update={"iv": Decimal(str(max(vol - vol_bump, 1e-6)))}),
-            steps=steps,
-        )
-        vega = _finite((up_vol - down_vol) / (2.0 * vol_bump if vol - vol_bump > 1e-6 else vol_bump))
-    except (PricingRejected, PricingUnavailable, ValueError):
-        vega = None
+    vega = _local_vega(inp, price=price, steps=steps)
     rate = float(inp.risk_free_rate)
-    rate_bump = 1e-3
     rho = None
     try:
-        up_rate = crr_american_price(
-            inp.model_copy(update={"risk_free_rate": Decimal(str(rate + rate_bump))}),
-            steps=steps,
-        )
-        down_rate = crr_american_price(
-            inp.model_copy(update={"risk_free_rate": Decimal(str(rate - rate_bump))}),
-            steps=steps,
-        )
-        rho = _finite((up_rate - down_rate) / (2.0 * rate_bump))
+        up_rate = rate + RHO_BUMP
+        if rate - RHO_BUMP >= 0:
+            down_rate = rate - RHO_BUMP
+            up = crr_american_price(
+                inp.model_copy(update={"risk_free_rate": Decimal(str(up_rate))}),
+                steps=steps,
+            )
+            down = crr_american_price(
+                inp.model_copy(update={"risk_free_rate": Decimal(str(down_rate))}),
+                steps=steps,
+            )
+            denom = up_rate - down_rate
+            rho = None if denom == 0 else _finite((up - down) / denom)
+        else:
+            up = crr_american_price(
+                inp.model_copy(update={"risk_free_rate": Decimal(str(up_rate))}),
+                steps=steps,
+            )
+            denom = up_rate - rate
+            rho = None if denom <= 0 else _finite((up - price) / denom)
     except (PricingRejected, PricingUnavailable, ValueError):
         rho = None
     return {
@@ -205,6 +255,19 @@ def crr_lattice_greeks(inp: PricingInput, *, steps: int = 200) -> dict[str, floa
     }
 
 
+def crr_lattice_greeks(inp: PricingInput, *, steps: int = 200) -> dict[str, float | None]:
+    price, layer1_values, layer1_spots, layer2_values, layer2_spots = _crr_tree(inp, steps=steps)
+    return _lattice_greeks_from_tree(
+        inp,
+        price=price,
+        layer1_values=layer1_values,
+        layer1_spots=layer1_spots,
+        layer2_values=layer2_values,
+        layer2_spots=layer2_spots,
+        steps=steps,
+    )
+
+
 def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
     started = time.perf_counter_ns()
     clocks = time_to_expiry(
@@ -212,8 +275,16 @@ def price_crr_american(inp: PricingInput, *, steps: int = 200) -> PricingResult:
         decision_end_ns=inp.decision_end_ns,
         contractual_expiration_ns=inp.contractual_expiration_ns,
     )
-    value = crr_american_price(inp, steps=steps)
-    greeks = crr_lattice_greeks(inp, steps=steps)
+    value, layer1_values, layer1_spots, layer2_values, layer2_spots = _crr_tree(inp, steps=steps)
+    greeks = _lattice_greeks_from_tree(
+        inp,
+        price=value,
+        layer1_values=layer1_values,
+        layer1_spots=layer1_spots,
+        layer2_values=layer2_values,
+        layer2_spots=layer2_spots,
+        steps=steps,
+    )
     theoretical = money(value)
     if inp.option_type is OptionRight.CALL:
         intrinsic = money(max(float(inp.spot) - float(inp.strike), 0.0))

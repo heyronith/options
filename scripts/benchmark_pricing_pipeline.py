@@ -24,9 +24,11 @@ from optionsbeta.intelligence.forecast_tap import ForecastTap, ForecastTapResult
 from optionsbeta.intelligence.forecast_worker import ForecastWorker, summarize_ms  # noqa: E402
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence  # noqa: E402
 from optionsbeta.intelligence.kronos_engine import KronosEngine  # noqa: E402
+from optionsbeta.pricing.worker import CONTEXT_256_CONSERVATIVE_CAP  # noqa: E402
 
 CONTEXTS = (32, 256)
 CONTRACTS = 8
+REPEATS = 3
 FRESHNESS_MS = 2000
 
 
@@ -96,12 +98,12 @@ def _fully_valid(batch) -> bool:
         return False
     if any(not item.valid or item.theoretical_premium is None for item in batch.scenario_prices):
         return False
-    if any(item.structural_theoretical is None for item in batch.comparisons):
+    if any(item.structural_theoretical is None or item.direct_chronos_premium is None for item in batch.comparisons):
         return False
     return True
 
 
-def run_context(context_bars: int) -> dict:
+def run_context(context_bars: int, *, run_index: int) -> dict:
     forecasting = load_config(ROOT / "config" / "system.yaml").forecasting.model_copy(
         update={
             "context_bars": context_bars,
@@ -154,27 +156,32 @@ def run_context(context_bars: int) -> dict:
     started = time.perf_counter()
     owner_samples = []
     admitted = 0
-    admission_rejected = 0
+    forecast_rejected = 0
     queued_pricing: set[str] = set()
-    skipped_pricing: set[str] = set()
+    admission_rejected: set[str] = set()
+    last_admission_reason: dict[str, str] = {}
     for item in requests:
         t0 = time.perf_counter_ns()
         if tap.try_enqueue(item) is ForecastTapResult.ACCEPTED:
             admitted += 1
         else:
-            admission_rejected += 1
+            forecast_rejected += 1
         fence.publish(heartbeat)
         owner_samples.append((time.perf_counter_ns() - t0) / 1e6)
-    deadline = time.time() + 12
+    deadline = time.time() + 16
     peak_complete = 0
     peak_live = ()
     peak_ages: list[float] = []
+    peak_occupied = 0
     while time.time() < deadline:
         fence.publish(heartbeat)
+        occupied = len(pricing_worker._queue) + pricing_worker._inflight
+        if occupied > peak_occupied:
+            peak_occupied = occupied
         produced = registry.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
         digests = {item.input_digest for item in produced}
         for item in requests:
-            if item.request_id in queued_pricing or item.request_id in skipped_pricing:
+            if item.request_id in queued_pricing:
                 continue
             if item.input_digest() not in digests:
                 continue
@@ -182,9 +189,11 @@ def run_context(context_bars: int) -> dict:
             observed = observed_inputs(item, contract, spot="100", iv="0.25")
             if pricing_worker.try_enqueue(item, contract, observed=observed):
                 queued_pricing.add(item.request_id)
-            elif (clock.monotonic_ns() - item.mono_ns) > pricing.request_max_age_ms * 1_000_000:
-                skipped_pricing.add(item.request_id)
-                admission_rejected += 1
+                admission_rejected.discard(item.request_id)
+            else:
+                admission_rejected.add(item.request_id)
+                if pricing_worker.stats.rejection_reasons:
+                    last_admission_reason[item.request_id] = pricing_worker.stats.rejection_reasons[-1]
         live = published.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
         complete_now = tuple(batch for batch in live if _fully_valid(batch))
         if len(complete_now) > peak_complete:
@@ -207,7 +216,12 @@ def run_context(context_bars: int) -> dict:
             and pricing_worker._inflight == 0
         )
         aged_out = (clock.monotonic_ns() - request.mono_ns) > pricing.request_max_age_ms * 1_000_000
-        if finished and len(queued_pricing) + len(skipped_pricing) >= CONTRACTS and pricing_done:
+        remaining_unresolved = [
+            item.request_id
+            for item in requests
+            if item.request_id not in queued_pricing and item.request_id not in admission_rejected
+        ]
+        if finished and pricing_done and not remaining_unresolved:
             break
         if aged_out and finished and pricing_done:
             break
@@ -223,14 +237,21 @@ def run_context(context_bars: int) -> dict:
     for item in requests:
         if item.request_id in published_ids:
             terminal_outcomes[item.request_id] = "published_fully_valid"
-        elif item.request_id in skipped_pricing:
-            terminal_outcomes[item.request_id] = "not_admitted_or_stale"
         elif item.request_id in queued_pricing:
             terminal_outcomes[item.request_id] = "queued_without_fully_valid_publication"
+        elif item.request_id in admission_rejected:
+            reason = last_admission_reason.get(item.request_id, "admission_rejected")
+            terminal_outcomes[item.request_id] = f"admission_rejected:{reason}"
         else:
             terminal_outcomes[item.request_id] = "not_enqueued"
+    conservative_cap = (
+        min(pricing.admission_max_contracts, CONTEXT_256_CONSERVATIVE_CAP)
+        if context_bars >= 256
+        else pricing.admission_max_contracts
+    )
     return {
         "synthetic": True,
+        "run_index": run_index,
         "context_bars": context_bars,
         "contracts": CONTRACTS,
         "forecast_admitted": admitted,
@@ -238,40 +259,86 @@ def run_context(context_bars: int) -> dict:
         "forecast_stale_fenced": worker.stats.stale_fenced,
         "forecast_rejected": worker.stats.rejected,
         "forecast_failed": worker.stats.failed,
+        "forecast_admission_rejected": forecast_rejected,
         "elapsed_ms": elapsed_ms,
         "owner_enqueue_ms": summarize_ms(owner_samples),
+        "owner_loop_latency_ms": summarize_ms(owner_samples),
         "pricing_completed_batches": pricing_worker.stats.completed,
         "complete_valid_batches": complete_valid,
         "terminal_outcomes": terminal_outcomes,
         "occupancy_admission": pricing.admission_max_contracts,
+        "conservative_admission_cap": conservative_cap,
+        "peak_occupied": peak_occupied,
         "fully_valid_publications": complete_valid,
         "pricing_ms": summarize_ms(list(pricing_worker.stats.latency_ms)),
         "pricing_queue_wait_ms": summarize_ms(list(pricing_worker.stats.queue_wait_ms)),
         "pricing_rejected": pricing_worker.stats.rejected,
         "pricing_stale": pricing_worker.stats.stale,
         "pricing_failed": pricing_worker.stats.failed,
-        "pricing_admission_rejected": pricing_worker.stats.admission_rejected + admission_rejected,
+        "pricing_admitted": len(queued_pricing),
+        "pricing_admission_rejected": len(admission_rejected - queued_pricing),
+        "pricing_admission_reject_attempts": pricing_worker.stats.admission_rejected,
         "pricing_rejection_reasons": list(pricing_worker.stats.rejection_reasons),
         "request_age_ms": ages,
         "underlying_inferences": worker.underlying_inferences,
         "underlying_reuses": worker.underlying_reuses,
         "rss_mb": rss_mb(),
         "n_price": complete_valid,
-        "measured_admission_capacity": complete_valid,
         "freshness_gate_ms": FRESHNESS_MS,
         "admission_max_contracts": pricing.admission_max_contracts,
+        "capacity_certified": False,
         "label": "synthetic queued engineering benchmark; not predictive accuracy or executable premium",
+    }
+
+
+def summarize_repeats(runs: list[dict]) -> dict:
+    fully_valid = [int(item["fully_valid_publications"]) for item in runs]
+    admitted = [int(item["pricing_admitted"]) for item in runs]
+    rejected = [int(item["pricing_admission_rejected"]) for item in runs]
+    reject_attempts = [int(item["pricing_admission_reject_attempts"]) for item in runs]
+    owner_p50 = [float(item["owner_enqueue_ms"]["p50"]) for item in runs]
+    owner_p95 = [float(item["owner_enqueue_ms"]["p95"]) for item in runs]
+    peak_occupied = [int(item["peak_occupied"]) for item in runs]
+    return {
+        "repeats": len(runs),
+        "context_bars": runs[0]["context_bars"],
+        "conservative_admission_cap": runs[0]["conservative_admission_cap"],
+        "fully_valid_publications": fully_valid,
+        "pricing_admitted": admitted,
+        "pricing_admission_rejected": rejected,
+        "pricing_admission_reject_attempts": reject_attempts,
+        "peak_occupied": peak_occupied,
+        "owner_enqueue_p50_ms": owner_p50,
+        "owner_enqueue_p95_ms": owner_p95,
+        "observed_fully_valid_min": min(fully_valid) if fully_valid else 0,
+        "observed_fully_valid_max": max(fully_valid) if fully_valid else 0,
+        "capacity_certified": False,
+        "note": "repeated synthetic measurement; not a capacity certification",
     }
 
 
 def main() -> None:
     if os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") != "1":
         raise SystemExit("set OPTIONSBETA_FORECAST_WEIGHTS=1")
-    results = [run_context(context) for context in CONTEXTS]
+    repeated = []
+    summaries = []
+    for context in CONTEXTS:
+        runs = [run_context(context, run_index=index) for index in range(1, REPEATS + 1)]
+        repeated.extend(runs)
+        summaries.append(summarize_repeats(runs))
+    payload = {
+        "synthetic": True,
+        "repeats": REPEATS,
+        "freshness_gate_ms": FRESHNESS_MS,
+        "runs": repeated,
+        "summaries": summaries,
+        "capacity_certified": False,
+        "label": "synthetic queued engineering benchmark; not predictive accuracy or executable premium",
+    }
     out = ROOT / "artifacts" / "pricing_pipeline_benchmark.json"
     out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(results, indent=2))
+    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":

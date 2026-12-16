@@ -25,6 +25,10 @@ from optionsbeta.pricing.router import build_pricing_input, price_contract
 from optionsbeta.pricing.scenarios import direct_comparison, generate_joint_scenarios, median_scenario
 from optionsbeta.pricing.types import DividendEvent, ObservedPricingInputs, PricingBatch, ScenarioPrice
 
+CONTEXT_256_CONSERVATIVE_CAP = 2
+SERVICE_FLOOR_MS_32 = 250.0
+SERVICE_FLOOR_MS_256 = 700.0
+
 
 @dataclass(slots=True)
 class PricingStats:
@@ -106,6 +110,31 @@ class PricingWorker:
     def _invalidate_publications(self) -> None:
         self._published.invalidate()
 
+    def _effective_admission_cap(self) -> int:
+        cap = min(self._pricing.queue_max_items, self._pricing.admission_max_contracts)
+        if self._forecasting.context_bars >= 256:
+            cap = min(cap, CONTEXT_256_CONSERVATIVE_CAP)
+        return cap
+
+    def _service_estimate_ms(self) -> float:
+        floor = SERVICE_FLOOR_MS_256 if self._forecasting.context_bars >= 256 else SERVICE_FLOOR_MS_32
+        if not self.stats.latency_ms:
+            return floor
+        samples = sorted(self.stats.latency_ms)
+        p95 = samples[min(len(samples) - 1, int(0.95 * (len(samples) - 1)))]
+        return max(floor, p95)
+
+    def _next_queued_locked(self) -> QueuedPricing:
+        now_mono = self._clock.monotonic_ns()
+
+        def sort_key(item: QueuedPricing) -> tuple[int, str]:
+            remaining = self._pricing.request_max_age_ms * 1_000_000 - (now_mono - item.request.mono_ns)
+            return (remaining, item.request.request_id)
+
+        chosen = min(self._queue, key=sort_key)
+        self._queue.remove(chosen)
+        return chosen
+
     def try_enqueue(
         self,
         request: ForecastRequest,
@@ -130,9 +159,15 @@ class PricingWorker:
                 self.stats.rejection_reasons.append("forecast batch is stale")
                 return False
             occupied = len(self._queue) + self._inflight
-            if occupied >= min(self._pricing.queue_max_items, self._pricing.admission_max_contracts):
+            if occupied >= self._effective_admission_cap():
                 self.stats.admission_rejected += 1
                 self.stats.rejection_reasons.append("pricing admission capacity exceeded")
+                return False
+            remaining_ms = (self._pricing.request_max_age_ms * 1_000_000 - age_ns) / 1_000_000
+            needed_ms = self._service_estimate_ms() * (occupied + 1)
+            if remaining_ms < needed_ms:
+                self.stats.admission_rejected += 1
+                self.stats.rejection_reasons.append("pricing deadline cannot cover remaining work")
                 return False
             if self._queued_bytes + payload_bytes > self._pricing.queue_max_bytes:
                 self.stats.admission_rejected += 1
@@ -393,6 +428,18 @@ class PricingWorker:
         if any(item.structural_theoretical is None for item in comparisons):
             batch_valid = False
             reasons.append("required structural comparison mark invalid")
+        if any(item.direct_chronos_premium is None for item in comparisons):
+            batch_valid = False
+            reasons.append("required direct comparison mark invalid")
+        if kronos and chronos and request.contract_id:
+            if not scenario_records or not priced or not comparisons:
+                batch_valid = False
+                reasons.append("scenario batch incomplete")
+            expected_horizons = set(self._forecasting.horizons_seconds)
+            actual_horizons = {item.horizon_seconds for item in scenario_records}
+            if actual_horizons != expected_horizons or len(scenario_records) != len(expected_horizons) * 9:
+                batch_valid = False
+                reasons.append("scenario horizon set incomplete")
         if priced and len(priced) != len(scenario_records):
             batch_valid = False
             reasons.append("scenario price set incomplete")
@@ -460,7 +507,7 @@ class PricingWorker:
             health = self._health.snapshot()
             if health is None:
                 raise PricingRejected("owner health fence unpublished")
-            return self._published.publish(
+            published = self._published.publish(
                 batch,
                 health=health,
                 request_mono_ns=request.mono_ns,
@@ -472,6 +519,9 @@ class PricingWorker:
                     expected_ids=batch.forecast_ids,
                 ),
             )
+            if not published.valid:
+                raise PricingRejected("pricing batch is diagnostic-only")
+            return published
 
     def price_request(
         self,
@@ -504,7 +554,7 @@ class PricingWorker:
                     if self._closed:
                         break
                 if self._queue:
-                    item = self._queue.popleft()
+                    item = self._next_queued_locked()
                     self._inflight += 1
             if item is None:
                 time.sleep(0.01)

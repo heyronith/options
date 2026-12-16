@@ -1,5 +1,73 @@
 # Project progress
 
+## December 16, 2026 — Phase 5 narrowed HOLD corrections submitted
+
+**Owner authorization:** resolve the three remaining findings in independent Phase 5 narrowed HOLD [PR #13 comment 7773644569](https://github.com/heyronith/options/pull/13#issuecomment-7773644569). Preserve existing dependencies, models, risk limits, and the two-second freshness gate. Do not reopen the accepted Gamma or worker-lifecycle work. **No merge, G1 investigation, real-data persistence, live trading, or Phase 6.**
+
+This submission is not the independent acceptance review. The author cannot count this record as that review. The remaining-calendar CRR American engine is still a candidate pending independent acceptance. Owner approval is required before any merge of that structural engine change.
+
+### Narrowed HOLD findings resolved in this correction
+
+1. CRR Vega no longer uses `max(0.01, 0.5*vol)`. Production Vega is a convergence-controlled local bump/reprice over `{0.02, 0.01, 0.005}` with the actual two-sided denominator. Near the IV boundary it uses a one-sided derivative. The first successive pair that agrees within `max(2e-6, 0.05 * scale)` is accepted; otherwise Vega is null. Rho uses a `0.001` rate bump with the actual denominator, one-sided near a zero rate. `price_crr_american` builds the CRR tree once for NPV and lattice delta/gamma/theta. Non-ATM 0DTE call cases are checked against the analytical BSM local Vega with absolute and relative tolerances. American-put Vega is checked against the independent lattice, not BSM. The previous oversized 200-step S=98 Vega `0.246725848512` and S=95 Vega `0.000440349904` are rejected by those tests.
+2. A valid `PricingBatch` with scenarios now requires a complete scenario-price set, the exact 3x3 grid on every present horizon, a comparison for every horizon, joined median scenario inputs, matching structural median marks, direct Chronos premium, and direct forecast identity in `forecast_ids`. Production `PricingRegistry.publish` requires forecast revalidation, resamples the authoritative clock immediately before commit, and stores invalid batches as diagnostic-only records. Consumable `get`/`snapshot` still return only valid publications.
+3. Occupancy admission remains configured at 8. At 256 context bars the worker applies a provisional conservative occupancy cap of 2. Admission also requires remaining request deadline to cover `service_estimate * (occupied + 1)`, using a 250 ms floor at 32 bars and a 700 ms floor at 256 bars, raised by recent p95 service time when that is larger. The queue is ranked by remaining deadline, then `request_id`. Ranking does not enable trades. The 2 s freshness gate is unchanged. These occupancy caps are a documented smaller operational envelope, not 8/8 capacity.
+
+### Vega evidence
+
+No-dividend remaining-calendar 0DTE, `K=100`, `T=0.0015962709284627093`, `r=0.05`, `σ=0.25`:
+
+| Spot | Analytical local Vega | CRR 200 / 400 / 800 |
+|---|---|---|
+| 98 | 0.207349668506 | 0.209243270111 / 0.209611970716 / 0.208077242792 |
+| 95 | 0.000003038189 | 0.000002651882 / 0.000003137095 / 0.000003320215 |
+| 102 | 0.221986954069 | 0.222605952245 / 0.219323335437 / 0.221047902128 |
+| 100 | 1.593774065740 | 1.591783009031 / 1.592778177113 / 1.593275997172 |
+
+American put S=98 0DTE CRR 200-step Vega `0.176431184965` vs European BSM `0.207349668506`; the lattice is the American oracle. IV `0.004` 200-step Vega is null. ATM multi-day remaining-calendar `T=0.01255517503805175` analytical Vega `4.467180326813`; CRR 100/200/400/800 Vega `4.456024481862` / `4.461597833519` / `4.464387183893` / `4.465782520594`. These are engineering checks, not exact American derivative claims.
+
+### Measured synthetic evidence
+
+`scripts/benchmark_pricing_pipeline.py`, queued forecast and pricing workers, owner heartbeat, advancing wall clock, unchanged 2 s gate, fully valid publications only, three repeats per context. Capacity is not certified from one run.
+
+Final submitted repeats:
+
+| Context | Fully valid publications | Admitted | Unique admission rejections | Peak occupancy | Owner enqueue p50 | Pricing p50 |
+|---|---|---|---|---|---|---|
+| 32 | 8 / 8 / 8 | 8 / 8 / 8 | 0 / 0 / 0 | 2 / 2 / 1 | 0.224 / 0.288 / 0.238 ms | 207.71 / 202.52 / 214.44 ms |
+| 256 | 2 / 2 / 2 | 2 / 2 / 2 | 5 / 6 / 6 | 1 / 1 / 1 | 2.176 / 4.354 / 2.729 ms | 570.61 / 424.73 / 470.55 ms |
+
+32-bar terminal outcomes on these three runs were all `published_fully_valid`. Request ages were about `1790.17`, `1939.13`, and `1819.24 ms`. 256-bar fully valid ages were about `1607.44`, `1627.50`, and `1328.54 ms`. 256-bar remaining contracts fail closed as deadline-uncoverable or stale; one 256-bar run left one forecast-unready request `not_enqueued`. Owner enqueue p95 on 256-bar run 2 was `212.919 ms`. RSS was about 975–983 MB. Same-session earlier repeats, before occupancy instrumentation, were not identical: 32-bar fully valid included a 7, and 256-bar fully valid included a 3 after sequential rotation under the occupancy cap of 2. Observed conservative fully valid envelope is therefore not a single-run 8/8 or 2/8 certification. Configured occupancy 8 remains the default ceiling; the 256-bar operational cap stays 2 until repeated measurements establish a higher safe cap.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 289 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 298 passed, 2 skipped (live R2)
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+# 3 repeats: 32-bar fully valid 8/8/8; 256-bar fully valid 2/2/2 inside the unchanged 2 s gate; not a capacity certification
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 acceptance is requested for this narrowed HOLD correction head. Do not merge. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
 ## December 16, 2026 — Phase 5 re-review HOLD corrections submitted
 
 **Owner authorization:** resolve the targeted findings in independent Phase 5 re-review HOLD [PR #13 comment 7772915659](https://github.com/heyronith/options/pull/13#issuecomment-7772915659). Preserve the two-second freshness gate, existing dependencies, risk limits, model selection, and disabled defaults. **No merge, G1 investigation, real-data persistence, live trading, or Phase 6.**

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import math
 import threading
 import time
 from decimal import Decimal
@@ -50,7 +51,7 @@ from optionsbeta.pricing.router import build_pricing_input, price_contract
 from optionsbeta.pricing.scenarios import generate_joint_scenarios
 from optionsbeta.pricing.timeconv import actual365_year_fraction, time_to_expiry
 from optionsbeta.pricing.dividends import remaining_dividend_schedule
-from optionsbeta.pricing.types import DividendEvent, PricingInput
+from optionsbeta.pricing.types import DividendEvent, PricingBatch, PricingInput
 from optionsbeta.pricing.worker import PricingWorker
 from pydantic import ValidationError
 from optionsbeta.pricing.worker import PricingWorker
@@ -821,6 +822,7 @@ def test_crr_greeks_match_independent_reference_and_grid_sweep() -> None:
         assert abs(float(result.theta_per_year.value) - analytic["theta"]) < 5e-2
         assert abs(float(result.vega_per_unit_vol.value) - analytic["vega"]) < 3e-2
         assert abs(float(result.rho_per_unit_rate.value) - analytic["rho"]) < 5e-3
+        assert result.vega_per_unit_vol.source == "crr_reprice_local_converged_bump"
         assert result.gamma.source == "crr_lattice_consistent"
         assert abs(float(result.gamma.value) - 5.631) > 1.0
     assert abs(gammas[-1] - analytic["gamma"]) <= abs(gammas[0] - analytic["gamma"]) + 1e-12
@@ -895,6 +897,51 @@ def test_crr_greeks_match_independent_reference_and_grid_sweep() -> None:
     assert independent_crr_price(near_ex, steps=200) + 1e-8 >= max(float(near_ex.spot) - float(near_ex.strike), 0.0)
     with pytest.raises(PricingRejected, match="probability"):
         price_crr_american(american_input(iv="0.0001"), steps=200)
+
+
+def test_crr_local_vega_non_atm_short_dated() -> None:
+    cases = (
+        (american_input(spot="98", contractual_expiration_ns=ZERO_DTE_EXPIRY), "c", 5e-3, 0.03),
+        (american_input(spot="95", contractual_expiration_ns=ZERO_DTE_EXPIRY), "c", 2e-6, 0.20),
+        (american_input(spot="102", contractual_expiration_ns=ZERO_DTE_EXPIRY), "c", 5e-3, 0.03),
+    )
+    for inp, flag, abs_tol, rel_tol in cases:
+        clocks = time_to_expiry(
+            valuation_timestamp_ns=inp.valuation_timestamp_ns,
+            decision_end_ns=inp.decision_end_ns,
+            contractual_expiration_ns=inp.contractual_expiration_ns,
+        )
+        analytic = black_scholes_merton_greeks(
+            flag,
+            float(inp.spot),
+            float(inp.strike),
+            float(clocks.economic_maturity_years),
+            float(inp.risk_free_rate),
+            float(inp.iv),
+            0.0,
+        )["vega"]
+        for steps in (200, 400, 800):
+            result = price_crr_american(inp, steps=steps)
+            independent = independent_crr_greeks(inp, steps=steps)
+            assert result.vega_per_unit_vol.value is not None
+            _greek_close(float(result.vega_per_unit_vol.value), independent["vega"], 1e-8)
+            actual = float(result.vega_per_unit_vol.value)
+            scale = max(abs(analytic), abs(actual), 1e-12)
+            assert abs(actual - analytic) <= max(abs_tol, rel_tol * scale)
+            if float(inp.spot) == 98.0:
+                assert abs(actual - 0.246725848512) > 0.02
+            if float(inp.spot) == 95.0:
+                assert abs(actual - 0.000440349904) > 1e-4
+    put = american_input(spot="98", option_type="PUT", contractual_expiration_ns=ZERO_DTE_EXPIRY)
+    put_result = price_crr_american(put, steps=200)
+    put_independent = independent_crr_greeks(put, steps=200)
+    _greek_close(float(put_result.vega_per_unit_vol.value), put_independent["vega"], 1e-8)
+    boundary = american_input(iv="0.004")
+    try:
+        boundary_result = price_crr_american(boundary, steps=200)
+    except PricingRejected:
+        return
+    assert boundary_result.vega_per_unit_vol.value is None or math.isfinite(float(boundary_result.vega_per_unit_vol.value))
 
 
 def test_pricing_registry_health_invalidation_and_commit_interleaving() -> None:
@@ -1515,3 +1562,124 @@ def test_close_blocks_commit_racing_admission() -> None:
     closer.join(timeout=2)
     assert published.snapshot() == ()
     assert pricing_worker.stats.completed == 0
+
+
+def test_valid_pricing_batch_requires_complete_joined_marks() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    clock = ReplayClock(request.cutoff_ns)
+    health = _health_for(request)
+    _publish_complete(request, forecasting, health, fence, registry, clock)
+    pricing_worker, published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=clock,
+    )
+    batch = pricing_worker.compute_batch(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+        kronos=True,
+        chronos=True,
+    )
+    assert batch.valid
+    payload = batch.model_dump()
+    payload["scenario_prices"] = ()
+    with pytest.raises(ValidationError, match="complete scenario prices"):
+        PricingBatch.model_validate(payload)
+    payload = batch.model_dump()
+    payload["scenario_prices"] = batch.model_dump()["scenario_prices"][1:]
+    with pytest.raises(ValidationError, match="exact scenario price set"):
+        PricingBatch.model_validate(payload)
+    payload = batch.model_dump()
+    payload["comparisons"] = batch.model_dump()["comparisons"][1:]
+    with pytest.raises(ValidationError, match="every scenario horizon"):
+        PricingBatch.model_validate(payload)
+    payload = batch.model_dump()
+    payload["comparisons"] = tuple(
+        item.model_copy(update={"direct_chronos_premium": None}) for item in batch.comparisons
+    )
+    with pytest.raises(ValidationError, match="direct comparison"):
+        PricingBatch.model_validate(payload)
+    payload = batch.model_dump()
+    payload["comparisons"] = tuple(
+        item.model_copy(update={"structural_spot": Decimal("99")}) for item in batch.comparisons
+    )
+    with pytest.raises(ValidationError, match="joined scenario"):
+        PricingBatch.model_validate(payload)
+    payload = batch.model_dump()
+    payload["comparisons"] = tuple(
+        item.model_copy(update={"direct_forecast_id": "missing-forecast"}) for item in batch.comparisons
+    )
+    with pytest.raises(ValidationError, match="direct forecast identity"):
+        PricingBatch.model_validate(payload)
+    with pytest.raises(PricingRejected, match="revalidation"):
+        published.publish(batch, health=health, request_mono_ns=request.mono_ns)
+    invalid = PricingBatch.model_validate(
+        {
+            **batch.model_dump(),
+            "valid": False,
+            "rejection_reasons": ("required scenario mark invalid",),
+            "scenario_prices": tuple(
+                item.model_copy(update={"valid": False, "theoretical_premium": None, "rejection_reasons": ("synthetic",)})
+                for item in batch.scenario_prices
+            ),
+        }
+    )
+    with pytest.raises(PricingRejected, match="diagnostic-only"):
+        pricing_worker.publish_batch(
+            request, invalid, contract=american_contract(), kronos=True, chronos=True
+        )
+    assert published.snapshot() == ()
+    assert published.diagnostic_get(invalid.batch_id, request_mono_ns=request.mono_ns) is not None
+
+
+def test_deadline_aware_conservative_admission() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = _health_for(request)
+    clock = ReplayClock(request.cutoff_ns)
+    fence.publish(health)
+    pricing_worker, _published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=clock,
+    )
+    first = american_contract(instrument_id="SIM-OPT-A", option_symbol="SIM-OPT-A")
+    second = american_contract(instrument_id="SIM-OPT-B", option_symbol="SIM-OPT-B")
+    third = american_contract(instrument_id="SIM-OPT-C", option_symbol="SIM-OPT-C")
+    first_request = request.model_copy(update={"request_id": "req-b", "contract_id": first.instrument_id})
+    second_request = request.model_copy(update={"request_id": "req-a", "contract_id": second.instrument_id})
+    third_request = request.model_copy(update={"request_id": "req-c", "contract_id": third.instrument_id})
+    assert pricing_worker.try_enqueue(
+        first_request, first, observed=observed_inputs(first_request, first)
+    )
+    assert pricing_worker.try_enqueue(
+        second_request, second, observed=observed_inputs(second_request, second)
+    )
+    assert (
+        pricing_worker.try_enqueue(third_request, third, observed=observed_inputs(third_request, third))
+        is False
+    )
+    assert "pricing admission capacity exceeded" in pricing_worker.stats.rejection_reasons
+    assert pricing_worker._effective_admission_cap() == 2
+    queued_ids = [item.request.request_id for item in pricing_worker._queue]
+    assert queued_ids == ["req-b", "req-a"]
+    chosen = pricing_worker._next_queued_locked()
+    assert chosen.request.request_id == "req-a"
+    clock.advance_to(request.cutoff_ns + 1_400_000_000)
+    late = american_contract()
+    assert (
+        pricing_worker.try_enqueue(request, late, observed=observed_inputs(request, late)) is False
+    )
+    assert "pricing deadline cannot cover remaining work" in pricing_worker.stats.rejection_reasons
