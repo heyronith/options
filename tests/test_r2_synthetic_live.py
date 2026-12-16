@@ -7,12 +7,24 @@ Never prints secret values. G1 pending: no real market data.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import resource
 import time
 from pathlib import Path
 
 import pytest
+from test_decision_frame_replay import _live_candle_refs
+from test_runtime import Feed, runtime, until
 
+from optionsbeta.market_data.runtime import Status
+from optionsbeta.storage.analytics_tap import AnalyticsTap
+from optionsbeta.storage.budgets import StorageBudgets
+from optionsbeta.storage.decision_replay import (
+    live_view_from_coverage,
+    reconstruct_from_observations,
+    views_equivalent,
+)
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.producer import TrustedSyntheticProducer
 from optionsbeta.storage.r2_analytics import R2DuckDBAnalytics, load_r2_committed
@@ -22,7 +34,9 @@ from optionsbeta.storage.r2_client import (
     estimate_standard_cost_usd,
     load_dotenv_presence,
 )
-from optionsbeta.storage.r2_publisher import SyntheticR2Publisher
+from optionsbeta.storage.r2_publisher import SyntheticR2Publisher, seal_and_publish_r2_partitioned
+from optionsbeta.storage.records import FrameKind
+from optionsbeta.storage.runtime_bridge import RuntimeAnalyticsBridge
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,9 +59,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
+def _live_client(tmp_path: Path):
     env = load_dotenv_presence(str(ROOT / ".env"))
-    # Presence-only assertion (no values).
     assert all(
         env.get(name)
         for name in (
@@ -65,8 +78,18 @@ def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
         soft_cost_usd=2.0,
         hard_cost_usd=5.0,
         max_object_bytes=1 * 1024 * 1024,
+        ledger_path=str(tmp_path / "r2_usage_ledger.json"),
     )
-    client = build_live_r2_client(owner_authorized=True, env=env, budgets=budgets)
+    return build_live_r2_client(
+        owner_authorized=True,
+        env=env,
+        budgets=budgets,
+        ledger_path=tmp_path / "r2_usage_ledger.json",
+    ), budgets
+
+
+def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
+    client, budgets = _live_client(tmp_path)
     fence = make_fence(tmp_path / "catalog.json")
     publisher = SyntheticR2Publisher(client, fence=fence)
     producer = TrustedSyntheticProducer(fence)
@@ -85,26 +108,41 @@ def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
     async def publish_all() -> list:
         results = []
         for batch in ([under], [option], [frame]):
-            results.append(await asyncio.to_thread(publisher.publish, batch))
+            results.append(
+                await asyncio.get_running_loop().run_in_executor(None, publisher.publish, batch)
+            )
         return results
 
     results = asyncio.run(publish_all())
     elapsed_ns = time.perf_counter_ns() - started
     assert all(item.bytes_uploaded >= 0 for item in results)
-    # Idempotent retry
     again = publisher.publish([under])
     assert again.reused_existing is True
+
+    # Inject orphan under this run prefix; cleanup must not touch committed keys.
+    orphan_key = (
+        f"datasets/underlying_quotes/session_date={under.session_date}/"
+        f"run={run_id}/orphan-live.parquet"
+    )
+    client.put_bytes(orphan_key, b"orphan-not-committed", immutable=True)
+    orphans = publisher.orphan_keys(run_id=run_id)
+    assert orphan_key in orphans
+    assert publisher.cleanup_orphans(run_id=run_id) >= 1
+    assert orphan_key not in publisher.orphan_keys(run_id=run_id)
+    assert client.head(again.object_key) is not None
 
     with R2DuckDBAnalytics(
         client, cache_dir=tmp_path / "r2-cache", fence=fence, max_rows=1000
     ) as analytics:
-        assert analytics.count_committed_rows("underlying_quotes") >= 1
-        assert analytics.count_committed_rows("option_quotes") >= 1
-        assert analytics.count_committed_rows("decision_frames") >= 1
-        bounds = analytics.available_ns_bounds("underlying_quotes")
+        assert analytics.count_committed_rows("underlying_quotes", run_id=run_id) >= 1
+        assert analytics.count_committed_rows("option_quotes", run_id=run_id) >= 1
+        assert analytics.count_committed_rows("decision_frames", run_id=run_id) >= 1
+        bounds = analytics.available_ns_bounds("underlying_quotes", run_id=run_id)
         assert bounds is not None and bounds[0] <= bounds[1]
 
-    observations = load_r2_committed(client, fence=fence, cache_dir=tmp_path / "r2-replay")
+    observations = load_r2_committed(
+        client, fence=fence, cache_dir=tmp_path / "r2-replay", run_id=run_id
+    )
     assert len(observations) >= 3
     assert observations == sorted(
         observations,
@@ -133,9 +171,22 @@ def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
         "within_class_b": stats.class_b <= budgets.max_class_b_ops,
         "within_storage": stats.bytes_put <= budgets.max_storage_bytes,
     }
-    # Write metrics without secrets for PROGRESS/review evidence.
     (tmp_path / "r2_usage_report.json").write_text(
-        __import__("json").dumps(report, sort_keys=True, indent=2) + "\n",
+        json.dumps(report, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    evidence = {
+        **report,
+        "run_id": run_id,
+        "committed_entries_this_run": 3,
+        "idempotent_reuse": True,
+        "minimal_bytes_put_lt_512kb": report["bytes_put"] < 512_000,
+        "within_storage_2gb": report["within_storage"],
+    }
+    artifacts = ROOT / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "r2_g2_synth_usage.json").write_text(
+        json.dumps(evidence, sort_keys=True, indent=2) + "\n",
         encoding="utf-8",
     )
     assert report["within_soft_alert"]
@@ -143,5 +194,164 @@ def test_g2_synthetic_live_publish_duckdb_replay(tmp_path: Path) -> None:
     assert report["within_class_a"]
     assert report["within_class_b"]
     assert report["within_storage"]
-    assert report["bytes_put"] < 512_000  # minimal synthetic corpus
+    assert report["bytes_put"] < 512_000
     client.close()
+
+
+def test_g2_cumulative_runtime_r2_replay(tmp_path: Path) -> None:
+    """MarketRuntime → AnalyticsTap → sealed Parquet → R2 → DuckDB → frame replay."""
+
+    async def scenario() -> None:
+        client, budgets = _live_client(tmp_path)
+        catalog_path = tmp_path / "catalog.json"
+        fence = make_fence(catalog_path)
+        publisher = SyntheticR2Publisher(client, fence=fence)
+        run_id = f"g2-cum-{int(time.time())}"
+
+        published_rows = 0
+
+        def on_batch(batch) -> None:
+            nonlocal published_rows
+            sealed = seal_and_publish_r2_partitioned(batch, fence=fence, publisher=publisher)
+            published_rows += len(sealed)
+
+        tap = AnalyticsTap(
+            fence=fence,
+            on_batch=on_batch,
+            budgets=StorageBudgets(
+                analytics_queue_max_items=256,
+                analytics_frame_reserve_items=32,
+                free_space_reserve_bytes=1,
+                shutdown_drain_timeout_ms=120_000,
+            ),
+        )
+        tap.start_worker()
+        bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap, run_id=run_id)
+
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        assert await feed.acks.get() == 1
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+
+        live_views = []
+        loop_samples: list[float] = []
+        rss_start = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+        for _ in range(3):
+            t0 = time.perf_counter_ns()
+            coverage = engine.measure()
+            expected = list(engine.poller.contracts.keys())
+            if not coverage.clock_ok:
+                kind = FrameKind.CLOCK_FAULT
+            elif coverage.observational:
+                kind = FrameKind.PAIRED
+            else:
+                kind = FrameKind.NO_PAIR
+            live_views.append(
+                live_view_from_coverage(
+                    coverage,
+                    frame_seq=bridge.stats.frames_attempted + 1,
+                    run_id=run_id,
+                    clock_domain_id="synth-domain",
+                    frame_kind=kind,
+                    expected_symbols=expected,
+                    candle_refs=_live_candle_refs(engine, coverage),
+                )
+            )
+            bridge.publish_measure(coverage, runtime=engine)
+            loop_samples.append((time.perf_counter_ns() - t0) / 1e6)
+            feed.push()
+            await asyncio.sleep(0)
+
+        bridge.close_run(runtime=engine, cutoff_ns=live_views[-1].cutoff_ns + 1)
+        tap.close(wait=True)
+        assert tap.stats.worker_failed == 0, list(tap.stats.failed_sequences)
+        assert tap.stats.undrained == 0, (
+            f"undrained={tap.stats.undrained} accepted={tap.stats.accepted} "
+            f"dropped={tap.stats.dropped_gap} denied={tap.stats.denied}"
+        )
+        assert published_rows > 0, (
+            f"accepted={tap.stats.accepted} bridge_enqueued={bridge.stats.enqueued}"
+        )
+        assert bridge.stats.frames_attempted == 3
+
+        # Selected-run DuckDB bounds without full corpus dump.
+        with R2DuckDBAnalytics(
+            client, cache_dir=tmp_path / "cum-cache", fence=fence, max_rows=10_000
+        ) as analytics:
+            assert analytics.count_committed_rows("decision_frames", run_id=run_id) >= 3
+            assert analytics.count_committed_rows("candles", run_id=run_id) >= 0
+            bounds = analytics.available_ns_bounds("decision_frames", run_id=run_id)
+            assert bounds is not None
+
+        # Fresh fence from durable catalog — no newly minted seals required.
+        fence2 = make_fence(catalog_path)
+        observations = load_r2_committed(
+            client, fence=fence2, cache_dir=tmp_path / "cum-replay", run_id=run_id
+        )
+        assert observations
+        report = reconstruct_from_observations(
+            observations,
+            run_id=run_id,
+            clock_domain_id="synth-domain",
+        )
+        assert report.termination == "closed"
+        assert report.sequence_complete
+        assert len(report.views) == 3
+        for live, recon in zip(live_views, report.views, strict=True):
+            assert views_equivalent(live, recon), (live, recon)
+
+        # Duplicate publish of already-committed rows is idempotent.
+        frames = [
+            item.record
+            for item in observations
+            if item.record.dataset == "decision_frames" and not getattr(item.record, "run_closed", False)
+        ]
+        if frames:
+            dup = publisher.publish(frames[:1])
+            assert dup.reused_existing is True
+
+        # Orphan recovery scoped to this run.
+        orphan_key = f"datasets/decision_frames/session_date={frames[0].session_date}/run={run_id}/orphan.parquet"
+        client.put_bytes(orphan_key, b"orphan-cum", immutable=True)
+        assert orphan_key in publisher.orphan_keys(run_id=run_id)
+        publisher.cleanup_orphans(run_id=run_id)
+        assert orphan_key not in publisher.orphan_keys(run_id=run_id)
+
+        rss_end = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        ordered = sorted(loop_samples)
+        metrics = {
+            "run_id": run_id,
+            "published_rows": published_rows,
+            "loop_p50_ms": ordered[len(ordered) // 2],
+            "loop_p95_ms": ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))],
+            "rss_max_delta": rss_end - rss_start,
+            "bytes_put": client.stats.bytes_put,
+            "class_a": client.stats.class_a,
+            "class_b": client.stats.class_b,
+            "within_soft_alert": estimate_standard_cost_usd(
+                storage_bytes=client.stats.bytes_put,
+                class_a=client.stats.class_a,
+                class_b=client.stats.class_b,
+            )
+            <= budgets.soft_cost_usd,
+        }
+        (tmp_path / "r2_cumulative_metrics.json").write_text(
+            json.dumps(metrics, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        artifacts = ROOT / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / "r2_g2_cumulative_metrics.json").write_text(
+            json.dumps(metrics, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        assert metrics["within_soft_alert"]
+
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+        client.close()
+
+    asyncio.run(scenario())

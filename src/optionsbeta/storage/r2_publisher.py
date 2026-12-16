@@ -8,14 +8,24 @@ from __future__ import annotations
 
 import io
 import json
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
 import pyarrow.parquet as pq
 
+from optionsbeta.storage.analytics_tap import TapItem
+from optionsbeta.storage.budgets import BudgetExceeded
 from optionsbeta.storage.manifest import CommitManifest, ManifestEntry
-from optionsbeta.storage.parquet_writer import PRODUCER_VERSION, batch_content_hash
+from optionsbeta.storage.parquet_writer import (
+    PRODUCER_VERSION,
+    batch_content_hash,
+    row_content_digest,
+    row_identity,
+)
+from optionsbeta.storage.pending import PendingCapture
+from optionsbeta.storage.producer import TrustedSyntheticProducer
 from optionsbeta.storage.r2_client import ObjectStore, R2UsageStats, _sha256_hex
 from optionsbeta.storage.records import (
     StoredCandle,
@@ -36,6 +46,8 @@ from optionsbeta.storage.seal_material import seal_material
 
 _HEAD_KEY = "commits/HEAD.json"
 _MANIFEST_PREFIX = "commits/manifest-"
+_DEFAULT_LIST_CAP = 500
+_DEFAULT_OBJECT_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,31 +60,44 @@ class RemotePublishResult:
     manifest_key: str
 
 
-def head_key() -> str:
-    return _HEAD_KEY
+@dataclass(frozen=True, slots=True)
+class _HeadPointer:
+    manifest_key: str
+    sha256: str
+    etag: str | None
 
 
 class RemoteManifestStore:
-    """Immutable content-addressed manifests + mutable HEAD pointer (single publisher)."""
+    """Immutable content-addressed manifests + CAS-protected HEAD pointer."""
 
     def __init__(self, store: ObjectStore) -> None:
         self._store = store
 
-    def _read_head(self) -> str | None:
-        raw = self._store.get_bytes(_HEAD_KEY)
+    def _read_head(self) -> _HeadPointer | None:
+        head_meta = self._store.head(_HEAD_KEY)
+        raw = self._store.get_bytes(_HEAD_KEY, max_bytes=_DEFAULT_OBJECT_BYTES)
         if raw is None:
             return None
         payload = json.loads(raw.decode("utf-8"))
         key = str(payload.get("manifest_key", ""))
-        return key or None
+        digest = str(payload.get("sha256", ""))
+        if not key or not digest:
+            raise ValueError("HEAD missing manifest_key/sha256")
+        expected_key = f"{_MANIFEST_PREFIX}{digest}.json"
+        if key != expected_key:
+            raise ValueError("HEAD manifest_key does not match sha256 digest")
+        etag = head_meta.etag if head_meta is not None else None
+        return _HeadPointer(manifest_key=key, sha256=digest, etag=etag)
 
     def load(self) -> CommitManifest | None:
-        manifest_key = self._read_head()
-        if manifest_key is None:
+        pointer = self._read_head()
+        if pointer is None:
             return None
-        raw = self._store.get_bytes(manifest_key)
+        raw = self._store.get_bytes(pointer.manifest_key, max_bytes=_DEFAULT_OBJECT_BYTES)
         if raw is None:
             raise ValueError("HEAD points to missing manifest object")
+        if _sha256_hex(raw) != pointer.sha256:
+            raise ValueError("manifest body digest mismatch vs HEAD sha256")
         return CommitManifest.from_dict(json.loads(raw.decode("utf-8")))
 
     def find(self, object_key: str) -> ManifestEntry | None:
@@ -119,23 +144,32 @@ class RemoteManifestStore:
         payload = json.dumps(final.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
         digest = _sha256_hex(payload)
         manifest_key = f"{_MANIFEST_PREFIX}{digest}.json"
-        if self._store.head(manifest_key) is None:
+        prior_head = self._read_head()
+        existing_manifest = self._store.head(manifest_key)
+        if existing_manifest is None:
             self._store.put_bytes(
                 manifest_key,
                 payload,
                 content_type="application/json",
                 immutable=True,
             )
+        else:
+            body = self._store.get_bytes(manifest_key, max_bytes=_DEFAULT_OBJECT_BYTES)
+            if body is None or _sha256_hex(body) != digest:
+                raise ValueError("content-addressed manifest key conflict")
         head_payload = json.dumps(
             {"manifest_key": manifest_key, "sha256": digest},
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
+        # Single-publisher CAS: first write unconditional; updates require prior etag.
+        if_match = prior_head.etag if prior_head is not None else None
         self._store.put_bytes(
             _HEAD_KEY,
             head_payload,
             content_type="application/json",
             immutable=False,
+            if_match=if_match,
         )
         return final, manifest_key
 
@@ -156,6 +190,32 @@ def _table_for(records: Sequence[StoredRecord]):
     return pw._underlying_table(records), UNDERLYING_SCHEMA  # type: ignore[arg-type]
 
 
+def _identity_key(identity: tuple[str, str, str, int]) -> str:
+    return "|".join(str(part) for part in identity)
+
+
+def fetch_verified_object(
+    store: ObjectStore,
+    entry: ManifestEntry,
+    *,
+    max_bytes: int = _DEFAULT_OBJECT_BYTES,
+) -> bytes:
+    """HEAD-bound get with checksum verification before any caller spill."""
+    meta = store.head(entry.object_key)
+    if meta is None:
+        raise ValueError(f"missing committed object: {entry.object_key}")
+    if meta.size_bytes > max_bytes:
+        raise RightsDenied("committed object exceeds max_bytes bound")
+    if entry.byte_size and meta.size_bytes != entry.byte_size:
+        raise ValueError(f"size mismatch for {entry.object_key}")
+    raw = store.get_bytes(entry.object_key, max_bytes=max_bytes)
+    if raw is None:
+        raise ValueError(f"missing committed object: {entry.object_key}")
+    if _sha256_hex(raw) != entry.checksum_sha256:
+        raise ValueError(f"checksum mismatch for {entry.object_key}")
+    return raw
+
+
 class SyntheticR2Publisher:
     """Encode sealed synthetic batches to Parquet and commit via remote manifest."""
 
@@ -163,10 +223,54 @@ class SyntheticR2Publisher:
         self._store = store
         self._fence = fence
         self._manifests = RemoteManifestStore(store)
+        # Lazy per-run identity — never fetch the whole shared-bucket corpus on init.
+        self._identity_index: dict[str, str] = {}
+        self._loaded_runs: set[str] = set()
+        self._identity_dirty_runs: set[str] = set()
 
     @property
     def stats(self) -> R2UsageStats | None:
         return getattr(self._store, "stats", None)
+
+    def _ensure_run_identity(self, run_id: str) -> None:
+        if run_id in self._identity_dirty_runs or run_id not in self._loaded_runs:
+            # Drop prior rows for this run, then reload from selected manifest entries.
+            drop = [key for key in self._identity_index if key.split("|", 2)[1] == run_id]
+            for key in drop:
+                del self._identity_index[key]
+            self._identity_index.update(self._rebuild_identity_index(run_id=run_id))
+            self._loaded_runs.add(run_id)
+            self._identity_dirty_runs.discard(run_id)
+
+    def _rebuild_identity_index(self, *, run_id: str | None = None) -> dict[str, str]:
+        from optionsbeta.storage.replay_loader import (
+            _row_to_candle,
+            _row_to_decision_frame,
+            _row_to_option,
+            _row_to_underlying,
+        )
+
+        builders = {
+            "underlying_quotes": _row_to_underlying,
+            "option_quotes": _row_to_option,
+            "candles": _row_to_candle,
+            "decision_frames": _row_to_decision_frame,
+        }
+        index: dict[str, str] = {}
+        manifest = self._manifests.load()
+        if manifest is None:
+            return index
+        for entry in manifest.entries:
+            if run_id is not None and entry.producer_run_id != run_id:
+                continue
+            builder = builders.get(entry.dataset)
+            if builder is None:
+                raise ValueError(f"unknown dataset in manifest: {entry.dataset}")
+            raw = fetch_verified_object(self._store, entry)
+            for row in pq.ParquetFile(io.BytesIO(raw)).read().to_pylist():
+                record = builder(row)
+                index[_identity_key(row_identity(record))] = row_content_digest(record)
+        return index
 
     def publish(self, records: Sequence[StoredRecord]) -> RemotePublishResult:
         if not records:
@@ -174,6 +278,7 @@ class SyntheticR2Publisher:
         dataset = records[0].dataset
         session_date = records[0].session_date
         run_id = records[0].run_id
+        self._ensure_run_identity(run_id)
         if any(
             item.dataset != dataset
             or item.session_date != session_date
@@ -183,6 +288,8 @@ class SyntheticR2Publisher:
         ):
             raise ValueError("inconsistent dataset/session/run/version in batch")
 
+        seen_seq: set[tuple[str, int]] = set()
+        new_records: list[StoredRecord] = []
         for item in records:
             if item.provenance is not Provenance.TRUSTED_SYNTHETIC:
                 raise RightsDenied("R2 synthetic publisher rejects non-trusted_synthetic provenance")
@@ -192,6 +299,17 @@ class SyntheticR2Publisher:
                 trust_token=item.trust_token,
                 payload=seal_material(item),
             )
+            key = (item.symbol, item.sequence)
+            if key in seen_seq:
+                raise ValueError(f"conflicting sequence reuse in batch: {key}")
+            seen_seq.add(key)
+            identity = row_identity(item)
+            digest = row_content_digest(item)
+            prior = self._identity_index.get(_identity_key(identity))
+            if prior is not None and prior != digest:
+                raise ValueError(f"conflicting committed identity: {identity}")
+            if prior is None:
+                new_records.append(item)
 
         content_hash = batch_content_hash(records)
         object_key = (
@@ -200,18 +318,53 @@ class SyntheticR2Publisher:
         )
         existing = self._manifests.find(object_key)
         if existing is not None:
-            head = self._store.head(object_key)
-            if head is None:
-                raise ValueError("manifest entry missing in R2; run orphan recovery")
-            if head.checksum_sha256 and head.checksum_sha256 != existing.checksum_sha256:
-                raise ValueError("committed R2 object checksum mismatch")
+            fetch_verified_object(self._store, existing)
+            self._identity_dirty_runs.add(run_id)
+            self._ensure_run_identity(run_id)
+            pointer = self._manifests._read_head()
             return RemotePublishResult(
                 entry=existing,
                 object_key=object_key,
                 checksum_sha256=existing.checksum_sha256,
                 bytes_uploaded=0,
                 reused_existing=True,
-                manifest_key=self._manifests._read_head() or "",
+                manifest_key=pointer.manifest_key if pointer else "",
+            )
+
+        if not new_records:
+            # Entire batch already durable under prior parts — idempotent no-op.
+            for entry in self._manifests.load().entries if self._manifests.load() else ():
+                if entry.dataset == dataset and entry.producer_run_id == run_id:
+                    pointer = self._manifests._read_head()
+                    return RemotePublishResult(
+                        entry=entry,
+                        object_key=entry.object_key,
+                        checksum_sha256=entry.checksum_sha256,
+                        bytes_uploaded=0,
+                        reused_existing=True,
+                        manifest_key=pointer.manifest_key if pointer else "",
+                    )
+            raise ValueError("identity index claims rows committed but manifest missing")
+
+        # Publish only novel rows (partial-overlap dedup).
+        records = tuple(new_records)
+        content_hash = batch_content_hash(records)
+        object_key = (
+            f"datasets/{dataset}/session_date={session_date}/"
+            f"run={run_id}/batch-{content_hash}.parquet"
+        )
+        existing = self._manifests.find(object_key)
+        if existing is not None:
+            self._identity_dirty_runs.add(run_id)
+            self._ensure_run_identity(run_id)
+            pointer = self._manifests._read_head()
+            return RemotePublishResult(
+                entry=existing,
+                object_key=object_key,
+                checksum_sha256=existing.checksum_sha256,
+                bytes_uploaded=0,
+                reused_existing=True,
+                manifest_key=pointer.manifest_key if pointer else "",
             )
 
         table, expected_schema = _table_for(records)
@@ -230,7 +383,8 @@ class SyntheticR2Publisher:
         prior = self._store.head(object_key)
         uploaded = 0
         if prior is not None:
-            if prior.checksum_sha256 and prior.checksum_sha256 != file_digest:
+            body = self._store.get_bytes(object_key, max_bytes=_DEFAULT_OBJECT_BYTES)
+            if body is None or _sha256_hex(body) != file_digest:
                 raise RightsDenied(f"immutable key conflict with different content: {object_key}")
         else:
             self._store.put_bytes(
@@ -252,9 +406,17 @@ class SyntheticR2Publisher:
             byte_size=len(raw),
             content_hash=content_hash,
         )
+        self._fence.allow_persist(
+            Provenance.TRUSTED_SYNTHETIC,
+            Sink.MANIFEST,
+            trust_token=records[0].trust_token,
+            payload=seal_material(records[0]),
+        )
         _, manifest_key = self._manifests.publish(
             CommitManifest(manifest_id=f"r2-{run_id}", schema_version=1, entries=(entry,))
         )
+        self._identity_dirty_runs.add(run_id)
+        self._ensure_run_identity(run_id)
         head = self._store.head(object_key)
         if head is None:
             raise ValueError("part missing after manifest publish")
@@ -267,22 +429,41 @@ class SyntheticR2Publisher:
             manifest_key=manifest_key,
         )
 
-    def orphan_keys(self, *, prefix: str = "datasets/") -> list[str]:
+    def orphan_keys(
+        self,
+        *,
+        prefix: str = "datasets/",
+        run_id: str | None = None,
+        max_keys: int = _DEFAULT_LIST_CAP,
+    ) -> list[str]:
+        """Bounded listing of parquet keys not present in the committed manifest."""
+        if ".." in prefix or prefix.startswith("/"):
+            raise ValueError(f"unsafe list prefix: {prefix}")
         committed = {
             entry.object_key
             for entry in (self._manifests.load().entries if self._manifests.load() else ())
         }
-        if hasattr(self._store, "_objects"):
-            return sorted(
-                key
-                for key in self._store._objects  # type: ignore[attr-defined]
-                if key.startswith(prefix) and key.endswith(".parquet") and key not in committed
-            )
-        return []
+        listed = self._store.list_keys(prefix=prefix, max_keys=max_keys)
+        out: list[str] = []
+        for key in listed:
+            if not key.endswith(".parquet"):
+                continue
+            if key in committed:
+                continue
+            if run_id is not None and f"/run={run_id}/" not in key:
+                continue
+            out.append(key)
+        return sorted(out)
 
-    def cleanup_orphans(self) -> int:
+    def cleanup_orphans(
+        self,
+        *,
+        prefix: str = "datasets/",
+        run_id: str | None = None,
+        max_keys: int = _DEFAULT_LIST_CAP,
+    ) -> int:
         removed = 0
-        for key in self.orphan_keys():
+        for key in self.orphan_keys(prefix=prefix, run_id=run_id, max_keys=max_keys):
             self._store.delete(key)
             removed += 1
         return removed
@@ -293,24 +474,68 @@ def materialize_committed(
     *,
     dest: Path,
     dataset: str | None = None,
+    run_id: str | None = None,
+    max_spill_bytes: int = 256 * 1024 * 1024,
+    max_object_bytes: int = _DEFAULT_OBJECT_BYTES,
 ) -> list[Path]:
-    """Download committed parquet objects for DuckDB / replay (checksum verified)."""
+    """Download selected committed objects after integrity verification (bounded spill)."""
     manifests = RemoteManifestStore(store)
     manifest = manifests.load()
     if manifest is None:
         return []
     dest.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
+    spill = 0
     for entry in manifest.entries:
         if dataset is not None and entry.dataset != dataset:
             continue
-        raw = store.get_bytes(entry.object_key)
-        if raw is None:
-            raise ValueError(f"missing committed object: {entry.object_key}")
-        if _sha256_hex(raw) != entry.checksum_sha256:
-            raise ValueError(f"checksum mismatch for {entry.object_key}")
+        if run_id is not None and entry.producer_run_id != run_id:
+            continue
+        raw = fetch_verified_object(store, entry, max_bytes=max_object_bytes)
+        spill += len(raw)
+        if spill > max_spill_bytes:
+            raise BudgetExceeded("r2 materialize spill exceeds configured cap")
         local = dest / entry.object_key
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(raw)
         paths.append(local)
     return paths
+
+
+@dataclass(slots=True)
+class R2PartitionPublishResult:
+    sealed: list[StoredRecord] = field(default_factory=list)
+    committed_partitions: int = 0
+    committed_rows: int = 0
+
+
+def seal_and_publish_r2_partitioned(
+    items: Sequence[TapItem],
+    *,
+    fence: RightsFence,
+    publisher: SyntheticR2Publisher,
+) -> list[StoredRecord]:
+    """Seal pending captures and publish partitions to synthetic R2."""
+    producer = TrustedSyntheticProducer(fence)
+    result = R2PartitionPublishResult()
+    for item in items:
+        if isinstance(item, PendingCapture):
+            result.sealed.append(producer.materialize(item, persist_catalog=False))
+        else:
+            result.sealed.append(item)
+    fence.catalog.flush()
+    partitions: dict[tuple[str, str, str, int, str], list[StoredRecord]] = defaultdict(list)
+    for record in result.sealed:
+        key = (
+            record.dataset,
+            record.session_date,
+            record.run_id,
+            record.schema_version,
+            record.producer_version,
+        )
+        partitions[key].append(record)
+    for group in partitions.values():
+        publisher.publish(group)
+        result.committed_partitions += 1
+        result.committed_rows += len(group)
+    return result.sealed

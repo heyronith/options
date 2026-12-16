@@ -8,11 +8,14 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args])
 
 
+# Value side requires quotes so Python identifier echoes like
+# ``"account_id": account_id`` do not false-positive; .env paths are
+# already blocked via ``artifact``.
 secret = re.compile(
     rb"-----BEGIN [^-]*PRIVATE KEY|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\w]{30,}"
     rb"|github_pat_[\w]{35,}|sk-[\w-]{30,}|https?://[^/\s]+:[^/\s]+@"
     rb"|(?:app[_-]?(?:secret|key)|password|account[_-]?(?:id|number)|access_token|api_key)"
-    rb"""['"]?\s*[:=]\s*['"]?[a-z\d_-]{8,}['"]?\s*[,}\n]""",
+    rb"""['"]?\s*[:=]\s*['"][a-z\d_-]{8,}['"]\s*[,}\n]""",
     re.I,
 )
 artifact = re.compile(

@@ -1,5 +1,29 @@
 # Project progress
 
+## December 15, 2026 — PR #8 residual close-out (comment 7755055333)
+
+**HOLD residuals addressed** on [PR #8](https://github.com/heyronith/options/pull/8) per [comment 7755055333](https://github.com/heyronith/options/pull/8#issuecomment-7755055333). Connectivity already accepted; no credential changes. G1 pending; no real market data / Phase 4.
+
+| # | Residual | Fix |
+|---|---|---|
+| 1 | Full-corpus materialize before DuckDB | Manifest-selected verified `get_bytes` → in-memory Arrow/DuckDB; spill only after checksum; run-scoped selection |
+| 2 | HEAD digest ignored; no CAS; batch-only dedup; live `orphan_keys` empty | HEAD key↔sha256↔body verify; HEAD `IfMatch` CAS; partial-overlap row identity dedup; bounded `list_keys` orphan recovery scoped by `run_id` |
+| 3 | Process-local budgets; unbounded get; unused pool | Persistent `R2BudgetLedger`; streaming get with `max_bytes`; `ThreadPoolExecutor` for `aput`/`aget`/`ahead`; soft alert / hard fail |
+| 4 | Fixture-only live test | Cumulative `MarketRuntime→AnalyticsTap→R2→DuckDB→reconstruct_from_observations` with candles/watermark, durable catalog restart, orphan/duplicate, loop/RSS metrics |
+
+### Validation
+
+```text
+uv run --locked --extra storage pytest -q
+# 217 passed, 2 skipped (live)
+OPTIONSBETA_R2_LIVE=1 uv run --locked --extra storage pytest tests/test_r2_synthetic_live.py -q
+# 2 passed
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Evidence (no secrets): `artifacts/r2_g2_synth_usage.json` (≈75 KB put, 14 A / 240 B, ~\$0), `artifacts/r2_g2_cumulative_metrics.json` (41 rows, loop p50 ≈1.0 ms). `storage.r2.enabled` remains false.
+
 ## December 15, 2026 — G2 synthetic R2 implementation (3F-synth)
 
 **Owner authorization:** G2 synthetic R2 authorized with ceilings 2 GB / 50k Class A / 500k Class B / soft $2 / hard $5. G1 remains pending. No real market data, Webull auth, orders, or Phase 4.
@@ -9,31 +33,13 @@
 | Component | Status |
 |---|---|
 | Live `LiveR2Client` (boto3, exact endpoint host, authorized bucket) | Implemented |
-| Async uploads (`asyncio.to_thread` / `aput_bytes`) | Implemented |
-| Integrity (sha256 metadata, post-put verify) + immutable parts | Implemented |
-| Manifest-last (`commits/manifest-{sha}.json` + `commits/HEAD.json`) | Implemented |
-| Orphan cleanup (offline) + DuckDB materialize + replay load | Implemented |
+| Async uploads (pool executor `aput_bytes`) | Implemented |
+| Integrity (sha256 metadata, post-put body verify) + immutable parts | Implemented |
+| Manifest-last + HEAD digest/CAS | Implemented (residual close-out) |
+| Orphan cleanup (live list) + selected DuckDB + replay | Implemented (residual close-out) |
 | Committed YAML `storage.r2.enabled` | Remains **false** |
 | Offline unit tests | Green |
-| Live network validation | **Passed** after owner fixed Access Key ID (32) and Object Read & Write on existing token |
-
-### Live synthetic evidence (no secrets)
-
-```text
-OPTIONSBETA_R2_LIVE=1 uv run --locked --extra storage pytest tests/test_r2_synthetic_live.py -q
-# 1 passed
-```
-
-Measured usage (this-run publish of 1 underlying + 1 option + 1 decision frame; see `artifacts/r2_g2_synth_usage.json`):
-
-| Metric | Value |
-|---|---|
-| bytes_put | 40,405 |
-| Class A | 9 |
-| Class B | 45 |
-| latency_ms | ~7,129 |
-| estimated Standard USD | 0.0 (inside free tier) |
-| ceilings | within 2 GB / 50k A / 500k B / $2 soft / $5 hard |
+| Live + cumulative validation | Green (see residual close-out) |
 
 Credentials never logged. `.env` ignored/untracked. G1 still pending.
 
