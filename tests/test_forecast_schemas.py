@@ -15,7 +15,7 @@ from optionsbeta.intelligence.forecast_tap import ForecastTap, ForecastTapResult
 from optionsbeta.intelligence.forecast_types import FrozenCandle, TargetKind
 from optionsbeta.intelligence.freeze import freeze_runtime_request
 from optionsbeta.market_data.runtime import DualCoverage
-from optionsbeta.intelligence.health import ForecastHealth
+from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.intelligence.horizons import build_horizon_grid
 from optionsbeta.intelligence.leakage import reject_leaky_request
 from optionsbeta.market_data.sessions import MINUTE, instant
@@ -69,6 +69,14 @@ def test_expiry_crossing_horizon_is_rejected() -> None:
             cutoff_ns=request.cutoff_ns,
             candles=request.candles,
             horizon_seconds=900,
+            interval_seconds=60,
+            expiration_ns=request.candles[-1].candle.end_ns + MINUTE,
+        )
+    with pytest.raises(ForecastRejected, match="expiration"):
+        build_horizon_grid(
+            cutoff_ns=request.cutoff_ns,
+            candles=request.candles,
+            horizon_seconds=60,
             interval_seconds=60,
             expiration_ns=request.candles[-1].candle.end_ns + MINUTE,
         )
@@ -219,7 +227,8 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
         generated_mono_ns=request.mono_ns,
         instrument_id="SIM",
     )[0]
-    registry = ForecastRegistry()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
     health = ForecastHealth(
         epoch=1,
         generation=1,
@@ -231,7 +240,7 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
         utc_ns=request.cutoff_ns,
         mono_ns=request.mono_ns,
     )
-    registry.observe_health(health)
+    fence.publish(health)
     registry.publish(
         forecast,
         health=health,
@@ -259,8 +268,8 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
             now_mono_ns=request.mono_ns,
             expected_digest=request.input_digest(),
         )
-    with pytest.raises(ForecastRejected, match="stale health epoch"):
-        registry.observe_health(
+    with pytest.raises(ValueError, match="monotonic"):
+        fence.publish(
             ForecastHealth(
                 epoch=0,
                 generation=1,
@@ -284,8 +293,9 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
         utc_ns=request.cutoff_ns,
         mono_ns=request.mono_ns,
     )
-    registry.observe_health(fault)
+    fence.publish(fault)
     assert registry.get(forecast.forecast_id, now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) is None
+    assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == ()
     conflict = forecast.model_copy(update={"predicted_point": forecast.predicted_point + Decimal("1")})
     recovered = ForecastHealth(
         epoch=3,
@@ -298,7 +308,7 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
         utc_ns=request.cutoff_ns,
         mono_ns=request.mono_ns,
     )
-    registry.observe_health(recovered)
+    fence.publish(recovered)
     registry.publish(
         forecast,
         health=recovered,
@@ -357,6 +367,10 @@ def test_gapped_stale_and_wrong_contract_option_history_are_rejected() -> None:
     )
     with pytest.raises(ForecastRejected, match="non-synthetic"):
         reject_leaky_request(real, min_context_bars=32)
+    with pytest.raises(Exception, match="generation"):
+        request.model_copy(update={"generation": 2}).model_validate(
+            request.model_copy(update={"generation": 2}).model_dump()
+        )
 
 
 def test_elapsed_target_and_valid_until_do_not_use_nominal_horizon() -> None:
@@ -397,4 +411,5 @@ def test_non_synthetic_runtime_is_denied_before_freeze() -> None:
             clock_domain="real-domain",
             symbol="SIM",
             context_bars=32,
+            health_epoch=1,
         )

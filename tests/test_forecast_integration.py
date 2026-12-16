@@ -19,7 +19,7 @@ from optionsbeta.intelligence.chronos_engine import ChronosEngine
 from optionsbeta.intelligence.device import resolve_device
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_tap import ForecastTap, ForecastTapResult
-from optionsbeta.intelligence.forecast_types import IvUnit, SeriesPoint, SeriesProvenance
+from optionsbeta.intelligence.forecast_types import trusted_synthetic_fixture_series
 from optionsbeta.intelligence.forecast_worker import ForecastWorker, summarize_ms
 from optionsbeta.intelligence.freeze import freeze_runtime_request
 from optionsbeta.intelligence.health import ForecastHealthFence, health_from_runtime
@@ -69,8 +69,8 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
             max_bytes=config.queue_max_bytes,
             max_request_bytes=config.max_request_bytes,
         )
-        registry = ForecastRegistry()
         fence = ForecastHealthFence()
+        registry = ForecastRegistry(health=fence)
         kronos = KronosEngine(config, models_root=ROOT)
         chronos = ChronosEngine(config, models_root=ROOT)
         worker = ForecastWorker(
@@ -96,35 +96,27 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
             clock_domain="synth-domain",
             symbol="SIM",
             context_bars=min(config.context_bars, len(engine.candles("SIM"))),
+            health_epoch=1,
             contract_id=None if snapshot is None else snapshot.contract.instrument_id,
-            option_expiration_ns=None if snapshot is None else snapshot.contract.decision_end_ns,
         )
         frozen_digest = request.input_digest()
         if snapshot is not None:
-            iv = []
-            premium = []
-            for index, item in enumerate(request.candles):
-                stamp = item.candle.end_ns
-                iv.append(
-                    SeriesPoint(
-                        timestamp_ns=stamp,
-                        available_ns=item.available_ns,
-                        value=Decimal("0.25") + Decimal(index) * Decimal("0.001"),
-                        instrument_id=snapshot.contract.instrument_id,
-                        contract_id=snapshot.contract.instrument_id,
-                        provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
-                    )
-                )
-                premium.append(
-                    SeriesPoint(
-                        timestamp_ns=stamp,
-                        available_ns=item.available_ns,
-                        value=Decimal("1.20") + Decimal(index) * Decimal("0.01"),
-                        instrument_id=snapshot.contract.instrument_id,
-                        contract_id=snapshot.contract.instrument_id,
-                        provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
-                    )
-                )
+            stamps = [item.candle.end_ns for item in request.candles]
+            available = [item.available_ns for item in request.candles]
+            iv = trusted_synthetic_fixture_series(
+                run_id="synth-runtime",
+                contract_id=snapshot.contract.instrument_id,
+                timestamps_ns=stamps,
+                available_ns=available,
+                values=[Decimal("0.25") + Decimal(index) * Decimal("0.001") for index in range(len(stamps))],
+            )
+            premium = trusted_synthetic_fixture_series(
+                run_id="synth-runtime",
+                contract_id=snapshot.contract.instrument_id,
+                timestamps_ns=stamps,
+                available_ns=available,
+                values=[Decimal("1.20") + Decimal(index) * Decimal("0.01") for index in range(len(stamps))],
+            )
             request = freeze_runtime_request(
                 engine,
                 coverage,
@@ -132,10 +124,10 @@ def test_cumulative_runtime_forecasts_and_owner_loop_isolation() -> None:
                 clock_domain="synth-domain",
                 symbol="SIM",
                 context_bars=min(config.context_bars, len(engine.candles("SIM"))),
+                health_epoch=1,
                 contract_id=snapshot.contract.instrument_id,
-                option_expiration_ns=snapshot.contract.decision_end_ns,
-                iv_series=tuple(iv),
-                premium_series=tuple(premium),
+                iv_series=iv,
+                premium_series=premium,
             )
             frozen_digest = request.input_digest()
         fence.publish(

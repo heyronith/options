@@ -7,6 +7,8 @@ import json
 from decimal import Decimal
 from enum import StrEnum
 
+from collections.abc import Sequence
+
 from pydantic import Field, ValidationError, model_validator
 
 from optionsbeta.core.schemas import (
@@ -61,7 +63,47 @@ class SeriesPoint(ImmutableModel):
     value: NonNegativeDecimal
     instrument_id: str = Field(min_length=1)
     contract_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
     provenance: SeriesProvenance
+
+    @model_validator(mode="after")
+    def trusted_availability(self) -> SeriesPoint:
+        if self.available_ns < self.timestamp_ns:
+            raise ValueError("series availability cannot precede the observation timestamp")
+        if self.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
+            raise ValueError("series provenance must be a trusted synthetic fixture")
+        return self
+
+
+def trusted_synthetic_fixture_series(
+    *,
+    run_id: str,
+    contract_id: str,
+    timestamps_ns: Sequence[int],
+    available_ns: Sequence[int],
+    values: Sequence[Decimal],
+) -> tuple[SeriesPoint, ...]:
+    """Normal freeze/enqueue constructor. Caller labels alone are not trusted."""
+    if not run_id or not contract_id:
+        raise ValueError("trusted fixture series require run and contract identity")
+    if not (len(timestamps_ns) == len(available_ns) == len(values)):
+        raise ValueError("trusted fixture series lengths must match")
+    points = []
+    for stamp, available, value in zip(timestamps_ns, available_ns, values, strict=True):
+        if available < stamp:
+            raise ValueError("series availability cannot precede the observation timestamp")
+        points.append(
+            SeriesPoint(
+                timestamp_ns=stamp,
+                available_ns=available,
+                value=value,
+                instrument_id=contract_id,
+                contract_id=contract_id,
+                run_id=run_id,
+                provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
+            )
+        )
+    return tuple(points)
 
 
 class ForecastRequest(ImmutableModel):
@@ -73,6 +115,7 @@ class ForecastRequest(ImmutableModel):
     revision: int = Field(strict=True, ge=0)
     run_id: str = Field(min_length=1)
     clock_domain: str = Field(min_length=1)
+    health_epoch: int = Field(strict=True, ge=0)
     symbol: str = Field(min_length=1)
     candles: tuple[FrozenCandle, ...]
     iv_series: tuple[SeriesPoint, ...] = ()
@@ -93,6 +136,16 @@ class ForecastRequest(ImmutableModel):
             raise ValueError("option series require contract identity")
         if (self.iv_series or self.premium_series) and self.option_expiration_ns is None:
             raise ValueError("option series require contract expiration")
+        if self.option_expiration_ns is not None and self.cutoff_ns >= self.option_expiration_ns:
+            raise ValueError("contract expired at or before the decision cutoff")
+        for item in self.candles:
+            if item.generation != self.generation:
+                raise ValueError("candle generation must match the request generation")
+        for point in (*self.iv_series, *self.premium_series):
+            if point.run_id != self.run_id:
+                raise ValueError("series run identity must match the request run")
+            if self.contract_id is not None and point.contract_id != self.contract_id:
+                raise ValueError("series contract identity mismatch")
         return self
 
     def input_digest(self) -> str:
@@ -104,6 +157,7 @@ class ForecastRequest(ImmutableModel):
             "revision": self.revision,
             "run_id": self.run_id,
             "clock_domain": self.clock_domain,
+            "health_epoch": self.health_epoch,
             "symbol": self.symbol,
             "contract_id": self.contract_id,
             "option_expiration_ns": self.option_expiration_ns,
@@ -133,6 +187,7 @@ class ForecastRequest(ImmutableModel):
                     str(p.value),
                     p.instrument_id,
                     p.contract_id,
+                    p.run_id,
                     p.provenance.value,
                 )
                 for p in self.iv_series
@@ -144,6 +199,7 @@ class ForecastRequest(ImmutableModel):
                     str(p.value),
                     p.instrument_id,
                     p.contract_id,
+                    p.run_id,
                     p.provenance.value,
                 )
                 for p in self.premium_series
@@ -285,3 +341,11 @@ def revalidate_request(request: ForecastRequest) -> ForecastRequest:
         return ForecastRequest.model_validate(request.model_dump())
     except ValidationError as exc:
         raise ValueError("forecast request failed revalidation") from exc
+
+
+def require_trusted_fixture_request(request: ForecastRequest) -> ForecastRequest:
+    """Normal freeze/enqueue path: only generated synthetic fixture series."""
+    checked = revalidate_request(request)
+    if not checked.synthetic:
+        raise ValueError("non-synthetic forecast request denied")
+    return checked

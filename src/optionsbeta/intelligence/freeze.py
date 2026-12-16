@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from optionsbeta.core.schemas import Candle, DataQuality
 from optionsbeta.intelligence.errors import ForecastRejected
-from optionsbeta.intelligence.forecast_types import ForecastRequest, FrozenCandle, SeriesPoint
+from optionsbeta.intelligence.forecast_types import (
+    ForecastRequest,
+    FrozenCandle,
+    SeriesPoint,
+    require_trusted_fixture_request,
+)
 from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime
 from optionsbeta.market_data.state import CandleObservation
-from optionsbeta.storage.decision_replay import ReconstructedDecisionView
+from optionsbeta.storage.decision_replay import ReconstructedDecisionView, candle_row_content_digest
 from optionsbeta.storage.records import StoredCandle, StoredOptionQuote
 from optionsbeta.storage.rights import Provenance
 
@@ -48,6 +53,7 @@ def freeze_runtime_request(
     clock_domain: str,
     symbol: str,
     context_bars: int,
+    health_epoch: int,
     iv_series: tuple[SeriesPoint, ...] = (),
     premium_series: tuple[SeriesPoint, ...] = (),
     contract_id: str | None = None,
@@ -68,15 +74,20 @@ def freeze_runtime_request(
         generation = snapshot.generation
         stream_generation = snapshot.stream_generation
         revision = snapshot.revision
+        authoritative = snapshot.contract.decision_end_ns
         if option_expiration_ns is None:
-            option_expiration_ns = snapshot.contract.decision_end_ns
+            option_expiration_ns = authoritative
+        elif option_expiration_ns != authoritative:
+            raise ForecastRejected("option expiration cannot override authoritative contract terms")
+        if coverage.cutoff_ns >= option_expiration_ns:
+            raise ForecastRejected("contract expired at or before the decision cutoff")
         if contract_id is None:
             contract_id = snapshot.contract.instrument_id
         elif contract_id != snapshot.contract.instrument_id:
             raise ForecastRejected("frozen contract identity mismatch")
     elif iv_series or premium_series:
         raise ForecastRejected("option series require an exact selected contract snapshot")
-    return ForecastRequest(
+    request = ForecastRequest(
         request_id=f"{run_id}:{symbol}:{coverage.cutoff_ns}",
         cutoff_ns=coverage.cutoff_ns,
         mono_ns=coverage.mono_ns,
@@ -85,6 +96,7 @@ def freeze_runtime_request(
         revision=revision,
         run_id=run_id,
         clock_domain=clock_domain,
+        health_epoch=health_epoch,
         symbol=symbol,
         candles=freeze_candles(
             observations,
@@ -100,9 +112,14 @@ def freeze_runtime_request(
         iv_unit="annualized_decimal" if iv_series else None,
         synthetic=True,
     )
+    try:
+        return require_trusted_fixture_request(request)
+    except ValueError as exc:
+        raise ForecastRejected(str(exc)) from exc
 
 
 def freeze_stored_candles(
+    view: ReconstructedDecisionView,
     rows: tuple[StoredCandle, ...],
     *,
     context_bars: int,
@@ -110,21 +127,61 @@ def freeze_stored_candles(
     cutoff_ns: int,
     symbol: str,
 ) -> tuple[FrozenCandle, ...]:
-    eligible = [
+    for item in rows:
+        if item.instrument_id != symbol:
+            continue
+        if item.run_id != view.run_id or item.clock_domain_id != view.clock_domain_id:
+            raise ForecastRejected("mixed reconstructed candle run or clock domain")
+    refs = [
         item
-        for item in rows
-        if item.instrument_id == symbol
-        and item.available_ns <= cutoff_ns
-        and item.receipt_ns <= cutoff_ns
-        and item.end_ns <= cutoff_ns
+        for item in view.candle_refs
+        if item.get("instrument_id") == symbol
     ]
-    selected = tuple(eligible[-context_bars:])
+    if not refs:
+        raise ForecastRejected("reconstructed frame is missing verified candle refs")
+    index: dict[tuple[str, int], list[StoredCandle]] = {}
+    for item in rows:
+        if item.instrument_id != symbol:
+            continue
+        if item.run_id != view.run_id or item.clock_domain_id != view.clock_domain_id:
+            continue
+        index.setdefault((item.instrument_id, int(item.sequence)), []).append(item)
+    selected_rows: list[StoredCandle] = []
+    seen_sequences: set[int] = set()
+    for ref in refs:
+        sequence = ref.get("sequence")
+        if sequence is None:
+            raise ForecastRejected("reconstructed candle ref missing sequence")
+        sequence = int(sequence)
+        if sequence in seen_sequences:
+            raise ForecastRejected("duplicate reconstructed candle sequence")
+        seen_sequences.add(sequence)
+        matches = index.get((symbol, sequence), [])
+        if len(matches) != 1:
+            raise ForecastRejected("reconstructed candle ref is missing or ambiguous")
+        row = matches[0]
+        if int(row.revision) != int(ref["revision"]):
+            raise ForecastRejected("reconstructed candle revision mismatch")
+        if int(row.start_ns) != int(ref["start_ns"]) or int(row.end_ns) != int(ref["end_ns"]):
+            raise ForecastRejected("reconstructed candle interval mismatch")
+        digest = candle_row_content_digest(row)
+        if digest != str(ref.get("content_digest")):
+            raise ForecastRejected("reconstructed candle digest mismatch")
+        if int(row.receipt_ns) != int(ref["receipt_ns"]) or int(row.available_ns) != int(ref["available_ns"]):
+            raise ForecastRejected("reconstructed candle availability mismatch")
+        if str(ref.get("clock_domain_id", view.clock_domain_id)) != view.clock_domain_id:
+            raise ForecastRejected("reconstructed candle clock domain mismatch")
+        if row.available_ns > cutoff_ns or row.receipt_ns > cutoff_ns or row.end_ns > cutoff_ns:
+            raise ForecastRejected("reconstructed candle leaks past the cutoff")
+        if row.provenance is not Provenance.TRUSTED_SYNTHETIC:
+            raise ForecastRejected("non-synthetic stored candle denied")
+        selected_rows.append(row)
+    selected_rows.sort(key=lambda item: item.start_ns)
+    selected = tuple(selected_rows[-context_bars:])
     if not selected:
         raise ForecastRejected("reconstructed store has no current complete candles")
     frozen = []
     for item in selected:
-        if item.provenance is not Provenance.TRUSTED_SYNTHETIC:
-            raise ForecastRejected("non-synthetic stored candle denied")
         candle = Candle(
             instrument_id=item.instrument_id,
             start_ns=item.start_ns,
@@ -155,6 +212,7 @@ def freeze_reconstructed_request(
     *,
     symbol: str,
     context_bars: int,
+    health_epoch: int,
     contract_id: str | None = None,
     option_expiration_ns: int | None = None,
     option_quotes: tuple[StoredOptionQuote, ...] = (),
@@ -174,15 +232,26 @@ def freeze_reconstructed_request(
         ]
         if len(matches) != 1:
             raise ForecastRejected("exact reconstructed contract snapshot unavailable")
+        admitted = matches[0]
+        admitted_revision = admitted.get("polling_revision")
+        if admitted_revision is None or int(admitted_revision) != revision:
+            raise ForecastRejected("reconstructed contract revision mismatch")
+        authoritative = _reconstructed_decision_end(
+            option_quotes,
+            view=view,
+            contract_id=contract_id,
+            cutoff_ns=view.cutoff_ns,
+            admitted=admitted,
+        )
         if option_expiration_ns is None:
-            option_expiration_ns = _reconstructed_expiration(
-                option_quotes,
-                contract_id=contract_id,
-                cutoff_ns=view.cutoff_ns,
-            )
+            option_expiration_ns = authoritative
+        elif option_expiration_ns != authoritative:
+            raise ForecastRejected("option expiration cannot override authoritative contract terms")
+        if view.cutoff_ns >= option_expiration_ns:
+            raise ForecastRejected("contract expired at or before the decision cutoff")
     elif iv_series or premium_series:
         raise ForecastRejected("option series require an exact selected contract snapshot")
-    return ForecastRequest(
+    request = ForecastRequest(
         request_id=f"{view.run_id}:{symbol}:{view.cutoff_ns}",
         cutoff_ns=view.cutoff_ns,
         mono_ns=view.mono_ns,
@@ -191,8 +260,10 @@ def freeze_reconstructed_request(
         revision=revision,
         run_id=view.run_id,
         clock_domain=view.clock_domain_id,
+        health_epoch=health_epoch,
         symbol=symbol,
         candles=freeze_stored_candles(
+            view,
             candles,
             context_bars=context_bars,
             generation=view.state_generation,
@@ -206,6 +277,10 @@ def freeze_reconstructed_request(
         iv_unit="annualized_decimal" if iv_series else None,
         synthetic=True,
     )
+    try:
+        return require_trusted_fixture_request(request)
+    except ValueError as exc:
+        raise ForecastRejected(str(exc)) from exc
 
 
 def _reconstructed_revision(
@@ -231,20 +306,47 @@ def _reconstructed_revision(
     return revisions[0]
 
 
-def _reconstructed_expiration(
+def _reconstructed_decision_end(
     option_quotes: tuple[StoredOptionQuote, ...],
     *,
+    view: ReconstructedDecisionView,
     contract_id: str,
     cutoff_ns: int,
+    admitted: dict,
 ) -> int:
     matches = [
         item
         for item in option_quotes
-        if item.instrument_id == contract_id and item.available_ns <= cutoff_ns
+        if item.instrument_id == contract_id
+        and item.available_ns <= cutoff_ns
+        and item.run_id == view.run_id
+        and item.clock_domain_id == view.clock_domain_id
     ]
     if not matches:
-        raise ForecastRejected("reconstructed contract expiration unavailable")
-    return matches[-1].expiration_ns
+        raise ForecastRejected("reconstructed contract terms unavailable")
+    option = admitted.get("option")
+    selected = matches
+    if isinstance(option, dict) and option.get("available_ns") is not None:
+        exact = [
+            item
+            for item in matches
+            if item.available_ns == int(option["available_ns"])
+            and item.receipt_ns == int(option["receipt_ns"])
+            and item.source_ns == int(option["source_ns"])
+        ]
+        if len(exact) != 1:
+            raise ForecastRejected("reconstructed contract quote ref is missing or ambiguous")
+        selected = exact
+    if any(item.provenance is not Provenance.TRUSTED_SYNTHETIC for item in selected):
+        raise ForecastRejected("non-synthetic stored option quote denied")
+    expirations = {item.expiration_ns for item in selected}
+    terms = {(item.terms_effective_ns, item.exercise_style, item.settlement_type) for item in selected}
+    if len(expirations) != 1 or len(terms) != 1:
+        raise ForecastRejected("reconstructed contract terms are mixed")
+    quote = selected[0]
+    if quote.terms_effective_ns is not None:
+        raise ForecastRejected("reconstructed equity terms missing last_regular_ns")
+    return quote.expiration_ns
 
 
 def _exact_snapshot(coverage: DualCoverage, *, symbol: str, contract_id: str | None):

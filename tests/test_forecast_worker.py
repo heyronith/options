@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
+
+import pytest
 
 from forecast_support import synthetic_request
 
@@ -59,9 +62,9 @@ def test_worker_baselines_do_not_block_owner_enqueue() -> None:
         max_bytes=config.queue_max_bytes,
         max_request_bytes=config.max_request_bytes,
     )
-    registry = ForecastRegistry()
     request = synthetic_request()
     fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
     fence.publish(_health(request))
     clock = ReplayClock(request.cutoff_ns)
     worker = _worker(config, tap, registry, fence, clock)
@@ -110,9 +113,9 @@ def test_timeout_latches_until_blocked_engine_finishes_then_recovers() -> None:
         update={"inference_timeout_ms": 50, "request_max_age_ms": 60_000}
     )
     tap = ForecastTap(max_items=4, max_bytes=1_000_000, max_request_bytes=1_000_000)
-    registry = ForecastRegistry()
     request = synthetic_request()
     fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
     fence.publish(_health(request))
     started = threading.Event()
     release = threading.Event()
@@ -151,9 +154,9 @@ def test_close_does_not_publish_late_blocked_results() -> None:
         update={"inference_timeout_ms": 5_000, "request_max_age_ms": 60_000}
     )
     tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
-    registry = ForecastRegistry()
     request = synthetic_request()
     fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
     fence.publish(_health(request))
     started = threading.Event()
     release = threading.Event()
@@ -186,8 +189,8 @@ def test_revision_clock_reconnect_and_shutdown_fence_queued_work() -> None:
         {"epoch": 2, "shutdown": True},
     ):
         tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
-        registry = ForecastRegistry()
         fence = ForecastHealthFence()
+        registry = ForecastRegistry(health=fence)
         fence.publish(_health(request))
         worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns))
         worker.start()
@@ -204,9 +207,9 @@ def test_revision_clock_reconnect_and_shutdown_fence_queued_work() -> None:
 def test_model_copy_cannot_bypass_synthetic_and_real_candles_are_denied() -> None:
     config = load_config(ROOT / "config" / "system.yaml").forecasting
     tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
-    registry = ForecastRegistry()
     request = synthetic_request()
     fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
     fence.publish(_health(request))
     worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns))
     bypass = request.model_copy(update={"synthetic": False})
@@ -234,7 +237,22 @@ def test_model_copy_cannot_bypass_synthetic_and_real_candles_are_denied() -> Non
 def test_coalesce_key_includes_contract_and_queue_wait_uses_enqueue_time() -> None:
     tap = ForecastTap(max_items=4, max_bytes=1_000_000, max_request_bytes=1_000_000)
     first = synthetic_request()
-    other = first.model_copy(update={"request_id": "other-contract", "contract_id": "OTHER"})
+    other_iv = tuple(
+        point.model_copy(update={"instrument_id": "OTHER", "contract_id": "OTHER"})
+        for point in first.iv_series
+    )
+    other_premium = tuple(
+        point.model_copy(update={"instrument_id": "OTHER", "contract_id": "OTHER"})
+        for point in first.premium_series
+    )
+    other = first.model_copy(
+        update={
+            "request_id": "other-contract",
+            "contract_id": "OTHER",
+            "iv_series": other_iv,
+            "premium_series": other_premium,
+        }
+    )
     assert tap.try_enqueue(first) is ForecastTapResult.ACCEPTED
     assert tap.try_enqueue(other) is ForecastTapResult.ACCEPTED
     time.sleep(0.02)
@@ -244,3 +262,162 @@ def test_coalesce_key_includes_contract_and_queue_wait_uses_enqueue_time() -> No
     second = tap.take(timeout=0.1)
     assert second is not None
     assert {queued.request.contract_id, second.request.contract_id} == {"SIM-OPT", "OTHER"}
+
+
+def test_owner_fault_after_successful_publish_hides_results_without_next_job() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    fence.publish(_health(request))
+    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns))
+    worker.start()
+    assert tap.try_enqueue(request) is ForecastTapResult.ACCEPTED
+    deadline = time.time() + 5
+    while worker.stats.completed < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert worker.stats.completed >= 1
+    assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns)
+    fence.publish(_health(request, epoch=2, clock_ok=False))
+    assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == ()
+    worker.close()
+    assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == ()
+
+
+def test_fault_during_publication_does_not_commit_stale_snapshot() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting.model_copy(
+        update={"inference_timeout_ms": 5_000, "request_max_age_ms": 60_000}
+    )
+    tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    fence.publish(_health(request))
+    started = threading.Event()
+    release = threading.Event()
+
+    class Blocked:
+        def forecast(self, request, grid, *, generated_ns: int, generated_mono_ns: int):
+            started.set()
+            release.wait(timeout=2)
+            raise ForecastUnavailable("blocked")
+
+    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns), kronos=Blocked())
+    original_publish = worker._publish
+
+    def gated_publish(req, forecasts):
+        started.set()
+        release.wait(timeout=2)
+        original_publish(req, forecasts)
+
+    worker._publish = gated_publish  # type: ignore[method-assign]
+    worker.start()
+    assert tap.try_enqueue(request) is ForecastTapResult.ACCEPTED
+    assert started.wait(timeout=2)
+    fence.publish(_health(request, epoch=2, revision=2))
+    release.set()
+    deadline = time.time() + 3
+    while worker.stats.stale_fenced < 1 and worker.stats.completed < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    worker.close()
+    assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == ()
+
+
+def test_same_epoch_conflicting_health_is_rejected() -> None:
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    fence.publish(_health(request))
+    with pytest.raises(ForecastRejected, match="same-epoch"):
+        fence.publish(_health(request, revision=2))
+    assert fence.snapshot() is not None
+    assert fence.snapshot().revision == request.revision
+
+
+def test_relabeled_or_unbound_series_is_denied_on_enqueue() -> None:
+    tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
+    request = synthetic_request()
+    relabeled = request.iv_series[-1].model_copy(update={"run_id": "other-run"})
+    denied = request.model_copy(update={"iv_series": request.iv_series[:-1] + (relabeled,)})
+    assert tap.try_enqueue(denied) is ForecastTapResult.DENIED
+    early = request.iv_series[-1].model_copy(update={"available_ns": request.iv_series[-1].timestamp_ns - 1})
+    early_request = request.model_copy(update={"iv_series": request.iv_series[:-1] + (early,)})
+    assert tap.try_enqueue(early_request) is ForecastTapResult.DENIED
+
+
+def test_distribution_conflict_rejects_same_identity() -> None:
+    from optionsbeta.intelligence.baselines import baseline_forecasts
+    from optionsbeta.intelligence.forecast_types import TargetKind
+    from optionsbeta.intelligence.horizons import build_horizon_grid
+
+    request = synthetic_request()
+    grid = build_horizon_grid(
+        cutoff_ns=request.cutoff_ns,
+        candles=request.candles,
+        horizon_seconds=60,
+        interval_seconds=60,
+    )
+    forecast = baseline_forecasts(
+        request,
+        grid,
+        target=TargetKind.UNDERLYING_CLOSE,
+        values=tuple(item.candle.close for item in request.candles),
+        generated_ns=request.cutoff_ns,
+        generated_mono_ns=request.mono_ns,
+        instrument_id="SIM",
+    )[0]
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = _health(request)
+    fence.publish(health)
+    registry.publish(
+        forecast,
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    conflict = forecast.model_copy(update={"predicted_median": Decimal("1")})
+    with pytest.raises(ForecastRejected, match="conflicting"):
+        registry.publish(
+            conflict,
+            health=health,
+            now_ns=request.cutoff_ns,
+            now_mono_ns=request.mono_ns,
+            expected_digest=request.input_digest(),
+            request=request,
+        )
+
+
+def test_close_join_is_bounded() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting.model_copy(
+        update={"inference_timeout_ms": 50}
+    )
+    tap = ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000)
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    fence.publish(_health(request))
+    started = threading.Event()
+    release = threading.Event()
+
+    class Blocked:
+        def forecast(self, request, grid, *, generated_ns: int, generated_mono_ns: int):
+            started.set()
+            release.wait(timeout=5)
+            raise ForecastUnavailable("closed")
+
+    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns), kronos=Blocked())
+    worker.start()
+    assert tap.try_enqueue(request) is ForecastTapResult.ACCEPTED
+    assert started.wait(timeout=2)
+    t0 = time.perf_counter()
+    worker.close()
+    elapsed = time.perf_counter() - t0
+    release.set()
+    assert elapsed < (config.inference_timeout_ms / 1000 + 2)
+    assert worker._thread is not None
+    assert not worker._thread.is_alive()
+

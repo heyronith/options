@@ -8,15 +8,34 @@ kronos_tokenizer: NeoQuasar/Kronos-Tokenizer-2k
 revisions:
   NeoQuasar/Kronos-mini: f4e68697d9d5aed55cef5c96aabc3376bcad9f81
   NeoQuasar/Kronos-Tokenizer-2k: 26966d0035065a0cae0ebad7af8ece35bc1fb51c
+  NeoQuasar/Kronos-small: 901c26c1332695a2a8f243eb2f37243a37bea320
+  NeoQuasar/Kronos-base: 2b554741eca47781b64468546e77fef3e85130e6
+  NeoQuasar/Kronos-Tokenizer-base: 0e0117387f39004a9016484a186a908917e22426
   amazon/chronos-2: 29ec3766d36d6f73f0696f85560a422f50e8498c
+  amazon/chronos-3-small: 807c03969daac1d7048aa2af2b7dadcee11d4747
+  amazon/chronos-3-base: 82143e8cca0640097599f53020829e66423e1f20
+  amazon/chronos-3-large: 7145d9f8c5e26d06b13dd03a26cb3276e22be9f6
 sha256:
   models/kronos-mini/config.json: 70daca2cb11e3a979dd6b8ac12ee08e2aace877acf28f5b8dfb4fe5609736201
   models/kronos-mini/model.safetensors: a7d5f37e2e9fbd9891f7d7d4f72574512dd1f704fee14223e0a8cd0fbf54197c
   models/kronos-tokenizer-2k/config.json: 0b30a443affb03e05a876a083857de9164f899feb7b4d261da02c485c9a3e3b6
   models/kronos-tokenizer-2k/model.safetensors: b97ec46b3b72160509e289183eaf7bdf5f0dac5bb9b49522f6d46638a99a8717
+  models/kronos-small/config.json: 5e0f6a605d5f81b5c9b559fe5cf716a1acb041c744e6f41bd05b097b7a685396
+  models/kronos-small/model.safetensors: b082dfcbd8e8c142a725c8bbb99781802f38fec81210e13479effb32b3c3e020
+  models/kronos-base/config.json: 77ebc3038b647709b92be002f801d72e1a385f4c8c2c5aa1cc6cf21fcfe44eb2
+  models/kronos-base/model.safetensors: abff193acab6db1a0368e9773e75799d11403b6d054ee6d5f0a11aeabc5f4b83
+  models/kronos-tokenizer-base/config.json: 2366e7ccfec76cbc19cf3c4c1b9c5d901be336ca1e83f2d2292c9bff381b77a2
+  models/kronos-tokenizer-base/model.safetensors: 59d85f6af76a2c3b8240ea06cb21db4213b4eeca053f246b23e29cf832fc6bee
   models/chronos-2/config.json: ef1143bfdc9c0376d9a056eefca46cb4b1ec3d0ffacd541ff56feb40fb708031
   models/chronos-2/model.safetensors: ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42
+  models/chronos-3-small/config.json: a250272645e33769f07cd73f9c4abd369c95abad4f6dc07f1481bf0f6ea8dd5b
+  models/chronos-3-small/model.safetensors: db823149c223b1c164acac77a93ad1878589a5ba95d89d74ca56c6f2e97dd6d4
+  models/chronos-3-base/config.json: 1ddbfda3e4cdd21e7c00868d15e23a2d4ae7ec2c6afef832cd487518b246322b
+  models/chronos-3-base/model.safetensors: ff8ec0605f8fa6114fa8b9a379a016babb547c7dada91c007ac9bea7643a8ccc
+  models/chronos-3-large/config.json: 5fab5218412fe4c3bc729e439eac351f3d587a855cd0f614411a0b990f59a818
+  models/chronos-3-large/model.safetensors: a99ca9fd8fa07d3ad629a41cd4b462db98ba8142e3514820bb35621f3c1a580a
 licenses:
   Kronos: MIT
   Chronos-2: Apache-2.0
+  Chronos-3: Apache-2.0
   chronos-forecasting: Apache-2.0

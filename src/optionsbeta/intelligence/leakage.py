@@ -54,7 +54,7 @@ def _reject_candles(request: ForecastRequest, in_cutoff_session) -> None:
             raise ForecastRejected("incomplete candles are excluded")
         if item.candle.end_ns - item.candle.start_ns != MINUTE:
             raise ForecastRejected("candles must be complete M1 bars")
-        if item.generation != generation:
+        if item.generation != generation or item.generation != request.generation:
             raise ForecastRejected("candle generation mismatch")
         if item.available_ns > request.cutoff_ns:
             raise ForecastRejected("candle availability leaks past the cutoff")
@@ -92,8 +92,12 @@ def _reject_series(
     for point in points:
         if point.available_ns > request.cutoff_ns or point.timestamp_ns > request.cutoff_ns:
             raise ForecastRejected("series point leaks past the cutoff")
+        if point.available_ns < point.timestamp_ns:
+            raise ForecastRejected("series availability precedes the observation timestamp")
         if point.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
             raise ForecastRejected("series provenance is not a trusted synthetic fixture")
+        if point.run_id != request.run_id:
+            raise ForecastRejected("series run identity mismatch")
         if point.contract_id != request.contract_id:
             raise ForecastRejected("series contract identity mismatch")
         if point.instrument_id != request.contract_id:

@@ -21,7 +21,7 @@ from optionsbeta.intelligence.forecast_types import (
     Forecast,
     ForecastRequest,
     TargetKind,
-    revalidate_request,
+    require_trusted_fixture_request,
 )
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.intelligence.horizons import build_horizon_grid
@@ -60,6 +60,8 @@ class ForecastWorker:
         self._kronos = kronos
         self._chronos = chronos
         self._clock = clock or SystemClock()
+        if getattr(registry, "_fence", None) is None:
+            health.bind_registry(registry)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.stats = WorkerStats()
@@ -78,18 +80,19 @@ class ForecastWorker:
         self._closed = True
         self._stop.set()
         self._tap.close()
+        bound = self._config.inference_timeout_ms / 1000 + 1
         if wait and self._thread is not None:
-            self._thread.join(timeout=self._config.inference_timeout_ms / 1000 + 1)
+            self._thread.join(timeout=bound)
         if self._inflight is not None and wait:
             try:
-                self._inflight.result(timeout=self._config.inference_timeout_ms / 1000 + 1)
+                self._inflight.result(timeout=bound)
             except Exception:
                 pass
-        self._pool.shutdown(wait=wait, cancel_futures=False)
+        self._pool.shutdown(wait=False, cancel_futures=False)
 
     def process_request(self, request: ForecastRequest) -> tuple[Forecast, ...]:
         try:
-            request = revalidate_request(request)
+            request = require_trusted_fixture_request(request)
         except ValueError as exc:
             raise ForecastRejected(str(exc)) from exc
         if len(request.candles) > self._config.context_bars:
@@ -200,8 +203,9 @@ class ForecastWorker:
             or health.generation != request.generation
             or health.stream_generation != request.stream_generation
             or health.revision != request.revision
-            or health.run_id != request.run_id
+            or             health.run_id != request.run_id
             or health.clock_domain != request.clock_domain
+            or health.epoch != request.health_epoch
             or age_ns < 0
             or age_ns > self._config.request_max_age_ms * 1_000_000
             or self._closed
@@ -209,7 +213,6 @@ class ForecastWorker:
 
     def _publish(self, request: ForecastRequest, forecasts: tuple[Forecast, ...]) -> None:
         health = self._current_health()
-        self._registry.observe_health(health)
         if self._obsolete(request, health):
             self.stats.stale_fenced += 1
             return
@@ -223,6 +226,7 @@ class ForecastWorker:
                 now_ns=now_ns,
                 now_mono_ns=now_mono_ns,
                 expected_digest=digest,
+                request=request,
             )
 
     def _run(self) -> None:

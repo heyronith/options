@@ -1,5 +1,136 @@
 # Project progress
 
+## December 15, 2026 — Remaining PR #10 HOLD fences and Phase 4H–4K submitted
+
+**Owner authorization:** accept the amended Phase 4 plan ([PR #11 comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532)); merge PR #11; resolve remaining PR #10 safeguards ([comment 7757793005](https://github.com/heyronith/options/pull/10#issuecomment-7757793005)) before extending implementation; complete 4H–4K including comparative benchmarking and provisional model selection. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
+
+PR #11 merged at `08ca119`. `origin/main` was merged into `phase-04-forecast-impl` without overwriting the accepted amendment plan. PR #10 remains open and is **not** independently accepted. `forecasting.enabled` stays `false`. Defaults stay Kronos-mini / Chronos-2 until a later selection review.
+
+### Remaining HOLD corrections
+
+1. **Shared health/registry authority.** Owner health publication and registry invalidation share one lock. Same-epoch conflicting continuity state is rejected. Shutdown and clock/revision/generation changes clear published results. Registry get/snapshot consult current owner health. Requests carry `health_epoch`. The worker no longer observes a stale snapshot into the registry. Deterministic tests cover fault/revision after a successful result with no next job, and fault during publication.
+2. **Reconstructed freeze lineage.** Replay freeze selects committed candles by the frame’s exact `candle_refs` sequence/revision/digest/run/domain. Mixed runs and competing revisions fail closed. Expiration uses reconstructed as-of contract terms / `decision_end_ns`. Caller expiration cannot override those terms. Live and reconstructed Kronos/Chronos outputs match on all five horizons for the same synthetic input. Chronos replay uses trusted synthetic fixture series joined to the reconstructed candles; stored IV is not claimed.
+3. **Trusted fixture construction and remaining fences.** Series points are built by `trusted_synthetic_fixture_series` and bound to run/contract. Freeze/enqueue reject unbound or relabeled series. `available_ns >= timestamp_ns`. Candle generation must match request generation. Expiration is rejected at equality. Same-id conflicts compare mean/median/quantile distributions. Worker close remains bounded.
+
+### 4H pins, download, hashes
+
+Owner-authorized explicit download, sequential, with disk preflight including a 512 MiB overhead budget and the 1 GiB reserve:
+
+```text
+OPTIONSBETA_FORECAST_DOWNLOAD=1 uv run --locked --extra forecast python scripts/download_forecast_weights.py --authorize-download --candidates kronos-small,kronos-base,kronos-tokenizer-base,chronos-3-small,chronos-3-base,chronos-3-large
+```
+
+Free space before download: `9600110592` bytes. After all six snapshots: about `3.62` GiB, still above the 1 GiB reserve. Hugging Face local-dir download caches were removed after hash recording. Candidate weights remain local. No text extra was installed. `chronos.chronos3.text` exists in the base package; inference always passes `text=None`.
+
+| Artifact | Revision | `model.safetensors` SHA-256 | Bytes |
+|---|---|---|---|
+| Kronos-small | `901c26c1332695a2a8f243eb2f37243a37bea320` | `b082dfcbd8e8c142a725c8bbb99781802f38fec81210e13479effb32b3c3e020` | 98,980,656 |
+| Kronos-base | `2b554741eca47781b64468546e77fef3e85130e6` | `abff193acab6db1a0368e9773e75799d11403b6d054ee6d5f0a11aeabc5f4b83` | 409,264,008 |
+| Tokenizer-base | `0e0117387f39004a9016484a186a908917e22426` | `59d85f6af76a2c3b8240ea06cb21db4213b4eeca053f246b23e29cf832fc6bee` | 15,842,368 |
+| chronos-3-small | `807c03969daac1d7048aa2af2b7dadcee11d4747` | `db823149c223b1c164acac77a93ad1878589a5ba95d89d74ca56c6f2e97dd6d4` | 311,325,628 |
+| chronos-3-base | `82143e8cca0640097599f53020829e66423e1f20` | `ff8ec0605f8fa6114fa8b9a379a016babb547c7dada91c007ac9bea7643a8ccc` | 946,782,092 |
+| chronos-3-large | `7145d9f8c5e26d06b13dd03a26cb3276e22be9f6` | `a99ca9fd8fa07d3ad629a41cd4b462db98ba8142e3514820bb35621f3c1a580a` | 3,015,053,300 |
+
+Gitignored `models/` measured `5307611678` bytes after download. Offline load uses `local_files_only=True` and fail-closed hash checks.
+
+### 4I adapters
+
+Kronos-mini/small/base and Chronos-2 / Chronos-3 Small/Base/Large reuse the HOLD fences. Chronos-3 uses `cross_learning=False` and `text=None`. Returned length, `item_id`, timestamps, finite nonnegative values, and quantile order are checked. Config still defaults to Kronos-mini / chronos-2. Unknown names such as Kronos-large remain rejected.
+
+CPU smoke produced finite aligned outputs for every candidate. MPS smoke succeeded for Kronos-mini/small/base and Chronos-2. Every Chronos-3 size failed closed on MPS: `TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64`. That is recorded unavailability. There is no silent CPU fallback and no vendor float64 patch.
+
+### 4J comparative benchmark
+
+Synthetic only. Not predictive accuracy. Sequential load, fixed seed `7`, default sample settings unless the staged Kronos sweep says otherwise. Contexts: 32 and 256. 512 M1 bars cannot fit in one 09:30–16:00 regular session, so lookback 512 is recorded unavailable rather than fabricated.
+
+Warm repeats: `n=20` for every completed candidate path. p99 is therefore limited by those 20 samples.
+
+Command:
+
+```text
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra forecast python scripts/benchmark_forecast_candidates.py
+```
+
+Observed 60-second warm path, synthetic engineering only:
+
+| Candidate | Device | Ctx | Cold ms | Warm p50 / p95 / p99 ms | Isolated peak RSS MB |
+|---|---|---|---|---|---|
+| Kronos-mini | CPU | 32 | 258.1 | 21.2 / 21.9 / 23.5 | 320.2 |
+| Kronos-small | CPU | 32 | 478.7 | 43.7 / 48.8 / 50.5 | 479.2 |
+| Kronos-base | CPU | 32 | 1713.8 | 136.3 / 159.9 / 175.3 | 1072.5 |
+| Chronos-2 IV | CPU | 32 | 2338.4 | 46.6 / 51.2 / 52.7 | 871.0 |
+| Chronos-3 Small IV | CPU | 32 | 508.8 | 79.0 / 90.5 / 93.2 | 1286.1 |
+| Chronos-3 Base IV | CPU | 32 | 1423.7 | 244.6 / 269.0 / 311.3 | 2381.2 |
+| Chronos-3 Large IV | CPU | 32 | 9865.9 | 705.8 / 1652.2 / 5435.6 | 5001.5 |
+| Kronos-mini | MPS | 32 | 350.0 | 14.6 / 18.4 / 19.9 | 456.7 |
+| Kronos-small | MPS | 32 | 532.2 | 18.1 / 19.6 / 21.5 | 612.3 |
+| Kronos-base | MPS | 32 | 2108.5 | 39.4 / 46.3 / 47.3 | 1205.9 |
+| Chronos-2 IV | MPS | 32 | 685.5 | 15.0 / 17.4 / 19.5 | 998.6 |
+| Chronos-3 Small/Base/Large | MPS | 32/256 | — | unavailable: MPS float64 | load RSS only |
+| Kronos-mini | CPU | 256 | 328.2 | 129.3 / 141.4 / 143.1 | 370.6 |
+| Kronos-small | CPU | 256 | 665.2 | 343.5 / 377.7 / 402.5 | 494.1 |
+| Kronos-base | CPU | 256 | 2198.7 | 936.8 / 1039.4 / 1113.1 | 1074.4 |
+| Chronos-2 IV | CPU | 256 | 483.3 | 44.8 / 48.5 / 49.7 | 863.6 |
+| Chronos-3 Small IV | CPU | 256 | 443.0 | 114.8 / 139.8 / 144.7 | 1287.1 |
+| Chronos-3 Base IV | CPU | 256 | 1623.7 | 379.8 / 441.2 / 619.9 | 3110.1 |
+| Chronos-3 Large IV | CPU | 256 | 18978.0 | 1229.2 / 3176.1 / 5109.2 | 4867.1 |
+| Kronos-mini | MPS | 256 | 248.0 | 41.1 / 52.7 / 53.9 | 457.8 |
+| Kronos-small | MPS | 256 | 725.8 | 134.3 / 225.2 / 302.5 | 614.2 |
+| Kronos-base | MPS | 256 | 1988.0 | 475.8 / 945.5 / 1042.1 | 1207.2 |
+| Chronos-2 IV | MPS | 256 | 653.4 | 18.0 / 19.3 / 20.9 | 998.2 |
+
+Five-horizon IV job throughput on ctx32 CPU: Chronos-2 `18.65` /s, Chronos-3 Small `12.45` /s, Base `4.88` /s, Large `1.38` /s. MPS allocated memory after a successful 32-bar path: Kronos-mini `30.98` MB current / `185.80` MB driver; Kronos-base `408.45` / `566.27`; Chronos-2 driver `469.44`.
+
+Full underlying+IV+premium refresh, 32-bar, five horizons, 45 forecasts:
+
+| Pair | Device | Elapsed ms | Throughput /s |
+|---|---|---|---|
+| Kronos-mini + Chronos-2 | CPU | 1101.4 | 40.86 |
+| Kronos-small + Chronos-3 Base | CPU | 3788.8 | 11.88 |
+| Kronos-base + Chronos-3 Large | CPU | 21706.2 | 2.07 |
+| Kronos-mini + Chronos-2 | MPS | 868.9 | 51.79 |
+| Kronos-small + Chronos-3 Base | MPS | unavailable | Chronos-3 MPS float64 |
+| Kronos-base + Chronos-3 Large | MPS | unavailable | Chronos-3 MPS float64 |
+
+The combined CPU large refresh peaked at `6370.5` MB process RSS. Isolated large CPU load/forecast RSS was `4867`–`5001` MB. All completed jobs stayed inside the existing `inference_timeout_ms=120000` envelope. Disk at benchmark start/end: `2411958272` / `2362368000` bytes, above the 1 GiB reserve. A prior large-model smoke briefly pushed free space under the reserve via swap; later loads waited for the reserve to recover rather than bypassing the gate.
+
+Staged Kronos sweep, not a full factorial and not a quality ranking: `T` in `{0.6,0.8,1.0}`, `top_p` in `{0.8,0.9,1.0}`, `sample_count` in `{1,4,8,16}`, seed 7, 32-bar, 60-second horizon. All 8 stages completed on CPU and MPS for mini/small/base. Latency generally rose with `sample_count`. Synthetic sample paths are not used as accuracy evidence.
+
+### 4K provisional selection
+
+Published general-TS skill ranks Chronos-3 Large `53.5` vs Base `53.1`, a near tie, and those scores are not IV/premium accuracy. Kronos paper scaling prefers base over small; mini is absent from that table.
+
+Feasible after measured envelope:
+
+- Underlying: Kronos-base ran on CPU and MPS, including 256-bar context. Provisional underlying candidate: **Kronos-base**. Kronos-small and Kronos-mini remain measured fallbacks.
+- IV/premium on MPS: only Chronos-2 produced forecasts. Chronos-3 is fail-closed on this Mac’s MPS path.
+- IV/premium on CPU: Large, Base, and Small all ran. Because Large vs Base is a published near tie, this is a Pareto choice rather than an automatic largest-model pick. Provisional CPU candidates: **Chronos-3 Base** if CPU-only IV/premium is later accepted; **Chronos-3 Large** remains the slower published-prior alternative; **Chronos-2** remains the MPS-feasible fallback.
+
+Defaults are unchanged pending independent selection review: `kronos_model=Kronos-mini`, `chronos_model=chronos-2`, `forecasting.enabled=false`. No real-data accuracy, calibration, or edge claim.
+
+### Validation commands and observed results
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast pytest -q
+# 257 passed, 9 skipped (7 local-weight tests + 2 live R2)
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
+# 264 passed, 2 skipped (live R2; not re-run)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+The weighted suite includes reconstructed live/replay Kronos and Chronos outputs on all five horizons, default Kronos-mini/Chronos-2 inference, and the cumulative runtime freeze → worker path.
+
+### Limitations
+
+- Synthetic engineering validation only.
+- Chronos-3 cannot currently infer on MPS in `chronos-forecasting==3.0.0` because a text-frame helper casts to float64.
+- 512-bar M1 lookback is outside one regular session.
+- Isolated RSS and sequential-benchmark process-peak RSS are reported separately.
+- G1 unresolved; no real persistence; no live trading; no Phase 5.
+- Independent review is required before merge. This record is not that review.
+
 ## December 15, 2026 — Phase 4 quality-first amendment plan submitted
 
 **Owner authorization:** amend Phase 4 to prioritize forecasting quality over unnecessarily minimizing resource consumption; verify official docs/benchmarks/licenses/compatibility; later benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large on CPU and MPS; submit the amended plan for independent review **before** implementing the expanded benchmark. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**

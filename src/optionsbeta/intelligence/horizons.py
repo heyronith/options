@@ -54,7 +54,7 @@ def build_horizon_grid(
     for stamp in y_end:
         if stamp > session.close_ns or not in_session(min(stamp - 1, session.close_ns - 1)):
             raise ForecastRejected("forecast horizon crosses the regular session")
-        if expiration_ns is not None and stamp > expiration_ns:
+        if expiration_ns is not None and stamp >= expiration_ns:
             raise ForecastRejected("forecast horizon crosses contract expiration")
     return HorizonGrid(
         cutoff_ns=cutoff_ns,

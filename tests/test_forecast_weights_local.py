@@ -26,6 +26,14 @@ pytestmark = pytest.mark.skipif(
 def test_pinned_weights_match_hashes() -> None:
     directories = require_local_weights(ROOT)
     assert directories["chronos_model"].is_dir()
+    from optionsbeta.intelligence.candidates import CHRONOS_CANDIDATES, KRONOS_CANDIDATES
+
+    for name in KRONOS_CANDIDATES:
+        loaded = require_local_weights(ROOT, kronos_model=name)
+        assert loaded["kronos_model"].is_dir()
+    for name in CHRONOS_CANDIDATES:
+        loaded = require_local_weights(ROOT, chronos_model=name)
+        assert loaded["chronos_model"].is_dir()
 
 
 def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
@@ -53,6 +61,7 @@ def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
         assert k1.predicted_point is not None
         assert k1.predicted_median is not None
         assert k1.quantile_kind is not None
+        assert k1.model_name == "Kronos-mini"
         assert k1.model_weight_sha256 == "a7d5f37e2e9fbd9891f7d7d4f72574512dd1f704fee14223e0a8cd0fbf54197c"
         assert k1.tokenizer_weight_sha256 == "b97ec46b3b72160509e289183eaf7bdf5f0dac5bb9b49522f6d46638a99a8717"
         assert k1.seed == config.seed

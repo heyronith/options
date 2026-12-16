@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 
+from optionsbeta.intelligence.errors import ForecastRejected
 from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime
 
 
@@ -21,11 +22,36 @@ class ForecastHealth:
     mono_ns: int
     shutdown: bool = False
 
+    def continuity(self) -> tuple[object, ...]:
+        return (
+            self.epoch,
+            self.generation,
+            self.stream_generation,
+            self.revision,
+            self.clock_ok,
+            self.clock_domain,
+            self.run_id,
+            self.shutdown,
+        )
+
 
 class ForecastHealthFence:
+    """Shared authority for owner health and registry invalidation."""
+
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._health: ForecastHealth | None = None
+        self._registry = None
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def bind_registry(self, registry: object) -> None:
+        with self._lock:
+            self._registry = registry
+            setattr(registry, "_fence", self)
+            setattr(registry, "_lock", self._lock)
 
     def publish(self, health: ForecastHealth) -> None:
         if health.epoch < 0:
@@ -34,11 +60,20 @@ class ForecastHealthFence:
             current = self._health
             if current is not None and health.epoch < current.epoch:
                 raise ValueError("health epoch must be monotonic")
+            if current is not None and health.epoch == current.epoch:
+                if health.continuity() != current.continuity():
+                    raise ForecastRejected("conflicting same-epoch health state")
             self._health = health
+            registry = self._registry
+            if registry is not None:
+                registry.invalidate_from_health_locked(health)
 
     def snapshot(self) -> ForecastHealth | None:
         with self._lock:
             return self._health
+
+    def snapshot_locked(self) -> ForecastHealth | None:
+        return self._health
 
 
 def health_from_runtime(

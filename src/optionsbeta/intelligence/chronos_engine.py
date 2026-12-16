@@ -1,4 +1,4 @@
-"""Chronos-2 adapters for IV and direct observed-mid premium. No Chronos-3."""
+"""Chronos adapters for IV and direct observed-mid premium. No text steering."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from decimal import Decimal
 import pandas as pd
 
 from optionsbeta.config import ForecastingConfig
+from optionsbeta.intelligence.candidates import CHRONOS_CANDIDATES
 from optionsbeta.intelligence.convert import finite_decimal
 from optionsbeta.intelligence.device import resolve_device
 from optionsbeta.intelligence.errors import ForecastRejected, ForecastUnavailable
@@ -23,26 +24,35 @@ from optionsbeta.intelligence.forecast_types import (
 from optionsbeta.intelligence.horizons import HorizonGrid
 from optionsbeta.intelligence.weights import pinned_weight_hashes, require_local_weights
 
-CHRONOS_REVISION = "29ec3766d36d6f73f0696f85560a422f50e8498c"
-PACKAGE_VERSION = "3.0.0"
 QUANTILES = (0.1, 0.5, 0.9)
 
 
 class ChronosEngine:
     def __init__(self, config: ForecastingConfig, *, models_root=None) -> None:
-        if config.chronos_model != "chronos-2":
-            raise ForecastRejected("Phase 4 loads Chronos-2 only")
-        from chronos import Chronos2Pipeline
-
+        candidate = CHRONOS_CANDIDATES.get(config.chronos_model)
+        if candidate is None:
+            raise ForecastRejected("unsupported Chronos candidate")
+        self._candidate = candidate
         self._config = config
         self._device = resolve_device(config.inference_device)
-        directories = require_local_weights(models_root)
-        self._pipeline = Chronos2Pipeline.from_pretrained(
-            str(directories["chronos_model"]),
-            device_map=self._device,
-            local_files_only=True,
-        )
-        self._model_hash = pinned_weight_hashes()["models/chronos-2/model.safetensors"]
+        directories = require_local_weights(models_root, chronos_model=candidate.name)
+        if candidate.family == "chronos-2":
+            from chronos import Chronos2Pipeline
+
+            self._pipeline = Chronos2Pipeline.from_pretrained(
+                str(directories["chronos_model"]),
+                device_map=self._device,
+                local_files_only=True,
+            )
+        else:
+            from chronos import Chronos3Pipeline
+
+            self._pipeline = Chronos3Pipeline.from_pretrained(
+                str(directories["chronos_model"]),
+                device_map=self._device,
+                local_files_only=True,
+            )
+        self._model_hash = pinned_weight_hashes()[candidate.hash_key]
 
     @property
     def device(self) -> str:
@@ -113,39 +123,47 @@ class ChronosEngine:
             }
         )
         started = time.perf_counter_ns()
-        pred = self._pipeline.predict_df(
-            frame,
-            prediction_length=grid.prediction_length,
-            quantile_levels=list(QUANTILES),
-            id_column="item_id",
-            timestamp_column="timestamp",
-            target="target",
-            batch_size=1,
-            freq="min",
-        )
+        predict_kwargs = {
+            "prediction_length": grid.prediction_length,
+            "quantile_levels": list(QUANTILES),
+            "id_column": "item_id",
+            "timestamp_column": "timestamp",
+            "target": "target",
+            "batch_size": 1,
+            "freq": "min",
+        }
+        if self._candidate.family == "chronos-3":
+            predict_kwargs["cross_learning"] = False
+            predict_kwargs["text"] = None
+        try:
+            pred = self._pipeline.predict_df(frame, **predict_kwargs)
+        except Exception as exc:
+            raise ForecastUnavailable(
+                f"{self._candidate.name} inference failed on {self._device}: {type(exc).__name__}: {exc}"
+            ) from exc
         latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
         if pred.empty:
-            raise ForecastUnavailable("Chronos-2 returned no rows")
+            raise ForecastUnavailable(f"{self._candidate.name} returned no rows")
         if len(pred) != grid.prediction_length:
-            raise ForecastUnavailable("Chronos-2 prediction length mismatch")
+            raise ForecastUnavailable(f"{self._candidate.name} prediction length mismatch")
         if "item_id" in pred.columns and any(str(value) != instrument_id for value in pred["item_id"]):
-            raise ForecastUnavailable("Chronos-2 item_id mismatch")
+            raise ForecastUnavailable(f"{self._candidate.name} item_id mismatch")
         stamps = tuple(_timestamp_ns(value) for value in pred["timestamp"])
         if stamps != grid.y_end_ns:
-            raise ForecastUnavailable("Chronos-2 forecast timestamps mismatch")
+            raise ForecastUnavailable(f"{self._candidate.name} forecast timestamps mismatch")
         last = pred.iloc[-1]
         # Library maps `predictions` to the 0.5 quantile, not an arithmetic mean.
         median = finite_decimal(last["0.5"] if "0.5" in pred.columns else last["predictions"])
         quantile_values = tuple(finite_decimal(last[str(level)]) for level in QUANTILES)
         if any(value < 0 for value in quantile_values) or median < 0:
-            raise ForecastUnavailable("Chronos-2 produced a negative forecast")
+            raise ForecastUnavailable(f"{self._candidate.name} produced a negative forecast")
         if not (quantile_values[0] <= quantile_values[1] <= quantile_values[2]):
-            raise ForecastUnavailable("Chronos-2 quantile order invalid")
+            raise ForecastUnavailable(f"{self._candidate.name} quantile order invalid")
         digest = request.input_digest()
         return Forecast(
             forecast_id=forecast_identity(
-                model_name="chronos-2",
-                model_revision=CHRONOS_REVISION,
+                model_name=self._candidate.name,
+                model_revision=self._candidate.revision,
                 instrument_id=instrument_id,
                 target=target,
                 cutoff_ns=request.cutoff_ns,
@@ -162,9 +180,9 @@ class ChronosEngine:
                 clock_domain=request.clock_domain,
                 revision=request.revision,
             ),
-            model_name="chronos-2",
-            model_version=PACKAGE_VERSION,
-            model_revision=CHRONOS_REVISION,
+            model_name=self._candidate.name,
+            model_version=self._candidate.package_version,
+            model_revision=self._candidate.revision,
             instrument_id=instrument_id,
             contract_id=request.contract_id,
             target_variable=target,

@@ -192,10 +192,12 @@ class ForecastingConfig(StrictConfig):
             raise ValueError("forecast horizons must align to candle_interval_seconds")
         if self.min_context_bars > self.context_bars:
             raise ValueError("min_context_bars cannot exceed context_bars")
-        if self.kronos_model != "Kronos-mini":
-            raise ValueError("Phase 4 supports Kronos-mini only")
-        if self.chronos_model != "chronos-2":
-            raise ValueError("Phase 4 supports chronos-2 only")
+        from optionsbeta.intelligence.candidates import ALLOWED_CHRONOS_MODELS, ALLOWED_KRONOS_MODELS
+
+        if self.kronos_model not in ALLOWED_KRONOS_MODELS:
+            raise ValueError("unsupported Kronos candidate")
+        if self.chronos_model not in ALLOWED_CHRONOS_MODELS:
+            raise ValueError("unsupported Chronos candidate")
         return self
 
 

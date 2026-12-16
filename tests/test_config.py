@@ -42,7 +42,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
         "  order_submission_enabled: true\n",
         "  live_trading_enabled: true\n",
         "  chronos_model: chronos-3\n",
-        "  kronos_model: Kronos-small\n",
+        "  kronos_model: Kronos-large\n",
+        "  chronos_model: chronos-3-tiny\n",
     ],
 )
 def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) -> None:

@@ -9,14 +9,14 @@ from optionsbeta.core.schemas import Candle, DataQuality
 from optionsbeta.intelligence.forecast_types import (
     ForecastRequest,
     FrozenCandle,
-    SeriesPoint,
-    SeriesProvenance,
+    trusted_synthetic_fixture_series,
 )
 from optionsbeta.market_data.sessions import MINUTE, instant
 
 
 SESSION_DAY = date(2026, 12, 14)
 OPEN = instant(SESSION_DAY, 9, 30)
+RUN_ID = "synth-run"
 
 
 def synthetic_candles(
@@ -25,6 +25,7 @@ def synthetic_candles(
     start_ns: int = OPEN,
     with_amount: bool = True,
     close_start: Decimal = Decimal("100"),
+    generation: int = 1,
 ) -> tuple[FrozenCandle, ...]:
     rows: list[FrozenCandle] = []
     for index in range(count):
@@ -49,7 +50,7 @@ def synthetic_candles(
                 candle=candle,
                 received_ns=available,
                 available_ns=available,
-                generation=1,
+                generation=generation,
             )
         )
     return tuple(rows)
@@ -63,21 +64,23 @@ def synthetic_series(
     start_ns: int,
     start_value: Decimal,
     step: Decimal,
-) -> tuple[SeriesPoint, ...]:
-    points = []
+    run_id: str = RUN_ID,
+):
+    timestamps = []
+    available = []
+    values = []
     for index in range(count):
         stamp = start_ns + (index + 1) * MINUTE
-        points.append(
-            SeriesPoint(
-                timestamp_ns=stamp,
-                available_ns=stamp,
-                value=start_value + step * Decimal(index),
-                instrument_id=instrument_id,
-                contract_id=contract_id,
-                provenance=SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
-            )
-        )
-    return tuple(points)
+        timestamps.append(stamp)
+        available.append(stamp)
+        values.append(start_value + step * Decimal(index))
+    return trusted_synthetic_fixture_series(
+        run_id=run_id,
+        contract_id=contract_id,
+        timestamps_ns=timestamps,
+        available_ns=available,
+        values=values,
+    )
 
 
 def synthetic_request(
@@ -86,8 +89,10 @@ def synthetic_request(
     with_options: bool = True,
     with_amount: bool = True,
     cutoff_ns: int | None = None,
+    health_epoch: int = 1,
+    generation: int = 1,
 ) -> ForecastRequest:
-    candles = synthetic_candles(count=count, with_amount=with_amount)
+    candles = synthetic_candles(count=count, with_amount=with_amount, generation=generation)
     last_end = candles[-1].candle.end_ns
     cutoff = cutoff_ns if cutoff_ns is not None else last_end + 15_000_000_000
     iv = premium = ()
@@ -116,11 +121,12 @@ def synthetic_request(
         request_id="synthetic-forecast-1",
         cutoff_ns=cutoff,
         mono_ns=0,
-        generation=1,
+        generation=generation,
         stream_generation=1,
         revision=1,
-        run_id="synth-run",
+        run_id=RUN_ID,
         clock_domain="synth-domain",
+        health_epoch=health_epoch,
         symbol="SIM",
         candles=candles,
         iv_series=iv,

@@ -8,7 +8,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from optionsbeta.intelligence.forecast_types import ForecastRequest
+from optionsbeta.intelligence.errors import ForecastRejected
+from optionsbeta.intelligence.forecast_types import ForecastRequest, require_trusted_fixture_request
 
 
 class ForecastTapResult(StrEnum):
@@ -62,6 +63,12 @@ class ForecastTap:
         self._wake.set()
 
     def try_enqueue(self, request: ForecastRequest) -> ForecastTapResult:
+        try:
+            request = require_trusted_fixture_request(request)
+        except (ForecastRejected, ValueError):
+            with self._lock:
+                self.stats.denied += 1
+            return ForecastTapResult.DENIED
         size = len(request.model_dump_json().encode("utf-8"))
         if size > self._max_request_bytes:
             with self._lock:

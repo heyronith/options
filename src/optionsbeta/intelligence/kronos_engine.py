@@ -1,4 +1,4 @@
-"""Kronos-mini adapter. Does not use upstream silent missing-value fills."""
+"""Kronos adapters. Does not use upstream silent missing-value fills."""
 
 from __future__ import annotations
 
@@ -23,23 +23,24 @@ from optionsbeta.intelligence.forecast_types import (
     forecast_identity,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
+from optionsbeta.intelligence.candidates import KRONOS_CANDIDATES
 from optionsbeta.intelligence.weights import load_pins, pinned_weight_hashes, require_local_weights
 from optionsbeta.intelligence.vendor.kronos import Kronos, KronosPredictor, KronosTokenizer
 from optionsbeta.intelligence.vendor.kronos.kronos import auto_regressive_inference, calc_time_stamps
 
-KRONOS_REVISION = "f4e68697d9d5aed55cef5c96aabc3376bcad9f81"
-TOKENIZER_REVISION = "26966d0035065a0cae0ebad7af8ece35bc1fb51c"
 SOURCE_COMMIT = "67b630e67f6a18c9e9be918d9b4337c960db1e9a"
 QUANTILES = (Decimal("0.1"), Decimal("0.5"), Decimal("0.9"))
 
 
 class KronosEngine:
     def __init__(self, config: ForecastingConfig, *, models_root=None) -> None:
-        if config.kronos_model != "Kronos-mini":
-            raise ForecastRejected("Phase 4 loads Kronos-mini only")
+        candidate = KRONOS_CANDIDATES.get(config.kronos_model)
+        if candidate is None:
+            raise ForecastRejected("unsupported Kronos candidate")
+        self._candidate = candidate
         self._config = config
         self._device = resolve_device(config.inference_device)
-        directories = require_local_weights(models_root)
+        directories = require_local_weights(models_root, kronos_model=candidate.name)
         self._tokenizer = KronosTokenizer.from_pretrained(
             str(directories["kronos_tokenizer"]),
             local_files_only=True,
@@ -52,12 +53,12 @@ class KronosEngine:
             self._model,
             self._tokenizer,
             device=self._device,
-            max_context=min(config.context_bars, 2048),
+            max_context=min(config.context_bars, candidate.max_context),
         )
         self._pins = load_pins()
         hashes = pinned_weight_hashes()
-        self._model_hash = hashes["models/kronos-mini/model.safetensors"]
-        self._tokenizer_hash = hashes["models/kronos-tokenizer-2k/model.safetensors"]
+        self._model_hash = hashes[candidate.model_hash_key]
+        self._tokenizer_hash = hashes[candidate.tokenizer_hash_key]
 
     @property
     def device(self) -> str:
@@ -113,8 +114,8 @@ class KronosEngine:
             kind = QuantileKind.UNCALIBRATED_EMPIRICAL
         return Forecast(
             forecast_id=forecast_identity(
-                model_name="Kronos-mini",
-                model_revision=KRONOS_REVISION,
+                model_name=self._candidate.name,
+                model_revision=self._candidate.model_revision,
                 instrument_id=request.symbol,
                 target=TargetKind.UNDERLYING_CLOSE,
                 cutoff_ns=request.cutoff_ns,
@@ -124,7 +125,7 @@ class KronosEngine:
                 sample_count=self._config.sample_count,
                 temperature=Decimal(str(self._config.kronos_temperature)),
                 top_p=Decimal(str(self._config.kronos_top_p)),
-                tokenizer_revision=TOKENIZER_REVISION,
+                tokenizer_revision=self._candidate.tokenizer_revision,
                 model_hash=self._model_hash,
                 tokenizer_hash=self._tokenizer_hash,
                 device=self._device,
@@ -135,10 +136,10 @@ class KronosEngine:
                 clock_domain=request.clock_domain,
                 revision=request.revision,
             ),
-            model_name="Kronos-mini",
+            model_name=self._candidate.name,
             model_version=SOURCE_COMMIT,
-            model_revision=KRONOS_REVISION,
-            tokenizer_revision=TOKENIZER_REVISION,
+            model_revision=self._candidate.model_revision,
+            tokenizer_revision=self._candidate.tokenizer_revision,
             instrument_id=request.symbol,
             target_variable=TargetKind.UNDERLYING_CLOSE,
             generated_timestamp_ns=generated_ns,
