@@ -21,6 +21,7 @@ from optionsbeta.intelligence.forecast_types import (
     QuantileKind,
     TargetKind,
     forecast_identity,
+    policy_for_grids,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
 from optionsbeta.intelligence.candidates import KRONOS_CANDIDATES
@@ -119,6 +120,7 @@ class KronosEngine:
         latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
         if samples.shape[1] != max_grid.prediction_length:
             raise ForecastUnavailable("Kronos prediction length mismatch")
+        policy, max_path_length = policy_for_grids(tuple(grid.prediction_length for grid in grids))
         outputs: list[Forecast] = []
         for grid in grids:
             if grid.y_end_ns != max_grid.y_end_ns[: grid.prediction_length]:
@@ -133,6 +135,8 @@ class KronosEngine:
                     latency_ms=latency_ms,
                     generated_ns=generated_ns,
                     generated_mono_ns=generated_mono_ns,
+                    inference_policy=policy,
+                    max_path_length=max_path_length,
                 )
             )
         return tuple(outputs)
@@ -147,6 +151,8 @@ class KronosEngine:
         latency_ms: Decimal,
         generated_ns: int,
         generated_mono_ns: int,
+        inference_policy,
+        max_path_length: int,
     ) -> Forecast:
         if not np.isfinite(close_paths).all():
             raise ForecastUnavailable("Kronos produced non-finite close samples")
@@ -190,6 +196,8 @@ class KronosEngine:
                 contract_id=request.contract_id,
                 clock_domain=request.clock_domain,
                 revision=request.revision,
+                inference_policy=inference_policy,
+                max_path_length=max_path_length,
             ),
             model_name=self._candidate.name,
             model_version=SOURCE_COMMIT,
@@ -199,6 +207,10 @@ class KronosEngine:
             target_variable=TargetKind.UNDERLYING_CLOSE,
             generated_timestamp_ns=generated_ns,
             generated_mono_ns=generated_mono_ns,
+            inference_policy=inference_policy,
+            max_path_length=max_path_length,
+            compute_timestamp_ns=generated_ns,
+            compute_mono_ns=generated_mono_ns,
             input_cutoff_timestamp_ns=request.cutoff_ns,
             input_bar_end_ns=grid.input_bar_end_ns,
             target_timestamp_ns=grid.target_timestamp_ns,

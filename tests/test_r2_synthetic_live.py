@@ -268,7 +268,7 @@ def test_g2_cumulative_runtime_r2_replay(tmp_path: Path) -> None:
 
         bridge.close_run(runtime=engine, cutoff_ns=live_views[-1].cutoff_ns + 1)
         tap.close(wait=True)
-        assert tap.stats.worker_failed == 0, list(tap.stats.failed_sequences)
+        assert tap.stats.worker_failed == 0, (tap.stats.failure_summary(), list(tap.stats.failed_sequences))
         assert tap.stats.undrained == 0, (
             f"undrained={tap.stats.undrained} accepted={tap.stats.accepted} "
             f"dropped={tap.stats.dropped_gap} denied={tap.stats.denied}"

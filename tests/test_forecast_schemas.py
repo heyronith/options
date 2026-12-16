@@ -248,7 +248,12 @@ def test_registry_fences_stale_generation_and_expiry() -> None:
         now_mono_ns=request.mono_ns,
         expected_digest=request.input_digest(),
     )
-    assert registry.get(forecast.forecast_id, now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == forecast
+    published = registry.get(forecast.forecast_id, now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns)
+    assert published is not None
+    assert published.forecast_id == forecast.forecast_id
+    assert published.predicted_point == forecast.predicted_point
+    assert published.publication_timestamp_ns == request.cutoff_ns
+    assert published.compute_timestamp_ns == forecast.compute_timestamp_ns
     stale = ForecastHealth(
         epoch=1,
         generation=2,

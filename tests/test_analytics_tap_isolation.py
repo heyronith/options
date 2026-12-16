@@ -112,6 +112,9 @@ def test_worker_crash_accounts_failed_sequences(tmp_path: Path) -> None:
     tap.close(wait=True)
     assert tap.stats.worker_failed >= 1
     assert len(tap.stats.failed_sequences) >= 1
+    assert tap.stats.last_worker_failure is not None
+    assert tap.stats.last_worker_failure.error_type == "RuntimeError"
+    assert "worker crash" in tap.stats.last_worker_failure.message
 
 
 def test_tap_to_parquet_pipeline(tmp_path: Path) -> None:

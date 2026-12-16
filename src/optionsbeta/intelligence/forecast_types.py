@@ -57,6 +57,11 @@ class SeriesProvenance(StrEnum):
     TRUSTED_SYNTHETIC_FIXTURE = "trusted_synthetic_fixture"
 
 
+class InferencePolicy(StrEnum):
+    SINGLE_HORIZON = "single_horizon_v1"
+    OPERATIONAL_MAX_PATH = "operational_max_path_v1"
+
+
 class SeriesPoint(ImmutableModel):
     timestamp_ns: TimestampNs
     available_ns: TimestampNs
@@ -220,6 +225,14 @@ class Forecast(ImmutableModel):
     target_variable: TargetKind
     generated_timestamp_ns: TimestampNs
     generated_mono_ns: int = Field(strict=True, ge=0)
+    inference_policy: InferencePolicy
+    max_path_length: int = Field(strict=True, ge=1)
+    compute_timestamp_ns: TimestampNs
+    compute_mono_ns: int = Field(strict=True, ge=0)
+    reuse_timestamp_ns: TimestampNs | None = None
+    reuse_mono_ns: int | None = Field(default=None, strict=True, ge=0)
+    publication_timestamp_ns: TimestampNs | None = None
+    publication_mono_ns: int | None = Field(default=None, strict=True, ge=0)
     input_cutoff_timestamp_ns: TimestampNs
     input_bar_end_ns: TimestampNs
     target_timestamp_ns: TimestampNs
@@ -280,7 +293,36 @@ class Forecast(ImmutableModel):
             raise ValueError("valid_until cannot precede the input cutoff")
         if self.elapsed_to_target_ns != self.target_timestamp_ns - self.input_cutoff_timestamp_ns:
             raise ValueError("elapsed_to_target_ns must equal target minus cutoff")
+        if (self.reuse_timestamp_ns is None) != (self.reuse_mono_ns is None):
+            raise ValueError("reuse timestamps must both be present or both absent")
+        if (self.publication_timestamp_ns is None) != (self.publication_mono_ns is None):
+            raise ValueError("publication timestamps must both be present or both absent")
         return self
+
+
+def identity_policy_fields(
+    *,
+    inference_policy: InferencePolicy,
+    max_path_length: int,
+) -> tuple[str, str]:
+    if max_path_length < 1:
+        raise ValueError("max_path_length must be positive")
+    return inference_policy.value, str(max_path_length)
+
+
+def policy_for_grids(prediction_lengths: tuple[int, ...]) -> tuple[InferencePolicy, int]:
+    if not prediction_lengths or any(length < 1 for length in prediction_lengths):
+        raise ValueError("prediction lengths must be positive")
+    max_path = max(prediction_lengths)
+    if len(prediction_lengths) == 1:
+        return InferencePolicy.SINGLE_HORIZON, max_path
+    return InferencePolicy.OPERATIONAL_MAX_PATH, max_path
+
+
+def operational_max_path_length(horizons_seconds: tuple[int, ...], interval_seconds: int) -> int:
+    if interval_seconds <= 0 or not horizons_seconds:
+        raise ValueError("operational max path requires horizons and interval")
+    return max(horizons_seconds) // interval_seconds
 
 
 def forecast_identity(
@@ -306,7 +348,14 @@ def forecast_identity(
     contract_id: str | None = None,
     clock_domain: str | None = None,
     revision: int | None = None,
+    inference_policy: InferencePolicy | str,
+    max_path_length: int,
 ) -> str:
+    policy = inference_policy.value if isinstance(inference_policy, InferencePolicy) else str(inference_policy)
+    policy_name, path = identity_policy_fields(
+        inference_policy=InferencePolicy(policy),
+        max_path_length=max_path_length,
+    )
     material = "|".join(
         [
             model_name,
@@ -330,9 +379,61 @@ def forecast_identity(
             contract_id or "",
             clock_domain or "",
             "" if revision is None else str(revision),
+            policy_name,
+            path,
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def recompute_forecast_id(
+    forecast: Forecast,
+    *,
+    clock_domain: str,
+    revision: int,
+) -> str:
+    return forecast_identity(
+        model_name=forecast.model_name,
+        model_revision=forecast.model_revision,
+        instrument_id=forecast.instrument_id,
+        target=forecast.target_variable,
+        cutoff_ns=forecast.input_cutoff_timestamp_ns,
+        horizon_seconds=forecast.horizon_seconds,
+        input_digest=forecast.input_digest,
+        seed=forecast.seed,
+        sample_count=forecast.sample_count,
+        temperature=forecast.sampling_temperature,
+        top_p=forecast.sampling_top_p,
+        tokenizer_revision=forecast.tokenizer_revision,
+        model_hash=forecast.model_weight_sha256,
+        tokenizer_hash=forecast.tokenizer_weight_sha256,
+        device=forecast.device,
+        target_timestamp_ns=forecast.target_timestamp_ns,
+        option_expiration_ns=forecast.option_expiration_ns,
+        iv_unit=None if forecast.iv_unit is None else forecast.iv_unit.value,
+        contract_id=forecast.contract_id,
+        clock_domain=clock_domain,
+        revision=revision,
+        inference_policy=forecast.inference_policy,
+        max_path_length=forecast.max_path_length,
+    )
+
+
+def apply_operational_policy(
+    forecast: Forecast,
+    request: ForecastRequest,
+    *,
+    max_path_length: int,
+) -> Forecast:
+    updated = forecast.model_copy(
+        update={
+            "inference_policy": InferencePolicy.OPERATIONAL_MAX_PATH,
+            "max_path_length": max_path_length,
+        }
+    )
+    return updated.model_copy(
+        update={"forecast_id": recompute_forecast_id(updated, clock_domain=request.clock_domain, revision=request.revision)}
+    )
 
 
 def revalidate_request(request: ForecastRequest) -> ForecastRequest:

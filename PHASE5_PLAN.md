@@ -1,13 +1,13 @@
 # Phase 5 plan — OpenGreeks, QuantLib, pricing, Greeks, joint scenarios
 
-**Status:** submitted for independent review. Plan only.  
-**Phase 4 close:** independent ACCEPT [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) at exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`. Owner authorized merge. Merge commit `0c5061892d904e05c5f1ef1ac47af59208c15195`. Phase 4 synthetic engineering is complete.  
-**This PR:** Phase 5 implementation plan only. No pricing code, no lock change, no library install.  
+**Status:** independently accepted at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378) on `acfb4b7` and merged (`0aef851`). Independent Phase 5 cumulative runtime HOLD [PR #13 comment 7779786898](https://github.com/heyronith/options/pull/13#issuecomment-7779786898) is corrected on `phase-05-pricing` and submitted for independent production-engineering acceptance. This document is not that review. V1 trade eligibility excludes scheduled cash ex-dates during remaining contractual life, subject to owner approval before merge.
+**Phase 4 close:** independent ACCEPT [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) at exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`. Owner authorized merge. Merge commit `0c5061892d904e05c5f1ef1ac47af59208c15195`. Phase 4 synthetic engineering is complete.
+**Implementation:** 5A–5H on `phase-05-pricing`. Defaults remain `pricing.enabled=false` and `risk_free_rate=null`.
 **G1 and real-data accuracy remain deferred.** No real-data persistence, live trading, or Phase 6.
 
 This plan does not authorize opportunity scoring, paper orders, real persistence, authenticated Webull collection, calibrated trade probabilities, or default-model changes. `forecasting.enabled` stays `false`. Defaults remain Kronos-mini / Chronos-2.
 
-Read-only public-source check: **2026-12-15**. No OpenGreeks or QuantLib package was installed for this plan.
+Read-only public-source check: **2026-12-15**. Implementation later installed the pinned OpenGreeks and QuantLib wheels under explicit owner authorization. Measured hashes and numerical evidence are in [PROGRESS.md](PROGRESS.md).
 
 ---
 
@@ -118,8 +118,8 @@ Rules:
 - Missing rate, dividend schedule, IV, exercise style, multiplier, or expiration fails closed. No silent European fallback for American contracts.
 - Unknown real dividend schedules cannot be invented. Synthetic tests may use labeled synthetic dividends.
 - Risk-free rate is an explicit versioned assumption until a permitted rate source exists. No live rate fetch in this phase.
-- 0DTE uses remaining session nanoseconds to the authoritative `decision_end_ns` / regular cutoff, not a guessed overnight clock. Elapsed or equal-to-cutoff expiry is rejected.
-- QuantLib date-level evaluation is recorded as a limitation until an intraday remaining-time test either confirms a documented adapter or fails closed.
+- 0DTE uses remaining calendar nanoseconds to contractual maturity. `decision_end_ns` remains the eligibility boundary. Elapsed or equal-to-cutoff expiry is rejected.
+- QuantLib date-level American remains reference evidence only. Structural American pricing uses remaining-calendar CRR exact time, including 0DTE remaining contractual time. QuantLib 0DTE still fails closed because the 1.44 wheel has no intraday Date support.
 - Joint spot/IV scenarios without permitted paired history are **scenario sensitivity only**. No calibrated probabilities, no independent multiplication of marginal quantiles as if they were joint probabilities.
 
 Proposed config, default disabled, not implemented in this plan PR:
@@ -127,10 +127,11 @@ Proposed config, default disabled, not implemented in this plan PR:
 ```yaml
 pricing:
   enabled: false
-  engine_preference: quantlib_american
+  engine_preference: crr_american_remaining_calendar
+  date_level_reference: quantlib_american
   european_comparison: opengreeks_bsm
   day_count: Actual365Fixed
-  year_fraction_basis: remaining_session_ns
+  year_fraction_basis: actual365fixed_remaining_calendar_ns
   risk_free_rate: null
   dividend_assumption: fail_closed
 ```
@@ -173,7 +174,7 @@ This plan PR does none of the following.
 | **5C** | Complete-batch fence and provenance split | Request incomplete until every expected record exists; compute vs reuse vs publication provenance stored separately |
 | **5D** | Pin/install OpenGreeks and QuantLib wheels; license/hash scan; still no silent install | Pin table, wheel hashes, import on CPython 3.12 ARM64 |
 | **5E** | OpenGreeks European reference and finite-difference checks; explicit unit conversion; invalid IV/time fail closed | Hull/Haug-style reference cases; FD tolerances recorded as measured, not vendor claims |
-| **5F** | QuantLib American, continuous/discrete dividends, 0DTE remaining-session time | American ≥ intrinsic; European comparison labeled; date-level vs remaining-session limitation recorded; unknown dividends fail closed |
+| **5F** | CRR exact-time American structural marks; QuantLib date-level American reference; continuous/discrete dividends; 0DTE remaining-calendar time | American ≥ intrinsic; European comparison labeled; QuantLib 0DTE fail-closed as reference; unknown dividends fail closed; known empty discrete schedules keep kind/version |
 | **5G** | Joint scenario generator with versioned assumptions | Spot/IV scenarios from complete forecast batches; no probability claims; direct Chronos premium kept separate |
 | **5H** | Cumulative synthetic freeze → forecast → price path; pipeline/admission measurement | Prior Phase 0–4 tests still pass; measured pricing latency/RSS; no hot-path block |
 
@@ -213,7 +214,7 @@ Stop and return to the owner if:
 - plan review rejects OpenGreeks, QuantLib, or American QuantLib as the contract-appropriate engine
 - ARM64 wheels cannot be locked for CPython 3.12 without an unreviewed source build
 - QuantLib cannot price the dated American AAPL terms without inventing dividends or rates
-- 0DTE remaining-session time cannot be represented without silently substituting a date-level QuantLib clock
+- 0DTE remaining-calendar American time cannot be represented without silently substituting a date-level QuantLib clock
 - Phase 4 carry-forward identity/replay/batch fences cannot be added without mixing inference policies
 - any path would persist real market data, submit orders, or enable live trading
 
@@ -223,4 +224,4 @@ No Phase 6 work.
 
 ## 10. Review request
 
-Independent review is requested on this plan only. Implementation starts only after ACCEPT and explicit owner authorization. This document is not that review.
+Independent plan review accepted this document at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378). Owner authorized merge of the exact plan head and 5A–5H implementation. Independent Phase 5 review then HOLD at [PR #13 comment 7760431755](https://github.com/heyronith/options/pull/13#issuecomment-7760431755). Independent re-review is requested for the HOLD correction. This document is not that review. Measured results, the CRR exact-time American solution, QuantLib 0DTE fail-closed reference, and the 256-bar 2 s queued capacity are in [PROGRESS.md](PROGRESS.md).

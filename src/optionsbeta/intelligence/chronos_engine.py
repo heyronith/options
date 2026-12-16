@@ -20,6 +20,7 @@ from optionsbeta.intelligence.forecast_types import (
     SeriesPoint,
     TargetKind,
     forecast_identity,
+    policy_for_grids,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
 from optionsbeta.intelligence.weights import pinned_weight_hashes, require_local_weights
@@ -190,6 +191,7 @@ class ChronosEngine:
         stamps = tuple(_timestamp_ns(value) for value in pred["timestamp"])
         if stamps != max_grid.y_end_ns:
             raise ForecastUnavailable(f"{self._candidate.name} forecast timestamps mismatch")
+        policy, max_path_length = policy_for_grids(tuple(grid.prediction_length for grid in grids))
         outputs: list[Forecast] = []
         for grid in grids:
             if grid.y_end_ns != max_grid.y_end_ns[: grid.prediction_length]:
@@ -208,6 +210,8 @@ class ChronosEngine:
                     generated_ns=generated_ns,
                     generated_mono_ns=generated_mono_ns,
                     columns=pred.columns,
+                    inference_policy=policy,
+                    max_path_length=max_path_length,
                 )
             )
         return tuple(outputs)
@@ -224,6 +228,8 @@ class ChronosEngine:
         generated_ns: int,
         generated_mono_ns: int,
         columns: object,
+        inference_policy,
+        max_path_length: int,
     ) -> Forecast:
         # Library maps `predictions` to the 0.5 quantile, not an arithmetic mean.
         median = finite_decimal(row["0.5"] if "0.5" in columns else row["predictions"])
@@ -252,6 +258,8 @@ class ChronosEngine:
                 contract_id=request.contract_id,
                 clock_domain=request.clock_domain,
                 revision=request.revision,
+                inference_policy=inference_policy,
+                max_path_length=max_path_length,
             ),
             model_name=self._candidate.name,
             model_version=self._candidate.package_version,
@@ -261,6 +269,10 @@ class ChronosEngine:
             target_variable=target,
             generated_timestamp_ns=generated_ns,
             generated_mono_ns=generated_mono_ns,
+            inference_policy=inference_policy,
+            max_path_length=max_path_length,
+            compute_timestamp_ns=generated_ns,
+            compute_mono_ns=generated_mono_ns,
             input_cutoff_timestamp_ns=request.cutoff_ns,
             input_bar_end_ns=grid.input_bar_end_ns,
             target_timestamp_ns=grid.target_timestamp_ns,

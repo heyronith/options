@@ -6,7 +6,7 @@ import threading
 from decimal import Decimal
 
 from optionsbeta.intelligence.errors import ForecastRejected
-from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, PointKind
+from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, InferencePolicy, PointKind
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 
 DEFAULT_POINT_TOLERANCE = Decimal("0.05")
@@ -155,6 +155,18 @@ class ForecastRegistry:
                 raise ForecastRejected("input digest mismatch")
             if now_ns >= forecast.valid_until_ns or now_mono_ns >= forecast.valid_until_mono_ns:
                 raise ForecastRejected("expired forecast")
+            if self._items:
+                policies = {(item.inference_policy, item.max_path_length) for item in self._items.values()}
+                incoming = (forecast.inference_policy, forecast.max_path_length)
+                if incoming not in policies or len(policies) != 1:
+                    raise ForecastRejected("mixed inference policies")
+            stamped = forecast.model_copy(
+                update={
+                    "publication_timestamp_ns": now_ns,
+                    "publication_mono_ns": now_mono_ns,
+                }
+            )
+            forecast = stamped
             existing = self._items.get(forecast.forecast_id)
             if existing is not None:
                 if existing.input_digest != forecast.input_digest:
@@ -168,6 +180,87 @@ class ForecastRegistry:
             if forecast.forecast_id not in self._items and len(self._items) >= self._max_items:
                 raise ForecastRejected("forecast registry is full")
             self._items[forecast.forecast_id] = forecast
+
+    def publish_batch(
+        self,
+        forecasts: tuple[Forecast, ...],
+        *,
+        health: ForecastHealth,
+        now_ns: int,
+        now_mono_ns: int,
+        expected_digest: str,
+        request: ForecastRequest | None = None,
+        point_tolerance: Decimal = DEFAULT_POINT_TOLERANCE,
+    ) -> None:
+        if not forecasts:
+            raise ForecastRejected("empty forecast batch")
+        policies = {(item.inference_policy, item.max_path_length) for item in forecasts}
+        if len(policies) != 1:
+            raise ForecastRejected("mixed inference policies")
+        with self._lock:
+            snapshot = dict(self._items)
+            try:
+                for forecast in forecasts:
+                    self.publish(
+                        forecast,
+                        health=health,
+                        now_ns=now_ns,
+                        now_mono_ns=now_mono_ns,
+                        expected_digest=expected_digest,
+                        request=request,
+                        point_tolerance=point_tolerance,
+                    )
+            except Exception:
+                self._items = snapshot
+                raise
+
+    def complete_batch(
+        self,
+        request: ForecastRequest,
+        expected_ids: tuple[str, ...],
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        request_max_age_ms: int,
+        inference_policy: InferencePolicy,
+        max_path_length: int,
+    ) -> tuple[Forecast, ...]:
+        with self._lock:
+            if not self._readable_locked():
+                raise ForecastRejected("forecast registry is not readable")
+            current = self._current_health_locked()
+            if current is None:
+                raise ForecastRejected("owner health fence unpublished")
+            if (
+                request.health_epoch != current.epoch
+                or request.generation != current.generation
+                or request.stream_generation != current.stream_generation
+                or request.revision != current.revision
+                or request.run_id != current.run_id
+                or request.clock_domain != current.clock_domain
+            ):
+                raise ForecastRejected("forecast batch health mismatch")
+            age_ns = now_mono_ns - request.mono_ns
+            if age_ns < 0 or age_ns > request_max_age_ms * 1_000_000:
+                raise ForecastRejected("forecast batch is stale")
+            self._prune_locked(now_ns, now_mono_ns)
+            records = []
+            for forecast_id in expected_ids:
+                item = self._items.get(forecast_id)
+                if item is None:
+                    raise ForecastRejected("operational batch is incomplete")
+                if now_ns >= item.valid_until_ns or now_mono_ns >= item.valid_until_mono_ns:
+                    raise ForecastRejected("expired forecast")
+                if item.inference_policy is not inference_policy or item.max_path_length != max_path_length:
+                    raise ForecastRejected("mixed inference policies")
+                if item.input_digest != request.input_digest():
+                    raise ForecastRejected("operational batch digest mismatch")
+                if item.publication_timestamp_ns is None or item.publication_mono_ns is None:
+                    raise ForecastRejected("publication provenance missing")
+                if now_mono_ns - item.publication_mono_ns > request_max_age_ms * 1_000_000:
+                    raise ForecastRejected("forecast batch is stale")
+                records.append(item)
+            return tuple(records)
 
     def get(self, forecast_id: str, *, now_ns: int, now_mono_ns: int) -> Forecast | None:
         with self._lock:

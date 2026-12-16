@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from optionsbeta.storage.writer_authority import hold_writer
+
 
 @dataclass(frozen=True, slots=True)
 class ManifestEntry:
@@ -74,56 +76,57 @@ class ManifestStore:
 
     def publish(self, manifest: CommitManifest) -> None:
         """Atomically publish a full manifest snapshot (idempotent by content hash/key)."""
-        existing = self.load()
-        merged: dict[str, ManifestEntry] = {}
-        if existing is not None:
-            for entry in existing.entries:
+        with hold_writer(self._root):
+            existing = self.load()
+            merged: dict[str, ManifestEntry] = {}
+            if existing is not None:
+                for entry in existing.entries:
+                    merged[entry.object_key] = entry
+            for entry in manifest.entries:
+                prior = merged.get(entry.object_key)
+                if prior is not None:
+                    if (
+                        prior.checksum_sha256 != entry.checksum_sha256
+                        or prior.content_hash != entry.content_hash
+                        or prior.row_count != entry.row_count
+                    ):
+                        raise ValueError(
+                            f"duplicate object_key with conflicting identity: {entry.object_key}"
+                        )
+                    continue
+                # Also reject same content_hash under a different key (should not happen).
+                for other in merged.values():
+                    if other.content_hash and entry.content_hash and other.content_hash == entry.content_hash:
+                        if other.object_key != entry.object_key:
+                            raise ValueError("content_hash already committed under another key")
                 merged[entry.object_key] = entry
-        for entry in manifest.entries:
-            prior = merged.get(entry.object_key)
-            if prior is not None:
-                if (
-                    prior.checksum_sha256 != entry.checksum_sha256
-                    or prior.content_hash != entry.content_hash
-                    or prior.row_count != entry.row_count
-                ):
-                    raise ValueError(
-                        f"duplicate object_key with conflicting identity: {entry.object_key}"
-                    )
-                continue
-            # Also reject same content_hash under a different key (should not happen).
-            for other in merged.values():
-                if other.content_hash and entry.content_hash and other.content_hash == entry.content_hash:
-                    if other.object_key != entry.object_key:
-                        raise ValueError("content_hash already committed under another key")
-            merged[entry.object_key] = entry
-        final = CommitManifest(
-            manifest_id=manifest.manifest_id,
-            schema_version=manifest.schema_version,
-            entries=tuple(sorted(merged.values(), key=lambda item: item.object_key)),
-        )
-        self._root.mkdir(parents=True, exist_ok=True)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.dumps(final.to_dict(), sort_keys=True, indent=2).encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".manifest.",
-            suffix=".tmp",
-            dir=str(self._path.parent),
-        )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self._path)
-            dir_fd = os.open(str(self._path.parent), os.O_RDONLY)
+            final = CommitManifest(
+                manifest_id=manifest.manifest_id,
+                schema_version=manifest.schema_version,
+                entries=tuple(sorted(merged.values(), key=lambda item: item.object_key)),
+            )
+            self._root.mkdir(parents=True, exist_ok=True)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(final.to_dict(), sort_keys=True, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".manifest.",
+                suffix=".tmp",
+                dir=str(self._path.parent),
+            )
             try:
-                os.fsync(dir_fd)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self._path)
+                dir_fd = os.open(str(self._path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
             finally:
-                os.close(dir_fd)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
 
     def committed_paths(self, dataset: str | None = None) -> list[Path]:
         """Legacy helper — prefer LocalParquetPublisher.verified_paths for readers."""

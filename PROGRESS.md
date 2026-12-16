@@ -1,5 +1,370 @@
 # Project progress
 
+## December 16, 2026 — Phase 5 cumulative runtime reliability HOLD corrections submitted
+
+**Owner authorization:** resolve the cumulative runtime reliability findings in independent review [PR #13 comment 7779786898](https://github.com/heyronith/options/pull/13#issuecomment-7779786898). Investigate the intermittent storage-worker failure and capture actionable exception diagnostics. Serialize catalog, manifest, and Parquet publication. Complete remaining forecast-value provenance checks. Document and enforce the proposed CRR production eligibility restrictions, subject to owner approval. Run cumulative offline and weighted validation. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
+
+This submission is not the independent production-engineering acceptance review. The author cannot count this record as that review. Owner structural-engine approval and owner approval of the CRR eligibility restriction remain required before merge.
+
+### Findings resolved in this correction
+
+1. The prior CI failure `worker_errors == 1` in `test_integrated_runtime_persists_rows_and_isolation` still has no captured underlying exception. Forty local repeats of that test before this correction did not reproduce the flake. The isolation test shares one `LocalParquetPublisher` and `RightsFence` across two `AnalyticsTap` workers. AnalyticsTap now records bounded worker exception type, message, and traceback, and the isolation assertions include that summary. This record does not claim the shared-writer race was the proven root cause of the CI failure.
+2. Background seal, catalog persistence, budget checks, dedup, identity, manifest, and Parquet commits for one storage root now run under a process-local reentrant writer authority. Catalog persist/register/flush is serialized on the catalog. Owner-loop enqueue reads an immutable catalog snapshot and does not acquire the writer fence. Nested same-thread acquires are allowed; concurrent threads for the same root are serialized.
+3. Deterministic overlapping disjoint and duplicate publication tests wait on a barrier, then require both commits or idempotent identity, catalog seals, checksums, close/drain, and concurrent writer occupancy of 1. The targeted isolation/concurrency tests were repeated locally.
+4. Publication binds scenario numeric spot/IV to the exact Kronos/Chronos source quantiles. Expected horizons, model names, inference policy, and max path length are bound to the revalidated request and operational forecast config, not solely to self-declared batch metadata.
+5. CRR remains the intended engine for supported physically settled 100-multiplier American contracts. V1 trade eligibility fail-closes on any scheduled cash ex-date during remaining contractual life. A known empty schedule is allowed. Unknown schedules remain rejected. Nonempty discrete-schedule CRR marks remain diagnostic/reference only. This is a scope restriction pending owner approval, not a temporary algorithm replacement. The accepted Vega, admission, and lifecycle behavior is unchanged.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 302 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 311 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+pre-correction local isolation repeats: 40/40 passed
+post-correction isolation + writer-authority repeats: 20/20 passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+No new numerical, model, or capacity sweep was run. Previously reported 32-bar `8/8/8` and 256-bar `2/2/2` repeats remain capacity evidence, not certification. Carry-forward gates remain owner enqueue tail, real health/as-of, actual dividend-approximation validation, and real predictive/live gates.
+
+Independent Phase 5 production-engineering acceptance is requested for this correction head. Do not merge. G1, real-data accuracy, real persistence, real-money execution, and Phase 6 remain deferred.
+
+## December 16, 2026 — Phase 5 final targeted HOLD corrections submitted
+
+**Owner authorization:** proceed with the remaining Phase 5 corrections in independent review [PR #13 comment 7774890788](https://github.com/heyronith/options/pull/13#issuecomment-7774890788). Complete the remaining atomic publication, freshness, and forecast-identity corrections. Retain previously accepted functionality. Preserve the two-second freshness gate and existing risk controls. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
+
+This submission is not the independent production-engineering acceptance review. The author cannot count this record as that review. The remaining-calendar CRR American engine remains a candidate for the scoped V1 universe pending independent acceptance. Owner structural-engine approval is still required before merge. This correction does not authorize live orders, real persistence, or a production-acceptance claim of executable currency.
+
+### Final targeted HOLD findings resolved in this correction
+
+1. `PricingRegistry.publish` still holds the shared health lock. After the final forecast revalidation callback it resamples the paired clock, rechecks current health, and runs `_fresh` against the returned immutable forecasts and the new time. It does not invoke another expensive revalidation callback before stamp/commit. Deterministic tests advance the replay clock only during that final revalidation past the 2 s gate or `decision_end` and require no consumable publication.
+2. The same final commit validation uses the returned exact forecast records. Scenario horizons must match the expected set and complete 3x3 grid. Each scenario must carry the Kronos underlying-close and Chronos IV source IDs for that horizon. Each comparison must bind the Chronos observed-mid record’s target, model, contract, horizon, and premium. Membership of a wrong in-batch forecast ID is rejected. The model validator rejects a valid batch that omits a whole expected horizon.
+3. CRR remains the accepted remaining-calendar American candidate for V1 synthetic evaluation: 0DTE remaining contractual time, escrowed discrete-dividend approximation, lattice delta/gamma/theta, and nullable unstable Vega. Unsupported conditions fail closed: non-American CRR exercise, negative or non-finite rate, unknown dividends, double-counted yield/schedule, non-physical settlement, and multiplier other than 100. These checks do not change the accepted Vega algorithm. QuantLib date-level American remains reference-only. Theoretical marks are not executable bid/ask.
+
+### Scope retained
+
+Accepted Vega, occupancy cap 2 at 256 bars, deadline-aware admission, diagnostic-invalid storage, worker lifecycle fencing, lattice Gamma, and the 2 s gate are unchanged. No new numerical, model, or capacity sweep was run for the unchanged algorithm. Previously reported repeats remain the capacity evidence: 32-bar fully valid `8/8/8` and 256-bar fully valid `2/2/2` on the submitted narrowed-HOLD measurement, with earlier same-session variability and a 256-bar owner enqueue p95 of `212.919 ms`. Those figures are not capacity or hot-path certification. Carry-forward gates remain owner enqueue tail, real health/as-of, actual dividend-approximation validation, and real predictive/live gates.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 294 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 303 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 production-engineering acceptance is requested for this focused correction head. Do not merge. G1, real-data accuracy, real persistence, real-money execution, and Phase 6 remain deferred.
+
+## December 16, 2026 — Phase 5 narrowed HOLD corrections submitted
+
+
+**Owner authorization:** resolve the three remaining findings in independent Phase 5 narrowed HOLD [PR #13 comment 7773644569](https://github.com/heyronith/options/pull/13#issuecomment-7773644569). Preserve existing dependencies, models, risk limits, and the two-second freshness gate. Do not reopen the accepted Gamma or worker-lifecycle work. **No merge, G1 investigation, real-data persistence, live trading, or Phase 6.**
+
+This submission is not the independent acceptance review. The author cannot count this record as that review. The remaining-calendar CRR American engine is still a candidate pending independent acceptance. Owner approval is required before any merge of that structural engine change.
+
+### Narrowed HOLD findings resolved in this correction
+
+1. CRR Vega no longer uses `max(0.01, 0.5*vol)`. Production Vega is a convergence-controlled local bump/reprice over `{0.02, 0.01, 0.005}` with the actual two-sided denominator. Near the IV boundary it uses a one-sided derivative. The first successive pair that agrees within `max(2e-6, 0.05 * scale)` is accepted; otherwise Vega is null. Rho uses a `0.001` rate bump with the actual denominator, one-sided near a zero rate. `price_crr_american` builds the CRR tree once for NPV and lattice delta/gamma/theta. Non-ATM 0DTE call cases are checked against the analytical BSM local Vega with absolute and relative tolerances. American-put Vega is checked against the independent lattice, not BSM. The previous oversized 200-step S=98 Vega `0.246725848512` and S=95 Vega `0.000440349904` are rejected by those tests.
+2. A valid `PricingBatch` with scenarios now requires a complete scenario-price set, the exact 3x3 grid on every present horizon, a comparison for every horizon, joined median scenario inputs, matching structural median marks, direct Chronos premium, and direct forecast identity in `forecast_ids`. Production `PricingRegistry.publish` requires forecast revalidation, resamples the authoritative clock immediately before commit, and stores invalid batches as diagnostic-only records. Consumable `get`/`snapshot` still return only valid publications.
+3. Occupancy admission remains configured at 8. At 256 context bars the worker applies a provisional conservative occupancy cap of 2. Admission also requires remaining request deadline to cover `service_estimate * (occupied + 1)`, using a 250 ms floor at 32 bars and a 700 ms floor at 256 bars, raised by recent p95 service time when that is larger. The queue is ranked by remaining deadline, then `request_id`. Ranking does not enable trades. The 2 s freshness gate is unchanged. These occupancy caps are a documented smaller operational envelope, not 8/8 capacity.
+
+### Vega evidence
+
+No-dividend remaining-calendar 0DTE, `K=100`, `T=0.0015962709284627093`, `r=0.05`, `σ=0.25`:
+
+| Spot | Analytical local Vega | CRR 200 / 400 / 800 |
+|---|---|---|
+| 98 | 0.207349668506 | 0.209243270111 / 0.209611970716 / 0.208077242792 |
+| 95 | 0.000003038189 | 0.000002651882 / 0.000003137095 / 0.000003320215 |
+| 102 | 0.221986954069 | 0.222605952245 / 0.219323335437 / 0.221047902128 |
+| 100 | 1.593774065740 | 1.591783009031 / 1.592778177113 / 1.593275997172 |
+
+American put S=98 0DTE CRR 200-step Vega `0.176431184965` vs European BSM `0.207349668506`; the lattice is the American oracle. IV `0.004` 200-step Vega is null. ATM multi-day remaining-calendar `T=0.01255517503805175` analytical Vega `4.467180326813`; CRR 100/200/400/800 Vega `4.456024481862` / `4.461597833519` / `4.464387183893` / `4.465782520594`. These are engineering checks, not exact American derivative claims.
+
+### Measured synthetic evidence
+
+`scripts/benchmark_pricing_pipeline.py`, queued forecast and pricing workers, owner heartbeat, advancing wall clock, unchanged 2 s gate, fully valid publications only, three repeats per context. Capacity is not certified from one run.
+
+Final submitted repeats:
+
+| Context | Fully valid publications | Admitted | Unique admission rejections | Peak occupancy | Owner enqueue p50 | Pricing p50 |
+|---|---|---|---|---|---|---|
+| 32 | 8 / 8 / 8 | 8 / 8 / 8 | 0 / 0 / 0 | 2 / 2 / 1 | 0.224 / 0.288 / 0.238 ms | 207.71 / 202.52 / 214.44 ms |
+| 256 | 2 / 2 / 2 | 2 / 2 / 2 | 5 / 6 / 6 | 1 / 1 / 1 | 2.176 / 4.354 / 2.729 ms | 570.61 / 424.73 / 470.55 ms |
+
+32-bar terminal outcomes on these three runs were all `published_fully_valid`. Request ages were about `1790.17`, `1939.13`, and `1819.24 ms`. 256-bar fully valid ages were about `1607.44`, `1627.50`, and `1328.54 ms`. 256-bar remaining contracts fail closed as deadline-uncoverable or stale; one 256-bar run left one forecast-unready request `not_enqueued`. Owner enqueue p95 on 256-bar run 2 was `212.919 ms`. RSS was about 975–983 MB. Same-session earlier repeats, before occupancy instrumentation, were not identical: 32-bar fully valid included a 7, and 256-bar fully valid included a 3 after sequential rotation under the occupancy cap of 2. Observed conservative fully valid envelope is therefore not a single-run 8/8 or 2/8 certification. Configured occupancy 8 remains the default ceiling; the 256-bar operational cap stays 2 until repeated measurements establish a higher safe cap.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 289 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 298 passed, 2 skipped (live R2)
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+# 3 repeats: 32-bar fully valid 8/8/8; 256-bar fully valid 2/2/2 inside the unchanged 2 s gate; not a capacity certification
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 acceptance is requested for this narrowed HOLD correction head. Do not merge. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
+## December 16, 2026 — Phase 5 re-review HOLD corrections submitted
+
+**Owner authorization:** resolve the targeted findings in independent Phase 5 re-review HOLD [PR #13 comment 7772915659](https://github.com/heyronith/options/pull/13#issuecomment-7772915659). Preserve the two-second freshness gate, existing dependencies, risk limits, model selection, and disabled defaults. **No merge, G1 investigation, real-data persistence, live trading, or Phase 6.**
+
+This submission is not the independent re-review. The author cannot count this record as that review. The remaining-calendar CRR American engine is still a candidate pending independent acceptance. Owner approval is required before any merge of that structural engine change.
+
+### Re-review HOLD findings resolved in this correction
+
+1. CRR production Greeks no longer use the `$0.01` spot bump. Delta and gamma are taken from the first and second CRR layers. Theta uses one remaining-calendar CRR step and is null when that step would price at or after `decision_end`. Vega and rho use a documented 0.01 / 0.001 reprice. Unsupported Greeks are null. The independent reference for the no-dividend ATM remaining-calendar fixture is analytical BSM; a separate test-only CRR lattice is the oracle for production lattice values and the dividend/early-exercise cases. Grid sweep is 100/200/400/800 for call/put, 0DTE, near `decision_end`, off-grid ex-date, and near-exercise discrete dividends. Discrete dividends remain an escrowed approximation: prepaid remaining cash is added back on pre-ex nodes. Off-grid ex-dates sit on the enclosing CRR step. That is not exact dividend or early-exercise dynamics.
+2. Pricing-worker admission, close, failure, and commit checks share one worker lock. Terminal failure discards queued work and stops further compute/publish. Inflight payload bytes stay reserved until `finally`. Cached pricing batches are cleared on close or fail-closed. Deterministic tests cover close racing admission/commit and fail-closed after the configured consecutive-failure bound.
+3. `PricingRegistry` samples the authoritative paired clock inside the shared health lock at commit and read. Caller stamps are not trusted. Negative request age, future publication stamps, `decision_end`, contractual expiry, and earliest forecast expiry hide or reject the batch. Commit revalidates the complete expected forecast set. `PricingBatch.valid` requires every required scenario and comparison mark, or an explicit invalid status with matching scenario IDs/count/target. Input identity binds contract terms, observed spot/IV, rate, dividend values/schedule, CRR steps, engine policy, and forecast path policy. `batch_id` is that identity.
+4. A known empty discrete dividend schedule keeps `dividend_schedule_kind=discrete_schedule` and still prices the European comparison with yield 0. Non-empty discrete schedules still omit that comparison. The empty-BASE path is tested end-to-end through the worker.
+5. The queued benchmark now counts only fully valid publications: valid base, every scenario mark, every structural comparison, matching scenario count. Occupancy admission remains 8. That ceiling is not 256-bar admission feasibility. The 2 s gate is unchanged.
+
+### Measured synthetic evidence
+
+No-dividend ATM remaining-calendar fixture, `S=K=100`, `T=0.01255517503805175`, `r=0.05`, `σ=0.25`: analytical BSM gamma `0.142321562647`. Production 200-step lattice gamma `0.1428586364426442`. Grid 100/200/400/800 gamma `0.14340136261082712` / `0.1428586364426442` / `0.1425893985707295` / `0.142455306055902`. 0DTE remaining-calendar 200-step gamma `0.40088002587417315` against analytical `0.3993743260799058`. Near `decision_end` at 60 s remaining, lattice theta is null because one CRR step would cross eligibility. Escrowed off-grid `$1` dividend 200-step NPV `0.7064739786528252`. These are engineering checks, not exact American derivative claims.
+
+`scripts/benchmark_pricing_pipeline.py`, queued forecast and pricing workers, owner heartbeat, advancing wall clock, unchanged 2 s gate, fully valid publications only:
+
+| Context | Forecast completed/stale-fenced | Fully valid publications inside 2 s | Pricing p50 | Queue wait p50 | RSS |
+|---|---|---|---|---|---|
+| 32 | 8 / 0 | 7 | 171.84 ms | 11.10 ms | 1046 MB |
+| 256 | 4 / 5 | 2 | 530.42 ms | 8.80 ms | 1046 MB |
+
+32-bar terminal outcomes: 7 `published_fully_valid`, 1 `queued_without_fully_valid_publication`. Those 7 ages were about `1778.22 ms`. 256-bar terminal outcomes: 2 `published_fully_valid`, 1 `queued_without_fully_valid_publication`, 5 `not_enqueued`; one later pricing job failed closed as stale. 256-bar fully valid ages were about `1537.21 ms`. Occupancy admission remains 8; measured conservative fully valid 256-bar capacity on this run is 2, not 8. This is this machine’s synthetic engineering measurement after the Greek/publication corrections, not a capacity certification. The previous 4/8 figure used incomplete validity and is not guaranteed capacity.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 286 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 295 passed, 2 skipped (live R2)
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+# 32-bar fully valid queued publications 7/8; 256-bar fully valid queued publications 2/8 inside the unchanged 2 s gate
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 re-review is requested for this HOLD correction head. Do not merge. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
+## December 15, 2026 — Phase 5 HOLD corrections submitted for independent re-review
+
+**Owner authorization:** resolve all findings in independent Phase 5 HOLD [PR #13 comment 7760431755](https://github.com/heyronith/options/pull/13#issuecomment-7760431755). Preserve risk limits, models, resource constraints, and disabled defaults. **No further G1 investigation, real-data persistence, live trading, merge, or Phase 6.**
+
+This submission is not the independent re-review. The author cannot count this record as that review.
+
+### HOLD findings resolved in this correction
+
+1. Pricing publication is an immutable `PricingBatch` with request/forecast IDs, contract terms, observed spot/IV provenance, assumption versions, compute/publication stamps, request monotonic stamp, and health epoch/generation/run/domain/revision. `PricingRegistry` shares the owner health fence, rechecks health and the 2 s gate at commit and read, invalidates on health change or shutdown, and does not expose an unguarded mutable result deque. Observed spot/IV are bound to the same cutoff, underlying, and contract. A commit-hook interleaving test changes health between validation and commit and requires fail-closed publication.
+2. `PricingUnavailable` and unexpected worker exceptions are supervised. Consecutive failures fail closed after the configured bound. Queue occupancy counts inflight work and full payload bytes. Close drains the queue, blocks admission, and does not publish after stop. Recovery after a single library failure is tested; the worker thread stays alive.
+3. American intraday maturity is handled by an in-repo CRR engine on remaining-calendar Actual365Fixed T, including nights, weekends, and 0DTE remaining contractual time. QuantLib 1.44 date-level American remains labeled reference evidence. QuantLib 0DTE still fails closed. Library pins, wheel build, and the remaining-calendar maturity convention are unchanged. This architectural choice is submitted for independent review.
+4. Base structural marks are published separately from horizon-specific median-spot/median-IV scenario comparisons at the matching Chronos target. Comparisons carry scenario inputs, target timestamp, and direct forecast identity. No averaging or probability weights. Known empty discrete schedules keep their kind and version. Unknown schedules still fail closed. Unsupported or out-of-maturity dividends are rejected. Worker scenario valuation after the last ex-date uses the remaining schedule at that target.
+5. Cumulative validation uses the actual queued forecast and pricing workers while the owner runtime stays alive, republishes heartbeat health, and continues risk-bus activity. The worker clock advances with wall monotonic time so the 2 s gate is real. Tests no longer stop the runtime and call `price_request` serially.
+6. Measured 256-bar 8-contract queued admission under the unchanged 2 s gate: **4** complete valid published batches. Excess contracts fail closed as stale. The 2 s gate was not widened. 32-bar 8-contract queued publication remained 8/8. These are this machine’s synthetic engineering measurements, not capacity certification.
+
+### American solution, alternatives, tradeoffs
+
+Chosen: keep OpenGreeks 0.2.0 and QuantLib 1.44; keep Actual365Fixed remaining-calendar economic maturity; add CRR American structural pricing on that exact remaining time; fence QuantLib date-level American as reference only.
+
+Alternatives not taken, because they would switch library/build or change the maturity convention without separate owner approval:
+
+- rebuild QuantLib with intraday Date support
+- treat date-level QuantLib as the structural American mark
+- fail closed all same-calendar-day American prices, including remaining overnight contractual time
+- substitute a European formula for American contracts
+
+Tradeoff: CRR is an in-repo tree, not a vendor American engine. Date-level QuantLib numbers remain useful reference evidence and are not claimed as intraday-faithful structural marks. Theoretical marks remain non-executable.
+
+Measured synthetic ATM American, valuation 2026-12-14 10:00 ET, contractual expiry 2026-12-18 23:59 ET, `r=0.05`, `σ=0.25`, zero yield: CRR 200-step NPV `1.147411322952577`. Grid 100/200/400: `1.1460171937900563` / `1.147411322952577` / `1.148109056548645`. CRR delta/gamma/theta-year/vega/rho: `0.5145066214116034` / `5.631112838437868` / `-46.93677627625341` / `4.461599862075616` / `0.631566117865745`. Independent CRR spot/vol/rate bumps match delta within the recorded test tolerance. CRR 0DTE remaining-calendar T `0.001596270928462709284627092846` priced `0.40196501197372764`. QuantLib date-level reference on the multi-day fixture remains NPV `1.0714969342712122` with unchanged date-level T across a 60 s same-day valuation advance. Same-day CRR T and NPV change.
+
+### Cumulative queued measurements
+
+Weighted freeze→forecast→queued price, 32 bars, one contract, owner loop alive: 45 forecasts, 45 unweighted scenarios, forecast inference `124.53 ms` on the warmed diagnostic run and `221.60 ms` request age at publication on the cleaned run, full-batch price `102.37 ms`, queue wait `5.45 ms`, owner enqueue+bus p50 `0.03 ms` / p99 `1.77 ms`, heartbeat count `17`, runtime `ready` at publication, RSS `1029.53 MB`. Observed spot was the synthetic runtime bid `1` against strike `100`; the bound theoretical mark was `0.0`. That mark is not an executable bid/ask.
+
+`scripts/benchmark_pricing_pipeline.py`, queued forecast and pricing workers, owner heartbeat, advancing wall clock, 2 s handoff/publication gate, warm models before the as-of clock:
+
+| Context | Forecast completed/stale-fenced | Complete valid batches inside 2 s | Pricing p50 | Queue wait p50 | RSS |
+|---|---|---|---|---|---|
+| 32 | 8 / 0 | 8 | 153.06 ms | 8.84 ms | 1015 MB |
+| 256 | 6 / 3 | 4 | 384.46 ms | 8.67 ms | 1048 MB |
+
+256-bar 8-contract queued pricing did **not** keep all contracts inside the 2 s gate. Peak complete valid batches were 4, with request age about `1764.82 ms`. One later pricing job failed closed as stale. Forecast stale-fenced count includes work still in flight when the measurement window ended. Occupancy admission remains 8; the 2 s freshness gate is the fail-closed bound for excess 256-bar work. Proposed architecture latency targets remain unmeasured as targets.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 282 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 291 passed, 2 skipped (live R2)
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+# 32-bar queued complete valid batches 8/8; 256-bar queued complete valid batches 4/8 inside the unchanged 2 s gate
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 re-review is requested for the HOLD correction head. Do not merge. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
+## December 15, 2026 — Phase 5 5A–5H submitted for independent acceptance
+
+**Owner authorization:** accept independent Phase 5 plan review [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378); merge PR #12 at exact accepted head `acfb4b7185e41903542f248270829b538bf91c28`; implement 5A–5H with the review clarifications; authorize pinned OpenGreeks/QuantLib installs; complete numerical, Greek, American/dividend, intraday time, joint-scenario, and cumulative benchmark validation; submit for independent Phase 5 acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 6.**
+
+### Plan merge
+
+PR #12 merged at `0aef8510b83440b1d87cdeab3e93f58567b10808`. Merge parents are `0c50618` and accepted plan head `acfb4b7`. Implementation is on `phase-05-pricing`. Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, Kronos-mini / Chronos-2, and `pricing.risk_free_rate=null`.
+
+### Binding review clarifications implemented
+
+1. Economic maturity uses Actual365Fixed remaining **calendar** nanoseconds, including nights/weekends. `decision_end_ns` is a trading/repricing eligibility boundary, not contractual maturity. No price at or after `decision_end`. Remaining-session time is a labeled proxy, not the year fraction.
+2. QuantLib Python 1.44 wheel: `ql.Date(14, 12, 2026, 10, 0, 0)` raises `QuantLib was not compiled with intraday support`. Same-calendar-day American 0DTE fails closed. Multi-day American uses QuantLib date-level Actual365Fixed and persists independent remaining-calendar T separately. European OpenGreeks is comparison only and is not substituted for American contracts.
+3. Inference identity now versions `single_horizon_v1` vs `operational_max_path_v1` and max path length. Mixed-policy registry publication fails closed. Operational worker publishes an atomic complete batch. Pricing handoff requires the exact expected model/target/horizon/contract/policy set, same run/domain/health epoch/cutoff, and actual monotonic freshness at handoff and publication. Compute, reuse, and publication stamps are stored separately. Weighted committed replay uses the operational 15-step worker path.
+4. Joint scenarios are an unweighted 3×3 spot/IV cross-grid at the actual shared target timestamp. Scenario prices use remaining economic maturity and the remaining dated dividend schedule at the target. Direct Chronos observed-mid stays a separate comparison. No probability weights, averaging, or invented bid/ask. Queue item/byte bounds, scenario-count bound, and a bounded result cache are configured.
+5. Pins/licenses/ARM64 wheels installed and measured locally. CI has a pricing-enabled offline lane. Default pricing stays off.
+
+### Pins and install
+
+```text
+uv lock --python 3.12.13
+uv sync --extra dev --extra storage --extra forecast --extra pricing --locked
+```
+
+Observed local CPython 3.12.13 ARM64:
+
+| Package | Version | License | Wheel | SHA-256 |
+|---|---|---|---|---|
+| opengreeks | 0.2.0 | MIT | `opengreeks-0.2.0-cp39-abi3-macosx_11_0_arm64.whl` | `7379af064ace12513a9a945ea8757e5a2fe231f6b77abf175994f2353a457b8e` |
+| QuantLib | 1.44 | BSD-3-Clause | `quantlib-1.44-cp39-abi3-macosx_11_0_arm64.whl` | `202a97b6363718d4dcb6b0e5727a9f6c309ddeafb1a1d02f3e1d30060f187da3` |
+
+Linux CI wheels are also locked: OpenGreeks manylinux x86_64 `bb832b3bfeaa89d9b4bd698d738d44a69eff1e7006ee84ec9cc49f3cd3d8bd21`; QuantLib manylinux x86_64 `60394d8c7f39a9c84a96da509c099e5f84fee50bf6b660fcf9515703fa4abb9b`. See [config/pricing_pins.yaml](config/pricing_pins.yaml).
+
+### Measured numerical evidence (synthetic; not vendor claims)
+
+Independent Hull-style call `S=42,K=40,T=0.5,r=0.10,σ=0.20,q=0`: `4.759422392871535`. OpenGreeks matched the independent remaining-calendar European reference and converted Greeks on the synthetic multi-day fixture: delta `0.5145247555484618`, raw vega `4.46718032681304`, raw theta/year `-46.99067174347016`.
+
+American FD ATM call, valuation 2026-12-14 10:00 ET, contractual expiry 2026-12-18 23:59 ET, `r=0.05`, `σ=0.25`, zero yield: NPV `1.0714969342712122`. Grid 50/200/400: `1.0732723644057047` / `1.0714969342712122` / `1.0714109071374422`; `|200-400|=8.60e-05`. Same-date QuantLib European analytic comparison is within `0.01`. OpenGreeks remaining-calendar European mark on the same inputs was `1.1488072307276715` because remaining-calendar T `0.01255517503805175` differs from QuantLib date-level T `0.010958904109589041`. Remaining-session proxy T is `0.000684931506849315`. American FD delta/gamma/theta: `0.5136419199091768` / `0.1523678219693681` / `-53.51014069946035`. American vega/rho from documented bump-and-reprice: `4.1743599996513225` / `0.5511642751754309`. Independent American spot/vol/rate bumps match those delta/gamma/vega/rho signs and values within recorded test tolerances. Deep ITM American put remains at least the same-date QuantLib European put. Discrete `$1` dividend on 2026-12-16 lowered the American call. Scenario remaining-schedule drops a dividend whose ex-time is after cutoff and before the 60 s target. Near-zero IV `0.0001` prices on both engines. 0DTE American raised `QuantLib American 0DTE/intraday remaining time is unsupported`.
+
+### Cumulative / pipeline measurements
+
+Weighted freeze→forecast→price, 32 bars, one contract: 45 forecasts, 45 unweighted scenarios, full-batch price `61.58 ms`, owner enqueue+bus `2.95 ms`, RSS `1097.67 MB`, theoretical mark `1.5312368840120636`. Kronos-mini MPS + Chronos-2 MPS. Structural mark and direct Chronos observed-mid remain separate.
+
+`scripts/benchmark_pricing_pipeline.py`, 8-contract refresh, 2 s handoff and publication gate, scenario NPV without per-scenario Greek bumps; base mark still computes Greeks:
+
+| Context | Forecast batch | Forecast completed/stale | Pricing n / stale | Pricing p50 | RSS |
+|---|---|---|---|---|---|
+| 32 | 420.06 ms | 8 / 0 | 8 / 0 | 115.25 ms | 1045 MB |
+| 256 | 670.77 ms | 8 / 0 | 2 / 6 | 542.86 ms | 1047 MB |
+
+256-bar 8-contract full scenario pricing did **not** keep all contracts inside the 2 s handoff/publication gate. That is a measured capacity limit, not a certification. Proposed architecture latency targets remain unmeasured as targets. These numbers are this submission’s local measurement, not a capacity claim.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 276 passed, 11 skipped (9 weighted + 2 live R2)
+weighted local suite including operational replay and freeze→forecast→price
+# 285 passed, 2 skipped (live R2)
+index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+### CI follow-up
+
+PR #13 head `de87116` failed GitHub Actions `validate` on Linux: `test_router_fail_closed_without_rate_or_dividends` compared `contract_theoretical_price` to a float-roundtripped `theoretical_price * 100`. Persisted contract money is now Decimal multiplier scaling of the persisted per-share mark. Follow-up local offline suite: 276 passed, 11 skipped.
+
+Independent Phase 5 acceptance is requested. This implementation is not that review. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
 ## December 15, 2026 — Phase 4 merged; Phase 5 pricing/scenario plan submitted
 
 **Owner authorization:** accept independent Phase 4 review [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889); merge PR #10 at exact accepted head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09`; mark Phase 4 synthetic engineering complete; prepare the Phase 5 OpenGreeks / QuantLib / pricing / Greeks / joint-scenario plan; incorporate review carry-forwards; preserve cumulative integration validation; submit the Phase 5 plan for independent review **before** implementation. **G1 and real-data accuracy remain deferred. No real-data persistence or live trading.**

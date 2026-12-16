@@ -1,0 +1,16 @@
+# Pinned Phase 5 pricing artifacts. Wheels are installed only via the pricing extra.
+opengreeks: "0.2.0"
+opengreeks_license: MIT
+opengreeks_source_head_observed: 844f3175cf72ef228ae880cc86e936344161339b
+quantlib: "1.44"
+quantlib_license: BSD-3-Clause
+quantlib_tag_commit: ab4cb476d35f7275834bc05b47d1324403d1823b
+wheels:
+  opengreeks-0.2.0-cp39-abi3-macosx_11_0_arm64.whl: 7379af064ace12513a9a945ea8757e5a2fe231f6b77abf175994f2353a457b8e
+  quantlib-1.44-cp39-abi3-macosx_11_0_arm64.whl: 202a97b6363718d4dcb6b0e5727a9f6c309ddeafb1a1d02f3e1d30060f187da3
+  opengreeks-0.2.0-cp39-abi3-manylinux_2_28_x86_64.whl: bb832b3bfeaa89d9b4bd698d738d44a69eff1e7006ee84ec9cc49f3cd3d8bd21
+  quantlib-1.44-cp39-abi3-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl: 60394d8c7f39a9c84a96da509c099e5f84fee50bf6b660fcf9515703fa4abb9b
+notes:
+  - ARM64 hashes match the accepted Phase 5 plan discovery.
+  - Linux x86_64 hashes are recorded so CI can install locked wheels.
+  - QuantLib Python 1.44 wheels report no intraday Date support.

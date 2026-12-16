@@ -33,6 +33,11 @@ forecast = [
     "huggingface-hub==2.7.0",
     "tqdm==4.67.1",
 ]
+pricing = [
+    "opengreeks==0.2.0",
+    "QuantLib==1.44",
+    "numpy==2.5.5",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/optionsbeta"]

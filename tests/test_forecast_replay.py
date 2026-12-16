@@ -351,5 +351,62 @@ def test_reconstructed_live_model_outputs_match_all_horizons(tmp_path: Path) -> 
             assert live_px.quantile_values == replay_px.quantile_values
             assert live_iv.forecast_id == replay_iv.forecast_id
             assert live_px.forecast_id == replay_px.forecast_id
+            assert live_k.inference_policy.value == "single_horizon_v1"
+
+        from optionsbeta.core.clock import ReplayClock
+        from optionsbeta.intelligence.forecast_registry import ForecastRegistry
+        from optionsbeta.intelligence.forecast_tap import ForecastTap
+        from optionsbeta.intelligence.forecast_worker import ForecastWorker
+        from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
+
+        fence_health = ForecastHealthFence()
+        registry = ForecastRegistry(health=fence_health)
+        health = ForecastHealth(
+            epoch=live.health_epoch,
+            generation=live.generation,
+            stream_generation=live.stream_generation,
+            revision=live.revision,
+            clock_ok=True,
+            clock_domain=live.clock_domain,
+            run_id=live.run_id,
+            utc_ns=live.cutoff_ns,
+            mono_ns=live.mono_ns,
+        )
+        fence_health.publish(health)
+        worker = ForecastWorker(
+            config=config,
+            tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+            registry=registry,
+            health=fence_health,
+            kronos=kronos,
+            chronos=chronos,
+            clock=ReplayClock(live.cutoff_ns),
+        )
+        live_ops = worker.process_request(live)
+        replay_ops = worker.process_request(replayed)
+        assert [item.forecast_id for item in live_ops] == [item.forecast_id for item in replay_ops]
+        assert [item.predicted_point for item in live_ops] == [item.predicted_point for item in replay_ops]
+        assert all(item.inference_policy.value == "operational_max_path_v1" for item in live_ops)
+        assert all(item.max_path_length == 15 for item in live_ops)
+        single_ids = {
+            kronos.forecast(
+                live,
+                build_horizon_grid(
+                    cutoff_ns=live.cutoff_ns,
+                    candles=live.candles,
+                    horizon_seconds=60,
+                    interval_seconds=config.candle_interval_seconds,
+                    expiration_ns=live.option_expiration_ns,
+                ),
+                generated_ns=live.cutoff_ns,
+                generated_mono_ns=live.mono_ns,
+            ).forecast_id
+        }
+        operational_60 = [
+            item.forecast_id
+            for item in live_ops
+            if item.model_name == "Kronos-mini" and item.horizon_seconds == 60
+        ]
+        assert operational_60 and operational_60[0] not in single_ids
 
     asyncio.run(scenario())
