@@ -25,6 +25,8 @@ forecasting:
   kronos_model: Kronos-mini
   chronos_model: chronos-2
   inference_device: auto
+  kronos_device: null
+  chronos_device: null
   sample_count: 8
   kronos_temperature: 1.0
   kronos_top_p: 0.9

@@ -296,17 +296,13 @@ def test_fault_during_publication_does_not_commit_stale_snapshot() -> None:
     fence.publish(_health(request))
     started = threading.Event()
     release = threading.Event()
+    attempted: list[tuple[object, tuple]] = []
 
-    class Blocked:
-        def forecast(self, request, grid, *, generated_ns: int, generated_mono_ns: int):
-            started.set()
-            release.wait(timeout=2)
-            raise ForecastUnavailable("blocked")
-
-    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns), kronos=Blocked())
+    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns))
     original_publish = worker._publish
 
     def gated_publish(req, forecasts):
+        attempted.append((req, forecasts))
         started.set()
         release.wait(timeout=2)
         original_publish(req, forecasts)
@@ -315,13 +311,92 @@ def test_fault_during_publication_does_not_commit_stale_snapshot() -> None:
     worker.start()
     assert tap.try_enqueue(request) is ForecastTapResult.ACCEPTED
     assert started.wait(timeout=2)
+    assert attempted
+    assert attempted[0][1]
     fence.publish(_health(request, epoch=2, revision=2))
     release.set()
     deadline = time.time() + 3
     while worker.stats.stale_fenced < 1 and worker.stats.completed < 1 and time.time() < deadline:
         time.sleep(0.01)
     worker.close()
+    assert attempted
+    assert worker.stats.stale_fenced >= 1
     assert registry.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns) == ()
+
+
+def _contract_request(base, contract_id: str):
+    iv = tuple(
+        point.model_copy(update={"instrument_id": contract_id, "contract_id": contract_id})
+        for point in base.iv_series
+    )
+    premium = tuple(
+        point.model_copy(update={"instrument_id": contract_id, "contract_id": contract_id})
+        for point in base.premium_series
+    )
+    return base.model_copy(
+        update={
+            "request_id": f"{base.request_id}:{contract_id}",
+            "contract_id": contract_id,
+            "iv_series": iv,
+            "premium_series": premium,
+        }
+    )
+
+
+def test_underlying_kronos_pass_is_reused_across_contracts() -> None:
+    from optionsbeta.intelligence.baselines import baseline_forecasts
+    from optionsbeta.intelligence.forecast_types import TargetKind
+
+    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    tap = ForecastTap(max_items=4, max_bytes=1_000_000, max_request_bytes=1_000_000)
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    fence.publish(_health(request))
+
+    class CountingKronos:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def forecast_horizons(self, request, grids, *, generated_ns: int, generated_mono_ns: int):
+            self.calls += 1
+            closes = tuple(item.candle.close for item in request.candles)
+            outputs = []
+            for grid in grids:
+                base = baseline_forecasts(
+                    request,
+                    grid,
+                    target=TargetKind.UNDERLYING_CLOSE,
+                    values=closes,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                    instrument_id=request.symbol,
+                )[0]
+                outputs.append(
+                    base.model_copy(
+                        update={
+                            "model_name": "Kronos-mini",
+                            "model_revision": "reuse-test",
+                            "forecast_id": f"reuse-{grid.horizon_seconds}-{request.contract_id}",
+                        }
+                    )
+                )
+            return tuple(outputs)
+
+    kronos = CountingKronos()
+    worker = _worker(config, tap, registry, fence, ReplayClock(request.cutoff_ns), kronos=kronos)
+    first = worker.process_request(request)
+    second = worker.process_request(_contract_request(request, "SIM-OPT-2"))
+    assert kronos.calls == 1
+    assert worker.underlying_inferences == 1
+    assert worker.underlying_reuses == 1
+    original = [item for item in first if item.model_name == "Kronos-mini"]
+    reused = [item for item in second if item.model_name == "Kronos-mini"]
+    assert [item.predicted_point for item in original] == [item.predicted_point for item in reused]
+    assert {item.horizon_seconds for item in original} == set(config.horizons_seconds)
+    assert {item.contract_id for item in reused} == {"SIM-OPT-2"}
+    assert original[0].input_digest != reused[0].input_digest
+    assert original[0].forecast_id != reused[0].forecast_id
 
 
 def test_same_epoch_conflicting_health_is_rejected() -> None:

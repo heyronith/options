@@ -27,13 +27,24 @@ def test_pinned_weights_match_hashes() -> None:
     directories = require_local_weights(ROOT)
     assert directories["chronos_model"].is_dir()
     from optionsbeta.intelligence.candidates import CHRONOS_CANDIDATES, KRONOS_CANDIDATES
+    from optionsbeta.intelligence.errors import ForecastUnavailable
 
-    for name in KRONOS_CANDIDATES:
-        loaded = require_local_weights(ROOT, kronos_model=name)
-        assert loaded["kronos_model"].is_dir()
-    for name in CHRONOS_CANDIDATES:
-        loaded = require_local_weights(ROOT, chronos_model=name)
-        assert loaded["chronos_model"].is_dir()
+    for name, candidate in KRONOS_CANDIDATES.items():
+        model_dir = ROOT / "models" / candidate.model_dir
+        if model_dir.is_dir():
+            loaded = require_local_weights(ROOT, kronos_model=name)
+            assert loaded["kronos_model"].is_dir()
+        else:
+            with pytest.raises(ForecastUnavailable):
+                require_local_weights(ROOT, kronos_model=name)
+    for name, candidate in CHRONOS_CANDIDATES.items():
+        model_dir = ROOT / "models" / candidate.model_dir
+        if model_dir.is_dir():
+            loaded = require_local_weights(ROOT, chronos_model=name)
+            assert loaded["chronos_model"].is_dir()
+        else:
+            with pytest.raises(ForecastUnavailable):
+                require_local_weights(ROOT, chronos_model=name)
 
 
 def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
@@ -97,6 +108,45 @@ def test_missing_amount_rejected_without_proxy() -> None:
         engine.forecast(
             request, grid, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
         )
+
+
+def test_single_pass_multi_horizon_timestamps_and_repeat_consistency() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    request = synthetic_request()
+    kronos = KronosEngine(config, models_root=ROOT)
+    chronos = ChronosEngine(config, models_root=ROOT)
+    grids = tuple(
+        build_horizon_grid(
+            cutoff_ns=request.cutoff_ns,
+            candles=request.candles,
+            horizon_seconds=horizon,
+            interval_seconds=config.candle_interval_seconds,
+            expiration_ns=request.option_expiration_ns,
+        )
+        for horizon in config.horizons_seconds
+    )
+    first = kronos.forecast_horizons(
+        request, grids, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
+    second = kronos.forecast_horizons(
+        request, grids, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
+    assert {item.horizon_seconds for item in first} == set(config.horizons_seconds)
+    for left, right, grid in zip(first, second, grids, strict=True):
+        assert left.target_timestamp_ns == grid.target_timestamp_ns
+        assert left.forecast_id == right.forecast_id
+        assert abs(left.predicted_point - right.predicted_point) <= Decimal("0.05")
+        assert left.quantile_values[0] <= left.quantile_values[1] <= left.quantile_values[2]
+    iv = chronos.forecast_iv_horizons(
+        request, grids, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
+    premium = chronos.forecast_premium_horizons(
+        request, grids, generated_ns=request.cutoff_ns, generated_mono_ns=request.mono_ns
+    )
+    assert [item.target_timestamp_ns for item in iv] == [grid.target_timestamp_ns for grid in grids]
+    assert [item.target_timestamp_ns for item in premium] == [grid.target_timestamp_ns for grid in grids]
+    for item in (*iv, *premium):
+        assert item.quantile_values[0] <= item.quantile_values[1] <= item.quantile_values[2]
 
 
 def test_missing_iv_is_not_reconstructed() -> None:

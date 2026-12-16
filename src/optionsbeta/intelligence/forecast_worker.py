@@ -27,6 +27,11 @@ from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.intelligence.horizons import build_horizon_grid
 from optionsbeta.intelligence.kronos_engine import KronosEngine
 from optionsbeta.intelligence.leakage import reject_leaky_request
+from optionsbeta.intelligence.reuse import (
+    UnderlyingForecastCache,
+    rebind_underlying_forecasts,
+    underlying_cache_key,
+)
 
 
 @dataclass(slots=True)
@@ -68,6 +73,9 @@ class ForecastWorker:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forecast-infer")
         self._inflight: Future[tuple[Forecast, ...]] | None = None
         self._closed = False
+        self._underlying = UnderlyingForecastCache()
+        self.underlying_inferences = 0
+        self.underlying_reuses = 0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -100,16 +108,24 @@ class ForecastWorker:
         reject_leaky_request(request, min_context_bars=self._config.min_context_bars)
         outputs: list[Forecast] = []
         closes = underlying_closes(request)
-        for horizon in self._config.horizons_seconds:
-            grid = build_horizon_grid(
+        underlying_grids = tuple(
+            build_horizon_grid(
                 cutoff_ns=request.cutoff_ns,
                 candles=request.candles,
                 horizon_seconds=horizon,
                 interval_seconds=self._config.candle_interval_seconds,
             )
-            generated_ns = self._clock.utc_now_ns()
-            generated_mono_ns = self._clock.monotonic_ns()
-            outputs.extend(
+            for horizon in self._config.horizons_seconds
+        )
+        generated_ns = self._clock.utc_now_ns()
+        generated_mono_ns = self._clock.monotonic_ns()
+        cached = None
+        cache_key = underlying_cache_key(request)
+        if self._kronos is not None:
+            cached = self._underlying.get(cache_key)
+        underlying_outputs: list[Forecast] = []
+        for grid in underlying_grids:
+            underlying_outputs.extend(
                 baseline_forecasts(
                     request,
                     grid,
@@ -120,74 +136,199 @@ class ForecastWorker:
                     instrument_id=request.symbol,
                 )
             )
-            if self._kronos is not None:
-                outputs.append(
-                    self._kronos.forecast(
-                        request,
-                        grid,
-                        generated_ns=self._clock.utc_now_ns(),
-                        generated_mono_ns=self._clock.monotonic_ns(),
+        if self._kronos is not None:
+            if cached is not None:
+                self.underlying_reuses += 1
+                generated_ns = self._clock.utc_now_ns()
+                generated_mono_ns = self._clock.monotonic_ns()
+                underlying_outputs.extend(
+                    item.model_copy(
+                        update={
+                            "generated_timestamp_ns": generated_ns,
+                            "generated_mono_ns": generated_mono_ns,
+                        }
                     )
+                    for item in rebind_underlying_forecasts(cached, request)
                 )
-            if request.iv_series:
-                option_grid = build_horizon_grid(
+            else:
+                generated_ns = self._clock.utc_now_ns()
+                generated_mono_ns = self._clock.monotonic_ns()
+                kronos_outputs = self._kronos_horizons(
+                    request,
+                    underlying_grids,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                )
+                generated_ns = self._clock.utc_now_ns()
+                generated_mono_ns = self._clock.monotonic_ns()
+                kronos_outputs = tuple(
+                    item.model_copy(
+                        update={
+                            "generated_timestamp_ns": generated_ns,
+                            "generated_mono_ns": generated_mono_ns,
+                        }
+                    )
+                    for item in kronos_outputs
+                )
+                self._underlying.put(cache_key, kronos_outputs)
+                self.underlying_inferences += 1
+                underlying_outputs.extend(rebind_underlying_forecasts(kronos_outputs, request))
+        outputs.extend(underlying_outputs)
+        if request.iv_series:
+            option_grids = tuple(
+                build_horizon_grid(
                     cutoff_ns=request.cutoff_ns,
                     candles=request.candles,
                     horizon_seconds=horizon,
                     interval_seconds=self._config.candle_interval_seconds,
                     expiration_ns=request.option_expiration_ns,
                 )
-                iv_values = tuple(point.value for point in request.iv_series)
+                for horizon in self._config.horizons_seconds
+            )
+            iv_values = tuple(point.value for point in request.iv_series)
+            generated_ns = self._clock.utc_now_ns()
+            generated_mono_ns = self._clock.monotonic_ns()
+            for option_grid in option_grids:
                 outputs.extend(
                     baseline_forecasts(
                         request,
                         option_grid,
                         target=TargetKind.IMPLIED_VOLATILITY,
                         values=iv_values,
-                        generated_ns=self._clock.utc_now_ns(),
-                        generated_mono_ns=self._clock.monotonic_ns(),
+                        generated_ns=generated_ns,
+                        generated_mono_ns=generated_mono_ns,
                         instrument_id=request.contract_id or request.symbol,
                     )
                 )
-                if self._chronos is not None:
-                    outputs.append(
-                        self._chronos.forecast_iv(
-                            request,
-                            option_grid,
-                            generated_ns=self._clock.utc_now_ns(),
-                            generated_mono_ns=self._clock.monotonic_ns(),
-                        )
+            if self._chronos is not None:
+                iv_outputs = self._chronos_horizons(
+                    request,
+                    option_grids,
+                    target="iv",
+                    generated_ns=self._clock.utc_now_ns(),
+                    generated_mono_ns=self._clock.monotonic_ns(),
+                )
+                generated_ns = self._clock.utc_now_ns()
+                generated_mono_ns = self._clock.monotonic_ns()
+                outputs.extend(
+                    item.model_copy(
+                        update={
+                            "generated_timestamp_ns": generated_ns,
+                            "generated_mono_ns": generated_mono_ns,
+                        }
                     )
-            if request.premium_series:
-                option_grid = build_horizon_grid(
+                    for item in iv_outputs
+                )
+        if request.premium_series:
+            option_grids = tuple(
+                build_horizon_grid(
                     cutoff_ns=request.cutoff_ns,
                     candles=request.candles,
                     horizon_seconds=horizon,
                     interval_seconds=self._config.candle_interval_seconds,
                     expiration_ns=request.option_expiration_ns,
                 )
-                premium_values = tuple(point.value for point in request.premium_series)
+                for horizon in self._config.horizons_seconds
+            )
+            premium_values = tuple(point.value for point in request.premium_series)
+            generated_ns = self._clock.utc_now_ns()
+            generated_mono_ns = self._clock.monotonic_ns()
+            for option_grid in option_grids:
                 outputs.extend(
                     baseline_forecasts(
                         request,
                         option_grid,
                         target=TargetKind.OBSERVED_MID,
                         values=premium_values,
-                        generated_ns=self._clock.utc_now_ns(),
-                        generated_mono_ns=self._clock.monotonic_ns(),
+                        generated_ns=generated_ns,
+                        generated_mono_ns=generated_mono_ns,
                         instrument_id=request.contract_id or request.symbol,
                     )
                 )
-                if self._chronos is not None:
-                    outputs.append(
-                        self._chronos.forecast_premium(
-                            request,
-                            option_grid,
-                            generated_ns=self._clock.utc_now_ns(),
-                            generated_mono_ns=self._clock.monotonic_ns(),
-                        )
+            if self._chronos is not None:
+                premium_outputs = self._chronos_horizons(
+                    request,
+                    option_grids,
+                    target="premium",
+                    generated_ns=self._clock.utc_now_ns(),
+                    generated_mono_ns=self._clock.monotonic_ns(),
+                )
+                generated_ns = self._clock.utc_now_ns()
+                generated_mono_ns = self._clock.monotonic_ns()
+                outputs.extend(
+                    item.model_copy(
+                        update={
+                            "generated_timestamp_ns": generated_ns,
+                            "generated_mono_ns": generated_mono_ns,
+                        }
                     )
+                    for item in premium_outputs
+                )
         return tuple(outputs)
+
+    def _kronos_horizons(
+        self,
+        request: ForecastRequest,
+        grids: tuple,
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> tuple[Forecast, ...]:
+        if self._kronos is None:
+            return ()
+        multi = getattr(self._kronos, "forecast_horizons", None)
+        if callable(multi):
+            return tuple(
+                multi(
+                    request,
+                    grids,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                )
+            )
+        return tuple(
+            self._kronos.forecast(
+                request,
+                grid,
+                generated_ns=generated_ns,
+                generated_mono_ns=generated_mono_ns,
+            )
+            for grid in grids
+        )
+
+    def _chronos_horizons(
+        self,
+        request: ForecastRequest,
+        grids: tuple,
+        *,
+        target: str,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> tuple[Forecast, ...]:
+        if self._chronos is None:
+            return ()
+        method_name = "forecast_iv_horizons" if target == "iv" else "forecast_premium_horizons"
+        fallback_name = "forecast_iv" if target == "iv" else "forecast_premium"
+        multi = getattr(self._chronos, method_name, None)
+        if callable(multi):
+            return tuple(
+                multi(
+                    request,
+                    grids,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                )
+            )
+        fallback = getattr(self._chronos, fallback_name)
+        return tuple(
+            fallback(
+                request,
+                grid,
+                generated_ns=generated_ns,
+                generated_mono_ns=generated_mono_ns,
+            )
+            for grid in grids
+        )
 
     def _current_health(self) -> ForecastHealth:
         health = self._health.snapshot()

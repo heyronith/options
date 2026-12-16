@@ -39,7 +39,7 @@ class KronosEngine:
             raise ForecastRejected("unsupported Kronos candidate")
         self._candidate = candidate
         self._config = config
-        self._device = resolve_device(config.inference_device)
+        self._device = resolve_device(config.kronos_inference_device())
         directories = require_local_weights(models_root, kronos_model=candidate.name)
         self._tokenizer = KronosTokenizer.from_pretrained(
             str(directories["kronos_tokenizer"]),
@@ -64,6 +64,11 @@ class KronosEngine:
     def device(self) -> str:
         return self._device
 
+    @property
+    def dtype(self) -> str:
+        parameter = next(self._model.parameters(), None)
+        return "unknown" if parameter is None else str(parameter.dtype).replace("torch.", "")
+
     def forecast(
         self,
         request: ForecastRequest,
@@ -72,6 +77,24 @@ class KronosEngine:
         generated_ns: int,
         generated_mono_ns: int,
     ) -> Forecast:
+        return self.forecast_horizons(
+            request,
+            (grid,),
+            generated_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
+        )[0]
+
+    def forecast_horizons(
+        self,
+        request: ForecastRequest,
+        grids: tuple[HorizonGrid, ...],
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> tuple[Forecast, ...]:
+        if not grids:
+            raise ForecastRejected("Kronos multi-horizon inference requires at least one grid")
+        max_grid = max(grids, key=lambda item: item.prediction_length)
         frame, amount_source = _prepare_frame(
             request, allow_amount_proxy=self._config.allow_amount_proxy
         )
@@ -79,7 +102,7 @@ class KronosEngine:
             [item.candle.start_ns for item in request.candles], unit="ns", utc=True
         ).tz_convert("America/New_York")
         y_timestamp = pd.to_datetime(
-            [stamp - 60_000_000_000 for stamp in grid.y_end_ns], unit="ns", utc=True
+            [stamp - 60_000_000_000 for stamp in max_grid.y_end_ns], unit="ns", utc=True
         ).tz_convert("America/New_York")
         started = time.perf_counter_ns()
         samples = _sample_paths(
@@ -87,14 +110,44 @@ class KronosEngine:
             frame,
             x_timestamp,
             y_timestamp,
-            pred_len=grid.prediction_length,
+            pred_len=max_grid.prediction_length,
             temperature=float(self._config.kronos_temperature),
             top_p=float(self._config.kronos_top_p),
             sample_count=self._config.sample_count,
             seed=self._config.seed,
         )
         latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
-        close_paths = samples[:, -1, 3]  # last horizon step, close column
+        if samples.shape[1] != max_grid.prediction_length:
+            raise ForecastUnavailable("Kronos prediction length mismatch")
+        outputs: list[Forecast] = []
+        for grid in grids:
+            if grid.y_end_ns != max_grid.y_end_ns[: grid.prediction_length]:
+                raise ForecastRejected("Kronos horizon grid is not a prefix of the max-horizon path")
+            close_paths = samples[:, grid.prediction_length - 1, 3]
+            outputs.append(
+                self._forecast_from_close_paths(
+                    request,
+                    grid,
+                    close_paths,
+                    amount_source=amount_source,
+                    latency_ms=latency_ms,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                )
+            )
+        return tuple(outputs)
+
+    def _forecast_from_close_paths(
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        close_paths: np.ndarray,
+        *,
+        amount_source: AmountSource,
+        latency_ms: Decimal,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> Forecast:
         if not np.isfinite(close_paths).all():
             raise ForecastUnavailable("Kronos produced non-finite close samples")
         if np.any(close_paths < 0):
@@ -112,6 +165,8 @@ class KronosEngine:
             )
             median = quantile_values[1]
             kind = QuantileKind.UNCALIBRATED_EMPIRICAL
+            if not (quantile_values[0] <= quantile_values[1] <= quantile_values[2]):
+                raise ForecastUnavailable("Kronos quantile order invalid")
         return Forecast(
             forecast_id=forecast_identity(
                 model_name=self._candidate.name,

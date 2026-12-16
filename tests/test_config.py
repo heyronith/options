@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from optionsbeta.config import (
     ConfigurationError,
     ForecastingConfig,
+    InferenceDevice,
     OperatingMode,
     UniverseConfig,
     load_config,
@@ -100,6 +101,18 @@ def test_tickers_are_normalized_before_duplicate_validation() -> None:
 def test_forecast_horizons_must_align_to_candle_interval() -> None:
     with pytest.raises(ValidationError, match="align to candle_interval_seconds"):
         ForecastingConfig(horizons_seconds=(30, 60), candle_interval_seconds=60)
+
+
+def test_per_engine_devices_inherit_and_allow_mixed_pairing() -> None:
+    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    assert config.kronos_device is None
+    assert config.chronos_device is None
+    assert config.kronos_inference_device() is config.inference_device
+    mixed = config.model_copy(
+        update={"kronos_device": InferenceDevice.MPS, "chronos_device": InferenceDevice.CPU}
+    )
+    assert mixed.kronos_inference_device() is InferenceDevice.MPS
+    assert mixed.chronos_inference_device() is InferenceDevice.CPU
 
 
 def test_duplicate_yaml_mapping_keys_are_rejected(tmp_path: Path) -> None:

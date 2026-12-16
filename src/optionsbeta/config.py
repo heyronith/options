@@ -165,6 +165,8 @@ class ForecastingConfig(StrictConfig):
     kronos_model: str = "Kronos-mini"
     chronos_model: str = "chronos-2"
     inference_device: InferenceDevice = InferenceDevice.AUTO
+    kronos_device: InferenceDevice | None = None
+    chronos_device: InferenceDevice | None = None
     sample_count: int = Field(default=8, ge=1, le=16)
     kronos_temperature: float = Field(default=1.0, gt=0)
     kronos_top_p: float = Field(default=0.9, gt=0, le=1)
@@ -199,6 +201,12 @@ class ForecastingConfig(StrictConfig):
         if self.chronos_model not in ALLOWED_CHRONOS_MODELS:
             raise ValueError("unsupported Chronos candidate")
         return self
+
+    def kronos_inference_device(self) -> InferenceDevice:
+        return self.inference_device if self.kronos_device is None else self.kronos_device
+
+    def chronos_inference_device(self) -> InferenceDevice:
+        return self.inference_device if self.chronos_device is None else self.chronos_device
 
 
 class RiskConfig(StrictConfig):

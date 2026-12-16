@@ -34,7 +34,7 @@ class ChronosEngine:
             raise ForecastRejected("unsupported Chronos candidate")
         self._candidate = candidate
         self._config = config
-        self._device = resolve_device(config.inference_device)
+        self._device = resolve_device(config.chronos_inference_device())
         directories = require_local_weights(models_root, chronos_model=candidate.name)
         if candidate.family == "chronos-2":
             from chronos import Chronos2Pipeline
@@ -58,6 +58,12 @@ class ChronosEngine:
     def device(self) -> str:
         return self._device
 
+    @property
+    def dtype(self) -> str:
+        model = getattr(self._pipeline, "model", None)
+        parameter = None if model is None else next(model.parameters(), None)
+        return "unknown" if parameter is None else str(parameter.dtype).replace("torch.", "")
+
     def forecast_iv(
         self,
         request: ForecastRequest,
@@ -66,17 +72,12 @@ class ChronosEngine:
         generated_ns: int,
         generated_mono_ns: int,
     ) -> Forecast:
-        if not request.iv_series:
-            raise ForecastRejected("IV series unavailable; refusing to reconstruct IV")
-        return self._forecast_series(
+        return self.forecast_iv_horizons(
             request,
-            grid,
+            (grid,),
             generated_ns=generated_ns,
             generated_mono_ns=generated_mono_ns,
-            target=TargetKind.IMPLIED_VOLATILITY,
-            points=request.iv_series,
-            instrument_id=request.contract_id or request.symbol,
-        )
+        )[0]
 
     def forecast_premium(
         self,
@@ -86,11 +87,46 @@ class ChronosEngine:
         generated_ns: int,
         generated_mono_ns: int,
     ) -> Forecast:
+        return self.forecast_premium_horizons(
+            request,
+            (grid,),
+            generated_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
+        )[0]
+
+    def forecast_iv_horizons(
+        self,
+        request: ForecastRequest,
+        grids: tuple[HorizonGrid, ...],
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> tuple[Forecast, ...]:
+        if not request.iv_series:
+            raise ForecastRejected("IV series unavailable; refusing to reconstruct IV")
+        return self._forecast_series_horizons(
+            request,
+            grids,
+            generated_ns=generated_ns,
+            generated_mono_ns=generated_mono_ns,
+            target=TargetKind.IMPLIED_VOLATILITY,
+            points=request.iv_series,
+            instrument_id=request.contract_id or request.symbol,
+        )
+
+    def forecast_premium_horizons(
+        self,
+        request: ForecastRequest,
+        grids: tuple[HorizonGrid, ...],
+        *,
+        generated_ns: int,
+        generated_mono_ns: int,
+    ) -> tuple[Forecast, ...]:
         if not request.premium_series:
             raise ForecastRejected("observed mid series unavailable")
-        return self._forecast_series(
+        return self._forecast_series_horizons(
             request,
-            grid,
+            grids,
             generated_ns=generated_ns,
             generated_mono_ns=generated_mono_ns,
             target=TargetKind.OBSERVED_MID,
@@ -98,19 +134,22 @@ class ChronosEngine:
             instrument_id=request.contract_id or request.symbol,
         )
 
-    def _forecast_series(
+    def _forecast_series_horizons(
         self,
         request: ForecastRequest,
-        grid: HorizonGrid,
+        grids: tuple[HorizonGrid, ...],
         *,
         generated_ns: int,
         generated_mono_ns: int,
         target: TargetKind,
         points: tuple[SeriesPoint, ...],
         instrument_id: str,
-    ) -> Forecast:
+    ) -> tuple[Forecast, ...]:
+        if not grids:
+            raise ForecastRejected("Chronos multi-horizon inference requires at least one grid")
         if len(points) < self._config.min_context_bars:
             raise ForecastRejected("insufficient option context")
+        max_grid = max(grids, key=lambda item: item.prediction_length)
         frame = pd.DataFrame(
             {
                 "item_id": [instrument_id] * len(points),
@@ -124,7 +163,7 @@ class ChronosEngine:
         )
         started = time.perf_counter_ns()
         predict_kwargs = {
-            "prediction_length": grid.prediction_length,
+            "prediction_length": max_grid.prediction_length,
             "quantile_levels": list(QUANTILES),
             "id_column": "item_id",
             "timestamp_column": "timestamp",
@@ -144,17 +183,51 @@ class ChronosEngine:
         latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
         if pred.empty:
             raise ForecastUnavailable(f"{self._candidate.name} returned no rows")
-        if len(pred) != grid.prediction_length:
+        if len(pred) != max_grid.prediction_length:
             raise ForecastUnavailable(f"{self._candidate.name} prediction length mismatch")
         if "item_id" in pred.columns and any(str(value) != instrument_id for value in pred["item_id"]):
             raise ForecastUnavailable(f"{self._candidate.name} item_id mismatch")
         stamps = tuple(_timestamp_ns(value) for value in pred["timestamp"])
-        if stamps != grid.y_end_ns:
+        if stamps != max_grid.y_end_ns:
             raise ForecastUnavailable(f"{self._candidate.name} forecast timestamps mismatch")
-        last = pred.iloc[-1]
+        outputs: list[Forecast] = []
+        for grid in grids:
+            if grid.y_end_ns != max_grid.y_end_ns[: grid.prediction_length]:
+                raise ForecastRejected("Chronos horizon grid is not a prefix of the max-horizon path")
+            row = pred.iloc[grid.prediction_length - 1]
+            if _timestamp_ns(row["timestamp"]) != grid.target_timestamp_ns:
+                raise ForecastUnavailable(f"{self._candidate.name} extracted horizon timestamp mismatch")
+            outputs.append(
+                self._forecast_from_row(
+                    request,
+                    grid,
+                    row,
+                    target=target,
+                    instrument_id=instrument_id,
+                    latency_ms=latency_ms,
+                    generated_ns=generated_ns,
+                    generated_mono_ns=generated_mono_ns,
+                    columns=pred.columns,
+                )
+            )
+        return tuple(outputs)
+
+    def _forecast_from_row(
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        row: object,
+        *,
+        target: TargetKind,
+        instrument_id: str,
+        latency_ms: Decimal,
+        generated_ns: int,
+        generated_mono_ns: int,
+        columns: object,
+    ) -> Forecast:
         # Library maps `predictions` to the 0.5 quantile, not an arithmetic mean.
-        median = finite_decimal(last["0.5"] if "0.5" in pred.columns else last["predictions"])
-        quantile_values = tuple(finite_decimal(last[str(level)]) for level in QUANTILES)
+        median = finite_decimal(row["0.5"] if "0.5" in columns else row["predictions"])
+        quantile_values = tuple(finite_decimal(row[str(level)]) for level in QUANTILES)
         if any(value < 0 for value in quantile_values) or median < 0:
             raise ForecastUnavailable(f"{self._candidate.name} produced a negative forecast")
         if not (quantile_values[0] <= quantile_values[1] <= quantile_values[2]):

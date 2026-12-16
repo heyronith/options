@@ -1,5 +1,88 @@
 # Project progress
 
+## December 15, 2026 — Phase 4 operational selection submitted for final acceptance
+
+**Owner authorization:** accept expanded candidate compatibility and 4H–4J benchmark evidence; complete remaining Phase 4 requirements in [PR #10 comment 7758427643](https://github.com/heyronith/options/pull/10#issuecomment-7758427643). Evaluate single-pass multi-horizon inference and underlying-forecast reuse. Benchmark only Kronos-base MPS + Chronos-3 Large CPU, Kronos-base MPS + Chronos-3 Base CPU, and Kronos-base MPS + Chronos-2 MPS. After provisional selection, delete unused/disqualified weights, redundant caches and temporary benchmark files. Submit for final Phase 4 acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
+
+Independent review accepted 4A–4J engineering/feasibility evidence at `e59f82f` and held final 4K until end-to-end publication was measured against the existing `request_max_age_ms=2000` gate. This revision does not repeat the full candidate matrix. Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`. PR #10 is not merged.
+
+### Implementation
+
+- Optional `kronos_device` / `chronos_device` inherit `inference_device`. Mixed MPS/CPU pairing is explicit. Requested MPS still fails closed; there is no silent fallback.
+- Kronos and Chronos now run one max-horizon prediction (`prediction_length=15` for the 900 s grid) and extract the five exact horizon steps. Extracted timestamps must match each horizon grid. Quantile order is checked.
+- The worker reuses one Kronos underlying pass across option contracts that share the same as-of candle key. Reused outputs keep the same predicted points and rebind identity/digest to the current contract.
+- Generated timestamps are stamped at actual completion. The previously defective publication-fault test now publishes a successful baseline batch, interleaves an owner health change before registry commit, and asserts the publication attempt is rejected.
+- Single-horizon adapter `forecast()` remains available for replay/HOLD tests and still uses that horizon’s own `prediction_length`. The operational worker path is the 15-step extract.
+
+This is the review-requested operational path, not a new architecture and not a change to risk, trading, or data-rights gates.
+
+### Predeclared operational envelope
+
+A pairing is operationally feasible only if warm queued worker jobs publish before the existing 2,000 ms request-age gate, using the default 256-bar context, all five horizons, both IV and premium, and an 8-contract as-of refresh. The gate was not extended. Quality rank is applied only among pairings that meet that envelope. These are synthetic engineering measurements, not predictive accuracy.
+
+Command:
+
+```text
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra forecast python scripts/benchmark_forecast_operational.py
+```
+
+Warm repeats: `n=8` after one uncounted warmup. Publication freshness is sampled when the registry first exposes the request digest. Co-resident load. Isolated child-process peak RSS. All loaded weights were `float32`.
+
+| Pairing | Ctx | Single published | Single freshness p50/p95/p99 ms | Single inference p50 ms | 8-contract published | 8-contract freshness p50/p95/p99 ms | Isolated peak RSS MB |
+|---|---|---|---|---|---|---|---|
+| Kronos-base MPS + Chronos-3 Large CPU | 32 | 5/8 | 1871.2 / 1983.9 / 1983.9 (`n=5`) | 1982.4 | 1/8 | 1785.9 / 1785.9 / 1785.9 (`n=1`) | 5050.1 |
+| Kronos-base MPS + Chronos-3 Large CPU | 256 | 0/8 | none published | 9557.2 | 0/8 | none published | 5050.1 |
+| Kronos-base MPS + Chronos-3 Base CPU | 32 | 8/8 | 1443.0 / 1597.4 / 1597.4 (`n=8`) | 1438.3 | 3/8 | 1577.3 / 1943.9 / 1943.9 (`n=3`) | 3406.5 |
+| Kronos-base MPS + Chronos-3 Base CPU | 256 | 0/8 | none published | 6127.5 | 0/8 | none published | 3406.5 |
+| Kronos-base MPS + Chronos-2 MPS | 32 | 8/8 | 769.6 / 1145.5 / 1145.5 (`n=8`) | 757.9 | 8/8 | 1079.1 / 1233.6 / 1233.6 (`n=8`) | 1342.8 |
+| Kronos-base MPS + Chronos-2 MPS | 256 | 0/8 | none published | 5156.5 | 0/8 | none published | 1342.8 |
+| Fallback Kronos-mini MPS + Chronos-2 MPS | 32 | 8/8 | 108.9 / 113.0 / 113.0 (`n=8`) | 104.6 | 8/8 | 293.4 / 422.7 / 422.7 (`n=8`) | 1058.8 |
+| Fallback Kronos-mini MPS + Chronos-2 MPS | 256 | 8/8 | 421.5 / 557.0 / 557.0 (`n=8`) | 379.8 | 8/8 | 698.5 / 917.4 / 917.4 (`n=8`) | 1058.8 |
+
+Queue wait on successful single-contract jobs stayed well under 1 ms at p50. Failed 256-bar Kronos-base jobs completed inference and were then stale-fenced by the 2 s publication gate; dropped queue coverage was `0`. Underlying reuse fired on shared as-of 8-contract refreshes (`7` reuses after the first contract). Reused Kronos points were consistent across contracts. Single-contract throughput on published jobs: Large 32-bar `0.54` /s, Base 32-bar `0.74` /s, Chronos-2 32-bar `1.23` /s, mini 256-bar `2.38` /s.
+
+Disk remained above the 1 GiB reserve during the isolated runs. Benchmark start/end free space: `64347287552` / `60658434048` bytes. Gitignored evidence: `artifacts/forecast_phase4_operational_benchmark.json`. The earlier 4J matrix was not rerun.
+
+### Provisional selection
+
+Quality priors Kronos-base and Chronos-3 Large/Base cannot meet the default 256-bar, 2 s publication envelope even after single-pass multi-horizon inference. Kronos-base MPS + Chronos-2 MPS meets 32-bar single and 8-contract publication, then fails 256-bar publication. Those larger pairings remain offline research challengers. They are not labeled predictively superior.
+
+The only measured pairing that meets the predeclared default-context envelope is **Kronos-mini MPS + Chronos-2 MPS**. That matches the committed defaults. `forecasting.enabled` stays `false`. No default-model change is proposed.
+
+### Cleanup
+
+Owner-authorized deletion after selection removed unused/disqualified local weights and temporary child-benchmark files:
+
+- deleted `models/kronos-small` `98991258` bytes
+- deleted `models/chronos-3-small` `311353095` bytes
+- deleted `models/chronos-3-large` `3015080768` bytes
+- deleted `artifacts/tmp_operational` `24175` bytes
+
+Recovered weight/temporary bytes: `3425449296`. `models/` went from `5307611678` to `1882186557` bytes. Observed free space after deletion: `64086577152` bytes. No project Hugging Face hub cache for these candidates was present to remove. Retained local weights: Kronos-mini, Tokenizer-2k, Chronos-2, plus research-challenger Kronos-base, Tokenizer-base and Chronos-3 Base. Revision pins and SHA-256 checksums remain in `config/forecast_pins.yaml`. Missing deleted candidates fail closed on load.
+
+### Validation commands and observed results
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast pytest -q
+# 259 passed, 10 skipped (8 local-weight tests + 2 live R2)
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
+# 267 passed, 2 skipped (live R2; not re-run)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Weighted tests still cover default Kronos-mini / Chronos-2 inference, reconstructed replay, cumulative freeze → worker publication, and single-pass multi-horizon timestamp/quantile checks.
+
+### Limitations
+
+- Synthetic engineering validation only.
+- Chronos-3 remains fail-closed on MPS because of float64.
+- Kronos-base 15-step 256-bar jobs exceed the 2 s publication gate on this Mac.
+- Inference percentile `n` includes the warmup job still present in the worker deque.
+- G1 unresolved; no real persistence; no live trading; no Phase 5.
+- Independent review is required before merge. This record is not that review.
+
 ## December 15, 2026 — Remaining PR #10 HOLD fences and Phase 4H–4K submitted
 
 **Owner authorization:** accept the amended Phase 4 plan ([PR #11 comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532)); merge PR #11; resolve remaining PR #10 safeguards ([comment 7757793005](https://github.com/heyronith/options/pull/10#issuecomment-7757793005)) before extending implementation; complete 4H–4K including comparative benchmarking and provisional model selection. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
