@@ -71,7 +71,7 @@ Chronos timestamps are converted to timezone-naive UTC because `chronos-forecast
 uv lock --check --python 3.12.13
 # lock valid
 uv run --locked --extra storage --extra forecast pytest -q
-# 241 passed, 8 skipped (6 local-weight tests + 2 live R2)
+# first local run: 241 passed, 8 skipped (6 local-weight tests + 2 live R2)
 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
 # 247 passed, 2 skipped (live R2; not re-run)
 uv run --locked python scripts/scan.py
@@ -79,6 +79,8 @@ uv run --locked python scripts/scan.py
 # defaults: offline_replay, mock broker, storage/r2 disabled,
 # forecasting.enabled=false, Kronos-mini / chronos-2, orders/live off
 ```
+
+GitHub Actions on `2e9fb83` failed `test_full_queue_gaps_without_blocking_owner_loop`: all six enqueues were accepted, so the bounded analytics queue never dropped. The worker was only delayed by `time.sleep(0.05)` and could drain on a fast runner. The test now holds `on_batch` until the enqueue burst finishes, which keeps the original isolation assertion without relying on scheduler timing.
 
 Local weight tests: `tests/test_forecast_weights_local.py`, `tests/test_forecast_integration.py`, `tests/test_forecast_benchmark_local.py`.
 
