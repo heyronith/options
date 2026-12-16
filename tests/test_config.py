@@ -25,6 +25,9 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.execution.order_submission_enabled is False
     assert config.execution.live_trading_enabled is False
     assert config.risk.max_trade_risk_pct == 5
+    assert config.forecasting.enabled is False
+    assert config.forecasting.kronos_model == "Kronos-mini"
+    assert config.forecasting.chronos_model == "chronos-2"
 
 
 @pytest.mark.parametrize(
@@ -38,6 +41,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
         "  max_daily_loss_pct: '6.00'\n",
         "  order_submission_enabled: true\n",
         "  live_trading_enabled: true\n",
+        "  chronos_model: chronos-3\n",
+        "  kronos_model: Kronos-small\n",
     ],
 )
 def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) -> None:
@@ -58,6 +63,10 @@ def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) 
         valid = valid.replace("  order_submission_enabled: false", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  live_trading"):
         valid = valid.replace("  live_trading_enabled: false", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  chronos_model"):
+        valid = valid.replace("  chronos_model: chronos-2", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("  kronos_model"):
+        valid = valid.replace("  kronos_model: Kronos-mini", unsafe_fragment.rstrip())
 
     path = tmp_path / "unsafe.yaml"
     path.write_text(valid, encoding="utf-8")

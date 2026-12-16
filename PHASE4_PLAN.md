@@ -1,10 +1,11 @@
 # Phase 4 plan — Kronos and Chronos-2 synthetic forecasting
 
-**Status:** plan only — awaiting independent review. **No implementation in this PR.**  
+**Status:** plan accepted. Implementation is on `phase-04-forecast-impl` and is submitted separately for independent acceptance. This document remains the accepted plan plus the binding review clarifications below.  
+**Plan ACCEPT:** independent review [comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865) at `dc1d07a8962a098471c2b8714f2d21fc9d275af1`. Owner authorized merge of PR #9 at that commit (merge `6ed881d10edc202d163d70bb39a8373cec5036c0`) and 4A–4G implementation.  
 **Base:** merged `main` after 3F-synthetic acceptance (`71c0752` / [PR #8](https://github.com/heyronith/options/pull/8); independently accepted head `371a30f` / `371a30fa599fac2d71db8f5d76eaf6a0e47f2c9e`).  
 **Owner sequencing amendment (2026-12-15):** defer **3E** and **3F-real** until licensing is resolved; stop further G1 investigation for now; proceed with Phase 4 on synthetic data. Real-data accuracy evaluation is deferred until permitted data exists. This sequencing amendment does **not** waive G1, enable real persistence, or authorize live trading.
 
-This plan does **not** authorize implementation, weight download as a silent side effect, real market-data persistence, authenticated Webull collection, orders, live trading, or merge until independent review accepts the plan and the owner explicitly authorizes the next step.
+The accepted plan still does **not** authorize real market-data persistence, authenticated Webull collection, orders, live trading, G1 research, Chronos-3, hidden downloads, or Phase 5. Implementation required explicit owner authorization after plan ACCEPT; that authorization was given for 4A–4G on synthetic data only.
 
 Read-only public-source check for this plan: **2026-12-15**. Versions below are planning candidates, not a completed local install or benchmark.
 
@@ -50,7 +51,7 @@ Concrete objectives:
 | 3F-synth G2 R2 | Complete (PR #8, merge `71c0752`) |
 | **3E / G1** | **Deferred** until licensing is resolved. Investigation **stopped**. Real persistence remains default-deny. |
 | **3F-real** | **Deferred** (needs G1 + session auth). |
-| Phase 4 | This plan PR for independent review. Implementation starts only after plan ACCEPT **and** explicit owner authorization to implement. |
+| Phase 4 | Plan accepted (PR #9). Implementation 4A–4G proceeds on synthetic engineering data only. |
 
 Carry-forward gates that still bind Phase 4:
 
@@ -239,6 +240,17 @@ Required reports in PROGRESS.md:
 - Cumulative Phase 0–3 suite result
 
 Independent review is required before merge. Implementation author review does not count.
+
+### Binding independent-review clarifications (comment 7756900865)
+
+These bind 4A–4G:
+
+1. Kronos `predict` returns a sample-averaged DataFrame, not quantiles or a median. Missing volume auto-zeros and missing amount is derived as `volume * mean(OHLC)` upstream. Preserve missingness. Adapter-only preprocessing must be labeled and explicitly approved; never present a proxy as observed amount. Reject unsupported missing inputs. Do not mislabel point forecasts as median or quantiles. Either leave distribution fields nullable or obtain actual sample paths via a pinned adapter and document uncalibrated empirical quantiles. Record sampling params/seed, input digest, model/tokenizer hashes, and device.
+2. Last eligible complete bar end and decision cutoff stay distinct. Target timestamps are relative to the last complete bar and the cutoff; do not label the next bar as cutoff+60s when the input is stale or misaligned. Reject gaps, session/expiry crossings, and leaky future covariates. IV is an annualized decimal. Premium is observed mid, not an executable price, and requires contract identity. Never reconstruct unavailable real IV.
+3. Freeze as-of input including candle revisions/availability and run/domain/generation. Fence stale in-flight work and registry publication on reconnect, clock fault, and expiry using paired clocks. Bound queue bytes/context and timeouts. Do not block the owner loop or critical bus.
+4. Exact dependency feasibility, licenses, weight hashes, and offline-only load after explicit download. Use a forecast-enabled cumulative test lane and actual local-weight inference on both models. Fake engines are insufficient. Measure warm/cold inference, p50/p95/p99 including queue wait and owner-loop overhead, RSS, disk, and actual CPU/MPS with bounded batch/sample settings on M4. Synthetic replay must produce actual outputs for all five horizons and baselines. Tests: post-cutoff changes do not alter input/identity; seeded output stays within a declared tolerance. No predictive-accuracy claims. No hidden download, Chronos-3, G1 research, or Phase 5.
+
+Implementation choices recorded in [PROGRESS.md](PROGRESS.md): vendored Kronos sample paths (`return_samples=True`); missing amount rejected unless `allow_amount_proxy=true`; volume remains required by the candle schema rather than auto-zeroed; Chronos-2 `predictions` treated as the 0.5 quantile.
 
 ---
 

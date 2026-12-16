@@ -28,7 +28,7 @@ jobs:
           version: "0.11.15"
 
       - name: Install locked dependencies
-        run: uv sync --extra dev --extra storage --locked
+        run: uv sync --extra dev --extra storage --extra forecast --locked
 
       - name: Validate dependency lock
         run: uv lock --check --python 3.12.13
@@ -52,8 +52,11 @@ jobs:
           assert config.storage.enabled is False
           assert config.storage.allow_real_market_persistence is False
           assert config.storage.r2.enabled is False
+          assert config.forecasting.enabled is False
+          assert config.forecasting.kronos_model == "Kronos-mini"
+          assert config.forecasting.chronos_model == "chronos-2"
           print("offline mock defaults and risk limits are safe")
           PY
 
       - name: Run tests
-        run: uv run --locked --extra storage pytest -q
+        run: uv run --locked --extra storage --extra forecast pytest -q

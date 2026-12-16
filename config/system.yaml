@@ -17,12 +17,24 @@ universe:
   allow_overnight: false
 
 forecasting:
+  enabled: false
   horizons_seconds: [60, 180, 300, 600, 900]
   candle_interval_seconds: 60
   context_bars: 256
+  min_context_bars: 32
   kronos_model: Kronos-mini
   chronos_model: chronos-2
   inference_device: auto
+  sample_count: 8
+  kronos_temperature: 1.0
+  kronos_top_p: 0.9
+  seed: 7
+  inference_timeout_ms: 120000
+  queue_max_items: 32
+  queue_max_bytes: 8388608
+  max_request_bytes: 1048576
+  models_root: models
+  allow_amount_proxy: false
 
 risk:
   max_trade_risk_pct: "5.00"

@@ -1,0 +1,224 @@
+"""Kronos-mini adapter. Does not use upstream silent missing-value fills."""
+
+from __future__ import annotations
+
+import time
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+import torch
+
+from optionsbeta.config import ForecastingConfig
+from optionsbeta.intelligence.convert import finite_decimal
+from optionsbeta.intelligence.device import resolve_device
+from optionsbeta.intelligence.errors import ForecastRejected, ForecastUnavailable
+from optionsbeta.intelligence.forecast_types import (
+    AmountSource,
+    Forecast,
+    ForecastRequest,
+    PointKind,
+    QuantileKind,
+    TargetKind,
+    forecast_identity,
+)
+from optionsbeta.intelligence.horizons import HorizonGrid
+from optionsbeta.intelligence.weights import load_pins, pinned_weight_hashes, require_local_weights
+from optionsbeta.intelligence.vendor.kronos import Kronos, KronosPredictor, KronosTokenizer
+from optionsbeta.intelligence.vendor.kronos.kronos import auto_regressive_inference, calc_time_stamps
+
+KRONOS_REVISION = "f4e68697d9d5aed55cef5c96aabc3376bcad9f81"
+TOKENIZER_REVISION = "26966d0035065a0cae0ebad7af8ece35bc1fb51c"
+SOURCE_COMMIT = "67b630e67f6a18c9e9be918d9b4337c960db1e9a"
+QUANTILES = (Decimal("0.1"), Decimal("0.5"), Decimal("0.9"))
+
+
+class KronosEngine:
+    def __init__(self, config: ForecastingConfig, *, models_root=None) -> None:
+        if config.kronos_model != "Kronos-mini":
+            raise ForecastRejected("Phase 4 loads Kronos-mini only")
+        self._config = config
+        self._device = resolve_device(config.inference_device)
+        directories = require_local_weights(models_root)
+        self._tokenizer = KronosTokenizer.from_pretrained(
+            str(directories["kronos_tokenizer"]),
+            local_files_only=True,
+        )
+        self._model = Kronos.from_pretrained(
+            str(directories["kronos_model"]),
+            local_files_only=True,
+        )
+        self._predictor = KronosPredictor(
+            self._model,
+            self._tokenizer,
+            device=self._device,
+            max_context=min(config.context_bars, 2048),
+        )
+        self._pins = load_pins()
+        hashes = pinned_weight_hashes()
+        self._model_hash = hashes["models/kronos-mini/model.safetensors"]
+        self._tokenizer_hash = hashes["models/kronos-tokenizer-2k/model.safetensors"]
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def forecast(
+        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+    ) -> Forecast:
+        frame, amount_source = _prepare_frame(
+            request, allow_amount_proxy=self._config.allow_amount_proxy
+        )
+        x_timestamp = pd.to_datetime(
+            [item.candle.start_ns for item in request.candles], unit="ns", utc=True
+        ).tz_convert("America/New_York")
+        y_timestamp = pd.to_datetime(
+            [stamp - 60_000_000_000 for stamp in grid.y_end_ns], unit="ns", utc=True
+        ).tz_convert("America/New_York")
+        started = time.perf_counter_ns()
+        samples = _sample_paths(
+            self._predictor,
+            frame,
+            x_timestamp,
+            y_timestamp,
+            pred_len=grid.prediction_length,
+            temperature=float(self._config.kronos_temperature),
+            top_p=float(self._config.kronos_top_p),
+            sample_count=self._config.sample_count,
+            seed=self._config.seed,
+        )
+        latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
+        close_paths = samples[:, -1, 3]  # last horizon step, close column
+        if not np.isfinite(close_paths).all():
+            raise ForecastUnavailable("Kronos produced non-finite close samples")
+        sample_mean = finite_decimal(float(np.mean(close_paths)))
+        digest = request.input_digest()
+        quantile_values: tuple[Decimal, ...] = ()
+        quantile_levels: tuple[Decimal, ...] = ()
+        median = None
+        kind = None
+        if self._config.sample_count >= 2:
+            quantile_levels = QUANTILES
+            quantile_values = tuple(
+                finite_decimal(float(np.quantile(close_paths, float(level)))) for level in QUANTILES
+            )
+            median = quantile_values[1]
+            kind = QuantileKind.UNCALIBRATED_EMPIRICAL
+        return Forecast(
+            forecast_id=forecast_identity(
+                model_name="Kronos-mini",
+                model_revision=KRONOS_REVISION,
+                instrument_id=request.symbol,
+                target=TargetKind.UNDERLYING_CLOSE,
+                cutoff_ns=request.cutoff_ns,
+                horizon_seconds=grid.horizon_seconds,
+                input_digest=digest,
+                seed=self._config.seed,
+                sample_count=self._config.sample_count,
+            ),
+            model_name="Kronos-mini",
+            model_version=SOURCE_COMMIT,
+            model_revision=KRONOS_REVISION,
+            tokenizer_revision=TOKENIZER_REVISION,
+            instrument_id=request.symbol,
+            target_variable=TargetKind.UNDERLYING_CLOSE,
+            generated_timestamp_ns=generated_ns,
+            input_cutoff_timestamp_ns=request.cutoff_ns,
+            input_bar_end_ns=grid.input_bar_end_ns,
+            target_timestamp_ns=grid.target_timestamp_ns,
+            horizon_seconds=grid.horizon_seconds,
+            predicted_mean=sample_mean,
+            predicted_median=median,
+            predicted_point=sample_mean,
+            point_kind=PointKind.SAMPLE_MEAN,
+            quantile_levels=quantile_levels,
+            quantile_values=quantile_values,
+            quantile_kind=kind,
+            inference_latency_ms=latency_ms,
+            valid_until_ns=request.cutoff_ns + grid.horizon_seconds * 1_000_000_000,
+            sample_count=self._config.sample_count,
+            sampling_temperature=Decimal(str(self._config.kronos_temperature)),
+            sampling_top_p=Decimal(str(self._config.kronos_top_p)),
+            seed=self._config.seed,
+            input_digest=digest,
+            device=self._device,
+            model_weight_sha256=self._model_hash,
+            tokenizer_weight_sha256=self._tokenizer_hash,
+            amount_source=amount_source,
+            synthetic=True,
+        )
+
+
+def _prepare_frame(request: ForecastRequest, *, allow_amount_proxy: bool) -> tuple[pd.DataFrame, AmountSource]:
+    rows = []
+    amount_source = AmountSource.OBSERVED
+    for item in request.candles:
+        candle = item.candle
+        if candle.amount is None:
+            if not allow_amount_proxy:
+                raise ForecastRejected("missing amount is rejected unless adapter proxy is explicitly enabled")
+            proxy = candle.volume * ((candle.open + candle.high + candle.low + candle.close) / Decimal(4))
+            amount_source = AmountSource.ADAPTER_PROXY
+            amount = proxy
+        else:
+            amount = candle.amount
+        rows.append(
+            {
+                "open": float(candle.open),
+                "high": float(candle.high),
+                "low": float(candle.low),
+                "close": float(candle.close),
+                "volume": float(candle.volume),
+                "amount": float(amount),
+            }
+        )
+    frame = pd.DataFrame(rows)
+    if frame.isnull().values.any():
+        raise ForecastRejected("Kronos inputs contain missing values")
+    return frame, amount_source
+
+
+def _sample_paths(
+    predictor: KronosPredictor,
+    frame: pd.DataFrame,
+    x_timestamp: pd.DatetimeIndex,
+    y_timestamp: pd.DatetimeIndex,
+    *,
+    pred_len: int,
+    temperature: float,
+    top_p: float,
+    sample_count: int,
+    seed: int,
+) -> np.ndarray:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    price_cols = predictor.price_cols
+    values = frame[price_cols + [predictor.vol_col, predictor.amt_vol]].to_numpy(dtype=np.float32)
+    x_stamp = calc_time_stamps(pd.Series(x_timestamp)).to_numpy(dtype=np.float32)
+    y_stamp = calc_time_stamps(pd.Series(y_timestamp)).to_numpy(dtype=np.float32)
+    mean = np.mean(values, axis=0)
+    std = np.std(values, axis=0)
+    scaled = np.clip((values - mean) / (std + 1e-5), -predictor.clip, predictor.clip)
+    x_tensor = torch.from_numpy(scaled[np.newaxis, ...]).to(predictor.device)
+    x_stamp_tensor = torch.from_numpy(x_stamp[np.newaxis, ...]).to(predictor.device)
+    y_stamp_tensor = torch.from_numpy(y_stamp[np.newaxis, ...]).to(predictor.device)
+    raw = auto_regressive_inference(
+        predictor.tokenizer,
+        predictor.model,
+        x_tensor,
+        x_stamp_tensor,
+        y_stamp_tensor,
+        predictor.max_context,
+        pred_len,
+        predictor.clip,
+        temperature,
+        0,
+        top_p,
+        sample_count,
+        False,
+        True,
+    )
+    # raw: [batch, sample, time, feat]
+    paths = raw[0][:, -pred_len:, :]
+    restored = paths * (std + 1e-5) + mean
+    return restored

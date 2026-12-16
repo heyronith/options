@@ -1,12 +1,12 @@
 # Options research scaffold
 
-Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and a scoped Webull observational market-data ingestion foundation (not live trading or fill certification). Phase 3 adds an optional synthetic storage foundation (`uv sync --extra storage`) with a default-deny rights fence; 3F-synth added a G2 synthetic R2 path that stays disabled by default. Real market-data persistence remains disabled. 3E and 3F-real are deferred until licensing is resolved. Phase 4 forecasting is plan-only pending independent review. Default remains offline/mock; order submission stays disabled.
+Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated configuration, typed market/event schemas, deterministic replay primitives, bounded event delivery, and a scoped Webull observational market-data ingestion foundation (not live trading or fill certification). Phase 3 adds an optional synthetic storage foundation (`uv sync --extra storage`) with a default-deny rights fence; 3F-synth added a G2 synthetic R2 path that stays disabled by default. Real market-data persistence remains disabled. 3E and 3F-real are deferred until licensing is resolved. Phase 4 adds optional Kronos-mini and Chronos-2 synthetic forecasting (`uv sync --extra forecast`) with `forecasting.enabled=false` by default. Weights stay in gitignored `models/` after an explicit pinned download. G1 remains deferred. Default remains offline/mock; order submission stays disabled.
 
 ## Setup
 
 ```bash
-uv sync --extra dev --locked
-uv run --locked pytest
+uv sync --extra dev --extra storage --extra forecast --locked
+uv run --locked --extra storage --extra forecast pytest
 uv run --locked python -c 'from optionsbeta.config import load_config; print(load_config("config/system.yaml").system.mode.value)'
 ```
 

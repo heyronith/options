@@ -1,0 +1,22 @@
+# Pinned Phase 4 forecast artifacts. Weights live in gitignored models/.
+kronos_source_commit: 67b630e67f6a18c9e9be918d9b4337c960db1e9a
+chronos_forecasting: "3.0.0"
+chronos_git_tag: e92ce1f306e69c4a2f734057178dc33b7d11e218
+chronos_model: amazon/chronos-2
+kronos_model: NeoQuasar/Kronos-mini
+kronos_tokenizer: NeoQuasar/Kronos-Tokenizer-2k
+revisions:
+  NeoQuasar/Kronos-mini: f4e68697d9d5aed55cef5c96aabc3376bcad9f81
+  NeoQuasar/Kronos-Tokenizer-2k: 26966d0035065a0cae0ebad7af8ece35bc1fb51c
+  amazon/chronos-2: 29ec3766d36d6f73f0696f85560a422f50e8498c
+sha256:
+  models/kronos-mini/config.json: 70daca2cb11e3a979dd6b8ac12ee08e2aace877acf28f5b8dfb4fe5609736201
+  models/kronos-mini/model.safetensors: a7d5f37e2e9fbd9891f7d7d4f72574512dd1f704fee14223e0a8cd0fbf54197c
+  models/kronos-tokenizer-2k/config.json: 0b30a443affb03e05a876a083857de9164f899feb7b4d261da02c485c9a3e3b6
+  models/kronos-tokenizer-2k/model.safetensors: b97ec46b3b72160509e289183eaf7bdf5f0dac5bb9b49522f6d46638a99a8717
+  models/chronos-2/config.json: ef1143bfdc9c0376d9a056eefca46cb4b1ec3d0ffacd541ff56feb40fb708031
+  models/chronos-2/model.safetensors: ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42
+licenses:
+  Kronos: MIT
+  Chronos-2: Apache-2.0
+  chronos-forecasting: Apache-2.0

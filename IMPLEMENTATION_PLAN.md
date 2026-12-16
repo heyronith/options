@@ -68,7 +68,7 @@ The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthe
 
 ## Phase 4 status
 
-**Plan only.** [PHASE4_PLAN.md](PHASE4_PLAN.md) is submitted for independent review. Implementation, weight download, and model benchmarks have not started. Do not merge the plan or start 4A until independent ACCEPT and explicit owner authorization to implement.
+Plan accepted by independent review [comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865) at `dc1d07a`. Owner authorized merge of [PR #9](https://github.com/heyronith/options/pull/9) at that commit (merge `6ed881d`) and 4A–4G implementation on synthetic data. Implementation is submitted for independent acceptance; it is not independently accepted by this status line. G1 remains deferred. No real-data persistence, live trading, or Phase 5. Measured pins, hashes, leakage tests, and CPU/MPS numbers are in [PROGRESS.md](PROGRESS.md) and [PHASE4_PLAN.md](PHASE4_PLAN.md).
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

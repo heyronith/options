@@ -1,0 +1,157 @@
+"""Chronos-2 adapters for IV and direct observed-mid premium. No Chronos-3."""
+
+from __future__ import annotations
+
+import time
+from decimal import Decimal
+
+import pandas as pd
+
+from optionsbeta.config import ForecastingConfig
+from optionsbeta.intelligence.convert import finite_decimal
+from optionsbeta.intelligence.device import resolve_device
+from optionsbeta.intelligence.errors import ForecastRejected, ForecastUnavailable
+from optionsbeta.intelligence.forecast_types import (
+    Forecast,
+    ForecastRequest,
+    PointKind,
+    QuantileKind,
+    SeriesPoint,
+    TargetKind,
+    forecast_identity,
+)
+from optionsbeta.intelligence.horizons import HorizonGrid
+from optionsbeta.intelligence.weights import pinned_weight_hashes, require_local_weights
+
+CHRONOS_REVISION = "29ec3766d36d6f73f0696f85560a422f50e8498c"
+PACKAGE_VERSION = "3.0.0"
+QUANTILES = (0.1, 0.5, 0.9)
+
+
+class ChronosEngine:
+    def __init__(self, config: ForecastingConfig, *, models_root=None) -> None:
+        if config.chronos_model != "chronos-2":
+            raise ForecastRejected("Phase 4 loads Chronos-2 only")
+        from chronos import Chronos2Pipeline
+
+        self._config = config
+        self._device = resolve_device(config.inference_device)
+        directories = require_local_weights(models_root)
+        self._pipeline = Chronos2Pipeline.from_pretrained(
+            str(directories["chronos_model"]),
+            device_map=self._device,
+            local_files_only=True,
+        )
+        self._model_hash = pinned_weight_hashes()["models/chronos-2/model.safetensors"]
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def forecast_iv(
+        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+    ) -> Forecast:
+        if not request.iv_series:
+            raise ForecastRejected("IV series unavailable; refusing to reconstruct IV")
+        return self._forecast_series(
+            request,
+            grid,
+            generated_ns=generated_ns,
+            target=TargetKind.IMPLIED_VOLATILITY,
+            points=request.iv_series,
+            instrument_id=request.contract_id or request.symbol,
+        )
+
+    def forecast_premium(
+        self, request: ForecastRequest, grid: HorizonGrid, *, generated_ns: int
+    ) -> Forecast:
+        if not request.premium_series:
+            raise ForecastRejected("observed mid series unavailable")
+        return self._forecast_series(
+            request,
+            grid,
+            generated_ns=generated_ns,
+            target=TargetKind.OBSERVED_MID,
+            points=request.premium_series,
+            instrument_id=request.contract_id or request.symbol,
+        )
+
+    def _forecast_series(
+        self,
+        request: ForecastRequest,
+        grid: HorizonGrid,
+        *,
+        generated_ns: int,
+        target: TargetKind,
+        points: tuple[SeriesPoint, ...],
+        instrument_id: str,
+    ) -> Forecast:
+        if len(points) < self._config.min_context_bars:
+            raise ForecastRejected("insufficient option context")
+        frame = pd.DataFrame(
+            {
+                "item_id": [instrument_id] * len(points),
+                # Chronos-3.0.0 normalize_df views datetime64 as int64. Timezone-aware
+                # stamps become object arrays, so convert UTC nanoseconds to naive UTC.
+                "timestamp": pd.to_datetime(
+                    [p.timestamp_ns for p in points], unit="ns", utc=True
+                ).tz_convert("UTC").tz_localize(None),
+                "target": [float(p.value) for p in points],
+            }
+        )
+        started = time.perf_counter_ns()
+        pred = self._pipeline.predict_df(
+            frame,
+            prediction_length=grid.prediction_length,
+            quantile_levels=list(QUANTILES),
+            id_column="item_id",
+            timestamp_column="timestamp",
+            target="target",
+            batch_size=1,
+            freq="min",
+        )
+        latency_ms = Decimal(time.perf_counter_ns() - started) / Decimal(1_000_000)
+        if pred.empty:
+            raise ForecastUnavailable("Chronos-2 returned no rows")
+        last = pred.iloc[-1]
+        # Library maps `predictions` to the 0.5 quantile, not an arithmetic mean.
+        median = finite_decimal(last["0.5"] if "0.5" in pred.columns else last["predictions"])
+        quantile_values = tuple(finite_decimal(last[str(level)]) for level in QUANTILES)
+        digest = request.input_digest()
+        return Forecast(
+            forecast_id=forecast_identity(
+                model_name="chronos-2",
+                model_revision=CHRONOS_REVISION,
+                instrument_id=instrument_id,
+                target=target,
+                cutoff_ns=request.cutoff_ns,
+                horizon_seconds=grid.horizon_seconds,
+                input_digest=digest,
+                seed=None,
+                sample_count=None,
+            ),
+            model_name="chronos-2",
+            model_version=PACKAGE_VERSION,
+            model_revision=CHRONOS_REVISION,
+            instrument_id=instrument_id,
+            contract_id=request.contract_id,
+            target_variable=target,
+            generated_timestamp_ns=generated_ns,
+            input_cutoff_timestamp_ns=request.cutoff_ns,
+            input_bar_end_ns=grid.input_bar_end_ns,
+            target_timestamp_ns=grid.target_timestamp_ns,
+            horizon_seconds=grid.horizon_seconds,
+            predicted_mean=None,
+            predicted_median=median,
+            predicted_point=median,
+            point_kind=PointKind.QUANTILE_0_5,
+            quantile_levels=tuple(Decimal(str(level)) for level in QUANTILES),
+            quantile_values=quantile_values,
+            quantile_kind=QuantileKind.MODEL_QUANTILE,
+            inference_latency_ms=latency_ms,
+            valid_until_ns=request.cutoff_ns + grid.horizon_seconds * 1_000_000_000,
+            input_digest=digest,
+            device=self._device,
+            model_weight_sha256=self._model_hash,
+            synthetic=True,
+        )

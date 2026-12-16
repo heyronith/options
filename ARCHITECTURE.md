@@ -73,6 +73,7 @@ universe:
   allow_short_options: false
   allow_overnight: false
 forecasting:
+  enabled: false
   horizons_seconds: [60, 180, 300, 600, 900]
   candle_interval_seconds: 60
   context_bars: 256
@@ -121,7 +122,7 @@ Discover chains periodically, shortlist tradable supported contracts across expi
 Kronos: batched underlying OHLCV/amount forecasting. Chronos-2: multivariate IV and direct premium forecasts; past covariates can include underlying/option quotes, IV, Greeks, volume and spreads. Only genuinely known-in-advance covariates may be supplied in the future. Test missing history, session boundaries, stale quotes and model input assumptions. Benchmark CPU/MPS; no model training required to start, but statistical calibration requires real historical data. Model outputs are hypotheses, not validated signals.
 - KronosInput: symbol, timestamps[T], ohlcv_amount[T,6], future_timestamps, prediction_length, sample_count. Verify actual library-required fields and sampling output.
 - ChronosInput: instrument_id, timestamps, targets dict[array], past_covariates dict[array], known_future_covariates dict[array], prediction_length, quantile_levels[].
-- Forecast: forecast_id, model_name/version, instrument_id, target_variable, generated_timestamp_ns, input_cutoff_timestamp_ns, horizon_seconds, predicted_mean?, predicted_median, quantile_levels[], quantile_values[], calibration_version?, inference_latency_ms, valid_until_ns.
+- Forecast: forecast_id, model_name/version, instrument_id, target_variable, generated_timestamp_ns, input_cutoff_timestamp_ns, input_bar_end_ns, target_timestamp_ns, horizon_seconds, predicted_mean?, predicted_median?, predicted_point?, point_kind, quantile_levels[], quantile_values[], quantile_kind?, calibration_version?, inference_latency_ms, valid_until_ns, input_digest, sample_count?, seed?, device, model/tokenizer hashes. Kronos point forecasts are sample means; Chronos-2 point forecasts are the library 0.5 quantile. Quantiles stay nullable or explicitly uncalibrated.
 - JointScenario: scenario_id, forecast_ids[], as_of_ns, horizon_seconds, future_spot, future_iv, probability_weight, dependence_model_version.
 Joint spot/IV scenarios require empirically estimated dependence (paired residuals or validated copula), not independent multiplication of quantile probabilities. If insufficient data, use clearly labeled scenario sensitivity only; no calibrated trade probabilities. Direct Chronos premium forecast is a comparison path, not automatically averaged with structural forecasts. Avoid unsupported interpolations or seconds-level predictions from minute data.
 
@@ -174,7 +175,7 @@ config/        system.yaml, risk.yaml, universe.yaml
 core/          schemas.py, events.py, event_bus.py, scheduler.py, clock.py
 broker/        base.py, webull_adapter.py, market_stream.py, order_stream.py, rate_limiter.py, reconciliation.py
 market/        state_engine.py, candle_builder.py, option_chain.py, feature_engine.py, volatility_surface.py, contract_filter.py
-intelligence/  kronos_engine.py, chronos_engine.py, scenario_generator.py, forecast_calibration.py, forecast_registry.py
+intelligence/  kronos_engine.py, chronos_engine.py, forecast_tap.py, forecast_worker.py, forecast_registry.py, freeze.py, horizons.py, leakage.py, baselines.py. Scenario generation and calibration remain later-phase work.
 pricing/       opengreeks_engine.py, quantlib_engine.py, scenario_pricing.py, pricing_router.py
 strategy/      opportunity_engine.py, opportunity_ranker.py, entry_policy.py, exit_policy.py
 risk/          risk_engine.py, position_sizer.py, capital_ledger.py, exposure_limits.py
