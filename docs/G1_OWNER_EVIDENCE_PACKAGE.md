@@ -1,6 +1,6 @@
 # G1 — Owner evidence package (permissions gate)
 
-**Status:** prepared for owner action — **not satisfied**.  
+**Status:** prepared for owner action — **not satisfied**. Further licensing investigation is **stopped** by owner sequencing amendment (2026-12-15). 3E remains deferred until licensing is resolved.
 **Marker string `G1_RIGHTS_EVIDENCE_RECORDED` must not appear in this file.**  
 **Do not enable real market-data persistence until evidence is recorded, independently reviewed, and owner-accepted.**
 

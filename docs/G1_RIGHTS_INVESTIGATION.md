@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-15  
 **Scope:** Public official documentation only. No Webull support contact. No credentials. No authenticated API calls. No real market-data persistence.  
-**Status:** Investigation in progress — **G1 not satisfied.** Real persistence remains default-deny.
+**Status:** Investigation **stopped** by owner sequencing amendment (2026-12-15) — **G1 not satisfied.** Real persistence remains default-deny. 3E / 3F-real are deferred until licensing is resolved. Do not resume public or account-level licensing investigation unless the owner reopens it.
 
 This note supports the Phase 3 plan gate G1. It does **not** contain the unlock marker `G1_RIGHTS_EVIDENCE_RECORDED` and must not be used as a rights-evidence path for the fence.
 
@@ -38,9 +38,10 @@ This note supports the Phase 3 plan gate G1. It does **not** contain the unlock 
 
 ## Parallel work allowed now
 
-- Continue synthetic-only storage foundation (3A–3D).
+- Synthetic-only storage foundation (3A–3D) and G2 synthetic R2 (3F-synth) are complete and remain default-disabled.
+- Phase 4 planning/implementation, once independently accepted, uses synthetic data only. That work does **not** clear G1.
 - Keep `allow_real_market_persistence: false` and empty `rights_evidence_path`.
-- Owner may later supply written entitlement/agreement excerpts (redacted) for a scoped G1 evidence file containing `G1_RIGHTS_EVIDENCE_RECORDED` and `scope: ...` — only after independent review of that evidence.
+- Owner may later supply written entitlement/agreement excerpts (redacted) for a scoped G1 evidence file containing `G1_RIGHTS_EVIDENCE_RECORDED` and `scope: ...` — only after independent review of that evidence. Until then, do not continue licensing investigation.
 
 ## Cost note (G2 planning only — not authorized)
 
@@ -48,4 +49,4 @@ Per [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/) as of
 
 ## Conclusion
 
-**G1 remains open.** Public documentation reviewed to date is insufficient to authorize real market-data persistence locally or in R2. Do not contact Webull without an explicit owner request. Do not treat synthetic foundation completion as rights clearance.
+**G1 remains open.** Public documentation reviewed to date is insufficient to authorize real market-data persistence locally or in R2. Do not contact Webull without an explicit owner request. Do not treat synthetic foundation completion, 3F-synth acceptance, or Phase 4 synthetic forecasting as rights clearance. Further investigation is paused by owner instruction.

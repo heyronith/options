@@ -1,5 +1,54 @@
 # Project progress
 
+## December 15, 2026 — PR #8 merged; Phase 4 plan submitted
+
+**Owner-authorized merge of PR #8** at independently accepted head `371a30fa599fac2d71db8f5d76eaf6a0e47f2c9e` (independent ACCEPT [comment 7756032594](https://github.com/heyronith/options/pull/8#issuecomment-7756032594)). Merge commit `71c07527fdf17fcc5f9bfd690158089d564c63c9`. Local `main` is at `71c0752`.
+
+**Owner sequencing amendment:** defer **3E** and **3F-real** until licensing is resolved; **stop further G1 investigation for now**. G1 remains unsatisfied. Real persistence and live trading stay disabled. Phase 4 may proceed on synthetic engineering data; real-data accuracy evaluation is deferred until permitted data exists.
+
+**This PR is plan only.** [PHASE4_PLAN.md](PHASE4_PLAN.md) is submitted for independent review. No Kronos/Chronos implementation, no weight download, no torch/chronos lock change, no forecasting enablement.
+
+### Post-merge local validation on `main` (`71c0752`)
+
+```text
+uv run --locked --extra storage pytest -q
+# 227 passed, 2 skipped (live; not re-run)
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+# defaults: offline_replay, mock broker, storage.enabled=false,
+# allow_real_market_persistence=false, r2.enabled=false, orders/live off
+```
+
+GitHub Actions does not run on `main` pushes (workflow is `phase-*` and PRs to `main`). PR #8 head `371a30f` CI was green before merge.
+
+### Read-only public-source check for the Phase 4 plan (2026-12-15)
+
+No packages installed and no weights downloaded. Observed:
+
+- Kronos `master` `67b630e67f6a18c9e9be918d9b4337c960db1e9a`; Kronos-mini `f4e68697…`; Tokenizer-2k `26966d00…`
+- `chronos-forecasting` 3.0.0 (`v3.0.0` `e92ce1f306e69c4a2f734057178dc33b7d11e218`) still exports `Chronos2Pipeline`; README recommends Chronos-3, which is out of V1 scope
+- `amazon/chronos-2` HF SHA `29ec3766d36d6f73f0696f85560a422f50e8498c`
+- torch 2.15.0 current on PyPI; local lock still has no numpy/pandas/torch
+
+Combined lock compatibility, MPS, and local inference remain unverified until an implementation PR after plan ACCEPT.
+
+### Plan-branch validation (`phase-04-forecast-plan`)
+
+Docs-only change. Cumulative offline suite rerun:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage pytest -q
+# 227 passed, 2 skipped (live; not re-run)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+# defaults: offline_replay, mock broker, storage/r2 disabled, orders/live off
+# forecasting models remain Kronos-mini / chronos-2
+```
+
 ## December 15, 2026 — PR #8 final narrow corrections (comment 7755956082)
 
 **Two narrow residuals** from [comment 7755956082](https://github.com/heyronith/options/pull/8#issuecomment-7755956082). No live Cloudflare rerun. Submitted for final 3F-synthetic acceptance. G1 licensing still unresolved. No Phase 4.
