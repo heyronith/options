@@ -16,16 +16,23 @@ Define the minimum written evidence required to unlock **scoped** real observati
 
 ## Required owner actions (checklist)
 
-1. Locate account/entitlement paperwork for Webull OpenAPI **non-display** market data covering the instruments you intend to collect (US equities / OPRA options as applicable).
-2. Extract (redact account IDs / personal data) the clauses that affirmatively authorize:
+Do these **in order**. Nothing below invents permissions; public FAQ alone does **not** satisfy G1.
+
+1. **Locate** account/entitlement paperwork for Webull OpenAPI **non-display** market data covering the instruments you intend to collect (US equities / OPRA options as applicable). Prefer OPRA Real-Time Non-Display / Nasdaq Basic exhibits over app-quote ToS alone.
+2. **Extract** (redact account IDs / personal data) the clauses that affirmatively authorize:
    - Client-side **retention** of quotes/bars for private research
    - Optional **private cloud object storage** (R2) if cloud persistence is desired
    - **Derived use** (features, models, offline research artifacts) within the stated research scope
-3. Record **approved product / feed / source** explicitly (not “market data” generically).
-4. Record **scope**: products, venues, symbols/classes, retention duration, redistribution prohibition, geography.
-5. Record **effective / expiration / revocation** dates or “until revoked” with a **review cadence**.
-6. Place redacted evidence outside git (or in an owner-only path), then create a tracked evidence stub only after independent review of the redacted set.
-7. Do **not** contact Webull support unless you explicitly authorize that outreach in a separate message.
+3. **Record** approved **product / feed / source** explicitly (not “market data” generically).
+4. **Record scope**: products, venues, symbols/classes, retention duration, redistribution prohibition, geography.
+5. **Record** **effective / expiration / revocation** dates or `until_revoked` with a **review_by_utc** cadence.
+6. **Store** redacted evidence **outside git** (or owner-only path). Do **not** commit raw agreements.
+7. **Reply in-thread** with authorization text exactly in this form (fill brackets):
+
+   > G1 evidence authorized for review. Scope id: `[scope_id]`. Sinks: `[local_parquet|r2|…]`. Retention: `[…]`. Derived use: `[yes/no + bounds]`. Expires: `[ISO-8601|until_revoked]`. Review by: `[ISO-8601]`. Redacted source docs: `[titles/dates]`. Proceed with 3E evidence stub + independent review only — no real collection yet.
+
+8. Do **not** contact Webull support unless you explicitly authorize that outreach in a separate message.
+9. Do **not** set `allow_real_market_persistence: true` yourself; that unlock is a post-review 3E code change.
 
 ---
 

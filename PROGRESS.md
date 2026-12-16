@@ -1,5 +1,36 @@
 # Project progress
 
+## December 15, 2026 — PR #5 merged: 3A–3D synthetic foundation complete
+
+**Owner-authorized merge** of [PR #5](https://github.com/heyronith/options/pull/5) after independent ACCEPT [comment 7752585397](https://github.com/heyronith/options/pull/5#issuecomment-7752585397).
+
+| Item | Value |
+|---|---|
+| Exact accepted head | `646ca2e41a8b7d3c18d95363417bdcd2f7e69262` |
+| Merge commit on `main` | `4846b3ca8b748f8c0396ffc1c5c22a3ea4960dbc` |
+| Bar closed | **Phase 3 synthetic foundation (3A–3D)** — disabled, fixtures-only local storage |
+| Not closed | G1 rights, G2 R2, 3E/3F, real persistence, orders, Phase 4 |
+
+### Cumulative Phase 0–3 validation (post-merge `main`)
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 208 passed, 1 existing Paho TLS warning
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+# config defaults: storage.enabled=false, allow_real_market_persistence=false, r2.enabled=false, mode=offline_replay
+```
+
+### Remaining Phase 3 (blocked on owner)
+
+| Next | Gate | Owner action package |
+|---|---|---|
+| 3E | G1 | [docs/G1_OWNER_EVIDENCE_PACKAGE.md](docs/G1_OWNER_EVIDENCE_PACKAGE.md) |
+| 3F-synth | G2 | [docs/G2_R2_SETUP_PACKAGE.md](docs/G2_R2_SETUP_PACKAGE.md) |
+| 3F-real | G1+G2 + per-session Webull auth | Same packages + explicit session approval |
+
+**No Phase 4.** No R2 provisioning, credentials, real collection, or live orders in this update.
+
 ## December 15, 2026 — PR #5 residual corrections (comment 7752329460)
 
 **Two narrowly scoped residuals** from [comment 7752329460](https://github.com/heyronith/options/pull/5#issuecomment-7752329460) after ACCEPT of substantive `bb9cb29` fixes. No architecture expansion.

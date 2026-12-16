@@ -38,19 +38,26 @@ Cost formula (paid Standard, illustrative):
 
 ---
 
-## Owner setup steps (after explicit G2 authorization)
+## Required owner actions (before any provisioning)
 
-1. Create a Cloudflare account (if none) — owner action only.
-2. Enable R2; create **one private bucket** dedicated to this project (name example: `optionsbeta-synth-dev`).
-3. Create an API token with **least privilege**: object read/write on that bucket only; no account-wide admin.
-4. Store credentials in a local untracked `.env` (names only in `.env.example`):
-   - `R2_ACCOUNT_ID`
-   - `R2_ACCESS_KEY_ID`
-   - `R2_SECRET_ACCESS_KEY`
-   - `R2_BUCKET`
-   - `R2_ENDPOINT` (S3-compatible endpoint)
-5. Confirm bucket is **non-public** and default encryption acceptable.
-6. Reply in-thread with authorization text such as: “G2 synthetic R2 authorized for bucket \<name\>; proceed with synthetic client only.”
+1. **Re-confirm** current official Standard pricing at https://developers.cloudflare.com/r2/pricing/ (figures below were checked against the Dec 8, 2026 page note; they can change).
+2. **Accept** the planning envelope (≤2 GB, ≤50k Class A / month, ≤500k Class B / month; soft alert $2/month; hard review $5/month) **or** state different ceilings in your authorization reply.
+3. **Reply in-thread first** with authorization text exactly in this form (fill brackets) — **before** creating a bucket or token:
+
+   > G2 synthetic R2 authorized. Bucket name: `[optionsbeta-synth-dev]`. Cost ceilings accepted: storage ≤`[2]` GB, Class A ≤`[50k]`/mo, Class B ≤`[500k]`/mo, soft alert `$[2]`/mo, hard review `$[5]`/mo. Proceed with least-privilege credentials and **synthetic-only** client implementation. No real market data. No Phase 4.
+
+4. Only after that reply (and confirmation to proceed with provisioning):
+   1. Create/use Cloudflare account — owner action only.
+   2. Enable R2; create **one private bucket** with the authorized name.
+   3. Create an API token with **least privilege**: object read/write on that bucket only; no account-wide admin.
+   4. Store credentials in a local untracked `.env` (names only in `.env.example`):
+      - `R2_ACCOUNT_ID`
+      - `R2_ACCESS_KEY_ID`
+      - `R2_SECRET_ACCESS_KEY`
+      - `R2_BUCKET`
+      - `R2_ENDPOINT` (S3-compatible endpoint)
+   5. Confirm bucket is **non-public** and default encryption acceptable.
+5. **Never** paste secret values into git, chat, or CI. Confirm in-thread only that env vars are set locally (`R2_*` present / absent).
 
 ---
 

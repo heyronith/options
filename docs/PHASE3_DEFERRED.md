@@ -1,69 +1,44 @@
-# Phase 3 deferred requirements (pre–Phase 4)
+# Phase 3 — status after synthetic foundation (3A–3D)
 
-**Status:** follow-up PR implements A–C synthetic foundation residuals for independent review.  
-**Scoped merge (PR #4):** disabled synthetic storage **development foundation only** — not full 3A–3D acceptance.  
-**Follow-up branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
-**Review clarifications:** [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381); HOLD fixes [comment 7751041740](https://github.com/heyronith/options/pull/5#issuecomment-7751041740).
+**Status:** **3A–3D local synthetic foundation COMPLETE** and merged.  
+**Merge:** [PR #5](https://github.com/heyronith/options/pull/5) at exact head `646ca2e` → merge commit `4846b3c` (independent ACCEPT [comment 7752585397](https://github.com/heyronith/options/pull/5#issuecomment-7752585397); owner-authorized merge).  
+**Defaults (unchanged):** `storage.enabled=false`, `allow_real_market_persistence=false`, R2 off, orders/live off.
 
-Defaults remain: `storage.enabled=false`, `allow_real_market_persistence=false`, R2 off, orders/live off. G1 open. G2 not provisioned.
-
----
-
-## Accepted in PR #4 (do not re-litigate)
-
-- Disabled synthetic Parquet/SQLite/DuckDB paths with default-deny real unlock absent
-- Owner-loop `PendingCapture` (no catalog fsync); worker partitioned publish
-- Payload-bound seals on market sinks; operational journal/state seals
-- Partial-overlap dedup; identity rebuild from committed manifests on fresh open
-- Provenance-aware **event-envelope** reconstruction + availability-ordered bus replay
-- Hot-path isolation tests with critical bus stand-ins; diagnostic latency samples only
+This document no longer tracks A–C residuals. Remaining Phase 3 work is **3E / G1** and **3F / G2** only. **Phase 4 has not started.**
 
 ---
 
-## Follow-up PR scope (PR #5 — A–C)
+## Completed: synthetic foundation (3A–3D)
 
-### A. Origin / rights boundary
+| Gate | Outcome |
+|---|---|
+| A Origin / rights boundary | Trusted synthetic capture factories; identity-bound `CaptureOrigin`; REAL/relabel denied; real unlock absent |
+| B Publisher / worker durability | Same-publisher rebuild; partition accounting; B3 under budgets with post-pressure paired recovery asserts |
+| C Decision-frame replay | Live admission vs storage loss; watermarks; multi-run selection; clock/no-pair/reconnect equivalence |
+| Scoped PR #4 foundation | Retained as disabled synthetic development base |
 
-| ID | Requirement | Status |
+Acceptance is **not** real-data rights clearance, production capacity certification, or permission to trade.
+
+---
+
+## Remaining Phase 3 (owner-gated)
+
+| Subphase | Blocker | What happens next |
 |---|---|---|
-| A1 | Restrict capture/producer entry to trusted synthetic runtime/fixture paths | Done |
-| A2 | REAL/UNKNOWN observation content relabeled as synthetic rejected (fingerprint denylist) | Done |
-| A3 | Keep real unlock absent; fixtures-only until G1 | Done |
+| **3E** | **G1** owner evidence | Record scope-specific retention/derived-use/expiration/revocation; narrow fence unlock that still fail-closes without valid evidence |
+| **3F-synth** | **G2** owner authorization | Optional Cloudflare R2 synthetic-only client after bucket/creds + cost review |
+| **3F-real** | **G1 + G2** + per-session Webull auth | Real persistence local and/or R2; still no fills / Phase 4 |
 
-### B. Publisher / worker durability accounting
-
-| ID | Requirement | Status |
-|---|---|---|
-| B1 | Same-publisher identity rebuild after post-manifest failure | Done |
-| B2 | Per-partition committed vs failed vs durable-pressure counts | Done |
-| B3 | Sustained synthetic publish under budgets; unique identities | Done |
-
-### C. Decision-frame replay (mandatory pre–Phase 4)
-
-| ID | Requirement | Status |
-|---|---|---|
-| C1 | Frame captures **all** admitted pairs + expected/missing at one cutoff (incl. zero pairs) | Done |
-| C2 | Missing / gap / clock-fault / reconnect frames; missing refs **invalidate** evaluation | Done |
-| C3 | Candle revision from same-interval **content digest**, not generation alone | Done |
-| C4 | Independent reconstruction vs live `measure()` outputs; frame_seq order; no lookahead | Done |
-
-### Out of scope for PR #5
-
-- G1 resolution, G2/R2 provisioning, real market-data persistence
-- Authenticated Webull sessions, orders, live trading, Phase 4
-- Unrelated refactors or new storage architecture
-
-Owner packages prepared in parallel (no provisioning):
+Owner packages (checklists only — not evidence, not provisioning):
 
 - [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md)
 - [G2_R2_SETUP_PACKAGE.md](G2_R2_SETUP_PACKAGE.md)
+- [G1_RIGHTS_INVESTIGATION.md](G1_RIGHTS_INVESTIGATION.md) (public-doc investigation; G1 still open)
 
 ---
 
-## Completion bar
+## Explicit non-goals until further owner authorization
 
-| Bar | When |
-|---|---|
-| Scoped foundation (PR #4) | Merged; storage disabled; residuals documented |
-| Phase 3 synthetic foundation (full) | PR #5 independently reviewed and accepted for A–C |
-| Real-persistence readiness | Full synthetic bar **plus** G1 (and G2 if cloud) — separate authorization |
+- No R2 bucket/API credential creation
+- No real market-data persistence or authenticated Webull collection for storage
+- No orders, live trading, or Phase 4
