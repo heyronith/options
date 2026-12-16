@@ -1,9 +1,9 @@
 # Phase 4 plan — quality-first forecasting amendment
 
-**Status:** 4H–4J feasibility evidence accepted. Operational 4K selection against the existing 2 s publication gate is submitted on `phase-04-forecast-impl` for final Phase 4 acceptance review. Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`.  
+**Status:** Phase 4 synthetic engineering complete. Independently accepted at [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) on `0e313a0` and merged (`0c50618`). Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`.  
 **Amendment ACCEPT:** independent review [comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532) at `86ad46b`. Owner authorized merge of PR #11 (merge `08ca119`) and the expanded download/benchmark under the approved resource constraints.  
 **Prior plan ACCEPT:** [PR #9 comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865) at `dc1d07a8962a098471c2b8714f2d21fc9d275af1`; merge `6ed881d10edc202d163d70bb39a8373cec5036c0`.  
-**Current implementation:** [PR #10](https://github.com/heyronith/options/pull/10) on `phase-04-forecast-impl`. Remaining HOLD at `5f680ce` ([comment 7757793005](https://github.com/heyronith/options/pull/10#issuecomment-7757793005)) was addressed before expanded adapters. PR #10 is **not** merged.  
+**Implementation merge:** [PR #10](https://github.com/heyronith/options/pull/10) accepted at `0e313a0` and merged as `0c50618`.  
 **Owner amendment (2026-12-15):** prioritize forecasting quality over unnecessarily minimizing resource consumption. Benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large on CPU and MPS.  
 **G1 remains deferred.** No real-data persistence, live trading, or Phase 5.
 
