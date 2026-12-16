@@ -161,7 +161,8 @@ class RightsFence:
     """Reject real/unknown at every public sink and reader boundary.
 
     ``allow_real_market_persistence`` and evidence paths are accepted for config
-    compatibility but **cannot unlock real writes in 3A–3D** (deferred to 3E).
+    compatibility but **cannot unlock real writes until 3E** (G1 evidence recorded,
+    independently reviewed, and owner-accepted). 3A–3D synthetic foundation is complete.
 
     Trusted-synthetic acceptance is origin-bound at ``PendingCapture`` construction
     (``CaptureOrigin`` tokens + ``source_authority``) and content-seal verified here.

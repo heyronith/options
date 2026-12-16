@@ -257,13 +257,13 @@ Assert unchanged offline defaults: `offline_replay`, mock broker, settled cash, 
 
 | Subphase | Work | Acceptance | Cloud / rights |
 |---|---|---|---|
-| **3A** | Minimal SQLite operational lane + **rights fence module** (default deny) + byte/WAL caps | Restart/crash; durable ack semantics; fence tests on SQLite/temp/logs; no secrets | Synthetic / trusted fixtures only; G1 docs may proceed in parallel |
-| **3B** | Versioned Parquet schemas (Finding 2) + local atomic writer + manifests + trusted synthetic fixtures | Schema/footer/checksum; reobservation policy explicit; manifest-only readers | Synthetic only |
-| **3C** | Owner-loop **AnalyticsTap** + independent queue + worker isolation + MarketRuntime synthetic adapter; **not** an EventBus storage subscriber | Isolation fault tests; cumulative Phase 2 suite green; live vs replay distinction | Synthetic only |
-| **3D** | DuckDB local manifest queries + replay loader through existing engine + latency/resource baseline | Golden aggregates; capped spill; no network | Synthetic only |
-| **3E** | Record G1 scope-specific evidence (retention/derived use/expiration/revocation); narrow unlock path for real provenance | PROGRESS evidence; fence still default-deny without evidence | **G1** for real writes |
-| **3F-synth** | Optional **G2-only** R2 adapter connectivity with **synthetic** objects | Owner-authorized bucket/creds for test; cost estimate filed; orphan/duplicate tests | **G2 only** (no real data) |
-| **3F-real** | Real persistence to local and/or R2 | Per-session auth for collection; still no fill claims without G3 | **G1+G2** |
+| **3A** | Minimal SQLite operational lane + **rights fence module** (default deny) + byte/WAL caps | **DONE** (PR #4 scoped + PR #5) | Synthetic / trusted fixtures only |
+| **3B** | Versioned Parquet schemas (Finding 2) + local atomic writer + manifests + trusted synthetic fixtures | **DONE** | Synthetic only |
+| **3C** | Owner-loop **AnalyticsTap** + independent queue + worker isolation + MarketRuntime synthetic adapter; **not** an EventBus storage subscriber | **DONE** | Synthetic only |
+| **3D** | DuckDB local manifest queries + replay loader through existing engine + latency/resource baseline | **DONE** | Synthetic only |
+| **3E** | Record G1 scope-specific evidence (retention/derived use/expiration/revocation); narrow unlock path for real provenance | **OPEN — blocked on G1 owner evidence** | **G1** for real writes |
+| **3F-synth** | Optional **G2-only** R2 adapter connectivity with **synthetic** objects | **OPEN — blocked on G2 owner authorization** | **G2 only** (no real data) |
+| **3F-real** | Real persistence to local and/or R2 | **OPEN — blocked on G1+G2 + per-session auth** | **G1+G2** |
 
 3A–3D deliver the **synthetic foundation** bar. 3E / 3F-real deliver **real-persistence readiness** without waiving G1. **Do not create buckets or API credentials** until the owner explicitly authorizes G2 (signup alone is insufficient).
 
