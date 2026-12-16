@@ -26,6 +26,9 @@ credentials/
 id_rsa*
 id_ed25519*
 
+# Local durable R2 budget ledger / publisher lock (never commit)
+.local/
+
 # External or potentially restricted data and local analytics artifacts
 data/
 datasets/

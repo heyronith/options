@@ -1,7 +1,7 @@
 """DuckDB + replay helpers over selected committed R2 synthetic objects (off hot path).
 
-Reads are manifest-selected and integrity-verified before any spill. Analytics uses
-in-memory Arrow registration — no full-corpus dump and no secrets logged.
+Reads are manifest-selected, integrity-verified, and rights-scanned in memory.
+No raw spill of checksum-only bytes. Sequential Arrow aggregation bounds rows.
 """
 
 from __future__ import annotations
@@ -16,8 +16,8 @@ from optionsbeta.storage.budgets import BudgetExceeded, StorageBudgets, ensure_p
 from optionsbeta.storage.r2_client import ObjectStore
 from optionsbeta.storage.r2_publisher import (
     RemoteManifestStore,
+    assert_safe_object_key,
     fetch_verified_object,
-    materialize_committed,
 )
 from optionsbeta.storage.records import (
     StoredCandle,
@@ -64,7 +64,7 @@ class R2DuckDBAnalytics:
         self._conn = duckdb.connect(database=":memory:")
         self._conn.execute(f"PRAGMA memory_limit='{memory_limit}'")
         self._conn.execute(f"PRAGMA threads={int(threads)}")
-        self._spill_bytes = 0
+        self._verified_bytes = 0
 
     def close(self) -> None:
         self._conn.close()
@@ -86,6 +86,7 @@ class R2DuckDBAnalytics:
             return []
         out = []
         for entry in manifest.entries:
+            assert_safe_object_key(entry.object_key)
             if dataset is not None and entry.dataset != dataset:
                 continue
             if run_id is not None and entry.producer_run_id != run_id:
@@ -95,9 +96,9 @@ class R2DuckDBAnalytics:
 
     def _verified_arrow(self, entry):
         raw = fetch_verified_object(self._store, entry, max_bytes=self._max_object_bytes)
-        self._spill_bytes += len(raw)
-        if self._spill_bytes > self._budgets.duckdb_spill_max_bytes:
-            raise BudgetExceeded("r2 analytics verified-read spill exceeds configured cap")
+        self._verified_bytes += len(raw)
+        if self._verified_bytes > self._budgets.duckdb_spill_max_bytes:
+            raise BudgetExceeded("r2 analytics verified-read memory exceeds configured cap")
         return pq.ParquetFile(io.BytesIO(raw)).read()
 
     def _rights_scan(self, dataset: str, arrow) -> int:
@@ -112,22 +113,6 @@ class R2DuckDBAnalytics:
             )
         return len(rows)
 
-    def refresh(
-        self,
-        dataset: str | None = None,
-        *,
-        run_id: str | None = None,
-    ) -> list[Path]:
-        """Optional bounded spill of selected verified objects only (after checksum)."""
-        return materialize_committed(
-            self._store,
-            dest=self._cache,
-            dataset=dataset,
-            run_id=run_id,
-            max_spill_bytes=self._budgets.duckdb_spill_max_bytes,
-            max_object_bytes=self._max_object_bytes,
-        )
-
     def count_committed_rows(self, dataset: str, *, run_id: str | None = None) -> int:
         total = 0
         for entry in self._selected_entries(dataset=dataset, run_id=run_id):
@@ -140,24 +125,28 @@ class R2DuckDBAnalytics:
     def available_ns_bounds(
         self, dataset: str, *, run_id: str | None = None
     ) -> tuple[int, int] | None:
-        tables = []
-        for idx, entry in enumerate(self._selected_entries(dataset=dataset, run_id=run_id)):
+        total_rows = 0
+        lo: int | None = None
+        hi: int | None = None
+        for entry in self._selected_entries(dataset=dataset, run_id=run_id):
             arrow = self._verified_arrow(entry)
-            self._rights_scan(dataset, arrow)
-            name = f"r2_sel_{idx}"
-            self._conn.register(name, arrow)
-            tables.append(name)
-        if not tables:
+            n = self._rights_scan(dataset, arrow)
+            total_rows += n
+            if total_rows > self._max_rows:
+                raise ValueError("duckdb row budget exceeded before aggregate")
+            self._conn.register("r2_sel", arrow)
+            row = self._conn.execute(
+                "SELECT MIN(available_ns), MAX(available_ns) FROM r2_sel"
+            ).fetchone()
+            self._conn.unregister("r2_sel")
+            if row is None or row[0] is None:
+                continue
+            part_lo, part_hi = int(row[0]), int(row[1])
+            lo = part_lo if lo is None else min(lo, part_lo)
+            hi = part_hi if hi is None else max(hi, part_hi)
+        if lo is None or hi is None:
             return None
-        union = " UNION ALL ".join(f"SELECT available_ns FROM {name}" for name in tables)
-        row = self._conn.execute(
-            f"SELECT MIN(available_ns), MAX(available_ns) FROM ({union})"
-        ).fetchone()
-        for name in tables:
-            self._conn.unregister(name)
-        if row is None or row[0] is None:
-            return None
-        return int(row[0]), int(row[1])
+        return lo, hi
 
 
 def load_r2_committed(
@@ -169,27 +158,29 @@ def load_r2_committed(
     run_id: str | None = None,
     max_spill_bytes: int = 256 * 1024 * 1024,
     max_object_bytes: int = _DEFAULT_OBJECT_BYTES,
+    max_rows: int = 100_000,
 ) -> list[ReplayObservation]:
     """Historical replay observations from selected committed R2 synthetic objects only.
 
-    Bytes are verified in memory before any optional cache write. ``cache_dir`` is
-    unused for the hot read path; kept for API compatibility with older callers.
+    Bytes are verified and rights-scanned in memory. No cache spill route.
+    ``cache_dir`` is unused; kept for API compatibility with older callers.
     """
-    del cache_dir  # no raw spill before validation; in-memory verified path only
+    del cache_dir
     manifests = RemoteManifestStore(store).load()
     if manifests is None:
         return []
     out: list[ReplayObservation] = []
-    spill = 0
+    verified_bytes = 0
     for entry in manifests.entries:
+        assert_safe_object_key(entry.object_key)
         if dataset is not None and entry.dataset != dataset:
             continue
         if run_id is not None and entry.producer_run_id != run_id:
             continue
         raw = fetch_verified_object(store, entry, max_bytes=max_object_bytes)
-        spill += len(raw)
-        if spill > max_spill_bytes:
-            raise BudgetExceeded("r2 replay verified-read spill exceeds configured cap")
+        verified_bytes += len(raw)
+        if verified_bytes > max_spill_bytes:
+            raise BudgetExceeded("r2 replay verified-read memory exceeds configured cap")
         table = pq.ParquetFile(io.BytesIO(raw)).read()
         for row in table.to_pylist():
             record = _row_to_record(entry.dataset, row)
@@ -204,6 +195,8 @@ def load_r2_committed(
                     replay_available_ns=int(row["available_ns"]),
                 )
             )
+            if len(out) > max_rows:
+                raise ValueError("replay row budget exceeded")
     out.sort(
         key=lambda item: (
             item.replay_available_ns,

@@ -60,6 +60,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _live_client(tmp_path: Path):
+    del tmp_path  # catalog/cache stay per-test; ledger is the authorized-bucket allocation
     env = load_dotenv_presence(str(ROOT / ".env"))
     assert all(
         env.get(name)
@@ -78,13 +79,13 @@ def _live_client(tmp_path: Path):
         soft_cost_usd=2.0,
         hard_cost_usd=5.0,
         max_object_bytes=1 * 1024 * 1024,
-        ledger_path=str(tmp_path / "r2_usage_ledger.json"),
+        ledger_path=str(ROOT / ".local" / "r2_usage_ledger.json"),
     )
     return build_live_r2_client(
         owner_authorized=True,
         env=env,
         budgets=budgets,
-        ledger_path=tmp_path / "r2_usage_ledger.json",
+        ledger_path=ROOT / ".local" / "r2_usage_ledger.json",
     ), budgets
 
 

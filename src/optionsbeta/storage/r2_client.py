@@ -83,6 +83,7 @@ class ObjectStore(Protocol):
         content_type: str = "application/octet-stream",
         immutable: bool = True,
         if_match: str | None = None,
+        if_none_match: bool = False,
     ) -> ObjectHead: ...
 
     def head(self, key: str) -> ObjectHead | None: ...
@@ -181,14 +182,18 @@ class FakeObjectStore:
         content_type: str = "application/octet-stream",
         immutable: bool = True,
         if_match: str | None = None,
+        if_none_match: bool = False,
     ) -> ObjectHead:
         del content_type
         if if_match is not None:
             current = self._etags.get(key)
             if current is None or current != if_match:
                 raise RightsDenied(f"CAS precondition failed for key: {key}")
-        elif immutable and key in self._objects:
-            raise RightsDenied(f"immutable key already exists: {key}")
+        elif if_none_match or immutable:
+            if key in self._objects:
+                if if_none_match:
+                    raise RightsDenied(f"CAS precondition failed for key: {key}")
+                raise RightsDenied(f"immutable key already exists: {key}")
         prior = self._objects.get(key)
         digest = _sha256_hex(payload)
         self._objects[key] = payload
@@ -277,6 +282,7 @@ class LiveR2Client:
             region_name="auto",
             config=BotoConfig(
                 signature_version="s3v4",
+                # One SDK attempt; this client reserves budget per explicit retry.
                 retries={"max_attempts": 1, "mode": "standard"},
                 connect_timeout=10,
                 read_timeout=60,
@@ -295,14 +301,15 @@ class LiveR2Client:
     def close(self) -> None:
         self._pool.shutdown(wait=True, cancel_futures=False)
 
-    def _charge(self, *, class_a: int = 0, class_b: int = 0, bytes_put: int = 0) -> None:
+    def _reserve(self, *, class_a: int = 0, class_b: int = 0, bytes_put: int = 0) -> None:
+        """Durably reserve budget before any network attempt (no refund on failure)."""
         if self.stats.class_a + class_a > self._budgets.max_class_a_ops:
             raise RightsDenied("R2 Class A operation budget exceeded")
         if self.stats.class_b + class_b > self._budgets.max_class_b_ops:
             raise RightsDenied("R2 Class B operation budget exceeded")
         if self.stats.bytes_put + bytes_put > self._budgets.max_storage_bytes:
             raise RightsDenied("R2 storage byte budget exceeded")
-        snap = self._ledger.charge(class_a=class_a, class_b=class_b, bytes_put=bytes_put)
+        snap = self._ledger.reserve(class_a=class_a, class_b=class_b, bytes_put=bytes_put)
         self.stats.class_a += class_a
         self.stats.class_b += class_b
         self.stats.bytes_put += bytes_put
@@ -318,11 +325,13 @@ class LiveR2Client:
         content_type: str = "application/octet-stream",
         immutable: bool = True,
         if_match: str | None = None,
+        if_none_match: bool = False,
     ) -> ObjectHead:
         if len(payload) > self._budgets.max_object_bytes:
             raise RightsDenied("R2 object exceeds max_object_bytes")
         digest = _sha256_hex(payload)
-        if immutable and if_match is None:
+        create_only = if_none_match or (immutable and if_match is None)
+        if immutable and if_match is None and not if_none_match:
             existing = self.head(key)
             if existing is not None:
                 body = self.get_bytes(key, max_bytes=self._budgets.max_object_bytes)
@@ -348,18 +357,18 @@ class LiveR2Client:
                     "ContentType": content_type,
                     "Metadata": {"sha256": digest},
                 }
-                if immutable and if_match is None:
+                if create_only:
                     kwargs["IfNoneMatch"] = "*"
                 if if_match is not None:
                     kwargs["IfMatch"] = if_match
+                # Reserve before the SDK call so a later denial cannot follow a mutation.
+                self._reserve(class_a=1, bytes_put=len(payload))
                 try:
                     self._client.put_object(**kwargs)
                 except TypeError as exc:
                     raise RightsDenied(
                         "botocore lacks conditional put support required for immutable/CAS writes"
                     ) from exc
-                # Charge only after transport success; then verify actual bytes.
-                self._charge(class_a=1, bytes_put=len(payload))
                 self.stats.puts += 1
                 self.stats.latency_ns_total += time.perf_counter_ns() - started
                 body = self.get_bytes(key, max_bytes=self._budgets.max_object_bytes)
@@ -382,7 +391,11 @@ class LiveR2Client:
                     raise RightsDenied(f"immutable/CAS precondition failed for key: {key}") from None
                 if code in {"AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"}:
                     raise RightsDenied("R2 authentication/authorization failed") from None
-                if immutable and code in {"InvalidArgument", "NotImplemented", "InvalidRequest"}:
+                if (immutable or if_none_match) and code in {
+                    "InvalidArgument",
+                    "NotImplemented",
+                    "InvalidRequest",
+                }:
                     raise RightsDenied(
                         "R2 rejected conditional immutable put; refusing non-conditional fallback"
                     ) from None
@@ -397,7 +410,7 @@ class LiveR2Client:
     def head(self, key: str) -> ObjectHead | None:
         started = time.perf_counter_ns()
         try:
-            self._charge(class_b=1)
+            self._reserve(class_b=1)
             resp = self._client.head_object(Bucket=self._bucket, Key=key)
             self.stats.heads += 1
             self.stats.latency_ns_total += time.perf_counter_ns() - started
@@ -430,7 +443,7 @@ class LiveR2Client:
                 return None
             if meta.size_bytes > bound:
                 raise RightsDenied("R2 get exceeds max_bytes bound")
-            self._charge(class_b=1)
+            self._reserve(class_b=1)
             resp = self._client.get_object(Bucket=self._bucket, Key=key)
             # Stream with hard cap.
             chunks: list[bytes] = []
@@ -468,7 +481,7 @@ class LiveR2Client:
         token: str | None = None
         while len(out) < limit:
             page = min(_DEFAULT_LIST_PAGE, limit - len(out))
-            self._charge(class_a=1)
+            self._reserve(class_a=1)
             kwargs = {"Bucket": self._bucket, "Prefix": prefix, "MaxKeys": page}
             if token:
                 kwargs["ContinuationToken"] = token
@@ -487,7 +500,7 @@ class LiveR2Client:
         return out
 
     def delete(self, key: str) -> bool:
-        self._charge(class_a=1)
+        self._reserve(class_a=1)
         self._client.delete_object(Bucket=self._bucket, Key=key)
         self.stats.deletes += 1
         return True
@@ -500,6 +513,7 @@ class LiveR2Client:
         content_type: str = "application/octet-stream",
         immutable: bool = True,
         if_match: str | None = None,
+        if_none_match: bool = False,
     ) -> ObjectHead:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -510,6 +524,7 @@ class LiveR2Client:
                 content_type=content_type,
                 immutable=immutable,
                 if_match=if_match,
+                if_none_match=if_none_match,
             ),
         )
 

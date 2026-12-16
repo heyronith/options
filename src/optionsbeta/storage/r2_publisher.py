@@ -6,17 +6,19 @@ Readers must use the remote commit manifest — never raw key globs.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
+import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import pyarrow.parquet as pq
 
 from optionsbeta.storage.analytics_tap import TapItem
-from optionsbeta.storage.budgets import BudgetExceeded
 from optionsbeta.storage.manifest import CommitManifest, ManifestEntry
 from optionsbeta.storage.parquet_writer import (
     PRODUCER_VERSION,
@@ -48,6 +50,39 @@ _HEAD_KEY = "commits/HEAD.json"
 _MANIFEST_PREFIX = "commits/manifest-"
 _DEFAULT_LIST_CAP = 500
 _DEFAULT_OBJECT_BYTES = 8 * 1024 * 1024
+_DEFAULT_PUBLISHER_LOCK = Path(".local/r2_publisher.lock")
+_PUBLISHER_THREAD_LOCK = threading.RLock()
+_PUBLISHER_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def exclusive_publisher_lock(path: Path | None = None) -> Iterator[None]:
+    """Serialize manifest CAS, publish, and orphan cleanup across threads/processes."""
+    depth = int(getattr(_PUBLISHER_LOCK_DEPTH, "n", 0))
+    if depth:
+        _PUBLISHER_LOCK_DEPTH.n = depth + 1
+        try:
+            yield
+        finally:
+            _PUBLISHER_LOCK_DEPTH.n = depth
+        return
+    lock_path = Path(path) if path is not None else _DEFAULT_PUBLISHER_LOCK
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PUBLISHER_THREAD_LOCK:
+        handle = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _PUBLISHER_LOCK_DEPTH.n = 1
+            yield
+        finally:
+            _PUBLISHER_LOCK_DEPTH.n = 0
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+
+def assert_safe_object_key(object_key: str) -> None:
+    if not object_key or object_key.startswith("/") or ".." in object_key.split("/"):
+        raise ValueError(f"unsafe object key: {object_key}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,14 +105,21 @@ class _HeadPointer:
 class RemoteManifestStore:
     """Immutable content-addressed manifests + CAS-protected HEAD pointer."""
 
-    def __init__(self, store: ObjectStore) -> None:
+    def __init__(self, store: ObjectStore, *, lock_path: Path | None = None) -> None:
         self._store = store
+        self._lock_path = lock_path
 
-    def _read_head(self) -> _HeadPointer | None:
-        head_meta = self._store.head(_HEAD_KEY)
+    def snapshot_head(self) -> _HeadPointer | None:
+        """One coherent HEAD body+etag snapshot (head/get/head must agree)."""
+        first = self._store.head(_HEAD_KEY)
         raw = self._store.get_bytes(_HEAD_KEY, max_bytes=_DEFAULT_OBJECT_BYTES)
-        if raw is None:
+        second = self._store.head(_HEAD_KEY)
+        if first is None and raw is None and second is None:
             return None
+        if first is None or raw is None or second is None:
+            raise ValueError("HEAD snapshot incoherent")
+        if first.etag != second.etag:
+            raise ValueError("HEAD changed during snapshot")
         payload = json.loads(raw.decode("utf-8"))
         key = str(payload.get("manifest_key", ""))
         digest = str(payload.get("sha256", ""))
@@ -86,19 +128,27 @@ class RemoteManifestStore:
         expected_key = f"{_MANIFEST_PREFIX}{digest}.json"
         if key != expected_key:
             raise ValueError("HEAD manifest_key does not match sha256 digest")
-        etag = head_meta.etag if head_meta is not None else None
-        return _HeadPointer(manifest_key=key, sha256=digest, etag=etag)
+        if not second.etag:
+            raise ValueError("HEAD etag missing")
+        return _HeadPointer(manifest_key=key, sha256=digest, etag=second.etag)
 
-    def load(self) -> CommitManifest | None:
-        pointer = self._read_head()
+    def _read_head(self) -> _HeadPointer | None:
+        return self.snapshot_head()
+
+    def load_snapshot(self) -> tuple[CommitManifest | None, _HeadPointer | None]:
+        pointer = self.snapshot_head()
         if pointer is None:
-            return None
+            return None, None
         raw = self._store.get_bytes(pointer.manifest_key, max_bytes=_DEFAULT_OBJECT_BYTES)
         if raw is None:
             raise ValueError("HEAD points to missing manifest object")
         if _sha256_hex(raw) != pointer.sha256:
             raise ValueError("manifest body digest mismatch vs HEAD sha256")
-        return CommitManifest.from_dict(json.loads(raw.decode("utf-8")))
+        return CommitManifest.from_dict(json.loads(raw.decode("utf-8"))), pointer
+
+    def load(self) -> CommitManifest | None:
+        manifest, _pointer = self.load_snapshot()
+        return manifest
 
     def find(self, object_key: str) -> ManifestEntry | None:
         manifest = self.load()
@@ -110,7 +160,15 @@ class RemoteManifestStore:
         return None
 
     def publish(self, manifest: CommitManifest) -> tuple[CommitManifest, str]:
-        existing = self.load()
+        with exclusive_publisher_lock(self._lock_path):
+            return self._publish_locked(manifest)
+
+    def _publish_locked(self, manifest: CommitManifest) -> tuple[CommitManifest, str]:
+        existing, pointer = self.load_snapshot()
+        # Test hook: inject a competing commit after the coherent snapshot.
+        hook = getattr(self, "_after_snapshot", None)
+        if callable(hook):
+            hook()
         merged: dict[str, ManifestEntry] = {}
         if existing is not None:
             for entry in existing.entries:
@@ -144,7 +202,6 @@ class RemoteManifestStore:
         payload = json.dumps(final.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
         digest = _sha256_hex(payload)
         manifest_key = f"{_MANIFEST_PREFIX}{digest}.json"
-        prior_head = self._read_head()
         existing_manifest = self._store.head(manifest_key)
         if existing_manifest is None:
             self._store.put_bytes(
@@ -162,15 +219,28 @@ class RemoteManifestStore:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        # Single-publisher CAS: first write unconditional; updates require prior etag.
-        if_match = prior_head.etag if prior_head is not None else None
-        self._store.put_bytes(
-            _HEAD_KEY,
-            head_payload,
-            content_type="application/json",
-            immutable=False,
-            if_match=if_match,
-        )
+        # CAS against the snapshot used to load ``existing`` — never a later HEAD reread.
+        if pointer is None:
+            self._store.put_bytes(
+                _HEAD_KEY,
+                head_payload,
+                content_type="application/json",
+                immutable=True,
+                if_none_match=True,
+            )
+        else:
+            if not pointer.etag:
+                raise ValueError("HEAD etag missing; refusing CAS")
+            self._store.put_bytes(
+                _HEAD_KEY,
+                head_payload,
+                content_type="application/json",
+                immutable=False,
+                if_match=pointer.etag,
+            )
+        verified = self.snapshot_head()
+        if verified is None or verified.sha256 != digest or verified.manifest_key != manifest_key:
+            raise ValueError("HEAD verification failed after CAS")
         return final, manifest_key
 
 
@@ -201,6 +271,7 @@ def fetch_verified_object(
     max_bytes: int = _DEFAULT_OBJECT_BYTES,
 ) -> bytes:
     """HEAD-bound get with checksum verification before any caller spill."""
+    assert_safe_object_key(entry.object_key)
     meta = store.head(entry.object_key)
     if meta is None:
         raise ValueError(f"missing committed object: {entry.object_key}")
@@ -219,10 +290,17 @@ def fetch_verified_object(
 class SyntheticR2Publisher:
     """Encode sealed synthetic batches to Parquet and commit via remote manifest."""
 
-    def __init__(self, store: ObjectStore, *, fence: RightsFence) -> None:
+    def __init__(
+        self,
+        store: ObjectStore,
+        *,
+        fence: RightsFence,
+        lock_path: Path | None = None,
+    ) -> None:
         self._store = store
         self._fence = fence
-        self._manifests = RemoteManifestStore(store)
+        self._lock_path = lock_path
+        self._manifests = RemoteManifestStore(store, lock_path=lock_path)
         # Lazy per-run identity — never fetch the whole shared-bucket corpus on init.
         self._identity_index: dict[str, str] = {}
         self._loaded_runs: set[str] = set()
@@ -273,6 +351,10 @@ class SyntheticR2Publisher:
         return index
 
     def publish(self, records: Sequence[StoredRecord]) -> RemotePublishResult:
+        with exclusive_publisher_lock(self._lock_path):
+            return self._publish_locked(records)
+
+    def _publish_locked(self, records: Sequence[StoredRecord]) -> RemotePublishResult:
         if not records:
             raise ValueError("records must be non-empty")
         dataset = records[0].dataset
@@ -412,7 +494,7 @@ class SyntheticR2Publisher:
             trust_token=records[0].trust_token,
             payload=seal_material(records[0]),
         )
-        _, manifest_key = self._manifests.publish(
+        _, manifest_key = self._manifests._publish_locked(
             CommitManifest(manifest_id=f"r2-{run_id}", schema_version=1, entries=(entry,))
         )
         self._identity_dirty_runs.add(run_id)
@@ -437,12 +519,24 @@ class SyntheticR2Publisher:
         max_keys: int = _DEFAULT_LIST_CAP,
     ) -> list[str]:
         """Bounded listing of parquet keys not present in the committed manifest."""
+        with exclusive_publisher_lock(self._lock_path):
+            return self._orphan_keys_locked(prefix=prefix, run_id=run_id, max_keys=max_keys)
+
+    def _orphan_keys_locked(
+        self,
+        *,
+        prefix: str,
+        run_id: str | None,
+        max_keys: int,
+    ) -> list[str]:
         if ".." in prefix or prefix.startswith("/"):
             raise ValueError(f"unsafe list prefix: {prefix}")
         committed = {
             entry.object_key
             for entry in (self._manifests.load().entries if self._manifests.load() else ())
         }
+        for key in committed:
+            assert_safe_object_key(key)
         listed = self._store.list_keys(prefix=prefix, max_keys=max_keys)
         out: list[str] = []
         for key in listed:
@@ -462,44 +556,13 @@ class SyntheticR2Publisher:
         run_id: str | None = None,
         max_keys: int = _DEFAULT_LIST_CAP,
     ) -> int:
-        removed = 0
-        for key in self.orphan_keys(prefix=prefix, run_id=run_id, max_keys=max_keys):
-            self._store.delete(key)
-            removed += 1
-        return removed
+        with exclusive_publisher_lock(self._lock_path):
+            removed = 0
+            for key in self._orphan_keys_locked(prefix=prefix, run_id=run_id, max_keys=max_keys):
+                self._store.delete(key)
+                removed += 1
+            return removed
 
-
-def materialize_committed(
-    store: ObjectStore,
-    *,
-    dest: Path,
-    dataset: str | None = None,
-    run_id: str | None = None,
-    max_spill_bytes: int = 256 * 1024 * 1024,
-    max_object_bytes: int = _DEFAULT_OBJECT_BYTES,
-) -> list[Path]:
-    """Download selected committed objects after integrity verification (bounded spill)."""
-    manifests = RemoteManifestStore(store)
-    manifest = manifests.load()
-    if manifest is None:
-        return []
-    dest.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-    spill = 0
-    for entry in manifest.entries:
-        if dataset is not None and entry.dataset != dataset:
-            continue
-        if run_id is not None and entry.producer_run_id != run_id:
-            continue
-        raw = fetch_verified_object(store, entry, max_bytes=max_object_bytes)
-        spill += len(raw)
-        if spill > max_spill_bytes:
-            raise BudgetExceeded("r2 materialize spill exceeds configured cap")
-        local = dest / entry.object_key
-        local.parent.mkdir(parents=True, exist_ok=True)
-        local.write_bytes(raw)
-        paths.append(local)
-    return paths
 
 
 @dataclass(slots=True)

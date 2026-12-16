@@ -1,11 +1,11 @@
 {
-  "bytes_put": 198362,
+  "bytes_put": 231836,
   "class_a": 26,
-  "class_b": 475,
-  "loop_p50_ms": 1.021208,
-  "loop_p95_ms": 1.768375,
+  "class_b": 524,
+  "loop_p50_ms": 0.414458,
+  "loop_p95_ms": 1.708292,
   "published_rows": 41,
-  "rss_max_delta": 983040,
-  "run_id": "g2-cum-1797383287",
+  "rss_max_delta": 2768896,
+  "run_id": "g2-cum-1797384759",
   "within_soft_alert": true
 }

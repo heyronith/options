@@ -167,3 +167,244 @@ def test_budget_ledger_persists(tmp_path: Path) -> None:
     assert snap.class_a == 3
     assert snap.class_b == 1
     assert snap.bytes_put == 10
+
+
+def test_head_cas_rejects_stale_snapshot_interleaving(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    store = FakeObjectStore()
+    lock = tmp_path / "publisher.lock"
+    pub = SyntheticR2Publisher(store, fence=fence, lock_path=lock)
+    producer = TrustedSyntheticProducer(fence)
+    pub.publish([producer.underlying(sequence=1, available_ns=1_000, run_id="race")])
+    competing = SyntheticR2Publisher(store, fence=fence, lock_path=lock)
+    row2 = producer.underlying(sequence=2, available_ns=2_000, run_id="race")
+    row3 = producer.underlying(sequence=3, available_ns=3_000, run_id="race")
+
+    def race() -> None:
+        competing.publish([row2])
+
+    pub._manifests._after_snapshot = race
+    with pytest.raises(RightsDenied, match="CAS|immutable|precondition"):
+        pub.publish([row3])
+    pub._manifests._after_snapshot = None
+    observations = load_r2_committed(store, fence=fence, run_id="race")
+    seqs = {item.record.sequence for item in observations}
+    assert 1 in seqs and 2 in seqs
+    assert 3 not in seqs
+
+
+def test_head_first_create_is_conditional() -> None:
+    store = FakeObjectStore()
+    store.put_bytes(
+        "commits/HEAD.json",
+        b'{"manifest_key":"commits/manifest-aa.json","sha256":"aa"}',
+        immutable=True,
+        if_none_match=True,
+    )
+    with pytest.raises(RightsDenied, match="CAS precondition|immutable"):
+        store.put_bytes(
+            "commits/HEAD.json",
+            b'{"manifest_key":"commits/manifest-bb.json","sha256":"bb"}',
+            immutable=True,
+            if_none_match=True,
+        )
+
+
+def test_ledger_month_rollover_keeps_retained_bytes(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_budget_ledger import R2BudgetLedger
+    from optionsbeta.storage.r2_client import estimate_standard_cost_usd
+
+    path = tmp_path / "ledger.json"
+    path.write_text(
+        json.dumps({"month": "1999-01", "class_a": 9, "class_b": 8, "bytes_put": 1234}),
+        encoding="utf-8",
+    )
+    ledger = R2BudgetLedger(
+        path,
+        max_class_a=100,
+        max_class_b=100,
+        max_bytes=10_000,
+        soft_cost_usd=2.0,
+        hard_cost_usd=5.0,
+        estimate_cost=estimate_standard_cost_usd,
+    )
+    snap = ledger.load()
+    assert snap.class_a == 0
+    assert snap.class_b == 0
+    assert snap.bytes_put == 1234
+    ledger.reserve(class_a=1, bytes_put=10)
+    again = ledger.load()
+    assert again.class_a == 1
+    assert again.bytes_put == 1244
+
+
+def test_ledger_exact_limit_fail_closed(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_budget_ledger import R2BudgetLedger
+    from optionsbeta.storage.r2_client import estimate_standard_cost_usd
+
+    path = tmp_path / "ledger.json"
+    ledger = R2BudgetLedger(
+        path,
+        max_class_a=1,
+        max_class_b=1,
+        max_bytes=10,
+        soft_cost_usd=2.0,
+        hard_cost_usd=5.0,
+        estimate_cost=estimate_standard_cost_usd,
+    )
+    ledger.reserve(class_a=1)
+    with pytest.raises(RightsDenied, match="Class A"):
+        ledger.reserve(class_a=1)
+    ledger.reserve(class_b=1)
+    with pytest.raises(RightsDenied, match="Class B"):
+        ledger.reserve(class_b=1)
+    ledger.reserve(bytes_put=10)
+    with pytest.raises(RightsDenied, match="storage"):
+        ledger.reserve(bytes_put=1)
+
+
+def test_live_client_no_network_after_budget_exhaustion(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_client import LiveR2Client, R2Budgets
+
+    class _Missing(Exception):
+        def __init__(self) -> None:
+            self.response = {
+                "Error": {"Code": "404"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            }
+
+    class Stub:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def head_object(self, **kwargs):
+            del kwargs
+            self.calls.append("head")
+            raise _Missing()
+
+        def get_object(self, **kwargs):
+            del kwargs
+            self.calls.append("get")
+            raise AssertionError("network get after exhaustion")
+
+        def put_object(self, **kwargs):
+            del kwargs
+            self.calls.append("put")
+            raise AssertionError("network put after exhaustion")
+
+        def list_objects_v2(self, **kwargs):
+            del kwargs
+            self.calls.append("list")
+            raise AssertionError("network list after exhaustion")
+
+        def delete_object(self, **kwargs):
+            del kwargs
+            self.calls.append("delete")
+            raise AssertionError("network delete after exhaustion")
+
+    budgets = R2Budgets(
+        max_class_a_ops=0,
+        max_class_b_ops=0,
+        max_storage_bytes=0,
+        ledger_path=str(tmp_path / "ledger.json"),
+    )
+    client = LiveR2Client(
+        endpoint="https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        bucket="optionsbeta-synth-dev",
+        key_id="k" * 32,
+        key_secret="s" * 64,
+        budgets=budgets,
+    )
+    stub = Stub()
+    client._ClientError = _Missing
+    client._client = stub
+    with pytest.raises(RightsDenied, match="Class B"):
+        client.head("commits/HEAD.json")
+    with pytest.raises(RightsDenied, match="Class B"):
+        client.put_bytes("datasets/x.parquet", b"abc", immutable=True)
+    with pytest.raises(RightsDenied, match="Class A"):
+        client.list_keys(prefix="datasets/", max_keys=10)
+    assert stub.calls == []
+    client.close()
+
+
+def test_live_put_reserves_failed_attempts(tmp_path: Path) -> None:
+    from optionsbeta.storage.r2_client import LiveR2Client, R2Budgets
+
+    class _Missing(Exception):
+        def __init__(self) -> None:
+            self.response = {
+                "Error": {"Code": "404"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            }
+
+    class _Transient(Exception):
+        def __init__(self) -> None:
+            self.response = {
+                "Error": {"Code": "InternalError"},
+                "ResponseMetadata": {"HTTPStatusCode": 500},
+            }
+
+    class Stub:
+        def __init__(self) -> None:
+            self.puts = 0
+
+        def head_object(self, **kwargs):
+            del kwargs
+            raise _Missing()
+
+        def put_object(self, **kwargs):
+            del kwargs
+            self.puts += 1
+            raise _Transient()
+
+    budgets = R2Budgets(
+        max_attempts=2,
+        max_class_a_ops=10,
+        max_class_b_ops=10,
+        ledger_path=str(tmp_path / "ledger.json"),
+    )
+    client = LiveR2Client(
+        endpoint="https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        bucket="optionsbeta-synth-dev",
+        key_id="k" * 32,
+        key_secret="s" * 64,
+        budgets=budgets,
+    )
+    stub = Stub()
+    client._ClientError = Exception
+    client._client = stub
+    with pytest.raises(RightsDenied, match="put failed after retries"):
+        client.put_bytes("datasets/x.parquet", b"payload", immutable=True)
+    snap = client._ledger.load()
+    assert snap.class_a == 2
+    assert snap.bytes_put == 2 * len(b"payload")
+    assert stub.puts == 2
+    client.close()
+
+
+def test_analytics_and_replay_row_caps(tmp_path: Path) -> None:
+    fence = make_fence(tmp_path / "catalog.json")
+    store = FakeObjectStore()
+    publisher = SyntheticR2Publisher(store, fence=fence, lock_path=tmp_path / "lock")
+    producer = TrustedSyntheticProducer(fence)
+    publisher.publish(
+        [
+            producer.underlying(sequence=1, available_ns=1_000, run_id="cap"),
+            producer.underlying(sequence=2, available_ns=2_000, run_id="cap"),
+        ]
+    )
+    with R2DuckDBAnalytics(
+        store, cache_dir=tmp_path / "cache", fence=fence, max_rows=1
+    ) as analytics:
+        with pytest.raises(ValueError, match="row budget"):
+            analytics.count_committed_rows("underlying_quotes", run_id="cap")
+        with pytest.raises(ValueError, match="row budget"):
+            analytics.available_ns_bounds("underlying_quotes", run_id="cap")
+    with pytest.raises(ValueError, match="row budget"):
+        load_r2_committed(store, fence=fence, run_id="cap", max_rows=1)
+    # Spill route removed: analytics has no refresh/materialize writer.
+    assert not hasattr(R2DuckDBAnalytics, "refresh")
+    cache = tmp_path / "cache"
+    assert list(cache.rglob("*.parquet")) == []
+

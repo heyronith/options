@@ -1,5 +1,28 @@
 # Project progress
 
+## December 15, 2026 — PR #8 remaining safeguards (comment 7755798521)
+
+**Cumulative live evidence accepted.** Remaining HOLD items from [comment 7755798521](https://github.com/heyronith/options/pull/8#issuecomment-7755798521) addressed with no architectural expansion. Owner storage authorization noted; **G1 licensing still outstanding**. No real market data / Phase 4.
+
+| # | Safeguard | Fix |
+|---|---|---|
+| 1 | HEAD load then later CAS etag reread | One coherent HEAD body+etag snapshot for load and CAS; conditional first HEAD create; exclusive publisher lock across publish/orphan cleanup; stale CAS rejected |
+| 2 | Budget charged after SDK put; process-reset ledger | Durable reserve **before** each network attempt; failed attempts counted; ledger RMW serialized; live tests use stable `.local/r2_usage_ledger.json`; retained `bytes_put` survives month rollover |
+| 3 | Unverified spill + unbounded in-memory reads | Spill/materialize route removed; rights+path checks on selected reads; sequential Arrow aggregation with `max_rows` on DuckDB bounds and replay |
+
+### Validation
+
+```text
+uv run --locked --extra storage pytest -q
+# 224 passed, 2 skipped (live)
+OPTIONSBETA_R2_LIVE=1 uv run --locked --extra storage pytest tests/test_r2_synthetic_live.py -q
+# 2 passed (one final live run)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+This-run live evidence (no secrets): synth ≈89 KB put / 14 A / 270 B; cumulative 41 rows, loop p95 ≈1.71 ms. Persistent ledger after the live run: 320,977 retained bytes, 40 A / 794 B (not a provider bill). `storage.r2.enabled` remains false.
+
 ## December 15, 2026 — PR #8 residual close-out (comment 7755055333)
 
 **HOLD residuals addressed** on [PR #8](https://github.com/heyronith/options/pull/8) per [comment 7755055333](https://github.com/heyronith/options/pull/8#issuecomment-7755055333). Connectivity already accepted; no credential changes. G1 pending; no real market data / Phase 4.
