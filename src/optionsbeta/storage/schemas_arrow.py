@@ -90,6 +90,40 @@ CANDLE_SCHEMA = pa.schema(
     ]
 )
 
+DECISION_FRAME_SCHEMA = pa.schema(
+    [
+        _f("schema_version", _I32),
+        _f("producer_version", _STRING),
+        _f("dataset", _STRING),
+        _f("run_id", _STRING),
+        _f("clock_domain_id", _STRING),
+        _f("sequence", _I64),
+        _f("session_date", _STRING),
+        _f("symbol", _STRING),
+        _f("instrument_id", _STRING),
+        _f("frame_kind", _STRING),
+        _f("cutoff_ns", _I64),
+        _f("mono_ns", _I64),
+        _f("clock_ok", pa.bool_()),
+        _f("receipt_ns", _I64),
+        _f("available_ns", _I64),
+        _f("stream_generation", _I64, nullable=True),
+        _f("state_generation", _I64, nullable=True),
+        _f("gap_id", _STRING, nullable=True),
+        _f("expected_json", _STRING),
+        _f("admitted_json", _STRING),
+        _f("missing_json", _STRING),
+        _f("candle_refs_json", _STRING),
+        _f("lost_before_json", _STRING),
+        _f("storage_loss_json", _STRING),
+        _f("attempted_so_far", _I64),
+        _f("run_closed", pa.bool_()),
+        _f("observation_kind", _STRING),
+        _f("provenance", _STRING),
+        _f("trust_token", _STRING, nullable=True),
+    ]
+)
+
 
 def schemas_types_equal(actual: pa.Schema, expected: pa.Schema) -> bool:
     """Compare field names and types (nullability-tolerant on readers)."""

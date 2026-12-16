@@ -22,6 +22,7 @@ from optionsbeta.storage.budgets import (
 from optionsbeta.storage.manifest import CommitManifest, ManifestEntry, ManifestStore
 from optionsbeta.storage.records import (
     StoredCandle,
+    StoredDecisionFrame,
     StoredOptionQuote,
     StoredRecord,
     StoredUnderlyingQuote,
@@ -30,6 +31,7 @@ from optionsbeta.storage.records import (
 from optionsbeta.storage.rights import Provenance, RightsFence, Sink
 from optionsbeta.storage.schemas_arrow import (
     CANDLE_SCHEMA,
+    DECISION_FRAME_SCHEMA,
     OPTION_SCHEMA,
     UNDERLYING_SCHEMA,
     schemas_types_equal,
@@ -162,6 +164,41 @@ def _candle_table(records: Sequence[StoredCandle]) -> pa.Table:
     return pa.Table.from_pydict(arrays, schema=CANDLE_SCHEMA)
 
 
+def _decision_frame_table(records: Sequence[StoredDecisionFrame]) -> pa.Table:
+    arrays = {
+        "schema_version": [r.schema_version for r in records],
+        "producer_version": [r.producer_version for r in records],
+        "dataset": [r.dataset for r in records],
+        "run_id": [r.run_id for r in records],
+        "clock_domain_id": [r.clock_domain_id for r in records],
+        "sequence": [r.sequence for r in records],
+        "session_date": [r.session_date for r in records],
+        "symbol": [r.symbol for r in records],
+        "instrument_id": [r.instrument_id for r in records],
+        "frame_kind": [r.frame_kind.value for r in records],
+        "cutoff_ns": [r.cutoff_ns for r in records],
+        "mono_ns": [r.mono_ns for r in records],
+        "clock_ok": [r.clock_ok for r in records],
+        "receipt_ns": [r.receipt_ns for r in records],
+        "available_ns": [r.available_ns for r in records],
+        "stream_generation": [_i64(r.stream_generation) for r in records],
+        "state_generation": [_i64(r.state_generation) for r in records],
+        "gap_id": [r.gap_id for r in records],
+        "expected_json": [r.expected_json for r in records],
+        "admitted_json": [r.admitted_json for r in records],
+        "missing_json": [r.missing_json for r in records],
+        "candle_refs_json": [r.candle_refs_json for r in records],
+        "lost_before_json": [r.lost_before_json for r in records],
+        "storage_loss_json": [r.storage_loss_json for r in records],
+        "attempted_so_far": [r.attempted_so_far for r in records],
+        "run_closed": [r.run_closed for r in records],
+        "observation_kind": [r.observation_kind.value for r in records],
+        "provenance": [r.provenance.value for r in records],
+        "trust_token": [r.trust_token for r in records],
+    }
+    return pa.Table.from_pydict(arrays, schema=DECISION_FRAME_SCHEMA)
+
+
 class LocalParquetPublisher:
     def __init__(
         self,
@@ -177,6 +214,7 @@ class LocalParquetPublisher:
         self._root.mkdir(parents=True, exist_ok=True)
         # Manifests are authoritative; rebuild identity from committed parts on every open.
         self._identity_index = self._rebuild_identity_index()
+        self._identity_dirty = False
 
     @property
     def root(self) -> Path:
@@ -190,6 +228,12 @@ class LocalParquetPublisher:
     def budgets(self) -> StorageBudgets:
         return self._budgets
 
+    def _ensure_identity_fresh(self) -> None:
+        """Rebuild from manifests after ambiguous post-manifest failures (same publisher)."""
+        if self._identity_dirty:
+            self._identity_index = self._rebuild_identity_index()
+            self._identity_dirty = False
+
     @staticmethod
     def _identity_key(identity: RowIdentity) -> str:
         return "|".join(str(part) for part in identity)
@@ -199,6 +243,7 @@ class LocalParquetPublisher:
         index: dict[str, str] = {}
         from optionsbeta.storage.replay_loader import (
             _row_to_candle,
+            _row_to_decision_frame,
             _row_to_option,
             _row_to_underlying,
         )
@@ -207,6 +252,7 @@ class LocalParquetPublisher:
             "underlying_quotes": _row_to_underlying,
             "option_quotes": _row_to_option,
             "candles": _row_to_candle,
+            "decision_frames": _row_to_decision_frame,
         }
         for dataset, builder in builders.items():
             for path in self.verified_paths(dataset=dataset):
@@ -244,6 +290,7 @@ class LocalParquetPublisher:
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
         if not records:
             raise ValueError("records must be non-empty")
+        self._ensure_identity_fresh()
         dataset = records[0].dataset
         session_date = records[0].session_date
         run_id = records[0].run_id
@@ -327,7 +374,11 @@ class LocalParquetPublisher:
                 f"({current}+{self._budgets.batch_max_bytes}>{self._budgets.staging_max_bytes})"
             )
 
-        if isinstance(records[0], StoredCandle):
+        if isinstance(records[0], StoredDecisionFrame):
+            assert all(isinstance(item, StoredDecisionFrame) for item in records)
+            table = _decision_frame_table(records)
+            expected_schema = DECISION_FRAME_SCHEMA
+        elif isinstance(records[0], StoredCandle):
             assert all(isinstance(item, StoredCandle) for item in records)
             table = _candle_table(records)  # type: ignore[arg-type]
             expected_schema = CANDLE_SCHEMA
@@ -418,11 +469,14 @@ class LocalParquetPublisher:
             encoding="utf-8",
         )
 
+        # Durable manifest exists; identity must be refreshed before further writes.
+        self._identity_dirty = True
         # Crash between durable manifest and identity refresh (tests).
         if getattr(self, "_crash_after_manifest", False):
             raise RuntimeError("injected crash after manifest before identity rebuild")
 
         self._identity_index = self._rebuild_identity_index()
+        self._identity_dirty = False
 
         if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             raise DurableCommitPressure(
@@ -451,6 +505,7 @@ class LocalParquetPublisher:
                 "underlying_quotes": UNDERLYING_SCHEMA,
                 "option_quotes": OPTION_SCHEMA,
                 "candles": CANDLE_SCHEMA,
+                "decision_frames": DECISION_FRAME_SCHEMA,
             }.get(entry.dataset)
             if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
                 raise ValueError(f"footer schema type mismatch for {entry.object_key}")

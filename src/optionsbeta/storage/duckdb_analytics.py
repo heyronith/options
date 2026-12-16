@@ -11,6 +11,7 @@ from optionsbeta.storage.budgets import StorageBudgets, ensure_path_within_cap
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.records import (
     StoredCandle,
+    StoredDecisionFrame,
     StoredOptionQuote,
     StoredUnderlyingQuote,
 )
@@ -102,9 +103,18 @@ class DuckDBAnalytics:
         return int(row[0]), int(row[1])
 
 
-def _row_to_record(dataset: str, row: dict) -> StoredUnderlyingQuote | StoredOptionQuote | StoredCandle:
-    from optionsbeta.storage.replay_loader import _row_to_candle, _row_to_option, _row_to_underlying
+def _row_to_record(
+    dataset: str, row: dict
+) -> StoredUnderlyingQuote | StoredOptionQuote | StoredCandle | StoredDecisionFrame:
+    from optionsbeta.storage.replay_loader import (
+        _row_to_candle,
+        _row_to_decision_frame,
+        _row_to_option,
+        _row_to_underlying,
+    )
 
+    if dataset == "decision_frames":
+        return _row_to_decision_frame(row)
     if dataset == "candles":
         return _row_to_candle(row)
     if dataset == "option_quotes":

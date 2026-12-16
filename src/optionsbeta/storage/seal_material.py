@@ -6,6 +6,7 @@ from typing import Any
 
 from optionsbeta.storage.records import (
     StoredCandle,
+    StoredDecisionFrame,
     StoredOptionQuote,
     StoredRecord,
     StoredUnderlyingQuote,
@@ -15,6 +16,37 @@ from optionsbeta.storage.records import (
 
 def seal_material(record: StoredRecord) -> dict[str, Any]:
     """Rebuild the exact payload that must hash to ``record.trust_token``."""
+    if isinstance(record, StoredDecisionFrame):
+        return {
+            "schema_version": record.schema_version,
+            "producer_version": record.producer_version,
+            "dataset": record.dataset,
+            "run_id": record.run_id,
+            "clock_domain_id": record.clock_domain_id,
+            "sequence": record.sequence,
+            "session_date": record.session_date,
+            "symbol": record.symbol,
+            "instrument_id": record.instrument_id,
+            "frame_kind": record.frame_kind.value,
+            "cutoff_ns": record.cutoff_ns,
+            "mono_ns": record.mono_ns,
+            "clock_ok": record.clock_ok,
+            "receipt_ns": record.receipt_ns,
+            "available_ns": record.available_ns,
+            "stream_generation": record.stream_generation,
+            "state_generation": record.state_generation,
+            "gap_id": record.gap_id,
+            "expected_json": record.expected_json,
+            "admitted_json": record.admitted_json,
+            "missing_json": record.missing_json,
+            "candle_refs_json": record.candle_refs_json,
+            "lost_before_json": record.lost_before_json,
+            "storage_loss_json": record.storage_loss_json,
+            "attempted_so_far": record.attempted_so_far,
+            "run_closed": record.run_closed,
+            "observation_kind": record.observation_kind.value,
+            "provenance": record.provenance.value,
+        }
     if isinstance(record, StoredCandle):
         return {
             "schema_version": record.schema_version,

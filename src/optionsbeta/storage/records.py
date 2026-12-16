@@ -24,6 +24,15 @@ class ObservationKind(StrEnum):
     SOURCE_CHANGE = "source_change"
     REOBSERVATION = "reobservation"
     CANDLE = "candle"
+    DECISION_FRAME = "decision_frame"
+
+
+class FrameKind(StrEnum):
+    PAIRED = "paired"
+    NO_PAIR = "no_pair"
+    CLOCK_FAULT = "clock_fault"
+    GAP = "gap"
+    RECONNECT = "reconnect"
 
 
 class StoredUnderlyingQuote(ImmutableModel):
@@ -169,7 +178,58 @@ class StoredCandle(ImmutableModel):
         return self
 
 
-StoredRecord = StoredUnderlyingQuote | StoredOptionQuote | StoredCandle
+class StoredDecisionFrame(ImmutableModel):
+    """One MarketRuntime.measure() decision sample with full pair/missing coverage.
+
+    Replay must follow ``sequence`` (frame_seq) within ``run_id``/``clock_domain_id``,
+    not UTC ``cutoff_ns`` alone. JSON payloads hold admitted row refs, expected and
+    missing candidates, and candle lineage digests — never fabricated quote defaults.
+    """
+
+    schema_version: int = Field(default=1, strict=True, ge=1)
+    producer_version: str = Field(min_length=1)
+    dataset: str = Field(default="decision_frames", min_length=1)
+    run_id: str = Field(min_length=1)
+    clock_domain_id: str = Field(min_length=1)
+    sequence: NonNegativeInt
+    session_date: str = Field(min_length=10, max_length=10)
+    symbol: str = Field(default="__frame__", min_length=1)
+    instrument_id: str = Field(min_length=1)
+    frame_kind: FrameKind
+    cutoff_ns: TimestampNs
+    mono_ns: TimestampNs
+    clock_ok: bool
+    receipt_ns: TimestampNs
+    available_ns: TimestampNs
+    stream_generation: NonNegativeInt | None = None
+    state_generation: NonNegativeInt | None = None
+    gap_id: str | None = None
+    expected_json: str = Field(min_length=2)
+    admitted_json: str = Field(min_length=2)
+    missing_json: str = Field(min_length=2)
+    candle_refs_json: str = Field(min_length=2)
+    lost_before_json: str = Field(default="[]", min_length=2)
+    storage_loss_json: str = Field(default="[]", min_length=2)
+    attempted_so_far: NonNegativeInt = 0
+    run_closed: bool = False
+    observation_kind: ObservationKind = ObservationKind.DECISION_FRAME
+    provenance: Provenance
+    trust_token: str | None = None
+
+    @model_validator(mode="after")
+    def validate_frame(self) -> StoredDecisionFrame:
+        if not (self.receipt_ns <= self.available_ns <= self.cutoff_ns):
+            raise ValueError("frame receipt/available/cutoff causality violated")
+        if self.provenance is Provenance.TRUSTED_SYNTHETIC and not self.trust_token:
+            raise ValueError("trusted_synthetic requires trust_token")
+        if self.observation_kind is not ObservationKind.DECISION_FRAME:
+            raise ValueError("decision frame observation_kind must be decision_frame")
+        if self.dataset != "decision_frames":
+            raise ValueError("decision frame dataset must be decision_frames")
+        return self
+
+
+StoredRecord = StoredUnderlyingQuote | StoredOptionQuote | StoredCandle | StoredDecisionFrame
 
 
 def validate_snapshot_causality(
@@ -194,7 +254,10 @@ def decimal_to_str(value: Decimal | str | None) -> str | None:
 
 
 def replay_sort_key(record: StoredRecord) -> tuple[int, str, int, str]:
-    """Total order for deterministic replay: availability, run, sequence, symbol."""
+    """Total order for deterministic observation replay: availability, run, sequence, symbol.
+
+    Decision frames use a separate ``frame_seq`` order via ``decision_replay``.
+    """
     return (record.available_ns, record.run_id, record.sequence, record.symbol)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from uuid import UUID
@@ -26,7 +27,7 @@ from optionsbeta.storage.replay_loader import (
     replay_available_for,
     to_provenance_events,
 )
-from optionsbeta.storage.rights import Provenance, RightsDenied, content_seal
+from optionsbeta.storage.rights import Provenance, RightsDenied, Sink, content_seal
 from optionsbeta.storage.runtime_bridge import RuntimeAnalyticsBridge
 from optionsbeta.storage.seal_material import seal_material
 from optionsbeta.storage.sqlite_store import (
@@ -48,10 +49,12 @@ def test_reused_seal_with_altered_payload_rejected(tmp_path: Path) -> None:
         publisher.publish([altered])
 
 
-def test_seal_and_register_rejects_non_synthetic_payload(tmp_path: Path) -> None:
+def test_seal_and_register_rejects_arbitrary_public_use(tmp_path: Path) -> None:
     fence = make_fence(tmp_path / "catalog.json")
     producer = TrustedSyntheticProducer(fence)
-    with pytest.raises(RightsDenied, match="trusted_synthetic"):
+    with pytest.raises(RightsDenied, match="arbitrary seal_and_register closed"):
+        producer.seal_and_register({"provenance": "trusted_synthetic", "x": 1})
+    with pytest.raises(RightsDenied, match="arbitrary seal_and_register closed"):
         producer.seal_and_register({"provenance": "real", "x": 1})
 
 
@@ -228,7 +231,7 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
         "mono_delta_ns": None,
         "gap_id": None,
     }
-    capture = PendingCapture.trusted(
+    capture = PendingCapture.from_trusted_fixture(
         dataset="underlying_quotes",
         sequence=1,
         symbol="SIM",
@@ -422,11 +425,30 @@ def test_crash_after_manifest_index_rebuilt_on_fresh_publisher(tmp_path: Path) -
     assert loaded[0].record.sequence == 1
 
 
+def test_same_publisher_rebuilds_identity_before_next_write(tmp_path: Path) -> None:
+    """B1: after post-manifest crash, same publisher must not use a stale index."""
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    first = [make_trusted_underlying(fence, sequence=1, available_ns=1000)]
+    publisher._crash_after_manifest = True
+    with pytest.raises(RuntimeError, match="before identity rebuild"):
+        publisher.publish(first)
+    assert publisher._identity_dirty is True
+    publisher._crash_after_manifest = False
+    second = [make_trusted_underlying(fence, sequence=2, available_ns=2000)]
+    publisher.publish(second)
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    assert {(item.record.sequence) for item in loaded} == {1, 2}
+
+
 def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
-    from optionsbeta.storage.pending import PendingCapture
+    from optionsbeta.core.schemas import DataQuality
+    from optionsbeta.storage.pending import CaptureOrigin, PendingCapture
 
     with pytest.raises(RightsDenied, match="trusted_synthetic"):
-        PendingCapture.trusted(
+        PendingCapture.from_trusted_fixture(
             dataset="underlying_quotes",
             sequence=1,
             symbol="SIM",
@@ -441,6 +463,41 @@ def test_pending_capture_rejects_relabeled_real(tmp_path: Path) -> None:
                 "provenance": "real",
             },
         )
+    with pytest.raises(RightsDenied, match="arbitrary PendingCapture"):
+        PendingCapture.trusted(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="SIM",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "SIM",
+                "provenance": "trusted_synthetic",
+            },
+            origin=CaptureOrigin("runtime_bridge"),
+        )
+    with pytest.raises(RightsDenied, match="SYNTHETIC observation quality"):
+        PendingCapture.from_runtime_bridge(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="SIM",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "SIM",
+                "provenance": "trusted_synthetic",
+            },
+            synthetic_session=True,
+            observation_quality=DataQuality.PARTIAL,
+        )
 
 
 def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
@@ -453,7 +510,7 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
         "provenance": "trusted_synthetic",
         "bid": "1.00",
     }
-    capture = PendingCapture.trusted(
+    capture = PendingCapture.from_trusted_fixture(
         dataset="underlying_quotes",
         sequence=1,
         symbol="SIM",
@@ -469,12 +526,344 @@ def test_pending_capture_material_is_immutable(tmp_path: Path) -> None:
     assert capture.material["bid"] == "1.00"
 
 
-def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:
-    """Event-envelope export preserves receipt≠availability via ProvenanceAwareEvent.
+def test_a2_real_relabel_and_forged_origin_rejected(tmp_path: Path) -> None:
+    """A2: REAL publish denied; value-equal CaptureOrigin forge rejected; relabel path closed."""
+    from optionsbeta.core.schemas import DataQuality
+    from optionsbeta.storage.pending import CaptureOrigin, ORIGIN_RUNTIME_BRIDGE, PendingCapture
+    from optionsbeta.storage.records import ObservationKind, StoredUnderlyingQuote
 
-    Full MarketRuntime decision-frame / snapshot-equivalence replay is an
-    explicit deferred acceptance gate (documented in PROGRESS.md) — not claimed here.
-    """
+    fence = make_fence(tmp_path / "catalog.json")
+    real = StoredUnderlyingQuote(
+        producer_version="phase3-synthetic-1",
+        run_id="real-run",
+        clock_domain_id="real-domain",
+        sequence=1,
+        session_date="2026-12-15",
+        symbol="REAL",
+        instrument_id="REAL",
+        source_ns=900,
+        request_ns=950,
+        receipt_ns=980,
+        available_ns=1000,
+        cutoff_ns=1000,
+        bid="42.00",
+        ask="42.10",
+        bid_size=1,
+        ask_size=1,
+        observation_kind=ObservationKind.SOURCE_CHANGE,
+        provenance=Provenance.REAL,
+        trust_token=None,
+    )
+    with pytest.raises(RightsDenied, match="real provenance denied"):
+        fence.allow_persist(Provenance.REAL, Sink.PARQUET, payload=seal_material(real))
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    with pytest.raises(RightsDenied, match="real provenance denied"):
+        publisher.publish([real])
+
+    forged = CaptureOrigin("runtime_bridge")
+    assert forged != ORIGIN_RUNTIME_BRIDGE
+    assert forged is not ORIGIN_RUNTIME_BRIDGE
+    with pytest.raises(RightsDenied, match="arbitrary PendingCapture"):
+        PendingCapture.authorized(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="REAL",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "REAL",
+                "provenance": "trusted_synthetic",
+                "bid": "42.00",
+                "ask": "42.10",
+                "source_authority": "runtime_bridge",
+            },
+            origin=forged,
+        )
+    # Relabel attempt: real content stamped trusted_synthetic without SYNTHETIC quality.
+    with pytest.raises(RightsDenied, match="SYNTHETIC observation quality"):
+        PendingCapture.from_runtime_bridge(
+            dataset="underlying_quotes",
+            sequence=1,
+            symbol="REAL",
+            session_date="2026-12-15",
+            run_id="r",
+            schema_version=1,
+            producer_version="phase3-synthetic-1",
+            material={
+                "dataset": "underlying_quotes",
+                "sequence": 1,
+                "symbol": "REAL",
+                "provenance": "trusted_synthetic",
+                "bid": "42.00",
+                "ask": "42.10",
+            },
+            synthetic_session=True,
+            observation_quality=DataQuality.PARTIAL,
+        )
+
+
+def test_storage_loss_keeps_live_pair_and_invalidates(tmp_path: Path) -> None:
+    """Live paired + dependency drop + committed frame => invalid, never valid NO_PAIR."""
+    from optionsbeta.storage.decision_replay import reconstruct_all
+    from optionsbeta.storage.pending import PendingCapture
+    from optionsbeta.storage.records import FrameKind, StoredDecisionFrame
+
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    published: list = []
+
+    def on_batch(batch) -> None:
+        published.extend(seal_and_publish_partitioned(batch, fence=fence, publisher=publisher))
+
+    # Saturate non-frame capacity; frames still reserved.
+    tap = AnalyticsTap(
+        fence=fence,
+        on_batch=on_batch,
+        budgets=StorageBudgets(
+            analytics_queue_max_items=8,
+            analytics_frame_reserve_items=2,
+            free_space_reserve_bytes=1,
+        ),
+    )
+    # Fill non-frame capacity with worker stopped so quote enqueues drop at measure time.
+    for i in range(6):
+        tap.try_enqueue(
+            PendingCapture.from_trusted_fixture(
+                dataset="underlying_quotes",
+                sequence=1000 + i,
+                symbol=f"FILL{i}",
+                session_date="2026-12-15",
+                run_id="fill",
+                schema_version=1,
+                producer_version="phase3-synthetic-1",
+                material={
+                    "schema_version": 1,
+                    "producer_version": "phase3-synthetic-1",
+                    "dataset": "underlying_quotes",
+                    "run_id": "fill",
+                    "clock_domain_id": "d",
+                    "sequence": 1000 + i,
+                    "session_date": "2026-12-15",
+                    "symbol": f"FILL{i}",
+                    "instrument_id": f"FILL{i}",
+                    "source_ns": 100,
+                    "request_ns": 90,
+                    "receipt_ns": 95,
+                    "available_ns": 100,
+                    "cutoff_ns": 100,
+                    "provider_as_of_ns": None,
+                    "stream_generation": 1,
+                    "state_generation": 1,
+                    "polling_revision": 0,
+                    "bid": "1.00",
+                    "ask": "1.05",
+                    "bid_size": 1,
+                    "ask_size": 1,
+                    "observation_kind": "source_change",
+                    "provenance": "trusted_synthetic",
+                    "mono_delta_ns": None,
+                    "gap_id": None,
+                },
+            )
+        )
+    bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap, run_id="loss-run")
+
+    async def scenario() -> None:
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        await feed.acks.get()
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+        coverage = engine.measure()
+        assert coverage.observational, "live must be paired"
+        bridge.publish_measure(coverage, runtime=engine)
+        bridge.close_run(runtime=engine, cutoff_ns=coverage.cutoff_ns + 1)
+        tap.start_worker()
+        tap.close(wait=True)
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    frames = [r for r in published if isinstance(r, StoredDecisionFrame) and not r.run_closed]
+    assert frames, "frame must commit via reserve even when quotes drop"
+    assert frames[0].frame_kind is FrameKind.PAIRED
+    assert json.loads(frames[0].storage_loss_json), "storage loss must be recorded"
+    admitted = json.loads(frames[0].admitted_json)
+    assert admitted and admitted[0].get("enqueue_status") == "dropped"
+    report = reconstruct_all(tmp_path / "data", fence=fence)
+    assert report.views
+    assert report.views[0].evaluation_valid is False
+    assert report.views[0].invalidate_reason == "storage dependency loss"
+    assert report.views[0].frame_kind is FrameKind.PAIRED
+
+
+def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
+    """B3: deterministic overload/recovery with valid complete frames before/after pressure."""
+    from optionsbeta.storage.decision_replay import reconstruct_all
+    from optionsbeta.storage.records import FrameKind, StoredDecisionFrame
+
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data",
+        fence=fence,
+        budgets=StorageBudgets(free_space_reserve_bytes=1, staging_max_bytes=50_000_000),
+    )
+    committed_identities: list[tuple] = []
+    failed = 0
+    post_pressure_seq: list[int] = []
+
+    def on_batch(batch) -> None:
+        nonlocal failed
+        try:
+            sealed = seal_and_publish_partitioned(batch, fence=fence, publisher=publisher)
+            for record in sealed:
+                key = (record.dataset, record.run_id, record.symbol, int(record.sequence))
+                assert key not in committed_identities
+                committed_identities.append(key)
+        except Exception:
+            failed += 1
+            raise
+
+    def slow_on_batch(batch) -> None:
+        time.sleep(0.02)
+        on_batch(batch)
+
+    # Large enough for one complete frame; slow worker creates pressure drops later.
+    tap = AnalyticsTap(
+        fence=fence,
+        on_batch=slow_on_batch,
+        budgets=StorageBudgets(
+            analytics_queue_max_items=64,
+            analytics_frame_reserve_items=8,
+            free_space_reserve_bytes=1,
+            staging_max_bytes=50_000_000,
+        ),
+    )
+    tap.start_worker()
+    bridge = RuntimeAnalyticsBridge(fence=fence, tap=tap, run_id="b3-run")
+
+    async def scenario() -> None:
+        feed = Feed()
+        engine = runtime(feed)
+        task = asyncio.create_task(engine.run())
+        assert await feed.acks.get() == 1
+        feed.push()
+        await asyncio.wait_for(until(engine, lambda: engine.status == Status.READY), timeout=5)
+
+        # Before pressure: wait for drain of one complete valid frame.
+        bridge.publish_measure(engine.measure(), runtime=engine)
+        for _ in range(200):
+            before_report = reconstruct_all(
+                tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+            )
+            if any(
+                v.evaluation_valid and v.frame_kind is FrameKind.PAIRED for v in before_report.views
+            ):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("expected complete valid paired frame before pressure")
+        frames_before = bridge.stats.frames_enqueued
+        assert frames_before >= 1
+
+        for _ in range(24):
+            bridge.publish_measure(engine.measure(), runtime=engine)
+            feed.push()
+            await asyncio.sleep(0)
+
+        assert bridge.stats.dropped > 0
+        assert bridge.stats.frames_enqueued > frames_before
+
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+        bridge.publish_measure(engine.measure(), runtime=engine)
+        post_seq = bridge.stats.frames_attempted
+        post_pressure_seq.append(post_seq)
+        for _ in range(200):
+            after_report = reconstruct_all(
+                tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+            )
+            post = next((v for v in after_report.views if v.frame_seq == post_seq), None)
+            if (
+                post is not None
+                and post.evaluation_valid
+                and post.frame_kind is FrameKind.PAIRED
+            ):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError(
+                f"post-pressure frame sequence {post_seq} must reconstruct as valid PAIRED"
+            )
+        coverage = engine.measure()
+        bridge.close_run(
+            runtime=engine,
+            cutoff_ns=coverage.cutoff_ns,
+            mono_ns=coverage.mono_ns,
+        )
+        tap.close(wait=True)
+        engine.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    assert failed == 0
+    assert tap.stats.worker_failed == 0
+    assert tap.stats.undrained == 0, "worker must fully drain on close(wait=True)"
+    assert bridge.stats.run_closed
+    assert post_pressure_seq, "post-pressure sequence must be recorded"
+    post_seq = post_pressure_seq[0]
+    loaded = load_committed(tmp_path / "data", fence=fence)
+    frames = [
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredDecisionFrame) and not item.record.run_closed
+    ]
+    assert frames
+    report = reconstruct_all(
+        tmp_path / "data", fence=fence, run_id="b3-run", clock_domain_id="synth-domain"
+    )
+    # Closed only if every attempted measure is present; pressure drops => incomplete.
+    committed_seqs = {int(f.sequence) for f in frames}
+    expected_missing = tuple(
+        sorted(set(range(1, bridge.stats.frames_attempted + 1)) - committed_seqs)
+    )
+    assert report.missing_frame_sequences == expected_missing
+    if expected_missing:
+        assert report.termination == "incomplete"
+        assert not report.sequence_complete
+    else:
+        assert report.termination == "closed"
+        assert report.sequence_complete
+    invalid = [v for v in report.views if not v.evaluation_valid]
+    storage_loss_seqs = {
+        int(f.sequence)
+        for f in frames
+        if json.loads(getattr(f, "storage_loss_json", "[]") or "[]")
+    }
+    invalid_seqs = {v.frame_seq for v in invalid}
+    assert storage_loss_seqs <= invalid_seqs
+    assert report.frames_attempted == bridge.stats.frames_attempted
+    assert len(report.views) == len(frames)
+    assert bridge.stats.dropped > 0
+    post = next(v for v in report.views if v.frame_seq == post_seq)
+    assert post.evaluation_valid is True
+    assert post.frame_kind is FrameKind.PAIRED
+    assert post_seq not in invalid_seqs
+    assert len(committed_identities) == len(set(committed_identities))
+    assert len(loaded) == len(committed_identities)
+
+
+def test_provenance_aware_reconstruction_roundtrip(tmp_path: Path) -> None:
+    """Event-envelope export preserves receipt≠availability via ProvenanceAwareEvent."""
     fence = make_fence(tmp_path / "catalog.json")
     publisher = LocalParquetPublisher(
         tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)

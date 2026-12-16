@@ -23,6 +23,15 @@ class PartitionPublishResult:
     committed_rows: int = 0
     failed_rows: int = 0
     durable_pressure: int = 0
+    failed_identities: list[tuple[str, int]] = field(default_factory=list)
+
+
+class PartitionPublishError(RuntimeError):
+    """Raised after a partition failure; earlier partitions may already be durable."""
+
+    def __init__(self, message: str, *, result: PartitionPublishResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 def seal_and_publish_partitioned(
@@ -31,13 +40,7 @@ def seal_and_publish_partitioned(
     fence: RightsFence,
     publisher: LocalParquetPublisher,
 ) -> list[StoredRecord]:
-    """Seal pending captures, flush catalog under budget, publish per partition.
-
-    Returns sealed records. Inspect ``last_partition_result`` on the publisher
-    is unnecessary — use the returned list length; failures raise after partial
-    progress is recorded on the result attached to the exception when needed.
-    Prefer ``seal_and_publish_partitioned_detailed`` for counts.
-    """
+    """Seal pending captures, flush catalog under budget, publish per partition."""
     return seal_and_publish_partitioned_detailed(
         items, fence=fence, publisher=publisher
     ).sealed
@@ -57,7 +60,6 @@ def seal_and_publish_partitioned_detailed(
         else:
             result.sealed.append(item)
 
-    # Budget catalog flush before any Parquet write.
     projected = fence.catalog.projected_persist_bytes()
     current = directory_byte_size(publisher.root)
     if current + projected > publisher.budgets.staging_max_bytes:
@@ -84,10 +86,11 @@ def seal_and_publish_partitioned_detailed(
             result.committed_partitions += 1
             result.committed_rows += len(group)
             result.durable_pressure += 1
-            # Durable success with pressure — do not count as failed.
             continue
-        except Exception:
+        except Exception as exc:
             result.failed_partitions += 1
             result.failed_rows += len(group)
-            raise
+            for record in group:
+                result.failed_identities.append((record.symbol, int(record.sequence)))
+            raise PartitionPublishError(str(exc), result=result) from exc
     return result

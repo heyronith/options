@@ -162,6 +162,10 @@ class RightsFence:
 
     ``allow_real_market_persistence`` and evidence paths are accepted for config
     compatibility but **cannot unlock real writes in 3A–3D** (deferred to 3E).
+
+    Trusted-synthetic acceptance is origin-bound at ``PendingCapture`` construction
+    (``CaptureOrigin`` tokens + ``source_authority``) and content-seal verified here.
+    No in-process denylist of prior REAL payloads — that is not durable provenance.
     """
 
     def __init__(

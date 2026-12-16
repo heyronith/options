@@ -1,5 +1,93 @@
 # Project progress
 
+## December 15, 2026 — PR #5 residual corrections (comment 7752329460)
+
+**Two narrowly scoped residuals** from [comment 7752329460](https://github.com/heyronith/options/pull/5#issuecomment-7752329460) after ACCEPT of substantive `bb9cb29` fixes. No architecture expansion.
+
+| # | Residual | Fix |
+|---|---|---|
+| 1 | Flat `termination` masks unclosed run A when closed run B sorts last; invented `close_run` cutoff=1 | `reconstruct_all` requires explicit `run_id`+`clock_domain_id` when multiple groups (reject ambiguous); single-group continuum only; watermark `lost_before` covers all-dropped; `close_run` uses paired runtime clock (never invents cutoff=1) |
+| 2 | B3 only asserted any valid frame (baseline satisfied) | Assert exact post-pressure `frame_seq` is valid `PAIRED`; exact missing vs attempted; invalid ⊇ storage-loss seqs; `undrained==0` after `close(wait=True)` |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 208 passed
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Submitted for final synthetic foundation acceptance. No merge/Phase 4 without owner authorization after ACCEPT.
+
+## December 15, 2026 — PR #5 acceptance failures (comment 7751242550)
+
+**HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751242550](https://github.com/heyronith/options/pull/5#issuecomment-7751242550). Focused corrections only; acceptance criteria not weakened.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Quote drop → stored valid `NO_PAIR` | Live admission always retained on pairs (`enqueue_status`); frame kind from live pairs; `storage_loss_json` + reconstruct invalidate; B3 asserts valid complete frames before/after pressure |
+| 2 | Trailing loss needs in-memory `frames_attempted` | `close_run` watermark (`run_closed`, `attempted_so_far`); per `(run_id, clock_domain)` grouping; byte + item frame reserves; watermark trailing-loss test without caller attempted |
+| 3 | Weak clock/no-pair/reconnect oracles | Forced runtime JumpClock fault, omit→`NO_PAIR`, `ConnectionError` reconnect with generation advance; independent `views_equivalent` including candle digests |
+| 4 | Value-equal `CaptureOrigin` forge / A2 only REAL | Identity-only origin (`is`); factories bind quality/session; public mint closed; A2 denies REAL + forged origin + relabel |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 206 passed
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+No merge, R2 provisioning, real retention/auth, or Phase 4. Awaiting independent review.
+
+## December 15, 2026 — PR #5 re-review fixes (comment 7751041740)
+
+**HOLD addressed** on [PR #5](https://github.com/heyronith/options/pull/5) per [comment 7751041740](https://github.com/heyronith/options/pull/5#issuecomment-7751041740).
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Decision-frame starvation under queue pressure (CI B3: 0 frames) | Reserved frame slots in `AnalyticsTap`; lost frame sequences + `lost_before_json`; `reconstruct_all` detects missing sequences/intervals; B3 asserts frame before/during/after pressure |
+| 2 | Phantom candle lineage / unchanged `sequence=None` | `_seen_candle` advances only after successful enqueue; unchanged refs keep durable sequence; reconstruct validates digest/revision/interval/clock domain from stored rows; dropped enqueue invalidates frame |
+| 3 | Weak equivalence / fabricated clock-fault oracle | Stricter `views_equivalent` (gap_id, generations, candles); runtime JumpClock clock-fault + omit paths; gap_id preserved for frames before snapshot clear |
+| 4 | Caller-string origins / denylist workaround | `CaptureOrigin` tokens + `source_authority`; denylist removed; synthetic session required for every frame/candle/quote; real runtime denies all persistence |
+| 5 | G1/G2 package gaps | G1: derived_use, feeds/source, revocation/review; G2: Dec 8 2026 pricing, projected GB/ops, ceilings |
+
+### Validation
+
+```text
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked --extra storage pytest -q
+# 204 passed
+UV_CACHE_DIR=/private/tmp/optionsbeta-uv-cache uv run --locked python scripts/scan.py
+```
+
+No merge, R2 provisioning, real retention/auth, or Phase 4.
+
+## December 15, 2026 — PR #5: A–C synthetic foundation + G1/G2 owner packages
+
+**Branch:** `phase-03-deferred-correctness-replay` ([PR #5](https://github.com/heyronith/options/pull/5)).  
+**Owner authorization:** complete Phase 3 plan with independent-review clarifications [comment 7749939381](https://github.com/heyronith/options/pull/5#issuecomment-7749939381).  
+**Charter:** [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md). Superseded residuals addressed in re-review section above.
+
+### Parallel owner packages (no provisioning)
+
+- [docs/G1_OWNER_EVIDENCE_PACKAGE.md](docs/G1_OWNER_EVIDENCE_PACKAGE.md)
+- [docs/G2_R2_SETUP_PACKAGE.md](docs/G2_R2_SETUP_PACKAGE.md)
+
+Defaults remain off: `storage.enabled=false`, `allow_real_market_persistence=false`.
+
+## December 15, 2026 — Follow-up PR: deferred correctness + replay (partial)
+
+**Branch:** `phase-03-deferred-correctness-replay` (post scoped merge of PR #4). Charter: [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md).
+
+| Gate | Status |
+|---|---|
+| A Origin boundary | Authorized capture origins; public `seal_and_register` closed; unauthorized origin rejected |
+| B Publisher/worker durability | Same-publisher identity rebuild after post-manifest failure; `PartitionPublishError` preserves committed vs failed identities for tap accounting |
+| C Decision-frame replay | Superseded by A–C completion section above |
+
+No R2, real persistence, auth Webull, orders, or Phase 4 in this PR.
+
 ## December 15, 2026 — Phase 3 scoped merge (PR #4) + deferred follow-up
 
 **SCOPED ACCEPT and owner-authorized merge of PR #4.** Independent review [comment 7749021035](https://github.com/heyronith/options/pull/4#issuecomment-7749021035) recommends merge as a **disabled synthetic storage development foundation only**, contingent on explicit owner acceptance of reduced scope. Owner authorized that scoped merge. **Full 3A–3D Phase 3 synthetic foundation acceptance remains open.**
