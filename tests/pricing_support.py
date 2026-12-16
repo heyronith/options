@@ -7,11 +7,15 @@ from decimal import Decimal
 
 from conftest import contract
 
-from optionsbeta.config import PricingConfig
+from optionsbeta.config import ForecastingConfig, PricingConfig
 from optionsbeta.core.schemas import EquityTerms, ExerciseStyle, OptionContract, OptionRight, SettlementType
+from optionsbeta.intelligence.forecast_registry import ForecastRegistry
+from optionsbeta.intelligence.health import ForecastHealthFence
 from optionsbeta.market_data.sessions import instant
+from optionsbeta.pricing.registry import PricingRegistry
 from optionsbeta.pricing.timeconv import time_to_expiry
-from optionsbeta.pricing.types import PricingInput
+from optionsbeta.pricing.types import ObservedPricingInputs, PricingInput
+from optionsbeta.pricing.worker import PricingWorker
 
 SESSION = date(2026, 12, 14)
 VALUATION = instant(SESSION, 10, 0)
@@ -26,6 +30,7 @@ def pricing_config(**changes) -> PricingConfig:
         risk_free_rate=Decimal("0.05"),
         rate_assumption_version="synthetic-rate-v1",
         dividend_assumption="explicit_synthetic",
+        dividend_schedule_kind="continuous_yield",
         dividend_yield=Decimal("0"),
         dividend_assumption_version="synthetic-zero-yield-v1",
     )
@@ -88,6 +93,7 @@ def european_input(**changes) -> PricingInput:
         risk_free_rate="0.05",
         rate_assumption_version="synthetic-rate-v1",
         dividend_yield="0",
+        dividend_schedule_kind="continuous_yield",
         dividend_assumption_version="synthetic-zero-yield-v1",
         multiplier=100,
         contract_terms_digest="synthetic-european-v1",
@@ -104,6 +110,45 @@ def american_input(**changes) -> PricingInput:
         contract_terms_digest="synthetic-american-v1",
     )
     return base.model_copy(update=changes)
+
+
+def observed_inputs(request, contract, *, spot="100", iv="0.25") -> ObservedPricingInputs:
+    return ObservedPricingInputs(
+        cutoff_ns=request.cutoff_ns,
+        underlying_id=request.symbol,
+        contract_id=contract.instrument_id,
+        spot=spot,
+        spot_timestamp_ns=request.cutoff_ns,
+        spot_available_ns=request.cutoff_ns,
+        iv=iv,
+        iv_timestamp_ns=request.cutoff_ns,
+        iv_available_ns=request.cutoff_ns,
+        synthetic=True,
+    )
+
+
+def make_pricing_worker(
+    *,
+    pricing: PricingConfig,
+    forecasting: ForecastingConfig,
+    registry: ForecastRegistry,
+    health: ForecastHealthFence,
+    clock,
+) -> tuple[PricingWorker, PricingRegistry]:
+    published = PricingRegistry(
+        health=health,
+        max_items=max(pricing.cache_max_items, 1),
+        request_max_age_ms=pricing.request_max_age_ms,
+    )
+    worker = PricingWorker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        published=published,
+        health=health,
+        clock=clock,
+    )
+    return worker, published
 
 
 _ = contract

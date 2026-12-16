@@ -6,6 +6,8 @@ from decimal import Decimal
 
 from optionsbeta.config import PricingConfig
 from optionsbeta.core.schemas import ExerciseStyle, OptionContract, OptionRight
+from optionsbeta.pricing.crr_engine import price_crr_american
+from optionsbeta.pricing.dividends import remaining_dividend_schedule, require_supported_dividend_schedule
 from optionsbeta.pricing.errors import PricingRejected
 from optionsbeta.pricing.opengreeks_engine import price_european
 from optionsbeta.pricing.quantlib_engine import price_american
@@ -42,13 +44,21 @@ def build_pricing_input(
         decision_end_ns=contract.decision_end_ns,
         contractual_expiration_ns=expiration,
     )
-    if config.dividend_assumption == "fail_closed" and config.dividend_yield is None and not dividend_schedule:
+    if config.dividend_assumption == "fail_closed" or config.dividend_schedule_kind == "unknown":
         raise PricingRejected("dividend assumption missing")
-    if config.dividend_assumption == "explicit_synthetic" and config.dividend_yield is None and not dividend_schedule:
-        raise PricingRejected("explicit synthetic dividend assumption missing")
+    if not config.dividend_assumption_version:
+        raise PricingRejected("dividend assumption version missing")
+    if config.dividend_schedule_kind == "continuous_yield" and config.dividend_yield is None:
+        raise PricingRejected("continuous yield assumption missing")
+    if config.dividend_schedule_kind == "continuous_yield" and dividend_schedule:
+        raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
+    if config.dividend_schedule_kind == "discrete_schedule" and config.dividend_yield not in (None, Decimal("0")):
+        raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
     if config.dividend_yield is not None and dividend_schedule:
         raise PricingRejected("continuous yield and discrete dividends cannot be double-counted")
-    dividend_version = config.dividend_assumption_version or config.dividend_assumption
+    require_supported_dividend_schedule(dividend_schedule, contractual_expiration_ns=expiration)
+    remaining = remaining_dividend_schedule(dividend_schedule, as_of_ns=valuation_timestamp_ns)
+    dividend_version = config.dividend_assumption_version
     return PricingInput(
         instrument_id=contract.instrument_id,
         exercise_style=contract.exercise_style,
@@ -67,8 +77,9 @@ def build_pricing_input(
         remaining_session_proxy_id=REMAINING_SESSION_PROXY_ID,
         risk_free_rate=config.risk_free_rate,
         rate_assumption_version=config.rate_assumption_version,
-        dividend_yield=None if dividend_schedule else config.dividend_yield,
-        dividend_schedule=dividend_schedule,
+        dividend_yield=None if config.dividend_schedule_kind == "discrete_schedule" else config.dividend_yield,
+        dividend_schedule=remaining if config.dividend_schedule_kind == "discrete_schedule" else (),
+        dividend_schedule_kind=config.dividend_schedule_kind,
         dividend_assumption_version=dividend_version,
         multiplier=contract.contract_multiplier,
         contract_terms_digest=contract.equity_terms.source_revision if contract.equity_terms else contract.instrument_id,
@@ -79,16 +90,24 @@ def build_pricing_input(
     )
 
 
-def price_contract(inp: PricingInput) -> tuple[PricingResult, PricingResult | None]:
+def price_contract(
+    inp: PricingInput, *, crr_steps: int = 200
+) -> tuple[PricingResult, PricingResult | None, PricingResult | None, str | None]:
     if inp.exercise_style is ExerciseStyle.AMERICAN:
-        structural = price_american(inp)
+        structural = price_crr_american(inp, steps=crr_steps)
         comparison = None
-        if not inp.dividend_schedule:
+        if inp.dividend_schedule_kind != "discrete_schedule" or not inp.dividend_schedule:
             comparison = price_european(inp, role="european_comparison")
-        return structural, comparison
+        date_level = None
+        date_level_rejection = None
+        try:
+            date_level = price_american(inp)
+        except PricingRejected as exc:
+            date_level_rejection = str(exc)
+        return structural, comparison, date_level, date_level_rejection
     if inp.exercise_style is ExerciseStyle.EUROPEAN:
         structural = price_european(inp, role="european_structural")
-        return structural, None
+        return structural, None, None, None
     raise PricingRejected("unsupported exercise style")
 
 

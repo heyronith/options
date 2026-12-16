@@ -31,6 +31,12 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.forecasting.chronos_model == "chronos-2"
     assert config.pricing.enabled is False
     assert config.pricing.risk_free_rate is None
+    assert config.pricing.engine_preference == "crr_american_remaining_calendar"
+    assert config.pricing.date_level_reference == "quantlib_american"
+    assert config.pricing.dividend_assumption == "fail_closed"
+    assert config.pricing.dividend_schedule_kind == "unknown"
+    assert config.pricing.request_max_age_ms == 2000
+    assert config.pricing.admission_max_contracts == 8
 
 
 @pytest.mark.parametrize(

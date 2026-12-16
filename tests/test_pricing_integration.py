@@ -1,4 +1,4 @@
-"""Cumulative synthetic freeze → forecast → price. Local weights gated."""
+"""Cumulative synthetic freeze → forecast → queued price. Local weights gated."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from pricing_support import american_contract, pricing_config
+from pricing_support import make_pricing_worker, pricing_config
 from test_runtime import Feed, runtime, until
 
 from optionsbeta.config import load_config
@@ -25,8 +25,7 @@ from optionsbeta.intelligence.freeze import freeze_runtime_request
 from optionsbeta.intelligence.health import ForecastHealthFence, health_from_runtime
 from optionsbeta.intelligence.kronos_engine import KronosEngine
 from optionsbeta.market_data.runtime import Status
-from optionsbeta.pricing.scenarios import generate_joint_scenarios
-from optionsbeta.pricing.worker import PricingWorker
+from optionsbeta.pricing.types import ObservedPricingInputs
 from test_storage_runtime_integration import _risk_event
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +33,21 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") != "1",
     reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download",
 )
+
+
+class SessionClock:
+    """Wall-monotonic clock aligned to the frozen decision cutoff and mono."""
+
+    def __init__(self, start_utc_ns: int, start_mono_ns: int) -> None:
+        self._utc0 = start_utc_ns
+        self._mono0 = start_mono_ns
+        self._wall0 = time.monotonic_ns()
+
+    def utc_now_ns(self) -> int:
+        return self._utc0 + (time.monotonic_ns() - self._wall0)
+
+    def monotonic_ns(self) -> int:
+        return self._mono0 + (time.monotonic_ns() - self._wall0)
 
 
 def _rss_mb() -> float:
@@ -45,7 +59,24 @@ def _rss_mb() -> float:
     return usage / 1024
 
 
-def test_cumulative_freeze_forecast_price_and_owner_loop_isolation() -> None:
+def _observed(snapshot, request) -> ObservedPricingInputs:
+    stock = snapshot.stock
+    iv = request.iv_series[-1].value if request.iv_series else Decimal("0.25")
+    return ObservedPricingInputs(
+        cutoff_ns=request.cutoff_ns,
+        underlying_id=request.symbol,
+        contract_id=snapshot.contract.instrument_id,
+        spot=stock.quote.bid,
+        spot_timestamp_ns=stock.quote.timestamp_ns,
+        spot_available_ns=stock.available_ns or stock.received_ns,
+        iv=iv,
+        iv_timestamp_ns=request.iv_series[-1].timestamp_ns if request.iv_series else request.cutoff_ns,
+        iv_available_ns=request.iv_series[-1].available_ns if request.iv_series else request.cutoff_ns,
+        synthetic=True,
+    )
+
+
+def test_cumulative_queued_forecast_price_under_owner_loop() -> None:
     async def scenario() -> dict:
         feed = Feed()
         engine = runtime(feed)
@@ -70,10 +101,66 @@ def test_cumulative_freeze_forecast_price_and_owner_loop_isolation() -> None:
             max_bytes=forecasting.queue_max_bytes,
             max_request_bytes=forecasting.max_request_bytes,
         )
-        fence = ForecastHealthFence()
-        registry = ForecastRegistry(health=fence)
+        coverage = engine.measure()
+        snapshot = engine.snapshot("SIM") or engine.snapshot(feed.symbol)
+        assert snapshot is not None
+        warmup = freeze_runtime_request(
+            engine,
+            coverage,
+            run_id="synth-runtime",
+            clock_domain="synth-domain",
+            symbol="SIM",
+            context_bars=min(forecasting.context_bars, len(engine.candles("SIM"))),
+            health_epoch=1,
+            contract_id=snapshot.contract.instrument_id,
+        )
+        warmup_stamps = [item.candle.end_ns for item in warmup.candles]
+        warmup_available = [item.available_ns for item in warmup.candles]
+        warmup = freeze_runtime_request(
+            engine,
+            coverage,
+            run_id="synth-runtime",
+            clock_domain="synth-domain",
+            symbol="SIM",
+            context_bars=min(forecasting.context_bars, len(engine.candles("SIM"))),
+            health_epoch=1,
+            contract_id=snapshot.contract.instrument_id,
+            iv_series=trusted_synthetic_fixture_series(
+                run_id="synth-runtime",
+                contract_id=snapshot.contract.instrument_id,
+                timestamps_ns=warmup_stamps,
+                available_ns=warmup_available,
+                values=[Decimal("0.25") + Decimal(index) * Decimal("0.001") for index in range(len(warmup_stamps))],
+            ),
+            premium_series=trusted_synthetic_fixture_series(
+                run_id="synth-runtime",
+                contract_id=snapshot.contract.instrument_id,
+                timestamps_ns=warmup_stamps,
+                available_ns=warmup_available,
+                values=[Decimal("1.20") + Decimal(index) * Decimal("0.01") for index in range(len(warmup_stamps))],
+            ),
+        )
         kronos = KronosEngine(forecasting, models_root=ROOT)
         chronos = ChronosEngine(forecasting, models_root=ROOT)
+        ForecastWorker(
+            config=forecasting,
+            tap=ForecastTap(
+                max_items=forecasting.queue_max_items,
+                max_bytes=forecasting.queue_max_bytes,
+                max_request_bytes=forecasting.max_request_bytes,
+            ),
+            registry=ForecastRegistry(),
+            health=ForecastHealthFence(),
+            kronos=kronos,
+            chronos=chronos,
+            clock=feed.t,
+        ).process_request(warmup)
+        coverage = engine.measure()
+        snapshot = engine.snapshot("SIM") or engine.snapshot(feed.symbol)
+        assert snapshot is not None
+        clock = SessionClock(coverage.cutoff_ns, coverage.mono_ns)
+        fence = ForecastHealthFence()
+        registry = ForecastRegistry(health=fence)
         worker = ForecastWorker(
             config=forecasting,
             tap=tap,
@@ -81,19 +168,18 @@ def test_cumulative_freeze_forecast_price_and_owner_loop_isolation() -> None:
             health=fence,
             kronos=kronos,
             chronos=chronos,
-            clock=feed.t,
+            clock=clock,
         )
-        pricing_worker = PricingWorker(
+        pricing_worker, published = make_pricing_worker(
             pricing=pricing,
             forecasting=forecasting,
             registry=registry,
-            clock=feed.t,
+            health=fence,
+            clock=clock,
         )
         bus = EventBus(queue_capacity=8)
         risk = bus.subscribe()
         loop_samples: list[float] = []
-        coverage = engine.measure()
-        snapshot = engine.snapshot("SIM") or engine.snapshot(feed.symbol)
         request = freeze_runtime_request(
             engine,
             coverage,
@@ -102,115 +188,151 @@ def test_cumulative_freeze_forecast_price_and_owner_loop_isolation() -> None:
             symbol="SIM",
             context_bars=min(forecasting.context_bars, len(engine.candles("SIM"))),
             health_epoch=1,
-            contract_id=None if snapshot is None else snapshot.contract.instrument_id,
+            contract_id=snapshot.contract.instrument_id,
         )
-        if snapshot is not None:
-            stamps = [item.candle.end_ns for item in request.candles]
-            available = [item.available_ns for item in request.candles]
-            iv = trusted_synthetic_fixture_series(
-                run_id="synth-runtime",
-                contract_id=snapshot.contract.instrument_id,
-                timestamps_ns=stamps,
-                available_ns=available,
-                values=[Decimal("0.25") + Decimal(index) * Decimal("0.001") for index in range(len(stamps))],
-            )
-            premium = trusted_synthetic_fixture_series(
-                run_id="synth-runtime",
-                contract_id=snapshot.contract.instrument_id,
-                timestamps_ns=stamps,
-                available_ns=available,
-                values=[Decimal("1.20") + Decimal(index) * Decimal("0.01") for index in range(len(stamps))],
-            )
-            request = freeze_runtime_request(
-                engine,
-                coverage,
-                run_id="synth-runtime",
-                clock_domain="synth-domain",
-                symbol="SIM",
-                context_bars=min(forecasting.context_bars, len(engine.candles("SIM"))),
-                health_epoch=1,
-                contract_id=snapshot.contract.instrument_id,
-                iv_series=iv,
-                premium_series=premium,
-            )
-        fence.publish(
-            health_from_runtime(
-                engine,
-                coverage,
-                epoch=1,
-                run_id="synth-runtime",
-                clock_domain="synth-domain",
-            )
+        stamps = [item.candle.end_ns for item in request.candles]
+        available = [item.available_ns for item in request.candles]
+        iv = trusted_synthetic_fixture_series(
+            run_id="synth-runtime",
+            contract_id=snapshot.contract.instrument_id,
+            timestamps_ns=stamps,
+            available_ns=available,
+            values=[Decimal("0.25") + Decimal(index) * Decimal("0.001") for index in range(len(stamps))],
         )
-        engine.stop()
-        await asyncio.wait_for(task, timeout=5)
+        premium = trusted_synthetic_fixture_series(
+            run_id="synth-runtime",
+            contract_id=snapshot.contract.instrument_id,
+            timestamps_ns=stamps,
+            available_ns=available,
+            values=[Decimal("1.20") + Decimal(index) * Decimal("0.01") for index in range(len(stamps))],
+        )
+        request = freeze_runtime_request(
+            engine,
+            coverage,
+            run_id="synth-runtime",
+            clock_domain="synth-domain",
+            symbol="SIM",
+            context_bars=min(forecasting.context_bars, len(engine.candles("SIM"))),
+            health_epoch=1,
+            contract_id=snapshot.contract.instrument_id,
+            iv_series=iv,
+            premium_series=premium,
+        )
+        observed = _observed(snapshot, request)
+        heartbeat = health_from_runtime(
+            engine,
+            coverage,
+            epoch=1,
+            run_id="synth-runtime",
+            clock_domain="synth-domain",
+        )
+        fence.publish(heartbeat)
         worker.start()
         pricing_worker.start()
         t0 = time.perf_counter_ns()
         assert tap.try_enqueue(request) is ForecastTapResult.ACCEPTED
-        assert await bus.publish(_risk_event(21_001)) is PublishOutcome.PUBLISHED
+        first = _risk_event(21_001)
+        assert await bus.publish(first) is PublishOutcome.PUBLISHED
         got = await risk.get()
         assert got.received_timestamp_ns == 21_001
+        risk.acknowledge(got.event_id)
         loop_samples.append((time.perf_counter_ns() - t0) / 1e6)
-        deadline = time.time() + 180
-        while worker.stats.completed < 1 and time.time() < deadline:
-            await asyncio.sleep(0.05)
-        produced = registry.snapshot(now_ns=feed.t.utc_now_ns(), now_mono_ns=feed.t.monotonic_ns())
-        assert produced
-        contract = snapshot.contract if snapshot is not None else american_contract()
-        started = time.perf_counter()
-        structural, comparison, scenarios, comparisons = pricing_worker.price_request(
-            request,
-            contract,
-            spot=Decimal("100"),
-            iv=Decimal("0.25"),
-            kronos=True,
-            chronos=True,
-        )
-        price_ms = (time.perf_counter() - started) * 1000
+        deadline = time.time() + 8
+        priced = None
+        queued_price = False
+        heartbeat_count = 0
+        while time.time() < deadline:
+            fence.publish(heartbeat)
+            heartbeat_count += 1
+            t1 = time.perf_counter_ns()
+            event = _risk_event(21_002 + heartbeat_count)
+            assert await bus.publish(event) is PublishOutcome.PUBLISHED
+            received = await risk.get()
+            risk.acknowledge(received.event_id)
+            loop_samples.append((time.perf_counter_ns() - t1) / 1e6)
+            produced = registry.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
+            if produced and not queued_price:
+                queued_price = pricing_worker.try_enqueue(
+                    request,
+                    snapshot.contract,
+                    observed=observed,
+                )
+            live = published.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
+            if live:
+                priced = live[0]
+                break
+            await asyncio.sleep(0.01)
+        runtime_status = engine.status.value
+        runtime_alive = not task.done()
         worker.close()
         pricing_worker.close()
+        engine.stop()
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except Exception:
+            pass
         return {
-            "forecasts": produced,
-            "structural": structural,
-            "comparison": comparison,
-            "scenarios": scenarios,
-            "comparisons": comparisons,
+            "priced": priced,
             "loop_samples": loop_samples,
-            "price_ms": price_ms,
+            "heartbeat_count": heartbeat_count,
+            "queued_price": queued_price,
             "worker_stats": {
                 "completed": worker.stats.completed,
                 "rejected": worker.stats.rejected,
                 "stale_fenced": worker.stats.stale_fenced,
                 "failed": worker.stats.failed,
             },
+            "pricing_stats": {
+                "completed": pricing_worker.stats.completed,
+                "rejected": pricing_worker.stats.rejected,
+                "stale": pricing_worker.stats.stale,
+                "failed": pricing_worker.stats.failed,
+                "admission_rejected": pricing_worker.stats.admission_rejected,
+                "reasons": list(pricing_worker.stats.rejection_reasons),
+                "queue_wait_ms": summarize_ms(list(pricing_worker.stats.queue_wait_ms)),
+                "latency_ms": summarize_ms(list(pricing_worker.stats.latency_ms)),
+            },
             "context_bars": len(request.candles),
+            "forecast_inference_ms": summarize_ms(list(worker.stats.inference_ms)),
+            "request_age_ms": (clock.monotonic_ns() - request.mono_ns) / 1_000_000,
+            "runtime_status": runtime_status,
+            "runtime_alive": runtime_alive,
         }
 
     result = asyncio.run(scenario())
-    assert result["forecasts"]
-    assert result["structural"].valid
-    assert result["comparison"] is not None
-    assert result["comparison"].engine_role == "european_comparison"
-    assert result["scenarios"]
-    assert all(item.estimated_future_bid is None for item in result["scenarios"])
-    assert result["comparisons"]
-    assert all(item.averaged is False for item in result["comparisons"])
-    assert all(item.direct_chronos_premium is not None for item in result["comparisons"])
+    assert result["priced"] is not None, result
+    assert result["heartbeat_count"] > 1
+    assert result["queued_price"]
+    batch = result["priced"]
+    assert batch.valid
+    assert batch.base.engine_role == "american_structural"
+    assert batch.european_comparison is not None
+    assert batch.scenario_prices
+    assert all(item.estimated_future_bid is None for item in batch.scenario_prices)
+    assert batch.comparisons
+    assert all(item.averaged is False for item in batch.comparisons)
+    assert all(item.comparison_kind == "median_spot_median_iv_scenario_v1" for item in batch.comparisons)
+    assert {item.horizon_seconds for item in batch.comparisons} == {60, 180, 300, 600, 900}
     metrics = {
         "synthetic": True,
-        "label": "synthetic freeze-forecast-price; not predictive accuracy or executable premium",
-        "forecast_count": len(result["forecasts"]),
-        "scenario_count": len(result["scenarios"]),
+        "label": "synthetic queued freeze-forecast-price; not predictive accuracy or executable premium",
+        "forecast_count": len(batch.forecast_ids),
+        "scenario_count": len(batch.scenario_prices),
         "owner_loop_enqueue_and_bus_ms": summarize_ms(result["loop_samples"]),
-        "full_batch_price_ms": result["price_ms"],
+        "heartbeat_count": result["heartbeat_count"],
+        "runtime_status_at_price": result["runtime_status"],
+        "full_batch_price_ms": result["pricing_stats"]["latency_ms"],
+        "queue_wait_ms": result["pricing_stats"]["queue_wait_ms"],
+        "request_age_ms": result["request_age_ms"],
         "rss_mb": _rss_mb(),
         "context_bars": result["context_bars"],
         "worker_stats": result["worker_stats"],
-        "theoretical_price": str(result["structural"].theoretical_price),
+        "pricing_stats": result["pricing_stats"],
+        "theoretical_price": str(batch.base.theoretical_price),
+        "observed_spot": str(batch.observed.spot),
+        "observed_iv": str(batch.observed.iv),
     }
     out = ROOT / "artifacts" / "pricing_phase5_metrics.json"
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(metrics))
-    _ = generate_joint_scenarios

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from pricing_support import (
     american_contract,
     american_input,
     european_input,
+    make_pricing_worker,
+    observed_inputs,
     pricing_config,
 )
 
@@ -38,12 +41,15 @@ from optionsbeta.pricing.errors import PricingRejected
 from optionsbeta.pricing.greeks import bump_greeks
 from optionsbeta.pricing.handoff import take_complete_forecast_batch
 from optionsbeta.pricing.opengreeks_engine import price_european
+from optionsbeta.pricing.crr_engine import crr_american_price, price_crr_american
 from optionsbeta.pricing.quantlib_engine import american_price, price_american, quantlib_session
 from optionsbeta.pricing.reference import black_scholes_merton_greeks, black_scholes_merton_price
 from optionsbeta.pricing.router import build_pricing_input, price_contract
 from optionsbeta.pricing.scenarios import generate_joint_scenarios
 from optionsbeta.pricing.timeconv import actual365_year_fraction, time_to_expiry
+from optionsbeta.pricing.dividends import remaining_dividend_schedule
 from optionsbeta.pricing.types import DividendEvent, PricingInput
+from optionsbeta.pricing.worker import PricingWorker
 from pydantic import ValidationError
 from optionsbeta.pricing.worker import PricingWorker
 
@@ -193,10 +199,12 @@ def test_american_bounds_dividends_and_zero_dte_fail_closed() -> None:
         dividend_schedule=(
             DividendEvent(ex_timestamp_ns=instant(date(2026, 12, 16), 9, 30), amount="1.00"),
         ),
+        dividend_schedule_kind="discrete_schedule",
         dividend_assumption_version="synthetic-discrete-v1",
     )
-    with_div = price_american(discrete)
-    assert with_div.theoretical_price < call.theoretical_price
+    with_div = price_crr_american(discrete)
+    base_crr = price_crr_american(american_input())
+    assert with_div.theoretical_price < base_crr.theoretical_price
     payload = discrete.model_dump()
     payload["dividend_yield"] = Decimal("0.01")
     with pytest.raises(ValidationError, match="double-counted"):
@@ -212,6 +220,10 @@ def test_american_bounds_dividends_and_zero_dte_fail_closed() -> None:
     assert clocks.same_calendar_day
     with pytest.raises(PricingRejected, match="intraday"):
         price_american(zero)
+    zero_crr = price_crr_american(zero)
+    assert zero_crr.valid
+    assert zero_crr.time_to_expiry_years == clocks.economic_maturity_years
+    assert zero_crr.engine_role == "american_structural"
     euro_0dte = price_european(
         european_input(
             contractual_expiration_ns=ZERO_DTE_EXPIRY,
@@ -276,7 +288,12 @@ def test_router_fail_closed_without_rate_or_dividends() -> None:
             valuation_timestamp_ns=VALUATION,
             config=missing_rate,
         )
-    missing_div = pricing_config(dividend_yield=None, dividend_assumption_version=None)
+    missing_div = pricing_config(
+        dividend_assumption="fail_closed",
+        dividend_schedule_kind="unknown",
+        dividend_yield=None,
+        dividend_assumption_version=None,
+    )
     with pytest.raises(PricingRejected, match="dividend"):
         build_pricing_input(
             contract=american_contract(),
@@ -285,6 +302,22 @@ def test_router_fail_closed_without_rate_or_dividends() -> None:
             valuation_timestamp_ns=VALUATION,
             config=missing_div,
         )
+    known_empty = pricing_config(
+        dividend_schedule_kind="discrete_schedule",
+        dividend_yield=None,
+        dividend_assumption_version="synthetic-empty-discrete-v1",
+    )
+    empty_inp = build_pricing_input(
+        contract=american_contract(),
+        spot=Decimal("100"),
+        iv=Decimal("0.25"),
+        valuation_timestamp_ns=VALUATION,
+        config=known_empty,
+        dividend_schedule=(),
+    )
+    assert empty_inp.dividend_schedule_kind == "discrete_schedule"
+    assert empty_inp.dividend_schedule == ()
+    assert empty_inp.dividend_assumption_version == "synthetic-empty-discrete-v1"
     inp = build_pricing_input(
         contract=american_contract(),
         spot=Decimal("100"),
@@ -292,9 +325,12 @@ def test_router_fail_closed_without_rate_or_dividends() -> None:
         valuation_timestamp_ns=VALUATION,
         config=pricing_config(),
     )
-    structural, comparison = price_contract(inp)
+    structural, comparison, date_level, date_level_rejection = price_contract(inp)
     assert structural.engine_role == "american_structural"
+    assert structural.pricing_model == "crr_american_remaining_calendar"
     assert comparison is not None and comparison.engine_role == "european_comparison"
+    assert date_level is not None and date_level.engine_role == "american_date_level_reference"
+    assert date_level_rejection is None
     assert structural.contract_theoretical_price == structural.theoretical_price * Decimal(100)
     assert structural.extrinsic == structural.theoretical_price - structural.intrinsic
 
@@ -389,7 +425,7 @@ def test_joint_scenarios_are_unweighted_and_joined_on_target() -> None:
         iv=scenarios[0].future_iv,
     )
     # Target remains before decision_end and contractual maturity.
-    priced = price_american(future)
+    priced = price_crr_american(future)
     assert priced.valid
     remaining = time_to_expiry(
         valuation_timestamp_ns=scenarios[0].target_timestamp_ns,
@@ -470,25 +506,32 @@ def test_pricing_handoff_requires_complete_fresh_batch() -> None:
         now_mono_ns=request.mono_ns,
     )
     assert len(complete) == len(forecasts)
-    pricing_worker = PricingWorker(
+    pricing_worker, published = make_pricing_worker(
         pricing=pricing,
         forecasting=forecasting,
         registry=registry,
+        health=fence,
         clock=ReplayClock(request.cutoff_ns),
     )
-    structural, comparison, scenarios, comparisons = pricing_worker.price_request(
+    batch = pricing_worker.price_request(
         request,
         american_contract(),
-        spot=Decimal("100"),
-        iv=Decimal("0.25"),
+        observed=observed_inputs(request, american_contract()),
         kronos=False,
         chronos=False,
     )
-    assert structural.valid
-    assert comparison is not None
-    assert scenarios == ()
-    assert comparisons == ()
-    assert structural.theoretical_price is not None
+    assert batch.valid
+    assert batch.base.valid
+    assert batch.european_comparison is not None
+    assert batch.scenario_prices == ()
+    assert batch.comparisons == ()
+    assert batch.base.theoretical_price is not None
+    assert published.get(
+        batch.batch_id,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        request_mono_ns=request.mono_ns,
+    ) is not None
 
 
 def test_american_greeks_match_independent_bumps() -> None:
@@ -615,11 +658,14 @@ def test_scenario_path_drops_dividends_already_ex_at_target() -> None:
     remaining_target = remaining_dividend_schedule(schedule, as_of_ns=scenarios[0].target_timestamp_ns)
     assert len(remaining_now) == 2
     assert remaining_target == (schedule[1],)
+    from optionsbeta.pricing.scenarios import median_scenario
+
     comparison = direct_comparison(
         tuple(forecasts),
         contract_id=request.contract_id,
         chronos_model="chronos-2",
         horizon_seconds=60,
+        scenario=median_scenario(scenarios),
         structural=Decimal("1.07"),
     )
     assert comparison.averaged is False
@@ -681,18 +727,459 @@ def test_pricing_publication_rechecks_freshness() -> None:
                 return 3_000_000_000
             return 0
 
-    pricing_worker = PricingWorker(
+    pricing_worker, _published = make_pricing_worker(
         pricing=pricing,
         forecasting=forecasting,
         registry=registry,
+        health=fence,
         clock=StepClock(request.cutoff_ns),
     )
     with pytest.raises(PricingRejected, match="stale"):
         pricing_worker.price_request(
             request,
             american_contract(),
-            spot=Decimal("100"),
-            iv=Decimal("0.25"),
+            observed=observed_inputs(request, american_contract()),
             kronos=False,
             chronos=False,
         )
+
+
+def test_vendor_call_put_parity_and_crr_convergence() -> None:
+    call = price_european(european_input())
+    put = price_european(european_input(option_type="PUT"))
+    clocks = time_to_expiry(
+        valuation_timestamp_ns=VALUATION,
+        decision_end_ns=DECISION_END,
+        contractual_expiration_ns=MULTI_DAY_EXPIRY,
+    )
+    t = float(clocks.economic_maturity_years)
+    expected = 100.0 - 100.0 * (2.718281828459045 ** (-0.05 * t))
+    assert abs((float(call.theoretical_price) - float(put.theoretical_price)) - expected) < 1e-8
+    coarse = crr_american_price(american_input(), steps=100)
+    mid = crr_american_price(american_input(), steps=200)
+    fine = crr_american_price(american_input(), steps=400)
+    assert abs(mid - fine) < abs(coarse - fine) or abs(mid - fine) < 5e-3
+    structural = price_crr_american(american_input())
+    later = price_crr_american(
+        american_input(valuation_timestamp_ns=VALUATION + 60_000_000_000)
+    )
+    assert later.time_to_expiry_years < structural.time_to_expiry_years
+    assert later.theoretical_price < structural.theoretical_price
+    date_level_now = price_american(american_input())
+    date_level_later = price_american(american_input(valuation_timestamp_ns=VALUATION + 60_000_000_000))
+    assert date_level_now.quantlib_date_level_years == date_level_later.quantlib_date_level_years
+    with pytest.raises(Exception):
+        european_input(spot="-1")
+    from optionsbeta.pricing.convert import money
+    from optionsbeta.pricing.errors import PricingUnavailable
+
+    with pytest.raises(PricingUnavailable):
+        money(float("nan"))
+    with pytest.raises(PricingUnavailable):
+        money(float("inf"))
+
+
+def test_crr_greeks_match_independent_bumps() -> None:
+    inp = american_input()
+    result = price_crr_american(inp)
+    bumps = bump_greeks(
+        lambda **kw: crr_american_price(
+            inp.model_copy(
+                update={
+                    "spot": Decimal(str(kw["spot"])),
+                    "iv": Decimal(str(kw["volatility"])),
+                    "risk_free_rate": Decimal(str(kw["rate"])),
+                }
+            )
+        ),
+        spot=float(inp.spot),
+        strike=float(inp.strike),
+        time_years=float(inp.economic_maturity_years),
+        rate=float(inp.risk_free_rate),
+        volatility=float(inp.iv),
+        dividend_yield=0.0,
+    )
+    assert bumps["delta"] is not None and abs(float(result.delta.value) - bumps["delta"]) < 1e-6
+    assert float(result.delta.value) > 0
+    assert float(result.gamma.value) > 0
+    assert float(result.vega_per_unit_vol.value) > 0
+    assert float(result.theta_per_year.value) < 0
+
+
+def test_pricing_registry_health_invalidation_and_commit_interleaving() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = ForecastHealth(
+        epoch=1,
+        generation=request.generation,
+        stream_generation=request.stream_generation,
+        revision=request.revision,
+        clock_ok=True,
+        clock_domain=request.clock_domain,
+        run_id=request.run_id,
+        utc_ns=request.cutoff_ns,
+        mono_ns=request.mono_ns,
+    )
+    fence.publish(health)
+    worker = ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+        registry=registry,
+        health=fence,
+        kronos=None,
+        chronos=None,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    registry.publish_batch(
+        worker.process_request(request),
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    pricing_worker, published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    batch = pricing_worker.compute_batch(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+        kronos=False,
+        chronos=False,
+    )
+
+    def bump_health() -> None:
+        fence2.publish(
+            ForecastHealth(
+                epoch=2,
+                generation=request.generation,
+                stream_generation=request.stream_generation,
+                revision=request.revision,
+                clock_ok=True,
+                clock_domain=request.clock_domain,
+                run_id=request.run_id,
+                utc_ns=request.cutoff_ns,
+                mono_ns=request.mono_ns,
+            )
+        )
+
+    published_batch = pricing_worker.publish_batch(request, batch)
+    fence.publish(
+        ForecastHealth(
+            epoch=2,
+            generation=request.generation,
+            stream_generation=request.stream_generation,
+            revision=request.revision,
+            clock_ok=True,
+            clock_domain=request.clock_domain,
+            run_id="other-run",
+            utc_ns=request.cutoff_ns,
+            mono_ns=request.mono_ns,
+        )
+    )
+    assert (
+        published.get(
+            published_batch.batch_id,
+            now_ns=request.cutoff_ns,
+            now_mono_ns=request.mono_ns,
+            request_mono_ns=request.mono_ns,
+        )
+        is None
+    )
+    fence2 = ForecastHealthFence()
+    registry2 = ForecastRegistry(health=fence2)
+    fence2.publish(health)
+    worker2 = ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+        registry=registry2,
+        health=fence2,
+        kronos=None,
+        chronos=None,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    registry2.publish_batch(
+        worker2.process_request(request),
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    pricing_worker2, published2 = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry2,
+        health=fence2,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    batch2 = pricing_worker2.compute_batch(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+        kronos=False,
+        chronos=False,
+    )
+    published2._commit_hook = bump_health
+    with pytest.raises(PricingRejected, match="health"):
+        pricing_worker2.publish_batch(request, batch2)
+
+
+def _complete_synthetic_batch(request, forecasting):
+    from optionsbeta.intelligence.forecast_types import apply_operational_policy, operational_max_path_length
+
+    clock = ReplayClock(request.cutoff_ns)
+    baselines = ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
+        registry=ForecastRegistry(),
+        health=ForecastHealthFence(),
+        kronos=None,
+        chronos=None,
+        clock=clock,
+    ).process_request(request)
+    max_path = operational_max_path_length(forecasting.horizons_seconds, forecasting.candle_interval_seconds)
+    records = list(baselines)
+    for horizon in forecasting.horizons_seconds:
+        records.append(
+            apply_operational_policy(
+                _quantile_forecast(
+                    request,
+                    model=forecasting.kronos_model,
+                    target=TargetKind.UNDERLYING_CLOSE,
+                    instrument=request.symbol,
+                    horizon=horizon,
+                    values=(Decimal("99"), Decimal("100"), Decimal("101")),
+                ),
+                request,
+                max_path_length=max_path,
+            )
+        )
+        records.append(
+            apply_operational_policy(
+                _quantile_forecast(
+                    request,
+                    model=forecasting.chronos_model,
+                    target=TargetKind.IMPLIED_VOLATILITY,
+                    instrument=request.contract_id,
+                    horizon=horizon,
+                    values=(Decimal("0.20"), Decimal("0.25"), Decimal("0.30")),
+                ),
+                request,
+                max_path_length=max_path,
+            )
+        )
+        records.append(
+            apply_operational_policy(
+                _quantile_forecast(
+                    request,
+                    model=forecasting.chronos_model,
+                    target=TargetKind.OBSERVED_MID,
+                    instrument=request.contract_id,
+                    horizon=horizon,
+                    values=(Decimal("1.10"), Decimal("1.20"), Decimal("1.30")),
+                ),
+                request,
+                max_path_length=max_path,
+            )
+        )
+    return tuple(records)
+
+
+def test_worker_unavailable_does_not_kill_thread_and_close_blocks_admission() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config(max_consecutive_failures=2)
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = ForecastHealth(
+        epoch=1,
+        generation=request.generation,
+        stream_generation=request.stream_generation,
+        revision=request.revision,
+        clock_ok=True,
+        clock_domain=request.clock_domain,
+        run_id=request.run_id,
+        utc_ns=request.cutoff_ns,
+        mono_ns=request.mono_ns,
+    )
+    fence.publish(health)
+    pricing_worker, _published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+
+    def boom(*_args, **_kwargs):
+        from optionsbeta.pricing.errors import PricingUnavailable
+
+        raise PricingUnavailable("synthetic library failure")
+
+    pricing_worker.compute_batch = boom  # type: ignore[method-assign]
+    pricing_worker.start()
+    assert pricing_worker.try_enqueue(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+    )
+    deadline = time.time() + 2
+    while pricing_worker.stats.failed < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert pricing_worker.stats.failed >= 1
+    assert pricing_worker._thread is not None and pricing_worker._thread.is_alive()
+    original = PricingWorker.compute_batch
+    calls = {"n": 0}
+
+    def fail_once(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            from optionsbeta.pricing.errors import PricingUnavailable
+
+            raise PricingUnavailable("synthetic library failure")
+        return original(self, *args, **kwargs)
+
+    recovery, published_recovery = make_pricing_worker(
+        pricing=pricing_config(max_consecutive_failures=3),
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    registry.publish_batch(
+        _complete_synthetic_batch(request, forecasting),
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    recovery.compute_batch = fail_once.__get__(recovery, PricingWorker)  # type: ignore[method-assign]
+    recovery.start()
+    assert recovery.try_enqueue(request, american_contract(), observed=observed_inputs(request, american_contract()))
+    deadline = time.time() + 2
+    while recovery.stats.failed < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert recovery.stats.failed >= 1
+    assert recovery._thread is not None and recovery._thread.is_alive()
+    assert not recovery._failed_closed
+    assert recovery.try_enqueue(request, american_contract(), observed=observed_inputs(request, american_contract()))
+    deadline = time.time() + 2
+    while recovery.stats.completed < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert recovery.stats.completed >= 1
+    assert published_recovery.snapshot(now_ns=request.cutoff_ns, now_mono_ns=request.mono_ns)
+    recovery.close()
+    pricing_worker.close()
+    assert pricing_worker.try_enqueue(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+    ) is False
+
+
+def test_observed_inputs_and_out_of_maturity_dividends_fail_closed() -> None:
+    request = synthetic_request()
+    contract = american_contract()
+    bad = observed_inputs(request, contract).model_copy(update={"underlying_id": "OTHER"})
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    worker, _published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    with pytest.raises(PricingRejected, match="underlying"):
+        worker.compute_batch(
+            request,
+            contract,
+            observed=bad,
+            kronos=False,
+            chronos=False,
+        )
+    from optionsbeta.pricing.dividends import require_supported_dividend_schedule
+
+    with pytest.raises(PricingRejected, match="maturity"):
+        require_supported_dividend_schedule(
+            (DividendEvent(ex_timestamp_ns=MULTI_DAY_EXPIRY + 1, amount="1.00"),),
+            contractual_expiration_ns=MULTI_DAY_EXPIRY,
+        )
+
+
+def test_worker_discrete_schedule_crosses_last_ex_date() -> None:
+    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
+    pricing = pricing_config(
+        dividend_schedule_kind="discrete_schedule",
+        dividend_yield=None,
+        dividend_assumption_version="synthetic-discrete-v1",
+    )
+    request = synthetic_request()
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence)
+    health = ForecastHealth(
+        epoch=1,
+        generation=request.generation,
+        stream_generation=request.stream_generation,
+        revision=request.revision,
+        clock_ok=True,
+        clock_domain=request.clock_domain,
+        run_id=request.run_id,
+        utc_ns=request.cutoff_ns,
+        mono_ns=request.mono_ns,
+    )
+    fence.publish(health)
+    registry.publish_batch(
+        _complete_synthetic_batch(request, forecasting),
+        health=health,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        expected_digest=request.input_digest(),
+        request=request,
+    )
+    ex_ns = request.cutoff_ns + 30_000_000_000
+    schedule = (DividendEvent(ex_timestamp_ns=ex_ns, amount="1.00"),)
+    pricing_worker, published = make_pricing_worker(
+        pricing=pricing,
+        forecasting=forecasting,
+        registry=registry,
+        health=fence,
+        clock=ReplayClock(request.cutoff_ns),
+    )
+    batch = pricing_worker.price_request(
+        request,
+        american_contract(),
+        observed=observed_inputs(request, american_contract()),
+        kronos=True,
+        chronos=True,
+        dividend_schedule=schedule,
+    )
+    assert batch.valid
+    assert batch.dividend_schedule_kind == "discrete_schedule"
+    assert batch.dividend_assumption_version == "synthetic-discrete-v1"
+    assert batch.scenarios
+    assert all(item.target_timestamp_ns > ex_ns for item in batch.scenarios)
+    assert batch.comparisons
+    assert {item.target_timestamp_ns for item in batch.comparisons} == {
+        item.target_timestamp_ns for item in batch.scenarios if item.spot_quantile == Decimal("0.5") and item.iv_quantile == Decimal("0.5")
+    }
+    remaining = remaining_dividend_schedule(schedule, as_of_ns=batch.scenarios[0].target_timestamp_ns)
+    assert remaining == ()
+    assert published.get(
+        batch.batch_id,
+        now_ns=request.cutoff_ns,
+        now_mono_ns=request.mono_ns,
+        request_mono_ns=request.mono_ns,
+    ) is not None

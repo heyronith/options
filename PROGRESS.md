@@ -1,5 +1,78 @@
 # Project progress
 
+## December 15, 2026 — Phase 5 HOLD corrections submitted for independent re-review
+
+**Owner authorization:** resolve all findings in independent Phase 5 HOLD [PR #13 comment 7760431755](https://github.com/heyronith/options/pull/13#issuecomment-7760431755). Preserve risk limits, models, resource constraints, and disabled defaults. **No further G1 investigation, real-data persistence, live trading, merge, or Phase 6.**
+
+This submission is not the independent re-review. The author cannot count this record as that review.
+
+### HOLD findings resolved in this correction
+
+1. Pricing publication is an immutable `PricingBatch` with request/forecast IDs, contract terms, observed spot/IV provenance, assumption versions, compute/publication stamps, request monotonic stamp, and health epoch/generation/run/domain/revision. `PricingRegistry` shares the owner health fence, rechecks health and the 2 s gate at commit and read, invalidates on health change or shutdown, and does not expose an unguarded mutable result deque. Observed spot/IV are bound to the same cutoff, underlying, and contract. A commit-hook interleaving test changes health between validation and commit and requires fail-closed publication.
+2. `PricingUnavailable` and unexpected worker exceptions are supervised. Consecutive failures fail closed after the configured bound. Queue occupancy counts inflight work and full payload bytes. Close drains the queue, blocks admission, and does not publish after stop. Recovery after a single library failure is tested; the worker thread stays alive.
+3. American intraday maturity is handled by an in-repo CRR engine on remaining-calendar Actual365Fixed T, including nights, weekends, and 0DTE remaining contractual time. QuantLib 1.44 date-level American remains labeled reference evidence. QuantLib 0DTE still fails closed. Library pins, wheel build, and the remaining-calendar maturity convention are unchanged. This architectural choice is submitted for independent review.
+4. Base structural marks are published separately from horizon-specific median-spot/median-IV scenario comparisons at the matching Chronos target. Comparisons carry scenario inputs, target timestamp, and direct forecast identity. No averaging or probability weights. Known empty discrete schedules keep their kind and version. Unknown schedules still fail closed. Unsupported or out-of-maturity dividends are rejected. Worker scenario valuation after the last ex-date uses the remaining schedule at that target.
+5. Cumulative validation uses the actual queued forecast and pricing workers while the owner runtime stays alive, republishes heartbeat health, and continues risk-bus activity. The worker clock advances with wall monotonic time so the 2 s gate is real. Tests no longer stop the runtime and call `price_request` serially.
+6. Measured 256-bar 8-contract queued admission under the unchanged 2 s gate: **4** complete valid published batches. Excess contracts fail closed as stale. The 2 s gate was not widened. 32-bar 8-contract queued publication remained 8/8. These are this machine’s synthetic engineering measurements, not capacity certification.
+
+### American solution, alternatives, tradeoffs
+
+Chosen: keep OpenGreeks 0.2.0 and QuantLib 1.44; keep Actual365Fixed remaining-calendar economic maturity; add CRR American structural pricing on that exact remaining time; fence QuantLib date-level American as reference only.
+
+Alternatives not taken, because they would switch library/build or change the maturity convention without separate owner approval:
+
+- rebuild QuantLib with intraday Date support
+- treat date-level QuantLib as the structural American mark
+- fail closed all same-calendar-day American prices, including remaining overnight contractual time
+- substitute a European formula for American contracts
+
+Tradeoff: CRR is an in-repo tree, not a vendor American engine. Date-level QuantLib numbers remain useful reference evidence and are not claimed as intraday-faithful structural marks. Theoretical marks remain non-executable.
+
+Measured synthetic ATM American, valuation 2026-12-14 10:00 ET, contractual expiry 2026-12-18 23:59 ET, `r=0.05`, `σ=0.25`, zero yield: CRR 200-step NPV `1.147411322952577`. Grid 100/200/400: `1.1460171937900563` / `1.147411322952577` / `1.148109056548645`. CRR delta/gamma/theta-year/vega/rho: `0.5145066214116034` / `5.631112838437868` / `-46.93677627625341` / `4.461599862075616` / `0.631566117865745`. Independent CRR spot/vol/rate bumps match delta within the recorded test tolerance. CRR 0DTE remaining-calendar T `0.001596270928462709284627092846` priced `0.40196501197372764`. QuantLib date-level reference on the multi-day fixture remains NPV `1.0714969342712122` with unchanged date-level T across a 60 s same-day valuation advance. Same-day CRR T and NPV change.
+
+### Cumulative queued measurements
+
+Weighted freeze→forecast→queued price, 32 bars, one contract, owner loop alive: 45 forecasts, 45 unweighted scenarios, forecast inference `124.53 ms` on the warmed diagnostic run and `221.60 ms` request age at publication on the cleaned run, full-batch price `102.37 ms`, queue wait `5.45 ms`, owner enqueue+bus p50 `0.03 ms` / p99 `1.77 ms`, heartbeat count `17`, runtime `ready` at publication, RSS `1029.53 MB`. Observed spot was the synthetic runtime bid `1` against strike `100`; the bound theoretical mark was `0.0`. That mark is not an executable bid/ask.
+
+`scripts/benchmark_pricing_pipeline.py`, queued forecast and pricing workers, owner heartbeat, advancing wall clock, 2 s handoff/publication gate, warm models before the as-of clock:
+
+| Context | Forecast completed/stale-fenced | Complete valid batches inside 2 s | Pricing p50 | Queue wait p50 | RSS |
+|---|---|---|---|---|---|
+| 32 | 8 / 0 | 8 | 153.06 ms | 8.84 ms | 1015 MB |
+| 256 | 6 / 3 | 4 | 384.46 ms | 8.67 ms | 1048 MB |
+
+256-bar 8-contract queued pricing did **not** keep all contracts inside the 2 s gate. Peak complete valid batches were 4, with request age about `1764.82 ms`. One later pricing job failed closed as stale. Forecast stale-fenced count includes work still in flight when the measurement window ended. Occupancy admission remains 8; the 2 s freshness gate is the fail-closed bound for excess 256-bar work. Proposed architecture latency targets remain unmeasured as targets.
+
+### Validation commands
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+uv run --locked python scripts/scan.py
+```
+
+Observed:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 282 passed, 11 skipped (9 weighted + 2 live R2)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 291 passed, 2 skipped (live R2)
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing python -u scripts/benchmark_pricing_pipeline.py
+# 32-bar queued complete valid batches 8/8; 256-bar queued complete valid batches 4/8 inside the unchanged 2 s gate
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: pricing.enabled=false, risk_free_rate=null, forecasting.enabled=false, orders/live/real persistence off
+```
+
+Defaults remain offline/mock, `forecasting.enabled=false`, `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, orders/live/real persistence off, risk caps 5%/5%, one open position, no leverage.
+
+Independent Phase 5 re-review is requested for the HOLD correction head. Do not merge. G1, real-data accuracy, real persistence, live trading, and Phase 6 remain deferred.
+
 ## December 15, 2026 — Phase 5 5A–5H submitted for independent acceptance
 
 **Owner authorization:** accept independent Phase 5 plan review [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378); merge PR #12 at exact accepted head `acfb4b7185e41903542f248270829b538bf91c28`; implement 5A–5H with the review clarifications; authorize pinned OpenGreeks/QuantLib installs; complete numerical, Greek, American/dividend, intraday time, joint-scenario, and cumulative benchmark validation; submit for independent Phase 5 acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 6.**

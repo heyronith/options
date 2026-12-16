@@ -43,6 +43,7 @@ class PricingInput(ImmutableModel):
     rate_assumption_version: str = Field(min_length=1)
     dividend_yield: NonNegativeDecimal | None = None
     dividend_schedule: tuple[DividendEvent, ...] = ()
+    dividend_schedule_kind: str = Field(min_length=1)
     dividend_assumption_version: str = Field(min_length=1)
     multiplier: int = Field(strict=True, gt=0)
     contract_terms_digest: str = Field(min_length=1)
@@ -55,6 +56,16 @@ class PricingInput(ImmutableModel):
     def synthetic_and_dividends(self) -> PricingInput:
         if not self.synthetic:
             raise ValueError("Phase 5 pricing inputs must be marked synthetic")
+        if self.dividend_schedule_kind not in {"unknown", "continuous_yield", "discrete_schedule"}:
+            raise ValueError("unsupported dividend schedule kind")
+        if self.dividend_schedule_kind == "unknown":
+            raise ValueError("unknown dividend schedule fails closed")
+        if self.dividend_schedule_kind == "continuous_yield" and self.dividend_yield is None:
+            raise ValueError("continuous yield assumption requires a yield")
+        if self.dividend_schedule_kind == "continuous_yield" and self.dividend_schedule:
+            raise ValueError("continuous yield and discrete dividends cannot be double-counted")
+        if self.dividend_schedule_kind == "discrete_schedule" and self.dividend_yield not in (None, Decimal("0")):
+            raise ValueError("continuous yield and discrete dividends cannot be double-counted")
         if self.dividend_yield is not None and self.dividend_schedule:
             raise ValueError("continuous yield and discrete dividends cannot be double-counted")
         if any(not isinstance(item, DividendEvent) for item in self.dividend_schedule):
@@ -146,14 +157,48 @@ class ScenarioPrice(ImmutableModel):
         return self
 
 
+class ObservedPricingInputs(ImmutableModel):
+    cutoff_ns: TimestampNs
+    underlying_id: str = Field(min_length=1)
+    contract_id: str = Field(min_length=1)
+    spot: PositiveDecimal
+    spot_timestamp_ns: TimestampNs
+    spot_available_ns: TimestampNs
+    iv: PositiveDecimal
+    iv_timestamp_ns: TimestampNs
+    iv_available_ns: TimestampNs
+    synthetic: bool = True
+
+    @model_validator(mode="after")
+    def bound_to_cutoff(self) -> ObservedPricingInputs:
+        if not self.synthetic:
+            raise ValueError("Phase 5 observed pricing inputs must be marked synthetic")
+        for stamp, available, name in (
+            (self.spot_timestamp_ns, self.spot_available_ns, "spot"),
+            (self.iv_timestamp_ns, self.iv_available_ns, "iv"),
+        ):
+            if available < stamp:
+                raise ValueError(f"{name} availability cannot precede the observation timestamp")
+            if stamp > self.cutoff_ns or available > self.cutoff_ns:
+                raise ValueError(f"{name} observation leaks past the pricing cutoff")
+        return self
+
+
 class StructuralDirectComparison(ImmutableModel):
     instrument_id: str = Field(min_length=1)
     horizon_seconds: int = Field(strict=True, gt=0)
+    target_timestamp_ns: TimestampNs
+    comparison_kind: str = Field(min_length=1)
+    structural_scenario_id: str = Field(min_length=1)
+    direct_forecast_id: str = Field(min_length=1)
+    structural_spot: PositiveDecimal
+    structural_iv: PositiveDecimal
     structural_theoretical: DecimalValue | None = None
     direct_chronos_premium: DecimalValue | None = None
     averaged: bool = False
     notes: tuple[str, ...] = (
         "structural reprice and direct Chronos observed-mid remain separate",
+        "median-spot/median-IV scenario is a labeled comparison, not an expected premium",
         "direct observed-mid is not executable premium",
     )
 
@@ -161,4 +206,56 @@ class StructuralDirectComparison(ImmutableModel):
     def no_average(self) -> StructuralDirectComparison:
         if self.averaged:
             raise ValueError("structural and direct forecasts are not averaged")
+        if self.comparison_kind != "median_spot_median_iv_scenario_v1":
+            raise ValueError("unsupported structural comparison kind")
         return self
+
+
+class PricingBatch(ImmutableModel):
+    batch_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    request_digest: str = Field(min_length=64, max_length=64)
+    contract_id: str = Field(min_length=1)
+    underlying_id: str = Field(min_length=1)
+    contract_terms_digest: str = Field(min_length=1)
+    forecast_ids: tuple[str, ...]
+    inference_policy: InferencePolicy
+    max_path_length: int = Field(strict=True, ge=1)
+    cutoff_ns: TimestampNs
+    request_mono_ns: int = Field(strict=True, ge=0)
+    health_epoch: int = Field(strict=True, ge=0)
+    run_id: str = Field(min_length=1)
+    clock_domain: str = Field(min_length=1)
+    generation: int = Field(strict=True, ge=0)
+    stream_generation: int = Field(strict=True, ge=0)
+    revision: int = Field(strict=True, ge=0)
+    observed: ObservedPricingInputs
+    rate_assumption_version: str = Field(min_length=1)
+    dividend_assumption: str = Field(min_length=1)
+    dividend_schedule_kind: str = Field(min_length=1)
+    dividend_assumption_version: str = Field(min_length=1)
+    base: PricingResult
+    european_comparison: PricingResult | None = None
+    date_level_reference: PricingResult | None = None
+    date_level_reference_rejection: str | None = None
+    scenarios: tuple[JointScenario, ...] = ()
+    scenario_prices: tuple[ScenarioPrice, ...] = ()
+    comparisons: tuple[StructuralDirectComparison, ...] = ()
+    compute_timestamp_ns: TimestampNs
+    compute_mono_ns: int = Field(strict=True, ge=0)
+    publication_timestamp_ns: TimestampNs | None = None
+    publication_mono_ns: int | None = Field(default=None, strict=True, ge=0)
+    valid: bool
+    rejection_reasons: tuple[str, ...] = ()
+    synthetic: bool = True
+
+    @model_validator(mode="after")
+    def complete_and_synthetic(self) -> PricingBatch:
+        if not self.synthetic:
+            raise ValueError("Phase 5 pricing batches must be marked synthetic")
+        if self.valid and not self.base.valid:
+            raise ValueError("valid pricing batch requires a valid base mark")
+        if (self.publication_timestamp_ns is None) != (self.publication_mono_ns is None):
+            raise ValueError("publication timestamps must both be present or both absent")
+        return self
+

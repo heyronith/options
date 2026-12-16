@@ -41,20 +41,25 @@ forecasting:
 
 pricing:
   enabled: false
-  engine_preference: quantlib_american
+  engine_preference: crr_american_remaining_calendar
+  date_level_reference: quantlib_american
   european_comparison: opengreeks_bsm
   day_count: Actual365Fixed
   year_fraction_basis: actual365fixed_remaining_calendar_ns
   risk_free_rate: null
   rate_assumption_version: null
   dividend_assumption: fail_closed
+  dividend_schedule_kind: unknown
   dividend_yield: null
   dividend_assumption_version: null
+  american_crr_steps: 200
   queue_max_items: 32
   queue_max_bytes: 8388608
   cache_max_items: 32
   max_scenarios_per_contract_horizon: 9
   request_max_age_ms: 2000
+  max_consecutive_failures: 3
+  admission_max_contracts: 8
 
 risk:
   max_trade_risk_pct: "5.00"

@@ -215,7 +215,7 @@ def price_american(inp: PricingInput, *, t_grid: int = 200, x_grid: int = 200) -
         ),
         pricing_model="quantlib_fd_black_scholes_american",
         engine_version=ENGINE_VERSION,
-        engine_role="american_structural",
+        engine_role="american_date_level_reference",
         computation_latency_ms=latency,
         valid=True,
         time_to_expiry_years=clocks.economic_maturity_years,
@@ -223,6 +223,7 @@ def price_american(inp: PricingInput, *, t_grid: int = 200, x_grid: int = 200) -
         limitations=(
             "theoretical mark is not an executable bid or ask",
             "QuantLib Python 1.44 wheel has no intraday Date support",
+            "date-level QuantLib American is reference evidence only, not an intraday-faithful structural mark",
             "American maturity uses QuantLib date-level Actual365Fixed; remaining calendar ns is persisted separately",
             "synthetic engineering output",
         ),

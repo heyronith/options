@@ -101,12 +101,24 @@ def generate_joint_scenarios(
     return tuple(scenarios)
 
 
+def median_scenario(scenarios: tuple[JointScenario, ...]) -> JointScenario:
+    matches = [
+        item
+        for item in scenarios
+        if item.spot_quantile == Decimal("0.5") and item.iv_quantile == Decimal("0.5")
+    ]
+    if len(matches) != 1:
+        raise PricingRejected("median spot/IV scenario missing")
+    return matches[0]
+
+
 def direct_comparison(
     forecasts: tuple[Forecast, ...],
     *,
     contract_id: str,
     chronos_model: str,
     horizon_seconds: int,
+    scenario: JointScenario,
     structural: Decimal | None,
 ) -> StructuralDirectComparison:
     premium = _select(
@@ -116,9 +128,17 @@ def direct_comparison(
         model_name=chronos_model,
         instrument_id=contract_id,
     )
+    if premium.target_timestamp_ns != scenario.target_timestamp_ns:
+        raise PricingRejected("direct comparison must share the scenario target timestamp")
     return StructuralDirectComparison(
         instrument_id=contract_id,
         horizon_seconds=horizon_seconds,
+        target_timestamp_ns=scenario.target_timestamp_ns,
+        comparison_kind="median_spot_median_iv_scenario_v1",
+        structural_scenario_id=scenario.scenario_id,
+        direct_forecast_id=premium.forecast_id,
+        structural_spot=scenario.future_spot,
+        structural_iv=scenario.future_iv,
         structural_theoretical=structural,
         direct_chronos_premium=premium.predicted_point,
         averaged=False,

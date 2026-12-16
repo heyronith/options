@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cumulative synthetic forecast+pricing benchmark. Does not download or persist real data."""
+"""Queued synthetic forecast+pricing benchmark. Does not download or persist real data."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import os
 import resource
 import sys
 import time
-from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from forecast_support import synthetic_request  # noqa: E402
-from pricing_support import american_contract, pricing_config  # noqa: E402
+from pricing_support import american_contract, make_pricing_worker, observed_inputs, pricing_config  # noqa: E402
 
 from optionsbeta.config import InferenceDevice, load_config  # noqa: E402
 from optionsbeta.intelligence.chronos_engine import ChronosEngine  # noqa: E402
@@ -25,7 +24,6 @@ from optionsbeta.intelligence.forecast_tap import ForecastTap, ForecastTapResult
 from optionsbeta.intelligence.forecast_worker import ForecastWorker, summarize_ms  # noqa: E402
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence  # noqa: E402
 from optionsbeta.intelligence.kronos_engine import KronosEngine  # noqa: E402
-from optionsbeta.pricing.worker import PricingWorker  # noqa: E402
 
 CONTEXTS = (32, 256)
 CONTRACTS = 8
@@ -35,15 +33,16 @@ FRESHNESS_MS = 2000
 class SessionClock:
     """Wall-monotonic clock whose UTC starts at the synthetic session cutoff."""
 
-    def __init__(self, start_utc_ns: int) -> None:
-        self._start_utc_ns = start_utc_ns
-        self._start_mono_ns = time.monotonic_ns()
+    def __init__(self, start_utc_ns: int, start_mono_ns: int = 0) -> None:
+        self._utc0 = start_utc_ns
+        self._mono0 = start_mono_ns
+        self._wall0 = time.monotonic_ns()
 
     def utc_now_ns(self) -> int:
-        return self._start_utc_ns + (time.monotonic_ns() - self._start_mono_ns)
+        return self._utc0 + (time.monotonic_ns() - self._wall0)
 
     def monotonic_ns(self) -> int:
-        return time.monotonic_ns()
+        return self._mono0 + (time.monotonic_ns() - self._wall0)
 
 
 def rss_mb() -> float:
@@ -99,12 +98,22 @@ def run_context(context_bars: int) -> dict:
     )
     pricing = pricing_config()
     fixture = synthetic_request(count=context_bars)
-    clock = SessionClock(fixture.cutoff_ns)
-    request = fixture
-    fence = ForecastHealthFence()
-    registry = ForecastRegistry(health=fence, max_items=2048)
     kronos = KronosEngine(forecasting, models_root=ROOT)
     chronos = ChronosEngine(forecasting, models_root=ROOT)
+    warmup_clock = SessionClock(fixture.cutoff_ns, fixture.mono_ns)
+    ForecastWorker(
+        config=forecasting,
+        tap=ForecastTap(max_items=2, max_bytes=8_388_608, max_request_bytes=1_048_576),
+        registry=ForecastRegistry(),
+        health=ForecastHealthFence(),
+        kronos=kronos,
+        chronos=chronos,
+        clock=warmup_clock,
+    ).process_request(fixture)
+    clock = SessionClock(fixture.cutoff_ns, fixture.mono_ns)
+    request = fixture.model_copy(update={"mono_ns": clock.monotonic_ns()})
+    fence = ForecastHealthFence()
+    registry = ForecastRegistry(health=fence, max_items=2048)
     tap = ForecastTap(max_items=16, max_bytes=8_388_608, max_request_bytes=1_048_576)
     worker = ForecastWorker(
         config=forecasting,
@@ -115,81 +124,117 @@ def run_context(context_bars: int) -> dict:
         chronos=chronos,
         clock=clock,
     )
-    pricing_worker = PricingWorker(
+    pricing_worker, published = make_pricing_worker(
         pricing=pricing,
         forecasting=forecasting,
         registry=registry,
+        health=fence,
         clock=clock,
     )
-    as_of_mono = clock.monotonic_ns()
-    request = request.model_copy(update={"mono_ns": as_of_mono})
-    fence.publish(_health(request))
+    heartbeat = _health(request)
+    fence.publish(heartbeat)
     requests = [request] + [_contract_request(request, f"SIM-OPT-{index}") for index in range(1, CONTRACTS)]
+    requests = [item.model_copy(update={"mono_ns": request.mono_ns}) for item in requests]
     worker.start()
+    pricing_worker.start()
     started = time.perf_counter()
     owner_samples = []
+    admitted = 0
+    admission_rejected = 0
+    queued_pricing: set[str] = set()
+    skipped_pricing: set[str] = set()
     for item in requests:
         t0 = time.perf_counter_ns()
-        queued = item.model_copy(update={"mono_ns": as_of_mono})
-        assert tap.try_enqueue(queued) is ForecastTapResult.ACCEPTED
+        if tap.try_enqueue(item) is ForecastTapResult.ACCEPTED:
+            admitted += 1
+        else:
+            admission_rejected += 1
+        fence.publish(heartbeat)
         owner_samples.append((time.perf_counter_ns() - t0) / 1e6)
-    requests = [item.model_copy(update={"mono_ns": as_of_mono}) for item in requests]
-    deadline = time.time() + 30
-    while (
-        worker.stats.completed + worker.stats.stale_fenced + worker.stats.rejected + worker.stats.failed
-        < CONTRACTS
-        and time.time() < deadline
-    ):
-        time.sleep(0.02)
-    forecast_ms = (time.perf_counter() - started) * 1000
+    deadline = time.time() + 12
+    peak_complete = 0
+    peak_live = ()
+    peak_ages: list[float] = []
+    while time.time() < deadline:
+        fence.publish(heartbeat)
+        produced = registry.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
+        digests = {item.input_digest for item in produced}
+        for item in requests:
+            if item.request_id in queued_pricing or item.request_id in skipped_pricing:
+                continue
+            if item.input_digest() not in digests:
+                continue
+            contract = american_contract(instrument_id=item.contract_id, option_symbol=item.contract_id)
+            observed = observed_inputs(item, contract, spot="100", iv="0.25")
+            if pricing_worker.try_enqueue(item, contract, observed=observed):
+                queued_pricing.add(item.request_id)
+            elif (clock.monotonic_ns() - item.mono_ns) > pricing.request_max_age_ms * 1_000_000:
+                skipped_pricing.add(item.request_id)
+                admission_rejected += 1
+        live = published.snapshot(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
+        complete_now = tuple(
+            batch for batch in live if batch.valid and batch.scenario_prices and batch.comparisons
+        )
+        if len(complete_now) > peak_complete:
+            peak_complete = len(complete_now)
+            peak_live = complete_now
+            peak_ages = [
+                (clock.monotonic_ns() - batch.request_mono_ns) / 1_000_000 for batch in complete_now
+            ]
+        finished = (
+            worker.stats.completed + worker.stats.stale_fenced + worker.stats.rejected + worker.stats.failed
+            >= CONTRACTS
+        )
+        pricing_done = (
+            pricing_worker.stats.completed
+            + pricing_worker.stats.stale
+            + pricing_worker.stats.rejected
+            + pricing_worker.stats.failed
+            >= len(queued_pricing)
+            and not pricing_worker._queue
+            and pricing_worker._inflight == 0
+        )
+        aged_out = (clock.monotonic_ns() - request.mono_ns) > pricing.request_max_age_ms * 1_000_000
+        if finished and len(queued_pricing) + len(skipped_pricing) >= CONTRACTS and pricing_done:
+            break
+        if aged_out and finished and pricing_done:
+            break
+        time.sleep(0.01)
+    elapsed_ms = (time.perf_counter() - started) * 1000
     worker.close()
-    price_samples = []
-    rejected = 0
-    stale = 0
-    rejection_reasons: list[str] = []
-    scenario_counts = []
-    for item in requests:
-        t0 = time.perf_counter()
-        try:
-            structural, comparison, scenarios, comparisons = pricing_worker.price_request(
-                item,
-                american_contract(instrument_id=item.contract_id, option_symbol=item.contract_id),
-                spot=Decimal("100"),
-                iv=Decimal("0.25"),
-                kronos=True,
-                chronos=True,
-            )
-            price_samples.append((time.perf_counter() - t0) * 1000)
-            scenario_counts.append(len(scenarios))
-            if comparison is None or not structural.valid or not comparisons:
-                rejected += 1
-        except Exception as exc:
-            rejected += 1
-            reason = str(exc)
-            rejection_reasons.append(reason)
-            if "stale" in reason:
-                stale += 1
+    pricing_worker.close()
+    complete_valid = peak_complete
+    live = peak_live
+    ages = peak_ages
     return {
         "synthetic": True,
         "context_bars": context_bars,
         "contracts": CONTRACTS,
+        "forecast_admitted": admitted,
         "forecast_completed": worker.stats.completed,
         "forecast_stale_fenced": worker.stats.stale_fenced,
         "forecast_rejected": worker.stats.rejected,
         "forecast_failed": worker.stats.failed,
-        "forecast_batch_ms": forecast_ms,
+        "elapsed_ms": elapsed_ms,
         "owner_enqueue_ms": summarize_ms(owner_samples),
-        "pricing_ms": summarize_ms(price_samples),
-        "pricing_rejected": rejected,
-        "pricing_stale": stale,
-        "pricing_rejection_reasons": rejection_reasons,
-        "scenario_counts": scenario_counts,
+        "pricing_completed_batches": pricing_worker.stats.completed,
+        "complete_valid_batches": complete_valid,
+        "pricing_ms": summarize_ms(list(pricing_worker.stats.latency_ms)),
+        "pricing_queue_wait_ms": summarize_ms(list(pricing_worker.stats.queue_wait_ms)),
+        "pricing_rejected": pricing_worker.stats.rejected,
+        "pricing_stale": pricing_worker.stats.stale,
+        "pricing_failed": pricing_worker.stats.failed,
+        "pricing_admission_rejected": pricing_worker.stats.admission_rejected + admission_rejected,
+        "pricing_rejection_reasons": list(pricing_worker.stats.rejection_reasons),
+        "request_age_ms": ages,
         "underlying_inferences": worker.underlying_inferences,
         "underlying_reuses": worker.underlying_reuses,
         "rss_mb": rss_mb(),
-        "n_price": len(price_samples),
+        "n_price": complete_valid,
+        "measured_admission_capacity": complete_valid,
         "freshness_gate_ms": FRESHNESS_MS,
-        "label": "synthetic engineering benchmark; not predictive accuracy or executable premium",
+        "admission_max_contracts": pricing.admission_max_contracts,
+        "label": "synthetic queued engineering benchmark; not predictive accuracy or executable premium",
     }
 
 

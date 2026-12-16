@@ -41,7 +41,7 @@ class ForecastHealthFence:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._health: ForecastHealth | None = None
-        self._registry = None
+        self._registries: list[object] = []
 
     @property
     def lock(self) -> threading.RLock:
@@ -49,9 +49,12 @@ class ForecastHealthFence:
 
     def bind_registry(self, registry: object) -> None:
         with self._lock:
-            self._registry = registry
+            if registry not in self._registries:
+                self._registries.append(registry)
             setattr(registry, "_fence", self)
             setattr(registry, "_lock", self._lock)
+            if self._health is not None:
+                registry.invalidate_from_health_locked(self._health)
 
     def publish(self, health: ForecastHealth) -> None:
         if health.epoch < 0:
@@ -64,8 +67,7 @@ class ForecastHealthFence:
                 if health.continuity() != current.continuity():
                     raise ForecastRejected("conflicting same-epoch health state")
             self._health = health
-            registry = self._registry
-            if registry is not None:
+            for registry in self._registries:
                 registry.invalidate_from_health_locked(health)
 
     def snapshot(self) -> ForecastHealth | None:

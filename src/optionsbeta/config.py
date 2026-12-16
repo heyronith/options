@@ -211,25 +211,32 @@ class ForecastingConfig(StrictConfig):
 
 class PricingConfig(StrictConfig):
     enabled: bool = False
-    engine_preference: str = "quantlib_american"
+    engine_preference: str = "crr_american_remaining_calendar"
+    date_level_reference: str = "quantlib_american"
     european_comparison: str = "opengreeks_bsm"
     day_count: str = "Actual365Fixed"
     year_fraction_basis: str = "actual365fixed_remaining_calendar_ns"
     risk_free_rate: NonNegativeDecimal | None = None
     rate_assumption_version: str | None = None
     dividend_assumption: str = "fail_closed"
+    dividend_schedule_kind: str = "unknown"
     dividend_yield: NonNegativeDecimal | None = None
     dividend_assumption_version: str | None = None
+    american_crr_steps: int = Field(default=200, ge=50, le=800)
     queue_max_items: int = Field(default=32, gt=0)
     queue_max_bytes: int = Field(default=8_388_608, gt=0)
     cache_max_items: int = Field(default=32, ge=0)
     max_scenarios_per_contract_horizon: int = Field(default=9, ge=1, le=9)
     request_max_age_ms: int = Field(default=2_000, gt=0)
+    max_consecutive_failures: int = Field(default=3, ge=1, le=16)
+    admission_max_contracts: int = Field(default=8, ge=1, le=32)
 
     @model_validator(mode="after")
     def fail_closed_assumptions(self) -> PricingConfig:
-        if self.engine_preference != "quantlib_american":
+        if self.engine_preference != "crr_american_remaining_calendar":
             raise ValueError("unsupported pricing engine preference")
+        if self.date_level_reference != "quantlib_american":
+            raise ValueError("unsupported date-level American reference")
         if self.european_comparison != "opengreeks_bsm":
             raise ValueError("unsupported European comparison engine")
         if self.day_count != "Actual365Fixed":
@@ -238,10 +245,14 @@ class PricingConfig(StrictConfig):
             raise ValueError("unsupported year-fraction basis")
         if self.dividend_assumption not in {"fail_closed", "explicit_synthetic"}:
             raise ValueError("unsupported dividend assumption")
+        if self.dividend_schedule_kind not in {"unknown", "continuous_yield", "discrete_schedule"}:
+            raise ValueError("unsupported dividend schedule kind")
         if self.risk_free_rate is not None and not self.rate_assumption_version:
             raise ValueError("rate assumption version required when a rate is supplied")
         if self.dividend_yield is not None and not self.dividend_assumption_version:
             raise ValueError("dividend assumption version required when a yield is supplied")
+        if self.dividend_schedule_kind != "unknown" and not self.dividend_assumption_version:
+            raise ValueError("dividend assumption version required when a schedule kind is known")
         return self
 
 
