@@ -25,15 +25,16 @@ Acceptance is **not** real-data rights clearance, production capacity certificat
 
 | Subphase | Blocker | What happens next |
 |---|---|---|
-| **3E** | **G1** owner evidence | Record scope-specific retention/derived-use/expiration/revocation; narrow fence unlock that still fail-closes without valid evidence |
-| **3F-synth** | **G2** owner authorization | Optional Cloudflare R2 synthetic-only client after bucket/creds + cost review |
+| **3E** | **G1** owner evidence (**pending**) | Owner supplies redacted agreements; help extract scope — do not invent dates/permissions |
+| **3F-synth** | **G2** owner Cloudflare setup + authorization reply | Click-by-click: [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md); offline prep interface in `storage/r2_client.py` (live client locked) |
 | **3F-real** | **G1 + G2** + per-session Webull auth | Real persistence local and/or R2; still no fills / Phase 4 |
 
-Owner packages (checklists only — not evidence, not provisioning):
+Owner packages:
 
-- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md)
+- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md) — **G1 pending**
 - [G2_R2_SETUP_PACKAGE.md](G2_R2_SETUP_PACKAGE.md)
-- [G1_RIGHTS_INVESTIGATION.md](G1_RIGHTS_INVESTIGATION.md) (public-doc investigation; G1 still open)
+- [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md)
+- [G1_RIGHTS_INVESTIGATION.md](G1_RIGHTS_INVESTIGATION.md)
 
 ---
 

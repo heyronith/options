@@ -1,11 +1,14 @@
 # G2 — Cloudflare R2 setup package (synthetic-first)
 
-**Status:** prepared for owner cost review — **not authorized**.  
-**Do not create buckets, API tokens, or commit credentials.**  
-**G2-synth may be authorized independently of G1 after package review; real data in R2 still requires G1 + session auth.**
+**Status:** prep ready — **owner Cloudflare configuration + authorization reply still required**.  
+**G1 remains pending** (independent of this package).  
+**Do not commit credentials. Live R2 client stays locked until your G2 reply and a reviewed unlock PR.**  
+**G2-synth may be authorized independently of G1; real data in R2 still requires G1 + session auth.**
 
-Official pricing (confirm before signup): https://developers.cloudflare.com/r2/pricing/  
-Page last checked against review note: **updated Dec 8, 2026**.
+**Click-by-click setup:** [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md)
+
+Official pricing: https://developers.cloudflare.com/r2/pricing/  
+Page last rechecked: **2026-12-15**.
 
 ---
 
@@ -14,7 +17,7 @@ Page last checked against review note: **updated Dec 8, 2026**.
 | Item | Official figure (Standard) |
 |---|---|
 | Free tier | **10 GB-month** storage, **1M Class A / month**, **10M Class B / month** |
-| Storage | **$0.015/GB-month** until **March 15, 2027** for existing subscriptions before Jan 1, 2027; **$0.0185/GB-month** for new subscriptions on/after Jan 1, 2027 and for all existing PAYG from March 15, 2027 |
+| Storage | Displayed Standard rate **$0.0185/GB-month**; existing PAYG started **before 2027-01-01** keep **$0.015/GB-month** until **2027-03-15**, then $0.0185; new/re-subscribe on/after **2027-01-01** pay $0.0185 from the start |
 | Class A | **$4.50 / million** |
 | Class B | **$0.36 / million** |
 | Direct egress | Free (confirm current policy) |

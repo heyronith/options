@@ -1,5 +1,18 @@
 # Project progress
 
+## December 15, 2026 — PR #6 merged; G2 synthetic R2 prep (G1 pending)
+
+**Owner-authorized merge** of [PR #6](https://github.com/heyronith/options/pull/6) after ACCEPT [comment 7754480723](https://github.com/heyronith/options/pull/6#issuecomment-7754480723) — head `5683493` → merge `015ceb0`.
+
+| Item | Status |
+|---|---|
+| 3A–3D | Complete (disabled local synthetic foundation) |
+| G1 / 3E | **Pending** — no invented scope; await redacted agreements for extraction |
+| G2 / 3F-synth | **Prep only** — Cloudflare step-by-step + offline `ObjectStore`/`FakeObjectStore`; live client fail-closed until owner G2 reply |
+| Real persistence / Phase 4 | Not started |
+
+Branch: `phase-03f-synth-r2-prep`. Official R2 pricing rechecked **2026-12-15**. Defaults remain off. No bucket/token creation by the agent; no real market data.
+
 ## December 15, 2026 — PR #5 merged: 3A–3D synthetic foundation complete
 
 **Owner-authorized merge** of [PR #5](https://github.com/heyronith/options/pull/5) after independent ACCEPT [comment 7752585397](https://github.com/heyronith/options/pull/5#issuecomment-7752585397).

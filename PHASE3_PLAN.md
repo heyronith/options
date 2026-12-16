@@ -262,7 +262,7 @@ Assert unchanged offline defaults: `offline_replay`, mock broker, settled cash, 
 | **3C** | Owner-loop **AnalyticsTap** + independent queue + worker isolation + MarketRuntime synthetic adapter; **not** an EventBus storage subscriber | **DONE** | Synthetic only |
 | **3D** | DuckDB local manifest queries + replay loader through existing engine + latency/resource baseline | **DONE** | Synthetic only |
 | **3E** | Record G1 scope-specific evidence (retention/derived use/expiration/revocation); narrow unlock path for real provenance | **OPEN — blocked on G1 owner evidence** | **G1** for real writes |
-| **3F-synth** | Optional **G2-only** R2 adapter connectivity with **synthetic** objects | **OPEN — blocked on G2 owner authorization** | **G2 only** (no real data) |
+| **3F-synth** | Optional **G2-only** R2 adapter connectivity with **synthetic** objects | **PREP** — steps doc + offline store interface; **blocked on owner Cloudflare setup + G2 reply** before live client | **G2 only** (no real data) |
 | **3F-real** | Real persistence to local and/or R2 | **OPEN — blocked on G1+G2 + per-session auth** | **G1+G2** |
 
 3A–3D deliver the **synthetic foundation** bar. 3E / 3F-real deliver **real-persistence readiness** without waiving G1. **Do not create buckets or API credentials** until the owner explicitly authorizes G2 (signup alone is insufficient).
