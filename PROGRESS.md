@@ -1,137 +1,43 @@
 # Project progress
 
-## December 15, 2026 — PR #10 HOLD engineering corrections
+## December 15, 2026 — Phase 4 quality-first amendment plan submitted
 
-Independent review [comment 7757281602](https://github.com/heyronith/options/pull/10#issuecomment-7757281602) held Phase 4 engineering acceptance at `8357031522208db841844eb5f9f3e7fef05afe59`. This revision addresses those concrete defects on `phase-04-forecast-impl`. It does **not** add Chronos-3, download new weights, persist real data, enable live trading, or start Phase 5. G1 remains deferred. `forecasting.enabled` stays `false`. This correction is **not** independently accepted.
+**Owner authorization:** amend Phase 4 to prioritize forecasting quality over unnecessarily minimizing resource consumption; verify official docs/benchmarks/licenses/compatibility; later benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large on CPU and MPS; submit the amended plan for independent review **before** implementing the expanded benchmark. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
 
-### Corrections
+This PR is **plan only**. [PHASE4_PLAN.md](PHASE4_PLAN.md) is the amended plan. No Kronos-small/base, Tokenizer-base, or Chronos-3 weights were downloaded. No expanded inference was run. `forecasting.enabled` stays `false`.
 
-1. **Horizon / series.** Non-aligned cutoffs keep the nominal bar horizon and record exact `elapsed_to_target_ns`. `valid_until` is the target timestamp and cannot extend past it. Elapsed targets are rejected. Leakage now requires M1 duration on every candle, matching symbol, synthetic quality, current candle generation, session membership, and chronological availability. Option series require contract identity, trusted synthetic fixture provenance, exact M1 alignment to the candle grid, and a last endpoint equal to the last candle end. Chronos verifies returned length, `item_id`, timestamps, finite nonnegative values, and quantile order.
-2. **Synthetic provenance.** Runtime freeze rejects non-synthetic runtimes and candle quality before freeze. Series points use an explicit trusted synthetic fixture provenance. Freeze records run/clock domain, generations, revision, and an exact contract snapshot; multiple observational contracts without `contract_id` fail closed. The worker revalidates dumped requests so `model_copy` cannot bypass schema checks. Phase 3 committed/reconstructed frames and candles can freeze the same forecast input/identity on local synthetic replay.
-3. **Worker / registry.** Workers read an owner-published monotonic health fence instead of probing mutable runtime state. Registry health cannot reset backward. Snapshot/get hide expired items and prune. Diagnostics are bounded. Obsolete queued/in-flight work is rejected on reconnect, clock fault, revision change, and shutdown. A timeout latches the in-flight future until it finishes; there is no overlapping submit and no late publication after close. Coalesce keys include run, clock domain, symbol, and contract. Queue wait is enqueue→dequeue monotonic time.
-4. **Reproducibility.** Forecast identity includes sampling temperature/top_p, tokenizer/model hashes, device, target timestamp, option expiry/units, contract, clock domain, and revision. Same-id conflicting outputs are rejected; baseline points must match exactly and model points use the declared `0.05` tolerance. Generated timestamps are actual completion times. Monotonic expiry is checked.
+PR #10 HOLD corrections are a separate implementation revision at `5f680ce` and are not merged by this plan.
 
-### Validation commands and observed results
+### Read-only public-source check (2026-12-15)
 
-```text
-uv lock --check --python 3.12.13
-# lock valid
-uv run --locked --extra storage --extra forecast pytest -q
-# 250 passed, 8 skipped (6 local-weight tests + 2 live R2)
-OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
-# 256 passed, 2 skipped (live R2; not re-run)
-```
+- Kronos source `67b630e67f6a18c9e9be918d9b4337c960db1e9a`, MIT. Cards: mini 4.1M/context 2048/Tokenizer-2k; small 24.7M/512/Tokenizer-base; base 102.3M/512/Tokenizer-base; large unpublished.
+- HF revisions: Kronos-small `901c26c1332695a2a8f243eb2f37243a37bea320`; Kronos-base `2b554741eca47781b64468546e77fef3e85130e6`; Tokenizer-base `0e0117387f39004a9016484a186a908917e22426`.
+- HEAD `model.safetensors` sizes: small `98980656`; base `409264008`; tokenizer-base `15842368`.
+- Paper [arXiv 2508.02739](https://arxiv.org/abs/2508.02739) evaluates small/base/large, not mini. Table 2 Kronos-small price RankIC `0.0254`. Paper sampling notes: forecasting prefers lower `T`; more samples help IC/RankIC at extra cost. Independent issue #354 reports mini daily AAPL worse than persistence. None of these are this engine’s M1 task.
+- `chronos-forecasting==3.0.0` already installed. Local inspect: `Chronos3Pipeline.predict_df` exists, `cross_learning` default True, optional `text=`. Text extra not installed.
+- Chronos-3 cards: Small 156M/311MB; Base 473M/947MB, GPU required; Large 1.5B/3.02GB, GPU required. Apache-2.0. Published skill vs Seasonal Naive: Large 53.5/56.9/48.5, Base 53.1/56.4/48.4, Small 52.6/55.9/48.1, Chronos-2 47.3/51.5/44.4. These are general TS scores, not IV/premium accuracy.
+- HF revisions: chronos-3-small `807c03969daac1d7048aa2af2b7dadcee11d4747`; base `82143e8cca0640097599f53020829e66423e1f20`; large `7145d9f8c5e26d06b13dd03a26cb3276e22be9f6`. HEAD sizes `311325628` / `946782092` / `3015053300`.
+- Host: M4, 24 GB, arm64. Observed free space `9842892800` bytes during research. Additional candidate safetensors ≈ 4.80 GB. 1 GiB reserve must be rechecked at any later authorized download.
+- MPS for Kronos-small/base and all Chronos-3 sizes is unverified. Official Chronos-3 Base/Large GPU guidance is not MPS evidence.
 
-Actual local Kronos-mini and Chronos-2 inference still ran on all five horizons after the HOLD fixes. These are synthetic engineering measurements, not predictive accuracy.
+Provisional quality priors, unpublished until measured: underlying Kronos-base then small then mini; IV/premium Chronos-3 Large then Base then Small then Chronos-2, stepping down if a size cannot run. Defaults remain Kronos-mini / Chronos-2.
 
-Warm/cold harness after HOLD fixes: 32-bar synthetic context, `sample_count=8`, batch 1, five warm repeats. With `n=5`, recorded p95 and p99 equal the slowest of those five samples.
-
-| Path | Device | Cold ms | Warm p50 / p95 / p99 ms | RSS MB after path |
-|---|---|---|---|---|
-| Kronos-mini | CPU | 596.98 | 24.22 / 24.77 / 24.77 | 338.23 |
-| Chronos-2 IV | CPU | 2673.54 | 34.02 / 37.83 / 37.83 | 918.83 |
-| Chronos-2 premium | CPU | 366.66 | 40.64 / 47.58 / 47.58 | 918.83 |
-| Kronos-mini | MPS | 471.84 | 10.16 / 11.20 / 11.20 | 918.83 |
-| Chronos-2 IV | MPS | 387.77 | 17.02 / 19.90 / 19.90 | 962.27 |
-| Chronos-2 premium | MPS | 370.84 | 15.02 / 15.77 / 15.77 | 962.27 |
-
-Disk at this benchmark: free `9865355264` bytes; gitignored models `510250594` bytes.
-
-Cumulative owner-loop enqueue+bus (n=20, MPS worker in flight): p50 `0.067` ms, p95 `0.123` ms, p99 `1.299` ms. One cumulative job after runtime stop to freeze the replay clock: queue wait `0.043` ms; worker inference `386.21` ms; 45 forecasts; process RSS `965.63` MB.
-
-Expanded Kronos-small/base and Chronos-3 downloads/benchmarks have **not** started. They wait for independent review of the amended Phase 4 plan.
-
-## December 15, 2026 — PR #9 merged; Phase 4A–4G synthetic forecasting submitted
-
-**Owner-authorized merge of PR #9** at independently accepted plan head `dc1d07a8962a098471c2b8714f2d21fc9d275af1` (independent ACCEPT [comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865)). Merge commit `6ed881d10edc202d163d70bb39a8373cec5036c0`. Implementation branch: `phase-04-forecast-impl`.
-
-Owner authorization for this step: merge PR #9, proceed with 4A–4G incorporating the review clarifications, install required dependencies, download pinned model weights, complete actual local inference with both models, cumulative integration testing, and performance benchmarking, then submit for independent acceptance. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.** `forecasting.enabled` stays `false`. Storage/R2/orders/live remain disabled.
-
-This implementation is **not** independently accepted. The author cannot count this record as review.
-
-### Pins, licenses, and local artifacts
-
-Public source/lock check and download: 2026-12-15. Combined lock succeeded. Chronos-2 loads from `chronos-forecasting==3.0.0` without selecting Chronos-3. Transformers 5.27.1 requires `huggingface-hub>=2.4.0`, so Kronos upstream `huggingface_hub==0.33.1` was not pinned; lock uses `huggingface-hub==2.7.0`.
-
-| Artifact | Pin | License |
-|---|---|---|
-| Kronos source | GitHub `67b630e67f6a18c9e9be918d9b4337c960db1e9a` | MIT |
-| `NeoQuasar/Kronos-mini` | `f4e68697d9d5aed55cef5c96aabc3376bcad9f81`; `model.safetensors` sha256 `a7d5f37e2e9fbd9891f7d7d4f72574512dd1f704fee14223e0a8cd0fbf54197c` | MIT |
-| `NeoQuasar/Kronos-Tokenizer-2k` | `26966d0035065a0cae0ebad7af8ece35bc1fb51c`; safetensors `b97ec46b3b72160509e289183eaf7bdf5f0dac5bb9b49522f6d46638a99a8717` | MIT |
-| `chronos-forecasting` | 3.0.0 / tag `e92ce1f306e69c4a2f734057178dc33b7d11e218` | Apache-2.0 |
-| `amazon/chronos-2` | `29ec3766d36d6f73f0696f85560a422f50e8498c`; safetensors `ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42` | Apache-2.0 |
-| torch / transformers / accelerate / numpy / pandas | 2.15.0 / 5.27.1 / 1.16.0 / 2.5.5 / 2.2.2 | as packaged |
-
-`forecast` extra: `chronos-forecasting==3.0.0`, `torch==2.15.0`, `transformers==5.27.1`, `accelerate==1.16.0`, `numpy==2.5.5`, `pandas==2.2.2`, `einops==0.8.1`, `safetensors==0.8.0`, `huggingface-hub==2.7.0`, `tqdm==4.67.1`.
-
-Weight download (owner-authorized, explicit flags only):
-
-```text
-uv sync --extra dev --extra storage --extra forecast --locked --python 3.12.13
-OPTIONSBETA_FORECAST_DOWNLOAD=1 uv run --locked --extra forecast python scripts/download_forecast_weights.py --authorize-download
-```
-
-Weights live in gitignored `models/`. Local load is offline (`local_files_only=True`) and fail-closed on missing files or SHA-256 mismatch. No Hugging Face token was used.
-
-### Review clarifications implemented
-
-- Kronos uses a vendored adapter with `auto_regressive_inference(..., return_samples=True)` and reports a **sample mean**, not a median. Empirical 0.1/0.5/0.9 values are labeled `uncalibrated_empirical_sample_paths`. Sampling temperature/top_p/seed/sample_count, input digest, model/tokenizer hashes, and device are recorded.
-- Missing amount is rejected unless `allow_amount_proxy=true`. Proxy amount is labeled `adapter_proxy_volume_times_mean_ohlc` and is never treated as observed amount. Candle `volume` remains required by schema, so missing volume cannot silently zero-fill.
-- Last complete bar end and cutoff stay distinct. Targets are `bar_end + k * interval`. Stale/misaligned bars, gaps, session crossings, expiry crossings, and leaky future covariates are rejected. IV unit is `annualized_decimal`. Premium target is `observed_mid_not_executable` with contract identity. Missing IV is not reconstructed.
-- Runtime freeze copies current complete candles, generations, cutoff, and monotonic sample from `MarketRuntime.measure()`. Registry publication fences generation, stream generation, clock fault, digest mismatch, and expiry. Forecast tap is nonblocking, byte-bounded, and not an EventBus subscriber.
-- CI uses a forecast-enabled cumulative lane. Weight tests stay skipped unless `OPTIONSBETA_FORECAST_WEIGHTS=1`.
-
-Synthetic fixtures: 2026-12-14 regular session, `SIM` M1 candles, optional synthetic IV and observed-mid series. Runtime integration uses the existing synthetic Feed/MarketRuntime path. These are not observed market records.
-
-### Measured local results (M4; synthetic engineering only)
-
-No predictive-accuracy, calibration, or executable-premium claims.
-
-Actual local inference produced outputs for Kronos-mini and Chronos-2 on all five horizons `[60, 180, 300, 600, 900]`, plus no-change and drift baselines. Seeded Kronos repeats stayed within the declared `Decimal("0.05")` tolerance. Cumulative runtime freeze → worker produced **45** forecasts (5 horizons × 9 records). Devices selected: MPS for `inference_device=auto`.
-
-Warm/cold harness: 32-bar synthetic context, `sample_count=8`, batch 1, five warm repeats. With `n=5`, the recorded p95 and p99 equal the slowest of those five samples.
-
-| Path | Device | Cold ms | Warm p50 / p95 / p99 ms | RSS MB after path |
-|---|---|---|---|---|
-| Kronos-mini | CPU | 317.17 | 15.36 / 21.15 / 21.15 | 325.61 |
-| Chronos-2 IV | CPU | 1653.03 | 28.79 / 38.12 / 38.12 | 909.78 |
-| Chronos-2 premium | CPU | 421.67 | 22.07 / 22.66 / 22.66 | 909.78 |
-| Kronos-mini | MPS | 419.77 | 12.56 / 13.56 / 13.56 | 909.78 |
-| Chronos-2 IV | MPS | 406.95 | 13.21 / 13.47 / 13.47 | 1027.92 |
-| Chronos-2 premium | MPS | 358.09 | 20.65 / 24.92 / 24.92 | 1027.92 |
-
-Disk at benchmark: free `11104141312` bytes; gitignored models `510250594` bytes. 1 GiB reserve remained.
-
-Cumulative owner-loop enqueue+bus (n=20, MPS worker in flight): p50 `0.056` ms, p95 `0.080` ms, p99 `1.281` ms. One cumulative job: queue wait `2.449` ms; worker inference for all horizons/models/baselines `448.97` ms; process RSS `947.86` MB.
-
-Chronos timestamps are converted to timezone-naive UTC because `chronos-forecasting` 3.0.0 `normalize_df` views datetime64 as int64.
-
-### Validation commands and observed results
+### Plan-branch validation
 
 ```text
 uv lock --check --python 3.12.13
 # lock valid
-uv run --locked --extra storage --extra forecast pytest -q
-# first local run: 241 passed, 8 skipped (6 local-weight tests + 2 live R2)
-OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast pytest -q
-# 247 passed, 2 skipped (live R2; not re-run)
+uv run --locked --extra storage pytest -q
+# 227 passed, 2 skipped (live R2; not re-run)
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
-# defaults: offline_replay, mock broker, storage/r2 disabled,
-# forecasting.enabled=false, Kronos-mini / chronos-2, orders/live off
 ```
 
-GitHub Actions on `2e9fb83` failed `test_full_queue_gaps_without_blocking_owner_loop`: all six enqueues were accepted, so the bounded analytics queue never dropped. The worker was only delayed by `time.sleep(0.05)` and could drain on a fast runner. The test now holds `on_batch` until the enqueue burst finishes, which keeps the original isolation assertion without relying on scheduler timing.
+`main` after PR #9 does not yet contain the Phase 4 implementation lock/extra. Forecast-enabled tests remain on PR #10. This plan PR does not install or download expanded models.
 
-Local weight tests: `tests/test_forecast_weights_local.py`, `tests/test_forecast_integration.py`, `tests/test_forecast_benchmark_local.py`.
+### Proposed architecture delta
 
-### Limitations
-
-- Synthetic engineering validation only. No real-data accuracy, walk-forward PnL, or edge.
-- Forecasts are hypotheses, uncalibrated, and not executable option prices.
-- Inference timeout is enforced at the worker future; an in-flight kernel is not preempted.
-- Runtime candles omit `amount`; the cumulative path enables the labeled amount proxy. Default config still rejects missing amount.
-- G1 unresolved; no real persistence; no live trading; no Phase 5.
+Keep the same tap/worker/registry isolation. After amendment ACCEPT, allow sequential evaluation of additional pinned Kronos/Chronos-3 candidates. Do not add a runtime LLM or Chronos-3 text path. Architecture file updates wait for ACCEPT.
 
 ## December 15, 2026 — PR #8 merged; Phase 4 plan submitted
 
