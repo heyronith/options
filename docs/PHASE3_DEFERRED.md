@@ -26,7 +26,7 @@ Acceptance is **not** real-data rights clearance, production capacity certificat
 | Subphase | Blocker | What happens next |
 |---|---|---|
 | **3E** | **G1** owner evidence (**pending**) | Owner supplies redacted agreements; help extract scope — do not invent dates/permissions |
-| **3F-synth** | **G2** owner Cloudflare setup + authorization reply | Click-by-click: [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md); offline prep interface in `storage/r2_client.py` (live client locked) |
+| **3F-synth** | **G2 authorized**; live evidence pending correct S3 Access Key ID in `.env` | Adapter + offline tests on `phase-03f-synth-r2`; live pytest gated by `OPTIONSBETA_R2_LIVE=1` |
 | **3F-real** | **G1 + G2** + per-session Webull auth | Real persistence local and/or R2; still no fills / Phase 4 |
 
 Owner packages:

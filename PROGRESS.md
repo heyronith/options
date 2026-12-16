@@ -1,5 +1,24 @@
 # Project progress
 
+## December 15, 2026 — G2 synthetic R2 implementation (3F-synth)
+
+**Owner authorization:** G2 synthetic R2 authorized with ceilings 2 GB / 50k Class A / 500k Class B / soft $2 / hard $5. G1 remains pending. No real market data, Webull auth, orders, or Phase 4.
+
+**Branch:** `phase-03f-synth-r2` (follows merged PR #7 prep on `main`).
+
+| Component | Status |
+|---|---|
+| Live `LiveR2Client` (boto3, exact endpoint host, authorized bucket) | Implemented |
+| Async uploads (`asyncio.to_thread` / `aput_bytes`) | Implemented |
+| Integrity (sha256 metadata, post-put verify) + immutable parts | Implemented |
+| Manifest-last (`commits/manifest-{sha}.json` + `commits/HEAD.json`) | Implemented |
+| Orphan cleanup (offline) + DuckDB materialize + replay load | Implemented |
+| Committed YAML `storage.r2.enabled` | Remains **false** |
+| Offline unit tests | Green |
+| Live network validation | **Blocked** — local `.env` `R2_ACCESS_KEY_ID` length is 64; R2 requires 32-char Access Key ID (not Secret / not CF API token). Fix `.env` then re-run `OPTIONSBETA_R2_LIVE=1 pytest tests/test_r2_synthetic_live.py` |
+
+Credentials never logged. `.env` ignored/untracked.
+
 ## December 15, 2026 — PR #6 merged; G2 synthetic R2 prep (G1 pending)
 
 **Owner-authorized merge** of [PR #6](https://github.com/heyronith/options/pull/6) after ACCEPT [comment 7754480723](https://github.com/heyronith/options/pull/6#issuecomment-7754480723) — head `5683493` → merge `015ceb0`.

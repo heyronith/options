@@ -223,6 +223,8 @@ class StorageBudgetsConfig(StrictConfig):
 
 
 class StorageR2Config(StrictConfig):
+    """Committed YAML stays off. G2-synth live client is constructed explicitly from env."""
+
     enabled: bool = False
     allow_synthetic_connectivity_test: bool = False
     bucket: str = ""
@@ -230,10 +232,20 @@ class StorageR2Config(StrictConfig):
 
     @model_validator(mode="after")
     def r2_disabled_by_default(self) -> StorageR2Config:
-        if self.enabled or self.allow_synthetic_connectivity_test:
-            raise ValueError("R2 remains disabled until explicit G2 owner authorization")
+        # General R2 enablement and YAML-embedded bucket/endpoint remain denied.
+        # Synthetic connectivity uses build_live_r2_client(..., owner_authorized=True)
+        # with local .env — not this committed config surface.
+        if self.enabled:
+            raise ValueError(
+                "storage.r2.enabled remains false (G1 pending; real cloud path closed)"
+            )
+        if self.allow_synthetic_connectivity_test:
+            raise ValueError(
+                "allow_synthetic_connectivity_test must stay false in committed YAML; "
+                "use explicit G2 synthetic client construction after owner authorization"
+            )
         if self.bucket or self.endpoint_url:
-            raise ValueError("R2 bucket/endpoint must stay empty while R2 is disabled")
+            raise ValueError("R2 bucket/endpoint must stay empty in committed YAML")
         return self
 
 
