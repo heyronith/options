@@ -1,5 +1,44 @@
 # Project progress
 
+## December 15, 2026 — Phase 4 quality-first amendment plan submitted
+
+**Owner authorization:** amend Phase 4 to prioritize forecasting quality over unnecessarily minimizing resource consumption; verify official docs/benchmarks/licenses/compatibility; later benchmark Kronos-mini/small/base and Chronos-2 plus Chronos-3 Small/Base/Large on CPU and MPS; submit the amended plan for independent review **before** implementing the expanded benchmark. **G1 remains deferred. No real-data persistence, live trading, or Phase 5.**
+
+This PR is **plan only**. [PHASE4_PLAN.md](PHASE4_PLAN.md) is the amended plan. No Kronos-small/base, Tokenizer-base, or Chronos-3 weights were downloaded. No expanded inference was run. `forecasting.enabled` stays `false`.
+
+PR #10 HOLD corrections are a separate implementation revision at `5f680ce` and are not merged by this plan.
+
+### Read-only public-source check (2026-12-15)
+
+- Kronos source `67b630e67f6a18c9e9be918d9b4337c960db1e9a`, MIT. Cards: mini 4.1M/context 2048/Tokenizer-2k; small 24.7M/512/Tokenizer-base; base 102.3M/512/Tokenizer-base; large unpublished.
+- HF revisions: Kronos-small `901c26c1332695a2a8f243eb2f37243a37bea320`; Kronos-base `2b554741eca47781b64468546e77fef3e85130e6`; Tokenizer-base `0e0117387f39004a9016484a186a908917e22426`.
+- HEAD `model.safetensors` sizes: small `98980656`; base `409264008`; tokenizer-base `15842368`.
+- Paper [arXiv 2508.02739](https://arxiv.org/abs/2508.02739) evaluates small/base/large, not mini. Table 2 Kronos-small price RankIC `0.0254`. Paper sampling notes: forecasting prefers lower `T`; more samples help IC/RankIC at extra cost. Independent issue #354 reports mini daily AAPL worse than persistence. None of these are this engine’s M1 task.
+- `chronos-forecasting==3.0.0` already installed. Local inspect: `Chronos3Pipeline.predict_df` exists, `cross_learning` default True, optional `text=`. Text extra not installed.
+- Chronos-3 cards: Small 156M/311MB; Base 473M/947MB, GPU required; Large 1.5B/3.02GB, GPU required. Apache-2.0. Published skill vs Seasonal Naive: Large 53.5/56.9/48.5, Base 53.1/56.4/48.4, Small 52.6/55.9/48.1, Chronos-2 47.3/51.5/44.4. These are general TS scores, not IV/premium accuracy.
+- HF revisions: chronos-3-small `807c03969daac1d7048aa2af2b7dadcee11d4747`; base `82143e8cca0640097599f53020829e66423e1f20`; large `7145d9f8c5e26d06b13dd03a26cb3276e22be9f6`. HEAD sizes `311325628` / `946782092` / `3015053300`.
+- Host: M4, 24 GB, arm64. Observed free space `9842892800` bytes during research. Additional candidate safetensors ≈ 4.80 GB. 1 GiB reserve must be rechecked at any later authorized download.
+- MPS for Kronos-small/base and all Chronos-3 sizes is unverified. Official Chronos-3 Base/Large GPU guidance is not MPS evidence.
+
+Provisional quality priors, unpublished until measured: underlying Kronos-base then small then mini; IV/premium Chronos-3 Large then Base then Small then Chronos-2, stepping down if a size cannot run. Defaults remain Kronos-mini / Chronos-2.
+
+### Plan-branch validation
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage pytest -q
+# 227 passed, 2 skipped (live R2; not re-run)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+`main` after PR #9 does not yet contain the Phase 4 implementation lock/extra. Forecast-enabled tests remain on PR #10. This plan PR does not install or download expanded models.
+
+### Proposed architecture delta
+
+Keep the same tap/worker/registry isolation. After amendment ACCEPT, allow sequential evaluation of additional pinned Kronos/Chronos-3 candidates. Do not add a runtime LLM or Chronos-3 text path. Architecture file updates wait for ACCEPT.
+
 ## December 15, 2026 — PR #8 merged; Phase 4 plan submitted
 
 **Owner-authorized merge of PR #8** at independently accepted head `371a30fa599fac2d71db8f5d76eaf6a0e47f2c9e` (independent ACCEPT [comment 7756032594](https://github.com/heyronith/options/pull/8#issuecomment-7756032594)). Merge commit `71c07527fdf17fcc5f9bfd690158089d564c63c9`. Local `main` is at `71c0752`.
