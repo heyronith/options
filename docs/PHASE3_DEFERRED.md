@@ -1,37 +1,41 @@
-# Phase 3 — status after synthetic foundation (3A–3D)
+# Phase 3 — status after 3F-synthetic acceptance
 
-**Status:** **3A–3D local synthetic foundation COMPLETE** and merged.  
-**Merge:** [PR #5](https://github.com/heyronith/options/pull/5) at exact head `646ca2e` → merge commit `4846b3c` (independent ACCEPT [comment 7752585397](https://github.com/heyronith/options/pull/5#issuecomment-7752585397); owner-authorized merge).  
+**Status:** **3A–3D local synthetic foundation COMPLETE** (PR #5). **3F-synth G2 synthetic R2 COMPLETE** (PR #8).  
+**3F-synth merge:** [PR #8](https://github.com/heyronith/options/pull/8) at independently accepted head `371a30f` → merge commit `71c0752` (independent ACCEPT [comment 7756032594](https://github.com/heyronith/options/pull/8#issuecomment-7756032594); owner-authorized merge).  
+**3A–3D merge:** [PR #5](https://github.com/heyronith/options/pull/5) at exact head `646ca2e` → merge commit `4846b3c`.  
 **Defaults (unchanged):** `storage.enabled=false`, `allow_real_market_persistence=false`, R2 off, orders/live off.
 
-This document no longer tracks A–C residuals. Remaining Phase 3 work is **3E / G1** and **3F / G2** only. **Phase 4 has not started.**
+**Owner sequencing amendment (2026-12-15):** defer **3E** and **3F-real** until licensing is resolved. Further G1 investigation is **stopped** for now. G1 remains **unsatisfied**. Phase 4 planning may proceed on synthetic data; real persistence stays closed.
+
+This document no longer tracks A–C residuals.
 
 ---
 
-## Completed: synthetic foundation (3A–3D)
+## Completed: synthetic foundation and G2 synthetic R2
 
 | Gate | Outcome |
 |---|---|
 | A Origin / rights boundary | Trusted synthetic capture factories; identity-bound `CaptureOrigin`; REAL/relabel denied; real unlock absent |
 | B Publisher / worker durability | Same-publisher rebuild; partition accounting; B3 under budgets with post-pressure paired recovery asserts |
 | C Decision-frame replay | Live admission vs storage loss; watermarks; multi-run selection; clock/no-pair/reconnect equivalence |
+| 3F-synth | G2 synthetic R2 adapter; fail-closed rights; persistent budget ledger; bounded reads; cumulative live synthetic evidence accepted |
 | Scoped PR #4 foundation | Retained as disabled synthetic development base |
 
 Acceptance is **not** real-data rights clearance, production capacity certification, or permission to trade.
 
 ---
 
-## Remaining Phase 3 (owner-gated)
+## Deferred Phase 3 (owner sequencing amendment)
 
-| Subphase | Blocker | What happens next |
+| Subphase | Status | Blocker |
 |---|---|---|
-| **3E** | **G1** owner evidence (**pending**) | Owner supplies redacted agreements; help extract scope — do not invent dates/permissions |
-| **3F-synth** | **G2 authorized**; live evidence pending correct S3 Access Key ID in `.env` | Adapter + offline tests on `phase-03f-synth-r2`; live pytest gated by `OPTIONSBETA_R2_LIVE=1` |
-| **3F-real** | **G1 + G2** + per-session Webull auth | Real persistence local and/or R2; still no fills / Phase 4 |
+| **3E** | **Deferred** until licensing is resolved | **G1** still unsatisfied. Investigation stopped. Do not invent dates/permissions. |
+| **3F-synth** | **Complete** (PR #8) | G2 synthetic path accepted; committed R2 defaults remain off |
+| **3F-real** | **Deferred** until licensing is resolved | **G1** (+ session auth). Real persistence local and/or R2 still closed |
 
-Owner packages:
+Owner packages (retained; investigation paused):
 
-- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md) — **G1 pending**
+- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md) — **G1 pending / investigation stopped**
 - [G2_R2_SETUP_PACKAGE.md](G2_R2_SETUP_PACKAGE.md)
 - [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md)
 - [G1_RIGHTS_INVESTIGATION.md](G1_RIGHTS_INVESTIGATION.md)
@@ -40,6 +44,7 @@ Owner packages:
 
 ## Explicit non-goals until further owner authorization
 
-- No R2 bucket/API credential creation
 - No real market-data persistence or authenticated Webull collection for storage
-- No orders, live trading, or Phase 4
+- No orders or live trading
+- No enablement of committed storage/R2 defaults
+- Phase 4 implementation waits for independent ACCEPT of [PHASE4_PLAN.md](../PHASE4_PLAN.md) and explicit owner authorization to implement

@@ -53,9 +53,22 @@ Later phases require **cumulative** offline and, when authorized, production-lik
 
 ## Phase 3 status
 
-Plan accepted (PR #3). **Synthetic foundation 3A–3D COMPLETE** — merged via [PR #5](https://github.com/heyronith/options/pull/5) at head `646ca2e` (merge `4846b3c`) after independent ACCEPT and owner authorization. See [PHASE3_PLAN.md](PHASE3_PLAN.md), [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md), and [PROGRESS.md](PROGRESS.md).
+Plan accepted (PR #3). **Synthetic foundation 3A–3D COMPLETE** — merged via [PR #5](https://github.com/heyronith/options/pull/5) at head `646ca2e` (merge `4846b3c`) after independent ACCEPT and owner authorization. **3F-synth COMPLETE** — merged via [PR #8](https://github.com/heyronith/options/pull/8) at independently accepted head `371a30f` (merge `71c0752`). See [PHASE3_PLAN.md](PHASE3_PLAN.md), [docs/PHASE3_DEFERRED.md](docs/PHASE3_DEFERRED.md), and [PROGRESS.md](PROGRESS.md).
 
-**Still open:** 3E (G1 evidence), 3F-synth (G2 R2 synthetic), 3F-real (G1+G2 + per-session auth). Real market-data persistence remains default-deny. G2 unapproved; no R2 provisioning. Phase 4 has not started.
+**Deferred by owner sequencing amendment (2026-12-15):** 3E (G1 evidence) and 3F-real (G1+G2 + per-session auth) until licensing is resolved. Further G1 investigation is stopped for now. Real market-data persistence remains default-deny. G1 is **not** satisfied. The original Phase 3 real-persistence acceptance bar is **not** closed.
+
+## Sequencing amendment (owner-authorized, 2026-12-15)
+
+The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthetic engineering validation**. This is a sequencing change only:
+
+- Work order for remaining Phase 3 real-data gates is paused, not waived.
+- Phase 4 integrates Kronos-mini and Chronos-2 per the approved architecture and this plan’s Phase 4 acceptance row.
+- Real-data accuracy evaluation waits until permitted data exists.
+- Real-data persistence and live trading stay disabled.
+
+## Phase 4 status
+
+**Plan only.** [PHASE4_PLAN.md](PHASE4_PLAN.md) is submitted for independent review. Implementation, weight download, and model benchmarks have not started. Do not merge the plan or start 4A until independent ACCEPT and explicit owner authorization to implement.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.
