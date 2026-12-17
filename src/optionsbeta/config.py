@@ -399,6 +399,20 @@ class StorageConfig(StrictConfig):
         return self
 
 
+class DashboardConfig(StrictConfig):
+    enabled: bool = False
+    bind_host: str = "127.0.0.1"
+    bind_port: int = Field(default=8787, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def dashboard_stays_local_and_off(self) -> DashboardConfig:
+        if self.enabled:
+            raise ValueError("dashboard.enabled remains false in committed YAML")
+        if self.bind_host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("dashboard bind host must be loopback")
+        return self
+
+
 class StrategyConfig(StrictConfig):
     enabled: bool = False
     policy: str = "research_paper_v1"
@@ -432,6 +446,7 @@ class AppConfig(StrictConfig):
     session: SessionConfig = SessionConfig()
     storage: StorageConfig = StorageConfig()
     strategy: StrategyConfig = StrategyConfig()
+    dashboard: DashboardConfig = DashboardConfig()
 
     @model_validator(mode="after")
     def offline_replay_uses_mock(self) -> AppConfig:

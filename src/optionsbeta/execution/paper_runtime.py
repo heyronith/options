@@ -522,8 +522,12 @@ class PaperRuntime:
         *,
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
     ) -> None:
-        self._run("clock apply failed after journal", lambda: self._on_clock(clock, book=book, health=health))
+        self._run(
+            "clock apply failed after journal",
+            lambda: self._on_clock(clock, book=book, health=health, event_seq=event_seq),
+        )
 
     def _on_clock(
         self,
@@ -531,6 +535,7 @@ class PaperRuntime:
         *,
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
     ) -> None:
         self._apply_due_settlements(clock.utc_ns)
         for order in list(self.orders.orders.values()):
@@ -551,7 +556,7 @@ class PaperRuntime:
                             clock,
                             "residual sell timeout left unresolved exposure",
                         )
-        self._mark_from_book(book, clock=clock, health=health)
+        self._mark_from_book(book, clock=clock, health=health, event_seq=event_seq)
         for instrument_id, position in list(self.positions.positions.items()):
             if position.quantity <= 0:
                 continue
@@ -562,7 +567,12 @@ class PaperRuntime:
                 emergency=self.emergency_latched,
                 risk_breached=self._risk_breached(),
             )
-        self.persist_snapshot(event_key=f"phase7-snap-clock-{clock.utc_ns}")
+        snap_key = (
+            f"phase7-snap-clock-{clock.utc_ns}"
+            if event_seq is None
+            else f"phase7-snap-clock-{clock.utc_ns}-{event_seq}"
+        )
+        self.persist_snapshot(event_key=snap_key)
 
     def manage_exits(
         self,
@@ -862,6 +872,7 @@ class PaperRuntime:
         *,
         clock: ClockSample,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
     ) -> None:
         if self.positions.open_quantity() <= 0:
             self.ledger.mark_unrealized(Decimal("0"))
@@ -890,10 +901,20 @@ class PaperRuntime:
             return
         self.ledger.mark_unrealized(total)
         self.mark_available = True
+        mark_key = (
+            f"phase7-mark-{clock.utc_ns}-{book.instrument_id}"
+            if event_seq is None
+            else f"phase7-mark-{clock.utc_ns}-{event_seq}-{book.instrument_id}"
+        )
         self.journal.append(
-            event_key=f"phase7-mark-{clock.utc_ns}-{book.instrument_id}",
+            event_key=mark_key,
             kind="phase7_mark",
-            payload={"utc_ns": clock.utc_ns, "instrument_id": book.instrument_id, "unrealized_pnl": format(total, "f")},
+            payload={
+                "utc_ns": clock.utc_ns,
+                "instrument_id": book.instrument_id,
+                "unrealized_pnl": format(total, "f"),
+                "event_seq": event_seq,
+            },
         )
 
     def _risk_breached(self) -> bool:

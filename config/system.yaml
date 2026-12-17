@@ -93,6 +93,11 @@ strategy:
   cost_assumption_version: null
   request_max_age_ms: 2000
 
+dashboard:
+  enabled: false
+  bind_host: "127.0.0.1"
+  bind_port: 8787
+
 storage:
   enabled: false
   allow_real_market_persistence: false

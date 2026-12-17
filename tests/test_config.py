@@ -51,6 +51,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.strategy.fill_model == "conservative_limit_v1"
     assert config.strategy.cost_assumption_version is None
     assert config.strategy.request_max_age_ms == 2000
+    assert config.dashboard.enabled is False
+    assert config.dashboard.bind_host == "127.0.0.1"
 
 
 @pytest.mark.parametrize(
@@ -64,6 +66,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
         "  max_daily_loss_pct: '6.00'\n",
         "  order_submission_enabled: true\n",
         "  live_trading_enabled: true\n",
+        "dashboard:\n  enabled: true\n",
+        "dashboard:\n  bind_host: 0.0.0.0\n",
         "  chronos_model: chronos-3\n",
         "  kronos_model: Kronos-large\n",
         "  chronos_model: chronos-3-tiny\n",
@@ -91,6 +95,11 @@ def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) 
         valid = valid.replace("  chronos_model: chronos-2", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  kronos_model"):
         valid = valid.replace("  kronos_model: Kronos-mini", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("dashboard:"):
+        if "enabled: true" in unsafe_fragment:
+            valid = valid.replace("  enabled: false\n  bind_host:", "  enabled: true\n  bind_host:")
+        else:
+            valid = valid.replace('  bind_host: "127.0.0.1"', "  bind_host: 0.0.0.0")
 
     path = tmp_path / "unsafe.yaml"
     path.write_text(valid, encoding="utf-8")

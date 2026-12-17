@@ -1,5 +1,274 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7811146145 correction submitted for re-review
+
+**Owner instruction:** Follow the consolidated independent review and activation instructions in PR #23 comment 7811146145. Close the remaining fixture-engineering HOLD first. Do not merge PR #23, start a real-source activation PR against unaccepted `main`, authenticate Webull, persist real observations, or start a paper session without the sequenced independent ACCEPT and later owner authorizations.
+
+### Phase 8 HOLD 7811146145 corrections
+
+Independent scoped engineering HOLD on exact head `fea9bb43b43c5bc6967fd9cf2f15a974c6a3310d` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7811146145](https://github.com/heyronith/options/pull/23#issuecomment-7811146145). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated. Real-source activation remains a later separate PR against accepted `main`.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- `_apply_owner_clock` no longer forwards a ready entry health after a failed clock-intent persist. A missing durable clock intent now applies an explicit entry veto before the OMS tick, still attempts independently validated SELL handling when the durable OMS path remains available, and does not write a clock acknowledgement for an uncommitted intent. Clock-acknowledgement persist failure halts new entries and continues risk with the entry veto.
+- `_drain_frames` now fail-closes on any admission, submit, or acknowledgement exception, including ordinary `RuntimeError`/`OSError`. An admission without a completed effect is aborted with an indeterminate acknowledgement where durability remains available. The running owner remains alive for safety exits.
+- CommandQueue classifies ordinary exceptions from durable prebind/effect evidence. A prebound or otherwise unproven mutation is `indeterminate` and immediately latches recovery. Plan-only `CommandFault` still raises without claiming a mutation. `_apply_command` also latches when a non-`CommandFault` exception escapes after prebind or effect evidence.
+- Replay now compares the destination admission-effect record to the recorded effect in both submitted and non-submitted cases: decision identity and quantity, approval, order id/state, reasons, fee identity, destination order/fill identities, and source snapshot cash/settled/reserved when a complete snapshot exists. Copied source metadata is not reported as replay success. Incomplete or indeterminate admission chains remain unreplayable.
+
+Offline activation inventory, not an activation claim:
+
+- No owner-supplied G1 evidence file was found in the repository, `.local/`, `data/`, or the ignored local runtime paths inspected for this correction. Committed `rights_evidence_path` remains empty. G1 remains unsatisfied. Missing evidence fields are listed in the re-review request; they were not invented.
+- Independent review 7811146145 sequences real-source adapter work, authenticated read-only validation, and the first paper session after Phase 8 scoped ACCEPT, authorized merge, evidence review, activation-PR review, and separate session approval. Those later steps were not started on this fixture PR.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 518 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 529 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection.
+
+## December 17, 2026 — Phase 8 HOLD 7809891776 correction submitted for re-review
+
+**Owner instruction:** Resolve the three residual safety and recovery defects in independent review comment 7809891776. Concentrate exclusively on fail-closed execution, persistent recovery state and deterministic execution replay. Investigate the two CI timing failures. Preserve all accepted components and avoid unrelated refactoring or architectural expansion. Submit one consolidated correction with complete regression evidence.
+
+### Phase 8 HOLD 7809891776 corrections
+
+Independent consolidated engineering HOLD on exact head `03189f184e8644dc7c687c67b0a5507b4b458e6e` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7809891776](https://github.com/heyronith/options/pull/23#issuecomment-7809891776). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- Fault-continuation OMS ticks now pass explicit entry-not-ready health. A working BUY cannot fill from a cached post-arrival book while recovery, command, or model-entry state is unresolved. SELL fill eligibility remains independently quote/clock validated. Command mutation faults are classified from durable prebind/effect evidence: an unproven mutation returns `indeterminate` and halts new entries while the owner remains running. A proven effect with a missing receipt also halts immediately.
+- Startup restores persistent halt, indeterminate command receipts, unacknowledged quotes, frames without admission, admissions without a completed execution acknowledgement, and clocks without a committed acknowledgement. Recovery is not auto-cleared by a newer quote. Safety exits remain available. Rejected frames after restart complete their futures even when no prior contract is bound.
+- Clock events persist the paired UTC/monotonic sample before the OMS transition and record a committed acknowledgement afterwards. Admission persists intent before submit and an outcome acknowledgement after the Phase 7 result. Replay requires those acknowledgements, honors recorded command status, rejects incomplete traces, and compares decisions, submitted orders, fills, cash, settled cash, reserved cash, and fee identity.
+
+CI timing investigation, not labeled unrelated:
+
+- PR job 154387203318 failed `test_baselines_are_aligned_mark_errors_not_fabricated_pnl` with `TimeoutError: production capture drain timed out` on the labeled second `run_research_cycle`. Local unlabeled/labeled cycles drained in about 0.05–0.08 s. Injecting a 2.2 s publish delay reproduced the same timeout at the previous 2.0 s bound. Drain now uses the existing shutdown drain budget, reports accepted/published/pending counts, and capture close runs even if drain fails. A regression delays publish 2.2 s and requires drain success.
+- PR job 154389394421 failed `test_b3_sustained_synthetic_publish_under_budgets` with `assert 0 > 0` and `enqueued=106, dropped=0`. The 0.02 s worker sleep is a timing race: the producer can finish 24 publishes without overflowing a queue of 64 if the worker keeps up. Isolated local repeats reproduced the same dropped=0 failure. The test now holds the analytics worker until the pressure publishes complete, then asserts drops. Fifteen isolated repeats passed after that hold.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 512 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 523 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7808807227 correction submitted for re-review
+
+**Owner instruction:** Address the consolidated independent review in comment 7808807227. Do not implement isolated symptom-level patches. Resolve the underlying state-management, event-ordering, durability and concurrency invariants across the affected components. Before resubmission, conduct a comprehensive regression and fault-injection review covering every finding, including their interactions. Freeze new features. Preserve accepted forecasting, pricing, strategy, accounting and risk components. Submit one consolidated correction with complete validation evidence. No unrelated architectural expansion or unauthorized activation.
+
+### Phase 8 HOLD 7808807227 corrections
+
+Independent consolidated engineering HOLD on exact head `70a83d9226a360de8cef228456e9c51c5f3f9540` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7808807227](https://github.com/heyronith/options/pull/23#issuecomment-7808807227). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- Quote admission returns `accepted`, `identical_duplicate`, or `rejected` with an immutable content digest and assigned generation. Identity includes underlying, IV, books, fees, and policy. Rejected older or conflicting observations stay rejected on retry and never take the current generation. Only an accepted current generation is computed; duplicates reuse the admitted ref/generation. Entry health is bound to the current publication generation. Superseded publications are invalidated for entry; market-only SELL checks remain independent. Computed candidate and effective veto are recorded separately. Same-UTC owner clock/book transitions use unique event-sequenced OMS keys, and marks occur before exit/risk evaluation.
+- Command recovery fail-closes as `indeterminate` when a Phase 7 mutation may have committed without a durable command binding. The window between mutation and binding is injected and restarted. Incomplete intents halt new entries until explicit reconciliation. Plan-only retries record a new attempt and current clock; they do not infer success from an unrelated control at the old plan timestamp. Reconcile validates the committed event kind, payload, stop reason, config fields including profit target, and bound clock. Durability failure after mutation does not persist a false rejected receipt. Existing start does not claim applied for a later start command.
+- Capture sequence, generation, and event sequence restore on reopen. Admission uses the compute item's frame ref and persists the final decision before execution. Replay waits on recorded quote-applied acknowledgements and generation, follows recorded clock/overflow order, rejects missing acks, tampered refs, and fee-version mismatch, and compares effective decisions, fills, orders, and balances. Sidecar writes preserve the free-space reserve plus projected bytes. Capture/queue faults halt new entries; independent risk/stop continues where the durable OMS path remains available, otherwise recovery is required. Shutdown resolves pending futures and requires writer termination.
+- Dashboard publish is coalesced and bounded at the thread boundary. Hook errors are contained. Lifespan detaches the hook and unbinds the loop. Subscriber count is limited. HTTP readiness uses monotonic owner heartbeat age and does not treat an HTTP-generated stamp as engine liveness. The UI ignores snapshot-version regressions unless the owner epoch changes, reconnects, resyncs, and retains the same command ID on ambiguous timeout.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 506 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 517 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7799831830 correction submitted for re-review
+
+**Owner instruction:** Resolve the three residual HOLD defects documented in review comment 7799831830. Preserve the existing architecture and accepted implementations. Focus on deterministic event ordering, generation-bound forecasts, exact command recovery and crash-safe replay. Regression tests must demonstrate the identified failure scenarios, not merely successful normal execution. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7799831830 corrections
+
+Independent targeted engineering HOLD on exact head `d678f7d934cc6d6b49e8e7e145ae5e79e1bd0a04` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7799831830](https://github.com/heyronith/options/pull/23#issuecomment-7799831830). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Compute backlog items keep the generation assigned at admission. A later admitted frame cannot make an older backlog frame look current. Stale backlog is discarded before compute or before decision. Per-pump quote and frame drains are bounded, with emergency stop and clock ticks first. Overflow invalidates entry until a newer admitted generation.
+- Command execution samples health from the same current paired clock. A plan-only crash does not replay a stale plan timestamp. Recovery returns applied only when this command's durable effect binding names the exact Phase 7 event key and committed payload. Unproven start/stop/config effects fail closed. Profit-target-only differences are compared.
+- Quote and frame sidecars are content-hashed, atomically written with fsync, and bounded by storage budgets. The durable quote ref is persisted before book/OMS effects. Reopen verifies the full-frame hash and fee/policy identity. Replay holds publication until the recorded admit event so intervening quote/clock/emergency events keep recorded order. The weighted delayed path must exercise a candidate, liquidate while inference is busy, and match replay fills, orders, decisions, and balances.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 491 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 502 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7798024478 correction submitted for re-review
+
+**Owner instruction:** Resolve the three targeted HOLD findings in independent review comment 7798024478. Ensure newer market observations cannot be overwritten by older inference results, queue saturation cannot block safety operations, and recovered commands are tied to their exact durable effects. Demonstrate independent replay from recorded events and successful liquidation of an existing position while inference remains busy. Preserve all accepted components. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7798024478 corrections
+
+Independent targeted engineering HOLD on exact head `be7fe4f9535f5560043eeaac4791b5164200df97` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7798024478](https://github.com/heyronith/options/pull/23#issuecomment-7798024478). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Quote admission is a bounded nonblocking queue, separate from the compute backlog. Each admitted quote is applied once. Overflow increments a gap counter and never blocks the owner. A later quote never regresses the latest book. Inference results are generation-bound to the admitted state at start; a superseded result is not auto-submitted and does not replace the newer book. Final admission resamples the paired clock after scoring. The owner remains the single OMS writer.
+- Concurrent compute saturation fail-closes with nonblocking overflow. Emergency stop continues on the reserved channel. The weighted delayed-worker test opens a position, saturates the compute queue, admits a newer changed quote within 2 s, applies emergency stop, and liquidates while inference remains inflight. Default CI still cannot open a weighted position; that liquidation demonstration stays in the separately reported weighted suite.
+- Dashboard commands bind durable identity and digest to the exact Phase 7 effect. Inflight admission is synchronized and payload-checked. Cache misses reload the durable receipt. Reconciliation uses this command's plan clock and matching Phase 7 event payload, never an unrelated latch or config version. Tests cover A/B conflicting recovery, concurrent same-id conflicting payload, timeout/retry, and result-cache eviction.
+- Durable sidecar frames are written before decision effects, together with ordered quote, clock, and command events plus policy/cost identities. Independent replay reopens the recorded sqlite journal and sidecar files and reconstructs the dest session. Default CI reconstructs the abstention trace. The weighted suite reconstructs the entry/exit fill and cash trace from the recorded delayed-worker liquidation session.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 485 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 496 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7797720572 correction submitted for re-review
+
+**Owner instruction:** Resolve the targeted Phase 8 HOLD findings in independent review comment 7797720572. Prioritize nonblocking forecasting, independent safety exits, current-clock trade admission, durable dashboard commands and accurate system health measurements. Preserve the integrated production components, existing financial limits and resource constraints. Demonstrate slow-inference safety, automatic execution, dashboard failure isolation and exact replay consistency. No architectural expansion, unauthorized collection or live orders. Submit corrected engineering with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7797720572 corrections
+
+Independent targeted engineering HOLD on exact head `b87a92bd619621b46b73d06667dab2f2fd7295e1` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7797720572](https://github.com/heyronith/options/pull/23#issuecomment-7797720572). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Forecast and CRR pricing run on a bounded off-owner worker with immutable frame inputs. The owner remains the single OMS writer. During inference the owner continues clock ticks, quote updates, and emergency/normal commands. Admission resamples the current paired clock, recomputes observational freshness, and scores with that clock. Stale publications and requests older than 2 s are dropped. ReplayClock identity is preserved for exact fixture replay; advancing clocks expose wall delay.
+- BUY fill/admission requires current market health plus current model publication health. SELL fills continue to use independently validated market/clock quotes. `publish_health` derives `clock_ok` from domain and 150 ms lead checks rather than asserting true. Unknown model publication time fail-closes entry health.
+- Commands derive health from the same paired clock sample. An injectable clock that advances on every sample can start trading after a valid fixture frame. Emergency stop uses a reserved bounded priority queue. Command wait is bounded; timeout does not invent an applied result; retry of the same `command_id` and payload returns the in-flight or durable result. Command identity is persisted before the Phase 7 effect. Incomplete intents reconcile from durable started/stop/config state and do not report a false applied result. Faults after identity persist and after effect before receipt are tested.
+- Snapshot publication times and ages come from actual forecast/pricing publication stamps. Heartbeats do not reset model age. Readiness uses current health, stop latches, unknown/risk/profit vetoes, and fixture-versus-vendor required fields. Halted paper routing is `NOT_READY`. Remaining budget is remaining affordable capacity across trade cap, daily cap, allocation, settled cash, and cash.
+- Owner storage uses configured production `StorageBudgets`, including the 1 GiB free-space reserve. Isolated fixture tests may inject a smaller reserve explicitly. Exact same-fixture replay identity is tested. Real monotonic pipeline measurement and concurrent dashboard load/slow-client isolation record queue, drop, and writer stats. `python -m optionsbeta.dashboard` still defaults to no models and no frames. `OPTIONSBETA_FIXTURE_RUNTIME=1` selects labeled fixture-only integrated mode with paper submission still off.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 481 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 492 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7797062508 correction submitted for re-review
+
+**Owner instruction:** Address the four Phase 8 engineering blockers documented in independent review comment 7797062508. Prioritize continuous automated trading loop using accepted production components; authoritative synchronized dashboard command execution; continuous WebSocket updates, stale-data detection and recovery; actual backend-driven health monitoring and full-pipeline latency measurement. Demonstrate end-to-end operation using permitted fixtures, including automated entries, exits, risk vetoes, restart recovery and dashboard failure isolation. Do not substitute precomputed forecasts or standalone test helpers for integrated production components. Preserve all existing financial risk limits and activation gates. Submit corrected engineering with completed CI evidence.
+
+### Phase 8 HOLD 7797062508 corrections
+
+Independent engineering HOLD on exact head `9b60484358bf501b5fb0b73ed28ba1d9744763f6` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7797062508](https://github.com/heyronith/options/pull/23#issuecomment-7797062508). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections:
+
+- `FixtureRuntimeOwner` is the timestamped event owner. Admitted labeled synthetic AAPL frames run `ForecastWorker` → `PricingWorker` CRR → `score_bound_research` → Phase 7 OMS. Caller-supplied gates/marks are rejected. Nonsynthetic frames fail closed before journal mutation. An independent clock timer drives fills, exits, and heartbeats. Default CI without model weights still executes the production forecast/pricing path and records honest abstention when Kronos/Chronos publications are absent. Weighted local evidence with `OPTIONSBETA_FORECAST_WEIGHTS=1` produced a `research_paper_v1` candidate from actual Kronos/Chronos/CRR publications, auto-submitted quantity 1 at ask `$0.04`, filled to cash `$95.99`, then closed at bid `$0.03` to cash `$98.98` and quantity 0.
+- Dashboard commands enqueue onto the owner thread. HTTP waits for applied/rejected acknowledgment. Commands use the owner's current paired clock and health. Duplicate `command_id` values reuse a result only when the payload digest matches; conflicting reuse fail-closes. `expected_config_version` is required for session config and is not applied to emergency stop. Stale start is rejected. Emergency commands have priority. SQLite remains owner-thread only.
+- Snapshots are immutable, versioned, and published from the owner on engine events and heartbeats, not only after HTTP commands. The hub coalesces slow subscribers and records gaps. WebSocket authentication uses the first message, not a query token. Snapshot and other reads require the local bearer token. The UI treats missing or aged receipts as stale `NOT_READY`, resyncs REST on version gaps, and does not mark connected merely because the socket opened.
+- Health is measured from current books, candle counts, model publication counts, clock uncertainty, writer/queue/drop stats, and process RSS. Invalid books are unavailable. Underlying, gates, and books are replaced per observation rather than retained and relabeled. Remaining trade budget uses `remaining_trade_budget()`. Readiness distinguishes fixture, engine, paper routing, and dashboard connection; paper-disabled routing cannot display overall `READY`.
+- Risk vetoes, restart recovery, command conflict/stale/emergency, slow/disconnected dashboard isolation, and pipeline latency stages are covered with permitted fixtures. Optional stop-loss/take-profit/trailing policies were not added. Phase 9 metrics remain null.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 470 passed, 12 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 16, 2026 — Phase 8 integrated loop and dashboard submitted for independent review
+
+**Owner instruction:** Phase 7 engineering is independently ACCEPTED at exact head `e95f98a9b7be973316e5327566e5ba03190c27d5`. Merge PR #21 and verify the resulting main branch. Immediately begin Phase 8 production implementation according to the accepted paper-trading and dashboard plans, including binding requirements in independent acceptance comment 7796516976. Implement the integrated trading loop, React/TypeScript dashboard, FastAPI interface, REST/WebSocket communication, session controls, detailed Webull data health monitoring, positions, orders, P&L and system diagnostics. Prioritize end-to-end integration, operational reliability, backend-authoritative controls, latency and resource efficiency. Submit completed Phase 8 engineering for independent review. Preserve all existing risk limits and real-data activation gates. No live orders or unauthorized persistence.
+
+### Phase 7 merge
+
+Independent scoped engineering ACCEPT: [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976) on exact head `e95f98a9b7be973316e5327566e5ba03190c27d5` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Owner-authorized merge used `--match-head-commit e95f98a9b7be973316e5327566e5ba03190c27d5`. Resulting `main` is merge commit `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`. The accepted head is an ancestor of that main. Phase 8 engineering then started on `phase-08-integrated-dashboard`. This record is not independent Phase 8 review.
+
+### Phase 8 engineering
+
+Binding Phase 8 obligations from ACCEPT 7796516976 and dashboard ACCEPT 7794727792 were implemented without reopening accepted Phase 7 accounting, without changing frozen `research_paper_v1` / `conservative_limit_v1`, and without weakening 5%/5% caps, settled-cash, single-position, long-call/put, or no-overnight limits.
+
+- `PaperLoop` drives the same research policy and Phase 7 runtime. Missing forecast, pricing, contract, or book inputs abstain. Shadow records intents and submits no orders. Forecast reversal remains unavailable until a later complete publication.
+- Fixture E2E uses policy-sized quantity 2 at ask `$0.02`: after two `$0.02` fills cash is `$95.98`. A later close of quantity 2 at bid `$0.03` leaves cash `$101.96` and realized P&L `$1.96`. Duplicate books do not consume liquidity twice. Partial fill, timeout, restart, session-end unresolved exposure, and model-health-false safety liquidation are exercised through the loop.
+- Health matrix reports Webull authentication/entitlement as unknown/unavailable while collection is off; underlying BBO is not substituted from option quotes; optional Greeks stay optional; local rate/dividend/fee assumptions stay distinct from vendor feeds; quote-change age is diagnostic only; HTTP recency remains request-start; observational freshness 2 s and skew 1 s stay candidate policy.
+- FastAPI is loopback-only. Mutations require local bearer token, Origin, Host, and CSRF. WebSocket requires token and Origin. No CORS middleware. Commands are idempotent, revision-checked, bounded, and acknowledged applied or rejected. Trading start is rejected when the backend does not actually start. Dashboard disconnect shows `NOT_READY` and does not halt the engine. UI never writes SQLite or receives broker credentials.
+- React/TypeScript dashboard is a static local bundle with no CDN or telemetry. Session dollars and backend percentages are displayed. Remaining trade budget is backend-computed. Phase 9 baseline stays null.
+- Committed defaults remain `dashboard.enabled=false`, loopback bind, paper/order/live submission off, collection off, real persistence off, R2 off. Local dashboard start is operator-initiated and still shadow/paper-disabled.
+
+Pinned dashboard stack, observed locally on Darwin ARM64:
+
+- Python extra `dashboard`: FastAPI 0.168.1 MIT, Starlette 1.10.0 BSD-3-Clause, Uvicorn 0.58.0 BSD-3-Clause, websockets 17.4 BSD-3-Clause, httpx 0.28.1 BSD-3-Clause
+- Frontend lockfile: React 19.3.1 MIT, react-dom 19.3.1 MIT, TypeScript 7.0.2 Apache-2.0, Vite 8.4.4 MIT, `@vitejs/plugin-react` 6.3.1 MIT, vitest 5.1.2 MIT; Node 22.23.4; npm 10.9.9
+- Production bundle: `index-BvSfZz2C.js` 225.30 kB, gzip 70.26 kB; CSS `index-BCrjmZGu.css`; no CDN/telemetry strings in `dashboard/dist`
+- Measured local REST snapshot p50 0.961 ms / p95 1.368 ms over 20 loopback requests; static JS fetch 2.966 ms. These are author measurements, not independent review.
+
+Author validation on `phase-08-integrated-dashboard`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 471 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 1 frontend test passed; production build succeeded
+```
+
+Local browser verification on `http://127.0.0.1:8787`: health bar, capital/risk dollars and percents, unknown entitlement, unavailable vendor quotes, baseline unavailable, WebSocket connect after local token, and Start remaining fail-closed while market health is not ready. Scan and CI for the submitted head are recorded with the Phase 8 pull request after they complete.
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence/dashboard auto-start off. No live orders. No authenticated collection. Phase 9 remains gated.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7796138407
 
 **Owner instruction:** Resolve the single remaining HOLD in review comment 7796138407. Separate BUY and SELL fill eligibility. Safety exits and position risk marking must remain operational during forecasting model failures, provided market-data and clock validation pass. Extend the existing regression test to demonstrate completed liquidation and exact financial accounting while model health remains false. Preserve all other accepted corrections. No unrelated changes or architectural expansion.
