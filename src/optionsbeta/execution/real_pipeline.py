@@ -2,6 +2,11 @@
 
 Gated test doubles and later admitted Webull frames use this module.
 Synthetic fixture requests stay on the accepted fixture pipeline.
+
+Each cycle candidate is forecast, priced, and scored on its own
+contract-bound request/IV/premium histories. Eligible winners are compared
+with research_tie_break_key. OMS routing must use the winner's contract and
+current executable quote — never a non-winning primary book.
 """
 
 from __future__ import annotations
@@ -42,8 +47,13 @@ from optionsbeta.pricing.types import ObservedPricingInputs, PricingBatch
 from optionsbeta.pricing.worker import PricingWorker
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 from optionsbeta.strategy.engine import _research_contract
-from optionsbeta.strategy.score import score_bound_research
-from optionsbeta.strategy.types import ResearchBook, ResearchContract, ResearchDecision
+from optionsbeta.strategy.score import research_tie_break_key, score_bound_research
+from optionsbeta.strategy.types import (
+    ComparisonMarks,
+    ResearchBook,
+    ResearchContract,
+    ResearchDecision,
+)
 
 REAL_UNDERLYING = "AAPL"
 
@@ -63,6 +73,23 @@ class RealFrame:
 
 
 @dataclass(frozen=True, slots=True)
+class ContractCompute:
+    """Independent forecast/pricing result for one option ID."""
+
+    frame: RealFrame
+    request: ForecastRequest
+    forecasts: tuple[Forecast, ...]
+    pricing_batch: PricingBatch | None
+    contract: ResearchContract
+    option_book: ResearchBook
+    underlying_book: ResearchBook
+    abstain_reasons: tuple[str, ...]
+    forecast_published_utc_ns: int | None
+    pricing_published_utc_ns: int | None
+    clock_ok: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RealPipelineCompute:
     frame: RealFrame
     request: ForecastRequest
@@ -76,6 +103,8 @@ class RealPipelineCompute:
     forecast_published_utc_ns: int | None
     pricing_published_utc_ns: int | None
     clock_ok: bool
+    contract_computes: tuple[ContractCompute, ...] = ()
+    # Legacy multi-batch fields retained for callers that inspect them.
     pricing_batches: tuple[PricingBatch, ...] = ()
     contracts: tuple[ResearchContract, ...] = ()
     option_books: tuple[ResearchBook, ...] = ()
@@ -110,6 +139,8 @@ def require_real_frame(
         raise ValueError("option book is not bound to the admitted contract")
     if frame.underlying_book.instrument_id != frame.contract.underlying:
         raise ValueError("underlying book is not bound to the admitted underlying")
+    if frame.request.contract_id is not None and frame.request.contract_id != frame.contract.instrument_id:
+        raise ValueError("forecast request contract_id does not match the admitted contract")
     for candidate in frame.cycle_candidates:
         if candidate.source_kind != frame.source_kind:
             raise ValueError("cycle candidate provenance mismatch")
@@ -124,7 +155,19 @@ def greeks_missing_reasons(frame: RealFrame) -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def compute_real_forecast_pricing(
+def _cycle_frames(frame: RealFrame) -> tuple[RealFrame, ...]:
+    seen: set[str] = set()
+    ordered: list[RealFrame] = []
+    for item in (frame, *frame.cycle_candidates):
+        instrument_id = item.contract.instrument_id
+        if instrument_id in seen:
+            continue
+        seen.add(instrument_id)
+        ordered.append(item)
+    return tuple(ordered)
+
+
+def _compute_one_contract(
     frame: RealFrame,
     *,
     forecasting: ForecastingConfig,
@@ -137,7 +180,7 @@ def compute_real_forecast_pricing(
     now_ns: int,
     now_mono_ns: int,
     clock_domain_id: str,
-) -> RealPipelineCompute:
+) -> ContractCompute:
     checked = require_real_frame(frame)
     request = checked.request.model_copy(update={"mono_ns": now_mono_ns})
     option_book, underlying_book = recompute_books(
@@ -145,7 +188,6 @@ def compute_real_forecast_pricing(
         checked.underlying_book,
         now_ns=now_ns,
     )
-    stages: dict[str, tuple[int, int]] = {}
     clock_ok = clock_is_ok(
         request,
         option_book,
@@ -165,7 +207,6 @@ def compute_real_forecast_pricing(
         observed_iv=checked.observed_iv,
         source_kind=checked.source_kind,
         synthetic=False,
-        cycle_candidates=checked.cycle_candidates,
     )
     missing = list(greeks_missing_reasons(checked))
     if not observational_age_ok(option_book, now_ns=now_ns) or not observational_age_ok(underlying_book, now_ns=now_ns):
@@ -173,24 +214,19 @@ def compute_real_forecast_pricing(
     if not observational_skew_ok(option_book, underlying_book):
         missing.append("paired observational skew exceeds 1 s")
     if checked.observed_iv is None:
-        started = clock.monotonic_ns()
-        ended = clock.monotonic_ns()
-        stages["forecast"] = (started, ended)
-        return RealPipelineCompute(
+        return ContractCompute(
             frame=admitted,
             request=request,
             forecasts=(),
             pricing_batch=None,
             contract=research,
-            kronos=kronos,
-            chronos=chronos,
-            stages_ns=stages,
+            option_book=option_book,
+            underlying_book=underlying_book,
             abstain_reasons=tuple(missing) or ("observed IV is missing",),
             forecast_published_utc_ns=None,
             pricing_published_utc_ns=None,
             clock_ok=clock_ok,
         )
-    started = clock.monotonic_ns()
     try:
         forecasts = worker.process_request(request)
         registry.publish_batch(
@@ -212,25 +248,20 @@ def compute_real_forecast_pricing(
             now_mono_ns=now_mono_ns,
         )
     except (ForecastRejected, PricingRejected, ValueError) as exc:
-        ended = clock.monotonic_ns()
-        stages["forecast"] = (started, ended)
         reasons = tuple(missing) + (str(exc) or "complete operational forecast batch required",)
-        return RealPipelineCompute(
+        return ContractCompute(
             frame=admitted,
             request=request,
             forecasts=(),
             pricing_batch=None,
             contract=research,
-            kronos=kronos,
-            chronos=chronos,
-            stages_ns=stages,
+            option_book=option_book,
+            underlying_book=underlying_book,
             abstain_reasons=reasons,
             forecast_published_utc_ns=None,
             pricing_published_utc_ns=None,
             clock_ok=clock_ok,
         )
-    ended = clock.monotonic_ns()
-    stages["forecast"] = (started, ended)
     published_stamps = [
         item.publication_timestamp_ns
         for item in complete
@@ -249,7 +280,6 @@ def compute_real_forecast_pricing(
         iv_available_ns=option_book.available_ns,
         synthetic=False,
     )
-    started = clock.monotonic_ns()
     try:
         batch = pricing_worker.price_request(
             request,
@@ -259,90 +289,165 @@ def compute_real_forecast_pricing(
             chronos=chronos,
         )
     except (PricingRejected, ForecastRejected, ValueError) as exc:
-        ended = clock.monotonic_ns()
-        stages["pricing"] = (started, ended)
         reasons = tuple(missing) + (str(exc) or "consumable CRR pricing batch required",)
-        return RealPipelineCompute(
+        return ContractCompute(
             frame=admitted,
             request=request,
             forecasts=complete,
             pricing_batch=None,
             contract=research,
-            kronos=kronos,
-            chronos=chronos,
-            stages_ns=stages,
+            option_book=option_book,
+            underlying_book=underlying_book,
             abstain_reasons=reasons,
             forecast_published_utc_ns=forecast_published,
             pricing_published_utc_ns=None,
             clock_ok=clock_ok,
         )
-    ended = clock.monotonic_ns()
-    stages["pricing"] = (started, ended)
     pricing_published = batch.publication_timestamp_ns if batch.publication_timestamp_ns is not None else now_ns
-    batches: list[PricingBatch] = [batch]
-    contracts: list[ResearchContract] = [research]
-    option_books: list[ResearchBook] = [option_book]
-    underlying_books: list[ResearchBook] = [underlying_book]
-    for candidate in checked.cycle_candidates:
-        if candidate.contract.instrument_id == checked.contract.instrument_id:
-            continue
-        if candidate.observed_iv is None:
-            continue
-        cand_option, cand_under = recompute_books(
-            candidate.option_book,
-            candidate.underlying_book,
-            now_ns=now_ns,
-        )
-        if not observational_age_ok(cand_option, now_ns=now_ns) or not observational_age_ok(cand_under, now_ns=now_ns):
-            continue
-        if not observational_skew_ok(cand_option, cand_under):
-            continue
-        # Shared primary request digest: one decision cycle, many contracts.
-        cand_observed = ObservedPricingInputs(
-            cutoff_ns=request.cutoff_ns,
-            underlying_id=request.symbol,
-            contract_id=candidate.contract.instrument_id,
-            spot=cand_under.bid,
-            spot_timestamp_ns=cand_under.source_ns,
-            spot_available_ns=cand_under.available_ns,
-            iv=candidate.observed_iv,
-            iv_timestamp_ns=cand_option.source_ns,
-            iv_available_ns=cand_option.available_ns,
-            synthetic=False,
-        )
-        try:
-            cand_batch = pricing_worker.price_request(
-                request,
-                candidate.contract,
-                observed=cand_observed,
-                kronos=kronos,
-                chronos=chronos,
-            )
-        except (PricingRejected, ForecastRejected, ValueError):
-            continue
-        batches.append(cand_batch)
-        contracts.append(_research_contract(candidate.contract, cutoff_ns=request.cutoff_ns))
-        option_books.append(cand_option)
-        underlying_books.append(cand_under)
-        if cand_batch.publication_timestamp_ns is not None:
-            pricing_published = max(pricing_published, cand_batch.publication_timestamp_ns)
-    return RealPipelineCompute(
+    return ContractCompute(
         frame=admitted,
         request=request,
         forecasts=complete,
         pricing_batch=batch,
         contract=research,
-        kronos=kronos,
-        chronos=chronos,
-        stages_ns=stages,
+        option_book=option_book,
+        underlying_book=underlying_book,
         abstain_reasons=tuple(missing),
         forecast_published_utc_ns=forecast_published,
         pricing_published_utc_ns=pricing_published,
         clock_ok=clock_ok,
-        pricing_batches=tuple(batches),
-        contracts=tuple(contracts),
-        option_books=tuple(option_books),
-        underlying_books=tuple(underlying_books),
+    )
+
+
+def compute_real_forecast_pricing(
+    frame: RealFrame,
+    *,
+    forecasting: ForecastingConfig,
+    pricing: PricingConfig,
+    worker: ForecastWorker,
+    registry: ForecastRegistry,
+    pricing_worker: PricingWorker,
+    fence: ForecastHealthFence,
+    clock: Clock,
+    now_ns: int,
+    now_mono_ns: int,
+    clock_domain_id: str,
+) -> RealPipelineCompute:
+    checked = require_real_frame(frame)
+    stages: dict[str, tuple[int, int]] = {}
+    kronos = worker._kronos is not None
+    chronos = worker._chronos is not None
+    started = clock.monotonic_ns()
+    computes: list[ContractCompute] = []
+    for item in _cycle_frames(checked):
+        computes.append(
+            _compute_one_contract(
+                item,
+                forecasting=forecasting,
+                pricing=pricing,
+                worker=worker,
+                registry=registry,
+                pricing_worker=pricing_worker,
+                fence=fence,
+                clock=clock,
+                now_ns=now_ns,
+                now_mono_ns=now_mono_ns,
+                clock_domain_id=clock_domain_id,
+            )
+        )
+    ended = clock.monotonic_ns()
+    stages["forecast"] = (started, ended)
+    stages["pricing"] = (started, ended)
+    primary = next(
+        (item for item in computes if item.frame.contract.instrument_id == checked.contract.instrument_id),
+        computes[0] if computes else None,
+    )
+    if primary is None:
+        research = _research_contract(checked.contract, cutoff_ns=checked.request.cutoff_ns)
+        return RealPipelineCompute(
+            frame=checked,
+            request=checked.request,
+            forecasts=(),
+            pricing_batch=None,
+            contract=research,
+            kronos=kronos,
+            chronos=chronos,
+            stages_ns=stages,
+            abstain_reasons=("no contract computes produced",),
+            forecast_published_utc_ns=None,
+            pricing_published_utc_ns=None,
+            clock_ok=False,
+        )
+    batches = tuple(item.pricing_batch for item in computes if item.pricing_batch is not None)
+    return RealPipelineCompute(
+        frame=RealFrame(
+            request=primary.request,
+            contract=primary.frame.contract,
+            option_book=primary.option_book,
+            underlying_book=primary.underlying_book,
+            observed_iv=primary.frame.observed_iv,
+            source_kind=checked.source_kind,
+            synthetic=False,
+            cycle_candidates=tuple(
+                item.frame for item in computes if item.frame.contract.instrument_id != primary.frame.contract.instrument_id
+            ),
+        ),
+        request=primary.request,
+        forecasts=primary.forecasts,
+        pricing_batch=primary.pricing_batch,
+        contract=primary.contract,
+        kronos=kronos,
+        chronos=chronos,
+        stages_ns=stages,
+        abstain_reasons=primary.abstain_reasons,
+        forecast_published_utc_ns=primary.forecast_published_utc_ns,
+        pricing_published_utc_ns=primary.pricing_published_utc_ns,
+        clock_ok=primary.clock_ok,
+        contract_computes=tuple(computes),
+        pricing_batches=batches,
+        contracts=tuple(item.contract for item in computes),
+        option_books=tuple(item.option_book for item in computes),
+        underlying_books=tuple(item.underlying_book for item in computes),
+    )
+
+
+def _stale_reasons(
+    computed: ContractCompute,
+    *,
+    now_ns: int,
+    now_mono_ns: int,
+    fees: VerifiedFeeSchedule,
+) -> list[str]:
+    reasons: list[str] = list(computed.abstain_reasons)
+    if computed.forecast_published_utc_ns is not None and now_ns - computed.forecast_published_utc_ns > FRESH_NS:
+        reasons.append("stale forecast publications dropped")
+    if computed.pricing_published_utc_ns is not None and now_ns - computed.pricing_published_utc_ns > FRESH_NS:
+        reasons.append("stale pricing publications dropped")
+    if now_ns - computed.request.cutoff_ns > FRESH_NS or now_mono_ns - computed.request.mono_ns > FRESH_NS:
+        reasons.append("forecast request exceeded the 2 s freshness gate")
+    option_book, underlying_book = recompute_books(
+        computed.option_book,
+        computed.underlying_book,
+        now_ns=now_ns,
+    )
+    if not option_book.observational_fresh or not underlying_book.observational_fresh:
+        reasons.append("current books are not observationally fresh")
+    if fees.synthetic:
+        reasons.append("fixture fee schedule cannot enter real research")
+    return reasons
+
+
+def _marks_for_tie_break(decision: ResearchDecision) -> ComparisonMarks | None:
+    if decision.kind.value != "RESEARCH_PAPER_CANDIDATE" or decision.horizon_seconds is None:
+        return None
+    if decision.instrument_id is None:
+        return None
+    # Tie-break key uses horizon, spread (from book), and instrument_id only.
+    return ComparisonMarks(
+        instrument_id=decision.instrument_id,
+        horizon_seconds=int(decision.horizon_seconds),
+        direct_chronos_observed_mid=Decimal("0"),
+        structural_crr_median_mark=Decimal("0"),
     )
 
 
@@ -363,31 +468,97 @@ def score_real_pipeline(
     now_ns: int,
     now_mono_ns: int,
 ) -> PipelineResult:
+    _ = published
     stages = dict(computed.stages_ns)
-    option_book, underlying_book = recompute_books(
-        computed.frame.option_book,
-        computed.frame.underlying_book,
-        now_ns=now_ns,
+    started = clock.monotonic_ns()
+    contract_computes = computed.contract_computes or (
+        ContractCompute(
+            frame=computed.frame,
+            request=computed.request,
+            forecasts=computed.forecasts,
+            pricing_batch=computed.pricing_batch,
+            contract=computed.contract,
+            option_book=computed.frame.option_book,
+            underlying_book=computed.frame.underlying_book,
+            abstain_reasons=computed.abstain_reasons,
+            forecast_published_utc_ns=computed.forecast_published_utc_ns,
+            pricing_published_utc_ns=computed.pricing_published_utc_ns,
+            clock_ok=computed.clock_ok,
+        ),
     )
-    stale_reasons: list[str] = list(computed.abstain_reasons)
-    if computed.forecast_published_utc_ns is not None and now_ns - computed.forecast_published_utc_ns > FRESH_NS:
-        stale_reasons.append("stale forecast publications dropped")
-    if computed.pricing_published_utc_ns is not None and now_ns - computed.pricing_published_utc_ns > FRESH_NS:
-        stale_reasons.append("stale pricing publications dropped")
-    if now_ns - computed.request.cutoff_ns > FRESH_NS or now_mono_ns - computed.request.mono_ns > FRESH_NS:
-        stale_reasons.append("forecast request exceeded the 2 s freshness gate")
-    if not option_book.observational_fresh or not underlying_book.observational_fresh:
-        stale_reasons.append("current books are not observationally fresh")
-    if fees.synthetic:
-        stale_reasons.append("fixture fee schedule cannot enter real research")
-    if computed.pricing_batch is None or stale_reasons:
-        _ = published
+    chosen: ResearchDecision | None = None
+    chosen_key: tuple[int, object, str] | None = None
+    chosen_compute: ContractCompute | None = None
+    scored_any = False
+    logs: list[str] = []
+    for item in contract_computes:
+        stale = _stale_reasons(item, now_ns=now_ns, now_mono_ns=now_mono_ns, fees=fees)
+        if item.pricing_batch is None or stale:
+            logs.extend(stale or ("consumable CRR pricing batch required",))
+            continue
+        scored_any = True
+        option_book, underlying_book = recompute_books(
+            item.option_book,
+            item.underlying_book,
+            now_ns=now_ns,
+        )
+        decision = score_bound_research(
+            cutoff_ns=item.request.cutoff_ns,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+            request=item.request,
+            forecasts=item.forecasts,
+            pricing_batches=(item.pricing_batch,),
+            contracts=(item.contract,),
+            books=(option_book,),
+            fees=fees,
+            cash=cash,
+            settled_cash=settled_cash,
+            daily_loss=daily_loss,
+            open_positions=open_positions,
+            research_mode="real",
+            chronos_model=forecasting.chronos_model,
+            forecasting=forecasting,
+            pricing=pricing,
+            health=fence,
+            registry=registry,
+            underlying_books=(underlying_book,),
+        )
+        logs.extend(decision.candidate_log or decision.reasons)
+        if decision.kind.value != "RESEARCH_PAPER_CANDIDATE":
+            continue
+        marks = _marks_for_tie_break(decision)
+        if marks is None:
+            continue
+        key = research_tie_break_key(marks, option_book)
+        if chosen is None or (chosen_key is not None and key < chosen_key):
+            chosen = decision
+            chosen_key = key
+            chosen_compute = ContractCompute(
+                frame=item.frame,
+                request=item.request,
+                forecasts=item.forecasts,
+                pricing_batch=item.pricing_batch,
+                contract=item.contract,
+                option_book=option_book,
+                underlying_book=underlying_book,
+                abstain_reasons=item.abstain_reasons,
+                forecast_published_utc_ns=item.forecast_published_utc_ns,
+                pricing_published_utc_ns=item.pricing_published_utc_ns,
+                clock_ok=item.clock_ok,
+            )
+    ended = clock.monotonic_ns()
+    stages["score"] = (started, ended)
+    if chosen is None or chosen_compute is None:
+        # ABSTAIN when gates blocked scoring (stale/fees/missing batch); NO_TRADE when scored with no winner.
+        kind = "NO_TRADE" if scored_any else "ABSTAIN"
         return PipelineResult(
             forecasts=computed.forecasts,
             pricing_batch=computed.pricing_batch,
             decision=ResearchDecision(
-                kind="ABSTAIN",
-                reasons=tuple(stale_reasons) or ("consumable CRR pricing batch required",),
+                kind=kind,
+                reasons=tuple(dict.fromkeys(logs)) or ("no eligible candidate",),
+                candidate_log=tuple(logs),
                 clock_domain_id=computed.request.clock_domain,
             ),
             contract=computed.contract,
@@ -396,49 +567,23 @@ def score_real_pipeline(
             stages_ns=stages,
             forecast_published_utc_ns=computed.forecast_published_utc_ns,
             pricing_published_utc_ns=computed.pricing_published_utc_ns,
+            decision_option_book=computed.frame.option_book,
+            decision_underlying_book=computed.frame.underlying_book,
+            decision_request=computed.request,
         )
-    started = clock.monotonic_ns()
-    pricing_batches = computed.pricing_batches or ((computed.pricing_batch,) if computed.pricing_batch is not None else ())
-    contracts = computed.contracts or (computed.contract,)
-    books = computed.option_books or (option_book,)
-    under_books = computed.underlying_books or (underlying_book,)
-    if option_book.instrument_id == books[0].instrument_id:
-        books = (option_book, *books[1:])
-        under_books = (underlying_book, *under_books[1:])
-    decision = score_bound_research(
-        cutoff_ns=computed.request.cutoff_ns,
-        now_ns=now_ns,
-        now_mono_ns=now_mono_ns,
-        request=computed.request,
-        forecasts=computed.forecasts,
-        pricing_batches=pricing_batches,
-        contracts=contracts,
-        books=books,
-        fees=fees,
-        cash=cash,
-        settled_cash=settled_cash,
-        daily_loss=daily_loss,
-        open_positions=open_positions,
-        research_mode="real",
-        chronos_model=forecasting.chronos_model,
-        forecasting=forecasting,
-        pricing=pricing,
-        health=fence,
-        registry=registry,
-        underlying_books=under_books,
-    )
-    ended = clock.monotonic_ns()
-    stages["score"] = (started, ended)
     return PipelineResult(
-        forecasts=computed.forecasts,
-        pricing_batch=computed.pricing_batch,
-        decision=decision,
-        contract=computed.contract,
+        forecasts=chosen_compute.forecasts,
+        pricing_batch=chosen_compute.pricing_batch,
+        decision=chosen.model_copy(update={"candidate_log": tuple(logs)}),
+        contract=chosen_compute.contract,
         kronos=computed.kronos,
         chronos=computed.chronos,
         stages_ns=stages,
-        forecast_published_utc_ns=computed.forecast_published_utc_ns,
-        pricing_published_utc_ns=computed.pricing_published_utc_ns,
+        forecast_published_utc_ns=chosen_compute.forecast_published_utc_ns,
+        pricing_published_utc_ns=chosen_compute.pricing_published_utc_ns,
+        decision_option_book=chosen_compute.option_book,
+        decision_underlying_book=chosen_compute.underlying_book,
+        decision_request=chosen_compute.request,
     )
 
 

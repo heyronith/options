@@ -1,23 +1,26 @@
-"""No-market-data-retention evaluation. Attestation is not G1 evidence."""
+"""No-market-data-retention evaluation.
+
+Owner attestation under policy amendment 7818703537 is the internal
+authorization basis for narrow no-retention paper/preflight. It is not G1
+evidence and is not independent verification of Webull terms.
+"""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-from optionsbeta.activation.entitlement import (
-    EntitlementMetadataReport,
-    EntitlementProbeRejected,
-    entitlement_report_path_from_env,
-    parse_entitlement_metadata,
-)
-from optionsbeta.activation.review import current_git_head
+from optionsbeta.activation.scope import DATED_SCOPE_ID
 
 RETENTION_NO_MARKET_DATA = "no_market_data_retention"
 RETENTION_PERSISTENT = "persistent_collection"
 ALLOWED_RETENTION_MODES = frozenset({RETENTION_NO_MARKET_DATA, RETENTION_PERSISTENT})
 ATTESTATION_MARKER = "OPTIONSBETA_OWNER_ATTESTATION"
+POLICY_AMENDMENT_ID = "7818703537"
+AUTHORIZATION_BASIS = "owner_confirmed_webull_licensing_processing_retention"
+RECORDED_AS = "owner_attestation_internal_authorization_not_independent_verification"
 
 
 class RetentionRejected(ValueError):
@@ -28,7 +31,12 @@ class RetentionRejected(ValueError):
 class OwnerAttestation:
     path: str
     statement: str
-    recorded_as: str = "owner_attestation_not_g1"
+    policy_amendment: str
+    mode: str
+    scope: str
+    authorization_basis: str
+    expires_utc: datetime
+    recorded_as: str = RECORDED_AS
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +49,7 @@ class PermissionEvaluation:
     attestation: OwnerAttestation | None
     limitation: str
     inspected_paths: tuple[str, ...]
-    entitlement: EntitlementMetadataReport | None = None
+    authorization_basis: str | None = None
 
 
 def retention_mode_from_env() -> str:
@@ -55,7 +63,21 @@ def attestation_path_from_env() -> str:
     return os.environ.get("OPTIONSBETA_OWNER_ATTESTATION_PATH", "").strip()
 
 
-def load_owner_attestation(path: str | Path | None) -> OwnerAttestation | None:
+def _parse_utc(value: str) -> datetime:
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise RetentionRejected("owner attestation expires_utc must include a UTC offset")
+    return parsed.astimezone(timezone.utc)
+
+
+def load_owner_attestation(
+    path: str | Path | None,
+    *,
+    now_utc: datetime | None = None,
+) -> OwnerAttestation | None:
     if path is None or str(path).strip() == "":
         return None
     attestation_path = Path(path)
@@ -65,53 +87,57 @@ def load_owner_attestation(path: str | Path | None) -> OwnerAttestation | None:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if ATTESTATION_MARKER not in lines:
         raise RetentionRejected("owner attestation marker is missing")
-    statement = ""
+    fields: dict[str, str] = {}
     for line in lines:
-        if line.startswith("owner_statement:"):
-            statement = line.split(":", 1)[1].strip()
-    if not statement:
-        raise RetentionRejected("owner attestation statement is missing")
-    return OwnerAttestation(path=str(attestation_path), statement=statement)
-
-
-def _candidate_entitlement_paths() -> tuple[Path, ...]:
-    configured = entitlement_report_path_from_env()
-    paths = []
-    if configured:
-        paths.append(Path(configured))
-    paths.extend(
-        (
-            Path(".local/webull_entitlement.json"),
-            Path(".local/account_entitlement.json"),
-            Path("data/webull_entitlement.json"),
-        )
+        if line == ATTESTATION_MARKER or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise RetentionRejected("owner attestation line is malformed")
+        key, value = line.split(":", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if not key or not value:
+            raise RetentionRejected("owner attestation field is empty")
+        if key in fields:
+            raise RetentionRejected(f"duplicate owner attestation field {key}")
+        fields[key] = value
+    required = (
+        "owner_statement",
+        "policy_amendment",
+        "mode",
+        "scope",
+        "authorization_basis",
+        "expires_utc",
     )
-    return tuple(paths)
-
-
-def load_validated_entitlement(
-    *,
-    path: str | Path | None = None,
-    git_head: str | None = None,
-) -> EntitlementMetadataReport | None:
-    head = git_head if git_head is not None else current_git_head()
-    candidates: list[Path] = []
-    if path is not None and str(path).strip():
-        candidates.append(Path(path))
+    missing = [name for name in required if name not in fields]
+    if missing:
+        raise RetentionRejected("owner attestation is incomplete for policy amendment 7818703537")
+    if fields["policy_amendment"] != POLICY_AMENDMENT_ID:
+        raise RetentionRejected("owner attestation policy amendment mismatch")
+    if fields["mode"] != RETENTION_NO_MARKET_DATA:
+        raise RetentionRejected("owner attestation mode is outside no-market-data-retention")
+    if fields["scope"] != DATED_SCOPE_ID:
+        raise RetentionRejected("owner attestation scope mismatch")
+    if fields["authorization_basis"] != AUTHORIZATION_BASIS:
+        raise RetentionRejected("owner attestation authorization_basis is not admitted")
+    expires = _parse_utc(fields["expires_utc"])
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     else:
-        candidates.extend(_candidate_entitlement_paths())
-    last_error: str | None = None
-    for candidate in candidates:
-        if not candidate.is_file():
-            continue
-        try:
-            return parse_entitlement_metadata(candidate, git_head=head or None)
-        except EntitlementProbeRejected as exc:
-            last_error = str(exc)
-            continue
-    if last_error:
-        raise RetentionRejected(last_error)
-    return None
+        now = now.astimezone(timezone.utc)
+    if now >= expires:
+        raise RetentionRejected("owner attestation is expired")
+    return OwnerAttestation(
+        path=str(attestation_path),
+        statement=fields["owner_statement"],
+        policy_amendment=fields["policy_amendment"],
+        mode=fields["mode"],
+        scope=fields["scope"],
+        authorization_basis=fields["authorization_basis"],
+        expires_utc=expires,
+        recorded_as=RECORDED_AS,
+    )
 
 
 def evaluate_permissions(
@@ -119,62 +145,42 @@ def evaluate_permissions(
     retention_mode: str | None = None,
     g1_ok: bool = False,
     attestation_path: str | None = None,
-    entitlement_path: str | Path | None = None,
     git_head: str | None = None,
-    entitlement: EntitlementMetadataReport | None = None,
 ) -> PermissionEvaluation:
+    _ = git_head
     mode = retention_mode if retention_mode is not None else retention_mode_from_env()
     if mode not in ALLOWED_RETENTION_MODES:
         raise RetentionRejected("unknown retention mode")
     attestation = load_owner_attestation(
         attestation_path if attestation_path is not None else attestation_path_from_env() or None
     )
-    inspected = tuple(str(path) for path in _candidate_entitlement_paths() if path.is_file())
-    report = entitlement
-    if report is None:
-        try:
-            report = load_validated_entitlement(path=entitlement_path, git_head=git_head)
-        except RetentionRejected:
-            report = None
-    processing = bool(report is not None and report.processing_granted)
-    operational = bool(report is not None and report.operational_retention_granted)
-    # Owner attestation is never treated as a processing or retention grant.
-    if attestation is not None and report is not None and report.source == "owner_attestation_not_g1":
+    processing = False
+    operational = False
+    authorization_basis: str | None = None
+    limitation_parts: list[str] = []
+    if mode == RETENTION_NO_MARKET_DATA:
+        if attestation is None:
+            limitation_parts.append(
+                "no-market-data-retention paper/preflight requires owner attestation under "
+                f"policy amendment {POLICY_AMENDMENT_ID}; this is internal authorization, "
+                "not independent verification of Webull terms and not G1 evidence"
+            )
+        else:
+            processing = True
+            operational = True
+            authorization_basis = attestation.authorization_basis
+    if mode == RETENTION_PERSISTENT and not g1_ok:
         processing = False
         operational = False
-    limitation_parts: list[str] = []
-    if report is None:
-        limitation_parts.append(
-            "transient processing permission and minimum durable operational-record permission "
-            "are not independently established: no validated entitlement metadata report was found"
-        )
-    elif report.provider_fields_unavailable:
-        limitation_parts.append(
-            "Webull OpenAPI metadata probe exposed no fields that establish non-display "
-            "processing permission or minimum durable operational-record permission"
-        )
-    else:
-        if not processing:
-            limitation_parts.append(
-                f"non-display processing permission is {report.non_display_processing} "
-                f"from {report.source}"
-            )
-        if not operational:
-            limitation_parts.append(
-                f"minimum durable operational-record permission is {report.operational_record_retention} "
-                f"from {report.source}"
-            )
-    if attestation is not None:
-        limitation_parts.append("owner attestation is recorded as attestation, not accepted G1 evidence")
-    if mode == RETENTION_PERSISTENT and not g1_ok:
         limitation_parts.append("persistent collection remains gated by independently accepted G1 evidence")
-    if mode == RETENTION_NO_MARKET_DATA and (not processing or not operational):
+    if attestation is not None:
         limitation_parts.append(
-            "no-retention mode does not by itself authorize ephemeral use or operational retention"
+            "owner attestation is recorded as internal authorization under amendment "
+            f"{POLICY_AMENDMENT_ID}, not independent verification and not accepted G1 evidence"
         )
-    if inspected and report is None:
+    if mode == RETENTION_NO_MARKET_DATA:
         limitation_parts.append(
-            "found local entitlement files were not treated as verified permissions without validated fields"
+            "G1 remains locked; no quote/bar/forecast-series persistence, raw market logs, or R2"
         )
     limitation = "; ".join(dict.fromkeys(limitation_parts)) if limitation_parts else "permissions established"
     return PermissionEvaluation(
@@ -182,11 +188,11 @@ def evaluate_permissions(
         g1_persistence_unlocked=g1_ok,
         transient_processing_established=processing,
         operational_records_established=operational,
-        entitlement_metadata_found=report is not None or bool(inspected),
+        entitlement_metadata_found=False,
         attestation=attestation,
         limitation=limitation,
-        inspected_paths=inspected if report is None else (report.path,),
-        entitlement=report,
+        inspected_paths=() if attestation is None else (attestation.path,),
+        authorization_basis=authorization_basis,
     )
 
 

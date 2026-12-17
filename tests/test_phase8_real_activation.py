@@ -272,7 +272,11 @@ def test_restart_requires_recovery_latch(tmp_path: Path) -> None:
         assert restarted.loop is not None
         assert restarted.loop.runtime.reconciled is False
         result = restarted.enqueue_frame(gated_real_frame(request_id="gated-restart-1"))
-        assert result.decision.kind.value == "ABSTAIN" or restarted.entry_invalid or restarted.recovery_required
+        assert (
+            result.decision.kind.value in {"ABSTAIN", "NO_TRADE"}
+            or restarted.entry_invalid
+            or restarted.recovery_required
+        )
     finally:
         restarted.close()
 
@@ -334,7 +338,9 @@ def test_readiness_packet_is_no_go_without_fabricating_permissions() -> None:
     assert packet.status == "NO-GO"
     assert packet.retention["attestation_is_g1"] is False
     assert packet.retention["transient_processing_established"] is False
-    assert "G1" in packet.retention["limitation"] or "operational-record" in packet.retention["limitation"]
+    assert packet.retention["independent_verification"] is False
+    assert "7818703537" in packet.retention["limitation"] or "attestation" in packet.retention["limitation"]
+    assert packet.engineering["licensing_entitlement_probe_stopped"] is True
     assert packet.financial_limits["allocated_capital"] == "100.00"
     assert packet.financial_limits["allow_leverage"] is False
     assert "independent activation review is not complete" not in packet.blockers or True

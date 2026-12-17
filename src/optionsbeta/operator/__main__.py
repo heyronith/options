@@ -67,58 +67,13 @@ def _discovery_or_scope(*, require_frozen: bool) -> None:
 
 
 def cmd_entitlement(args: argparse.Namespace) -> None:
-    if not args.authorize_metadata_only:
-        _refuse(
-            "entitlement probe requires --authorize-metadata-only and a per-session "
-            "authorization file with mode entitlement_metadata"
-        )
-    from optionsbeta.activation.entitlement import (
-        entitlement_report_path_from_env,
-        run_metadata_only_probe,
+    _ = args
+    _refuse(
+        "licensing entitlement probes are stopped under policy amendment 7818703537; "
+        "owner attestation is the internal authorization basis for no-market-data-retention "
+        "paper/preflight (not independent verification of Webull terms and not G1 evidence). "
+        "Use operator preflight --authorize-read-only after owner attestation and session auth."
     )
-    from optionsbeta.activation.retention import evaluate_permissions
-
-    try:
-        auth = require_session_authorization(authorization_path_from_env() or None, mode="entitlement_metadata")
-        parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
-    except (AuthorizationRejected, ReviewRejected) as exc:
-        _refuse(str(exc))
-    source = WebullReadOnlySource()
-    try:
-        source.connect(mode="entitlement_metadata")
-        output = Path(entitlement_report_path_from_env() or ".local/webull_entitlement.json")
-        report = run_metadata_only_probe(
-            http_client=source._http_client,
-            session_id=auth.session_id,
-            git_head=current_git_head(),
-            environment=source.environment,
-            output_path=output,
-        )
-        permissions = evaluate_permissions(entitlement=report)
-        print(
-            json.dumps(
-                {
-                    "status": "probed",
-                    "authenticated": source.authenticated,
-                    "probe_kind": "metadata_only",
-                    "report_path": report.path,
-                    "fields_available": list(report.fields_available),
-                    "fields_unavailable": list(report.fields_unavailable),
-                    "transient_processing_established": permissions.transient_processing_established,
-                    "operational_records_established": permissions.operational_records_established,
-                    "limitation": permissions.limitation,
-                    "live_routing": False,
-                    "market_observations": False,
-                },
-                sort_keys=True,
-            )
-        )
-        if not permissions.transient_processing_established or not permissions.operational_records_established:
-            raise SystemExit(1)
-    except Exception as exc:
-        _refuse(str(exc))
-    finally:
-        source.disconnect()
 
 
 def cmd_warmup(args: argparse.Namespace) -> None:
@@ -146,8 +101,13 @@ def cmd_warmup(args: argparse.Namespace) -> None:
 def cmd_preflight(args: argparse.Namespace) -> None:
     if not args.authorize_read_only:
         _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
+    from optionsbeta.activation.full_preflight import run_full_load_preflight, write_full_preflight_json
     from optionsbeta.activation.inputs import inputs_path_from_env, load_verified_inputs
-    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+    from optionsbeta.activation.retention import (
+        attestation_path_from_env,
+        evaluate_permissions,
+        genuine_execution_permitted,
+    )
     from optionsbeta.activation.review import (
         content_digest,
         git_tree_clean,
@@ -187,22 +147,36 @@ def cmd_preflight(args: argparse.Namespace) -> None:
         path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         frozen = freeze_shortlist(path, discovery)
         source.shortlist = frozen.shortlist
-        load_ok = False
-        health_ok = False
+        sample = None
         sample_deadline = time.monotonic() + 30
         while time.monotonic() < sample_deadline:
+            source.require_authorized_session()
             coverage = runtime.measure()
-            if coverage.clock_ok and len(coverage.observational) >= 1:
-                health_ok = True
             candles = runtime.candles("AAPL")
-            if health_ok and len(candles) >= 256:
-                load_ok = True
-                break
+            if coverage.clock_ok and len(coverage.observational) >= 1 and len(candles) >= 256:
+                sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+                if sample is not None and len(sample.request.candles) >= 256:
+                    break
             time.sleep(0.5)
-        if not load_ok or not health_ok:
-            _refuse("preflight load or health checks did not pass")
+        if sample is None:
+            _refuse("preflight did not obtain a 256-context five-contract observation sample")
         config = load_config("config/system.yaml")
-        entitlement = permissions.entitlement
+        forecasting = config.forecasting.model_copy(update={"enabled": True})
+        full = run_full_load_preflight(
+            sample,
+            forecasting=forecasting,
+            pricing=inputs.pricing,
+            fees=inputs.fees,
+            clock=runtime.clock if hasattr(runtime, "clock") else __import__("optionsbeta.core.clock", fromlist=["SystemClock"]).SystemClock(),
+            config=config,
+            shortlist=frozen.shortlist,
+            models_root=Path.cwd(),
+            load_models=True,
+            attestation_path=attestation_path_from_env() or None,
+            git_head=current_git_head(),
+        )
+        if not full.load_ok or not full.health_ok or not full.pipeline_ok or not full.routing_disabled:
+            _refuse("full-load model/price/score preflight did not pass with routing disabled")
         report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
         report = write_preflight_report(
             report_path,
@@ -213,13 +187,15 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                 "load_ok": True,
                 "health_ok": True,
                 "executed_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "shortlist_digest": content_digest({"shortlist": list(frozen.shortlist)}),
+                "shortlist_digest": full.digests["shortlist_digest"],
                 "inputs_digest": content_digest({"path": inputs.source_path, "fee_version": inputs.fees.version}),
-                "entitlement_digest": content_digest({"path": entitlement.path if entitlement else ""}),
+                "attestation_digest": full.digests["attestation_digest"],
                 "tree_clean": git_tree_clean(),
-                "config_digest": content_digest(config.model_dump(mode="json")),
+                "config_digest": full.digests["config_digest"],
             },
         )
+        detail_path = report_path.with_suffix(".full.json")
+        write_full_preflight_json(detail_path, full)
         print(
             json.dumps(
                 {
@@ -228,7 +204,14 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                     "shortlist_count": len(frozen.shortlist),
                     "load_ok": report.load_ok,
                     "health_ok": report.health_ok,
+                    "pipeline_ok": full.pipeline_ok,
+                    "routing_disabled": True,
+                    "context_bars": full.context_bars,
+                    "decision_kind": full.decision_kind,
                     "report_path": report.path,
+                    "full_report_path": str(detail_path),
+                    "authorization_basis": full.authorization_basis,
+                    "policy_amendment": full.policy_amendment,
                     "next_scope_procedure": next_dated_monthly_procedure(),
                     "live_routing": False,
                 },

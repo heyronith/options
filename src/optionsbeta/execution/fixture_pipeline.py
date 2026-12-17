@@ -101,6 +101,10 @@ class PipelineResult:
     stages_ns: dict[str, tuple[int, int]]
     forecast_published_utc_ns: int | None = None
     pricing_published_utc_ns: int | None = None
+    # Winner-bound books/request for multi-contract cycles (real path). Fixture leaves unset.
+    decision_option_book: ResearchBook | None = None
+    decision_underlying_book: ResearchBook | None = None
+    decision_request: ForecastRequest | None = None
 
 
 def fixture_forecasting(base: ForecastingConfig) -> ForecastingConfig:

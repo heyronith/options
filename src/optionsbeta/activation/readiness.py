@@ -107,7 +107,11 @@ def build_readiness_packet(
     if permissions.attestation is not None:
         verified["owner_attestation"] = {
             "recorded_as": permissions.attestation.recorded_as,
+            "policy_amendment": permissions.attestation.policy_amendment,
+            "authorization_basis": permissions.attestation.authorization_basis,
             "path_present": True,
+            "independent_verification": False,
+            "g1_evidence": False,
         }
     if not genuine_execution_permitted(permissions):
         blockers.append(permissions.limitation)
@@ -164,7 +168,6 @@ def build_readiness_packet(
     commands = {
         "readiness": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness",
         "dashboard": "uv run --locked --extra dashboard python -m optionsbeta.operator dashboard",
-        "entitlement": "uv run --locked --extra storage python -m optionsbeta.operator entitlement --authorize-metadata-only",
         "warmup": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup --authorize-read-only",
         "preflight": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator preflight --authorize-read-only",
         "paper": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper",
@@ -184,9 +187,14 @@ def build_readiness_packet(
             "fixture_owner_reuse": True,
             "webull_read_only_path": True,
             "offline_adapter_transport_double": True,
-            "metadata_only_entitlement_probe": True,
+            "owner_attestation_internal_authorization": True,
+            "independent_licensing_verification": False,
+            "licensing_entitlement_probe_stopped": True,
             "five_contract_decision_cycle": True,
+            "per_contract_forecast_pricing": True,
+            "full_load_preflight": True,
             "authenticated_validation_requested": False,
+            "policy_amendment": "7818703537",
         },
         verified=verified,
         prohibited=(
@@ -195,6 +203,7 @@ def build_readiness_packet(
             "real market-data persistence without accepted G1",
             "authenticated Webull access without later per-session authorization",
             "automatic dated-scope expansion",
+            "licensing entitlement probes as rights proof",
         ),
         commands=commands,
         financial_limits={
@@ -222,6 +231,9 @@ def build_readiness_packet(
             "mode": permissions.retention_mode,
             "g1_gates_real_persistence": True,
             "attestation_is_g1": False,
+            "authorization_basis": permissions.authorization_basis,
+            "policy_amendment": "7818703537",
+            "independent_verification": False,
             "transient_processing_established": permissions.transient_processing_established,
             "operational_records_established": permissions.operational_records_established,
             "limitation": permissions.limitation,

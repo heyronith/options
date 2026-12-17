@@ -584,6 +584,8 @@ class WebullReadOnlySource:
         self._iv: dict[str, list[tuple[int, int, Decimal]]] = {}
         self._premium: dict[str, list[tuple[int, int, Decimal]]] = {}
         self._last_quote_stamp: dict[str, int] = {}
+        self._authorized_mode: str | None = None
+        self._authorized_session_id: str | None = None
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
         if self._adapter_source is not None:
@@ -610,23 +612,28 @@ class WebullReadOnlySource:
         except ReviewRejected as exc:
             raise SourceRejected(str(exc)) from exc
         if mode == "entitlement_metadata":
+            # Optional connectivity diagnostic only. Cannot prove licensing rights.
             self._connect_metadata_only()
             self._connected = True
             self.authenticated = True
             self.connect_mode = mode
             return
-        if mode == "paper_session":
-            permissions = evaluate_permissions()
-            if not genuine_execution_permitted(permissions):
-                raise SourceRejected(permissions.limitation)
-        elif mode != "read_only_preflight":
+        if mode not in {"read_only_preflight", "paper_session"}:
             raise SourceRejected("unknown Webull source connect mode")
-        # read_only_preflight investigates market load/health after entitlement is separately established
-        # by the operator procedure; it does not require a paper-execution permission verdict.
-        self._connect_authenticated(require_frozen_shortlist=mode == "paper_session")
+        permissions = evaluate_permissions()
+        if not genuine_execution_permitted(permissions):
+            raise SourceRejected(permissions.limitation)
+        self._connect_authenticated(require_frozen_shortlist=True)
         self._connected = True
         self.authenticated = True
         self.connect_mode = mode
+        self._authorized_mode = mode
+        try:
+            from optionsbeta.activation.authorization import parse_session_authorization
+
+            self._authorized_session_id = parse_session_authorization(self.authorization_path or None).session_id
+        except AuthorizationRejected as exc:
+            raise SourceRejected(str(exc)) from exc
 
     def _connect_metadata_only(self) -> None:
         import os
@@ -844,18 +851,8 @@ class WebullReadOnlySource:
         for snap in others:
             frame = self._frame_from_snapshot(snap, now_ns=now_ns, now_mono_ns=now_mono_ns, coverage=coverage)
             if frame is not None:
-                # Share the primary request identity for one decision cycle.
-                candidates.append(
-                    RealFrame(
-                        request=primary.request,
-                        contract=frame.contract,
-                        option_book=frame.option_book,
-                        underlying_book=frame.underlying_book,
-                        observed_iv=frame.observed_iv,
-                        source_kind=frame.source_kind,
-                        synthetic=False,
-                    )
-                )
+                # Keep contract-specific request/IV/premium histories; do not reuse primary series.
+                candidates.append(frame)
         return RealFrame(
             request=primary.request,
             contract=primary.contract,
@@ -866,6 +863,17 @@ class WebullReadOnlySource:
             synthetic=False,
             cycle_candidates=tuple(candidates),
         )
+
+    def require_authorized_session(self) -> None:
+        if self._authorized_mode is None or self._authorized_session_id is None:
+            return
+        from optionsbeta.activation.authorization import parse_session_authorization
+
+        auth = parse_session_authorization(self.authorization_path or None)
+        if auth.mode != self._authorized_mode:
+            raise SourceRejected("session authorization mode no longer matches the connected source")
+        if auth.session_id != self._authorized_session_id:
+            raise SourceRejected("session authorization identity no longer matches the connected source")
 
     def disconnect(self) -> None:
         if self._adapter_source is not None:
@@ -881,6 +889,8 @@ class WebullReadOnlySource:
         self._connected = False
         self.authenticated = False
         self.connect_mode = None
+        self._authorized_mode = None
+        self._authorized_session_id = None
 
     def connected(self) -> bool:
         if self._runtime_error:

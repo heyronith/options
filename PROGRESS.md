@@ -1,5 +1,55 @@
 # Project progress
 
+## December 17, 2026 — HOLD 7818703537 owner attestation policy amendment and per-contract readiness
+
+**Owner instruction:** Implement the owner-authorized policy amendment and remaining technical corrections in review comment 7818703537. Remove the internal independent licensing-evidence requirement for personal no-market-data-retention paper trading; accept owner confirmation as the internal authorization basis; stop unnecessary licensing investigations; complete contract-specific forecasting/selection/pricing/execution and operational readiness validation; prioritize actual Webull market-data validation over repetitive synthetic testing; preserve accepted components, financial risk limits, and execution safety. Immediate deliverable: functional system ready for its first authorized real-data paper-trading session.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7818703537](https://github.com/heyronith/options/pull/24#issuecomment-7818703537) on prior head `40992aaf4e98063d64ac8edd88752f970c805e40`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review. This is not live-money authorization.
+
+### Policy amendment 7818703537
+
+- Versioned plan: `docs/POLICY_AMENDMENT_7818703537.md`. Owner confirmation is the internal authorization basis for narrow `no_market_data_retention` paper/preflight only.
+- Explicit non-claims: not independent verification of Webull terms; not a manufactured provider grant; not G1; does not waive actual access/rate/auth restrictions; does not authorize persistence, R2, live orders, or PR merge.
+- `evaluate_permissions` establishes transient processing + operational records from a validated owner attestation file (`OPTIONSBETA_OWNER_ATTESTATION_PATH`). Forged entitlement JSON does not unlock.
+- Operator `entitlement` probe is stopped. `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` now requests authenticated full-load preflight after attestation, not licensing probes.
+
+### Per-contract forecast / price / score / OMS
+
+- Cycle candidates keep contract-specific `ForecastRequest` / IV / premium histories (no primary-series reuse).
+- Each shortlist contract is independently Chronos/CRR bound, then scored alone via `score_bound_research`; winners compared with `research_tie_break_key`.
+- OMS / last_frame / exit path bind the winner’s contract and current executable quote; held-contract exit uses that contract’s independent later compute.
+- Session mode/session-id rechecked while connected.
+
+### Full-load preflight
+
+- `run_full_load_preflight` runs model/price/score with routing disabled and writes attestation/config/shortlist/decision digests.
+- Operator `preflight --authorize-read-only` requires owner attestation, 256-context sample, five-contract shortlist, and digest-bound report (+ `.full.json`).
+
+### Author validation
+
+Observed on this working tree before commit. Authenticated Webull access was not performed in this pass.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 563 passed, 14 skipped, 1 warning
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest blockers include missing owner attestation (7818703537),
+# unfrozen shortlist, missing verified inputs, missing session authorization,
+# missing independent review ACCEPT for exact SHA, missing digest-bound preflight.
+# Next bounded request: owner attestation file + authenticated read-only full-load
+# preflight (docs/AUTHORIZED_WEBULL_PREFLIGHT.md). No licensing probes. No orders.
+```
+
+Defaults remain offline/mock; live orders, R2, and real persistence stay off. Financial limits unchanged.
+
 ## December 17, 2026 — HOLD 7816206618 genuine activation path; metadata-only entitlement procedure submitted
 
 **Owner instruction:** Resolve remaining activation requirements in review comment 7816206618. Prioritize the functional real-market-data path and eliminate circular activation dependencies. Prepare an independently authorized, read-only Webull entitlement verification procedure without requiring licensing documents. Complete the genuine five-contract market-data pipeline, session enforcement, and position-management integration. Preserve accepted components. Do not expand architecture or add strategy features. Submit complete offline validation evidence and the exact requirements for authorized Webull preflight.

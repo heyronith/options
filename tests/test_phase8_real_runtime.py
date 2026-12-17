@@ -24,6 +24,7 @@ from optionsbeta.dashboard.api import create_app
 from optionsbeta.dashboard.security import DashboardSecurity
 from optionsbeta.execution.paper_adapter import LiveRoutingForbidden, PaperAdapter
 from optionsbeta.execution.real_owner import RealRuntimeOwner
+from optionsbeta.execution.real_pipeline import RealFrame
 from optionsbeta.execution.real_source import (
     AdapterTransportSource,
     GATED_CONTRACT_ID,
@@ -31,6 +32,7 @@ from optionsbeta.execution.real_source import (
     SourceRejected,
     WebullReadOnlySource,
     gated_aapl_contract,
+    gated_book,
     gated_candles,
     gated_real_frame,
     restamp_gated_frame,
@@ -213,7 +215,7 @@ def test_genuine_owner_uses_operational_provenance_and_stays_closed(tmp_path: Pa
     )
     assert owner._journal_provenance() is Provenance.OPERATIONAL
     assert owner._paper_journal_provenance() is Provenance.OPERATIONAL
-    with pytest.raises(RuntimeError, match="not independently established"):
+    with pytest.raises(RuntimeError, match="owner attestation|7818703537"):
         owner.start()
 
 
@@ -373,7 +375,7 @@ def test_restart_recovers_operational_state_and_halts_unproven_entry(tmp_path: P
         if cash is not None:
             assert restarted.loop.runtime.ledger.cash == cash
         result = restarted.enqueue_frame(gated_real_frame(request_id="after-restart"))
-        assert restarted.recovery_required or result.decision.kind.value == "ABSTAIN"
+        assert restarted.recovery_required or result.decision.kind.value in {"ABSTAIN", "NO_TRADE"}
     finally:
         restarted.close()
 
@@ -426,10 +428,10 @@ def test_no_retention_does_not_persist_market_material(tmp_path: Path) -> None:
 
 
 def test_genuine_no_retention_path_stays_closed_without_permissions(tmp_path: Path) -> None:
-    evaluation = evaluate_permissions(retention_mode="no_market_data_retention")
+    evaluation = evaluate_permissions(retention_mode="no_market_data_retention", attestation_path="")
     assert evaluation.transient_processing_established is False
     assert evaluation.operational_records_established is False
-    assert evaluation.attestation is None or evaluation.attestation.recorded_as == "owner_attestation_not_g1"
+    assert evaluation.attestation is None
     owner = RealRuntimeOwner(
         tmp_path / "closed.sqlite",
         fees=_fees(),
@@ -440,6 +442,52 @@ def test_genuine_no_retention_path_stays_closed_without_permissions(tmp_path: Pa
     )
     with pytest.raises(RuntimeError):
         owner.start()
+
+
+def _write_owner_attestation(path: Path) -> Path:
+    path.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_OWNER_ATTESTATION",
+                "owner_statement: owner confirms applicable Webull licensing/processing/retention permissions for personal no-market-data-retention paper trading; declines document upload",
+                "policy_amendment: 7818703537",
+                "mode: no_market_data_retention",
+                "scope: dated_aapl_monthly_20261218",
+                "authorization_basis: owner_confirmed_webull_licensing_processing_retention",
+                "expires_utc: 2026-12-18T20:00:00Z",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_owner_attestation_authorizes_no_retention_without_entitlement_json(tmp_path: Path) -> None:
+    from optionsbeta.activation.retention import AUTHORIZATION_BASIS, genuine_execution_permitted
+
+    attestation = _write_owner_attestation(tmp_path / "attestation.txt")
+    evaluation = evaluate_permissions(
+        retention_mode="no_market_data_retention",
+        attestation_path=str(attestation),
+    )
+    assert genuine_execution_permitted(evaluation) is True
+    assert evaluation.authorization_basis == AUTHORIZATION_BASIS
+    assert evaluation.attestation is not None
+    assert evaluation.attestation.recorded_as.endswith("not_independent_verification")
+    assert evaluation.g1_persistence_unlocked is False
+    # Forged entitlement-style JSON is not a valid owner attestation and must not unlock.
+    from optionsbeta.activation.retention import RetentionRejected
+
+    forged = tmp_path / "forged_entitlement.json"
+    forged.write_text('{"non_display_processing":"granted","operational_record_retention":"granted"}', encoding="utf-8")
+    with pytest.raises(RetentionRejected):
+        evaluate_permissions(
+            retention_mode="no_market_data_retention",
+            attestation_path=str(forged),
+        )
+    closed = evaluate_permissions(retention_mode="no_market_data_retention", attestation_path="")
+    assert genuine_execution_permitted(closed) is False
 
 
 def test_operator_commands_use_authenticated_owner_ipc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,7 +599,10 @@ def test_dynamic_readiness_drops_satisfied_local_gates(tmp_path: Path, monkeypat
     assert "verified fee, rate, and dividend inputs are missing" not in packet.blockers
     assert "dated AAPL five-contract shortlist is not frozen" not in packet.blockers
     assert packet.go is False
-    assert any("not independently established" in item or "preflight" in item or "authorization" in item for item in packet.blockers)
+    assert any(
+        "attestation" in item or "preflight" in item or "authorization" in item or "7818703537" in item
+        for item in packet.blockers
+    )
 
 
 def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None:
@@ -653,92 +704,223 @@ def test_source_disconnect_fail_closes_pump(tmp_path: Path) -> None:
         owner.close()
 
 
-def test_entitlement_probe_connect_does_not_require_permission_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from optionsbeta.activation.entitlement import write_entitlement_metadata_report
-    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+def test_operator_entitlement_command_is_stopped(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        operator_main(["entitlement", "--authorize-metadata-only"])
+    assert stopped.value.code != 0
+    captured = capsys.readouterr().out
+    assert "7818703537" in captured
+    assert "stopped" in captured.lower() or "attestation" in captured.lower()
+
+
+def test_cycle_candidates_keep_contract_specific_requests() -> None:
+    primary = gated_real_frame()
+    secondary_contract = gated_aapl_contract().model_copy(
+        update={"instrument_id": "AAPL261218C00105000", "option_symbol": "AAPL261218C00105000", "strike": Decimal("105")}
+    )
+    secondary_request = primary.request.model_copy(
+        update={
+            "request_id": "gated-secondary",
+            "contract_id": secondary_contract.instrument_id,
+            "iv_series": tuple(
+                point.model_copy(update={"contract_id": secondary_contract.instrument_id})
+                for point in primary.request.iv_series
+            ),
+            "premium_series": tuple(
+                point.model_copy(update={"contract_id": secondary_contract.instrument_id})
+                for point in primary.request.premium_series
+            ),
+        }
+    )
+    secondary = RealFrame(
+        request=secondary_request,
+        contract=secondary_contract,
+        option_book=gated_book(
+            instrument_id=secondary_contract.instrument_id,
+            available_ns=primary.request.cutoff_ns,
+            bid="0.02",
+            ask="0.03",
+        ),
+        underlying_book=primary.underlying_book,
+        observed_iv=Decimal("0.06"),
+        source_kind="gated_test_double",
+        synthetic=False,
+    )
+    cycle = RealFrame(
+        request=primary.request,
+        contract=primary.contract,
+        option_book=primary.option_book,
+        underlying_book=primary.underlying_book,
+        observed_iv=primary.observed_iv,
+        source_kind=primary.source_kind,
+        synthetic=False,
+        cycle_candidates=(secondary,),
+    )
+    assert cycle.request.contract_id == primary.contract.instrument_id
+    assert cycle.cycle_candidates[0].request.contract_id == secondary_contract.instrument_id
+    assert cycle.cycle_candidates[0].request.contract_id != cycle.request.contract_id
+
+
+def test_score_real_pipeline_routes_nonprimary_winner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from optionsbeta.execution.real_pipeline import ContractCompute, RealPipelineCompute, score_real_pipeline
+    from optionsbeta.intelligence.forecast_registry import ForecastRegistry
+    from optionsbeta.intelligence.health import ForecastHealthFence
+    from optionsbeta.pricing.registry import PricingRegistry
+    from optionsbeta.strategy.types import DecisionKind, ResearchDecision
+
+    primary = gated_real_frame()
+    secondary_contract = gated_aapl_contract().model_copy(
+        update={"instrument_id": "AAPL261218C00105000", "option_symbol": "AAPL261218C00105000", "strike": Decimal("105")}
+    )
+    secondary_book = gated_book(
+        instrument_id=secondary_contract.instrument_id,
+        available_ns=primary.request.cutoff_ns,
+        bid="0.02",
+        ask="0.03",
+    )
+    secondary_request = primary.request.model_copy(
+        update={"request_id": "gated-secondary", "contract_id": secondary_contract.instrument_id}
+    )
+    secondary_frame = RealFrame(
+        request=secondary_request,
+        contract=secondary_contract,
+        option_book=secondary_book,
+        underlying_book=primary.underlying_book,
+        observed_iv=Decimal("0.06"),
+        source_kind="gated_test_double",
+        synthetic=False,
+    )
+    primary_research = _research_contract(primary.contract, cutoff_ns=primary.request.cutoff_ns)
+    secondary_research = _research_contract(secondary_contract, cutoff_ns=secondary_request.cutoff_ns)
+
+    def _fake_score(**kwargs):
+        request = kwargs["request"]
+        contract = kwargs["contracts"][0]
+        if contract.instrument_id == secondary_contract.instrument_id:
+            return ResearchDecision(
+                kind=DecisionKind.RESEARCH_PAPER_CANDIDATE,
+                instrument_id=contract.instrument_id,
+                horizon_seconds=30,
+                buy_limit=Decimal("0.03"),
+                quantity=1,
+                all_in_reserve=Decimal("3.01"),
+                clock_domain_id=request.clock_domain,
+            )
+        return ResearchDecision(kind=DecisionKind.NO_TRADE, reasons=("primary loses",), clock_domain_id=request.clock_domain)
+
+    monkeypatch.setattr("optionsbeta.execution.real_pipeline.score_bound_research", _fake_score)
+    computed = RealPipelineCompute(
+        frame=RealFrame(
+            request=primary.request,
+            contract=primary.contract,
+            option_book=primary.option_book,
+            underlying_book=primary.underlying_book,
+            observed_iv=primary.observed_iv,
+            source_kind=primary.source_kind,
+            synthetic=False,
+            cycle_candidates=(secondary_frame,),
+        ),
+        request=primary.request,
+        forecasts=(),
+        pricing_batch=object(),  # type: ignore[arg-type]
+        contract=primary_research,
+        kronos=False,
+        chronos=False,
+        stages_ns={},
+        abstain_reasons=(),
+        forecast_published_utc_ns=primary.request.cutoff_ns,
+        pricing_published_utc_ns=primary.request.cutoff_ns,
+        clock_ok=True,
+        contract_computes=(
+            ContractCompute(
+                frame=primary,
+                request=primary.request,
+                forecasts=(object(),),  # type: ignore[arg-type]
+                pricing_batch=object(),  # type: ignore[arg-type]
+                contract=primary_research,
+                option_book=primary.option_book,
+                underlying_book=primary.underlying_book,
+                abstain_reasons=(),
+                forecast_published_utc_ns=primary.request.cutoff_ns,
+                pricing_published_utc_ns=primary.request.cutoff_ns,
+                clock_ok=True,
+            ),
+            ContractCompute(
+                frame=secondary_frame,
+                request=secondary_request,
+                forecasts=(object(),),  # type: ignore[arg-type]
+                pricing_batch=object(),  # type: ignore[arg-type]
+                contract=secondary_research,
+                option_book=secondary_book,
+                underlying_book=primary.underlying_book,
+                abstain_reasons=(),
+                forecast_published_utc_ns=primary.request.cutoff_ns,
+                pricing_published_utc_ns=primary.request.cutoff_ns,
+                clock_ok=True,
+            ),
+        ),
+    )
+    result = score_real_pipeline(
+        computed,
+        forecasting=load_config("config/system.yaml").forecasting,
+        pricing=_pricing(),
+        registry=ForecastRegistry(),
+        published=PricingRegistry(),
+        fence=ForecastHealthFence(),
+        clock=ReplayClock(primary.request.cutoff_ns),
+        fees=_fees(),
+        cash=Decimal("100"),
+        settled_cash=Decimal("100"),
+        daily_loss=Decimal("0"),
+        open_positions=0,
+        now_ns=primary.request.cutoff_ns,
+        now_mono_ns=0,
+    )
+    assert result.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE
+    assert result.contract.instrument_id == secondary_contract.instrument_id
+    assert result.decision_option_book is not None
+    assert result.decision_option_book.instrument_id == secondary_contract.instrument_id
+    assert result.decision_request is not None
+    assert result.decision_request.contract_id == secondary_contract.instrument_id
+
+
+def test_full_load_preflight_offline_digest_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from optionsbeta.activation.full_preflight import run_full_load_preflight
     from optionsbeta.activation.review import current_git_head
 
-    head = current_git_head()
-    review = tmp_path / "review.txt"
-    review.write_text(
-        "\n".join(
-            [
-                "OPTIONSBETA_ACTIVATION_REVIEW",
-                f"git_head: {head}",
-                "status: ACCEPT",
-                "reviewer: independent-reviewer",
-                "reviewed_utc: 2026-12-17T16:00:00Z",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
+    attestation = _write_owner_attestation(tmp_path / "attestation.txt")
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", str(attestation))
+    frame = gated_real_frame()
+    # Expand candles to configured context by repeating last bar identity is rejected;
+    # use existing gated count and require load_ok only when enough bars exist.
+    config = load_config("config/system.yaml")
+    forecasting = config.forecasting.model_copy(update={"enabled": True, "context_bars": len(frame.request.candles)})
+    result = run_full_load_preflight(
+        frame,
+        forecasting=forecasting,
+        pricing=_pricing(),
+        fees=_fees(),
+        clock=ReplayClock(frame.request.cutoff_ns),
+        config=config,
+        shortlist=(
+            "AAPL261218C00100000",
+            "AAPL261218C00105000",
+            "AAPL261218P00100000",
+            "AAPL261218P00095000",
+            "AAPL261218C00110000",
+        ),
+        models_root=Path(__file__).resolve().parents[1],
+        load_models=False,
+        attestation_path=str(attestation),
+        git_head=current_git_head(),
     )
-    auth = tmp_path / "auth.txt"
-    auth.write_text(
-        "\n".join(
-            [
-                "OPTIONSBETA_SESSION_AUTHORIZATION",
-                "session_id: entitlement-1",
-                "mode: entitlement_metadata",
-                "scope: dated_aapl_monthly_20261218",
-                "expires_utc: 2026-12-18T20:00:00Z",
-                "owner_statement: metadata-only entitlement probe authorized",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", str(review))
-    source = WebullReadOnlySource(authorization_path=str(auth), http_client=object())
-    # Injected offline path: entitlement connect must not demand genuine_execution_permitted.
-    source._connect_metadata_only = lambda: None  # type: ignore[method-assign]
-    source.connect(mode="entitlement_metadata")
-    assert source.authenticated is True
-    assert source.connect_mode == "entitlement_metadata"
-    with pytest.raises(SourceRejected, match="metadata-only"):
-        source.sample(now_ns=1, now_mono_ns=1)
-    unavailable = write_entitlement_metadata_report(
-        tmp_path / "entitlement.json",
-        {
-            "source": "webull_openapi_metadata_probe",
-            "captured_utc": "2026-12-17T18:00:00Z",
-            "account_environment": "production",
-            "products": ["unavailable"],
-            "feeds": ["unavailable"],
-            "feed_entitlement": "unavailable",
-            "non_display_processing": "unavailable",
-            "operational_record_retention": "unavailable",
-            "market_data_persistence": "denied",
-            "fields_available": ["token_check_enabled"],
-            "fields_unavailable": ["non_display_processing_right"],
-            "session_id": "entitlement-1",
-            "git_head": head,
-        },
-    )
-    evaluation = evaluate_permissions(entitlement=unavailable)
-    assert evaluation.transient_processing_established is False
-    assert evaluation.operational_records_established is False
-    assert "exposed no fields" in evaluation.limitation
-    granted = write_entitlement_metadata_report(
-        tmp_path / "granted.json",
-        {
-            "source": "local_validated_account_metadata",
-            "captured_utc": "2026-12-17T18:00:00Z",
-            "account_environment": "production",
-            "products": ["OPRA Real-Time Non-Display"],
-            "feeds": ["OpenAPI REST"],
-            "feed_entitlement": "granted",
-            "non_display_processing": "granted",
-            "operational_record_retention": "granted",
-            "market_data_persistence": "denied",
-            "fields_available": ["non_display_processing", "operational_record_retention"],
-            "fields_unavailable": [],
-            "session_id": "entitlement-1",
-            "git_head": head,
-        },
-    )
-    unlocked = evaluate_permissions(entitlement=granted, retention_mode="no_market_data_retention")
-    assert genuine_execution_permitted(unlocked) is True
+    assert result.routing_disabled is True
+    assert result.live_routing is False
+    assert result.pipeline_ok is True
+    assert result.load_ok is True
+    assert result.digests["attestation_digest"]
+    assert result.authorization_basis is not None
+    assert result.policy_amendment == "7818703537"
 
 
 def test_provenance_mismatch_and_shortlist_rejection(tmp_path: Path) -> None:
@@ -927,7 +1109,7 @@ def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> Non
             "executed_utc": "2026-12-17T18:00:00Z",
             "shortlist_digest": "abc",
             "inputs_digest": "def",
-            "entitlement_digest": "ghi",
+            "attestation_digest": "ghi",
             "tree_clean": True,
             "config_digest": "jkl",
         },

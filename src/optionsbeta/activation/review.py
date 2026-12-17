@@ -39,7 +39,8 @@ class PreflightReport:
     path: str
     shortlist_digest: str = ""
     inputs_digest: str = ""
-    entitlement_digest: str = ""
+    attestation_digest: str = ""
+    entitlement_digest: str = ""  # legacy alias; prefer attestation_digest
     tree_clean: bool = False
     config_digest: str = ""
 
@@ -153,10 +154,12 @@ def write_preflight_report(path: Path, fields: Mapping[str, object]) -> Prefligh
         "executed_utc",
         "shortlist_digest",
         "inputs_digest",
-        "entitlement_digest",
         "tree_clean",
         "config_digest",
     )
+    # attestation_digest is preferred; entitlement_digest remains a legacy write alias.
+    if "attestation_digest" not in fields and "entitlement_digest" not in fields:
+        raise ReviewRejected("preflight report fields are incomplete")
     missing = [name for name in required if name not in fields]
     if missing:
         raise ReviewRejected("preflight report fields are incomplete")
@@ -169,6 +172,8 @@ def write_preflight_report(path: Path, fields: Mapping[str, object]) -> Prefligh
         else:
             text = str(value)
         lines.append(f"{key}: {text}")
+    attestation = str(fields.get("attestation_digest") or fields.get("entitlement_digest") or "")
+    lines.append(f"attestation_digest: {attestation}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return parse_preflight_report(path, git_head=str(fields["git_head"]), scope=str(fields["scope"]))
 
@@ -186,13 +191,13 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         "executed_utc",
         "shortlist_digest",
         "inputs_digest",
-        "entitlement_digest",
         "tree_clean",
         "config_digest",
     )
     missing = [name for name in required if name not in fields]
     if missing:
         raise ReviewRejected("preflight report is incomplete")
+    attestation = fields.get("attestation_digest") or fields.get("entitlement_digest") or ""
     if fields["git_head"] != git_head:
         raise ReviewRejected("preflight report git head does not match the current SHA")
     if fields["scope"] != scope:
@@ -201,7 +206,7 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         raise ReviewRejected("preflight load or health checks did not pass")
     if fields["tree_clean"].lower() != "true":
         raise ReviewRejected("preflight requires a clean git tree")
-    if not fields["shortlist_digest"] or not fields["inputs_digest"] or not fields["entitlement_digest"]:
+    if not fields["shortlist_digest"] or not fields["inputs_digest"] or not attestation:
         raise ReviewRejected("preflight digests are incomplete")
     if not fields["config_digest"]:
         raise ReviewRejected("preflight config digest is missing")
@@ -215,7 +220,8 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         path=str(path),
         shortlist_digest=fields["shortlist_digest"],
         inputs_digest=fields["inputs_digest"],
-        entitlement_digest=fields["entitlement_digest"],
+        attestation_digest=attestation,
+        entitlement_digest=attestation,
         tree_clean=True,
         config_digest=fields["config_digest"],
     )

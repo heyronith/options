@@ -1276,9 +1276,19 @@ class FixtureRuntimeOwner:
             now_ns=score_now,
             now_mono_ns=score_mono,
         )
+        decision_option = (
+            result.decision_option_book
+            if result.decision_option_book is not None
+            else computed.frame.option_book
+        )
+        decision_underlying = (
+            result.decision_underlying_book
+            if result.decision_underlying_book is not None
+            else computed.frame.underlying_book
+        )
         option, underlying = recompute_books(
-            computed.frame.option_book,
-            computed.frame.underlying_book,
+            decision_option,
+            decision_underlying,
             now_ns=score_now,
         )
         score_clock = ClockSample(
@@ -1328,8 +1338,28 @@ class FixtureRuntimeOwner:
             self.last_frame is None
             or self._quote_key(self.last_frame)
             <= self._quote_key(self._clone_frame(frame, option_book=option, underlying_book=underlying))
+            or (
+                result.contract.instrument_id != frame.contract.instrument_id
+                and result.decision_option_book is not None
+            )
         ):
-            self.last_frame = self._clone_frame(frame, option_book=option, underlying_book=underlying)
+            # Bind OMS to the scored winner's contract and current executable quote.
+            winner_frame = frame
+            if (
+                result.contract.instrument_id != frame.contract.instrument_id
+                and hasattr(frame, "cycle_candidates")
+            ):
+                for candidate in getattr(frame, "cycle_candidates", ()):
+                    if candidate.contract.instrument_id == result.contract.instrument_id:
+                        winner_frame = candidate
+                        break
+            decision_request = result.decision_request
+            self.last_frame = self._clone_frame(
+                winner_frame,
+                option_book=option,
+                underlying_book=underlying,
+                request=decision_request if decision_request is not None else winner_frame.request,
+            )
             loop.last_book = option
         admit_clock = self.sample_clock()
         admit_now = max(admit_clock.utc_ns, admitted.request.cutoff_ns)

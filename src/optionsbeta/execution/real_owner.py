@@ -95,6 +95,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._entry_score: dict[str, object] | None = None
         self._last_scored_request = None
         self._last_scored_frame: RealFrame | None = None
+        self._last_contract_computes: tuple = ()
         self._pending_source_fault: str | None = None
 
     def start(self, *, timeout_s: float = 10.0) -> None:
@@ -140,9 +141,37 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         return real_pricing(self.config.pricing)
 
     def _score_pipeline(self, computed, **kwargs):
-        self._last_scored_request = computed.request
-        self._last_scored_frame = computed.frame
-        return score_real_pipeline(computed, **kwargs)
+        self._last_contract_computes = getattr(computed, "contract_computes", ()) or ()
+        result = score_real_pipeline(computed, **kwargs)
+        # Bind exit/OMS follow-up to the cycle winner, not an automatic primary.
+        if result.decision_request is not None:
+            self._last_scored_request = result.decision_request
+        else:
+            self._last_scored_request = computed.request
+        winner_frame = computed.frame
+        if result.contract.instrument_id != computed.frame.contract.instrument_id:
+            for item in self._last_contract_computes:
+                if item.contract.instrument_id == result.contract.instrument_id:
+                    winner_frame = item.frame
+                    break
+            else:
+                for item in computed.frame.cycle_candidates:
+                    if item.contract.instrument_id == result.contract.instrument_id:
+                        winner_frame = item
+                        break
+        elif result.decision_option_book is not None and result.decision_underlying_book is not None:
+            winner_frame = RealFrame(
+                request=result.decision_request or computed.request,
+                contract=computed.frame.contract,
+                option_book=result.decision_option_book,
+                underlying_book=result.decision_underlying_book,
+                observed_iv=computed.frame.observed_iv,
+                source_kind=computed.frame.source_kind,
+                synthetic=False,
+                cycle_candidates=computed.frame.cycle_candidates,
+            )
+        self._last_scored_frame = winner_frame
+        return result
 
     def _journal_provenance(self) -> Provenance:
         if self.provenance_mode == GATED_SOURCE:
@@ -365,20 +394,45 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         ):
             runtime.forecast_exit_evidence = "missing_later_complete_batch"
             return
+        held_compute = None
+        for item in self._last_contract_computes:
+            if item.contract.instrument_id == held_id and item.pricing_batch is not None and item.forecasts:
+                held_compute = item
+                break
         held_frame = scored_frame
-        if scored_frame.contract.instrument_id != held_id:
-            for item in scored_frame.cycle_candidates:
-                if item.contract.instrument_id == held_id:
-                    held_frame = item
-                    break
+        if held_compute is not None:
+            held_frame = held_compute.frame
+            later_request = held_compute.request
+            later_forecasts = held_compute.forecasts
+            later_pricing_batch = held_compute.pricing_batch
+            later_forecast_published = held_compute.forecast_published_utc_ns
+            later_pricing_published = held_compute.pricing_published_utc_ns
+            if later_forecast_published is None or later_pricing_published is None:
+                runtime.forecast_exit_evidence = "missing_later_complete_batch"
+                return
+            publication = max(later_forecast_published, later_pricing_published)
+            if not (entry_publication < later_request.cutoff_ns <= publication <= clock.utc_ns):
+                runtime.forecast_exit_evidence = "missing_later_complete_batch"
+                return
+        else:
+            if scored_frame.contract.instrument_id != held_id:
+                for item in scored_frame.cycle_candidates:
+                    if item.contract.instrument_id == held_id:
+                        held_frame = item
+                        break
+            later_forecasts = result.forecasts
+            later_pricing_batch = result.pricing_batch
+            if result.contract.instrument_id != held_id:
+                runtime.forecast_exit_evidence = "missing_later_complete_batch"
+                return
         pair = _position_pair(held_frame)
         research_contract = entry["contract"]
         if getattr(research_contract, "instrument_id", None) != held_id:
             research_contract = result.contract if result.contract.instrument_id == held_id else research_contract
         still_clears = _forecast_still_clears(
             later_request=later_request,
-            later_forecasts=result.forecasts,
-            later_pricing_batch=result.pricing_batch,
+            later_forecasts=later_forecasts,
+            later_pricing_batch=later_pricing_batch,
             later_health=self._fence,
             later_registry=self._registry,
             research_contract=research_contract,
@@ -468,6 +522,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                     from optionsbeta.activation.authorization import authorization_path_from_env
 
                     parse_session_authorization(authorization_path_from_env() or None)
+                    if hasattr(source, "require_authorized_session"):
+                        source.require_authorized_session()
                 if hasattr(source, "held_instrument_id") and self.loop is not None:
                     held = None
                     for instrument_id, position in self.loop.runtime.positions.positions.items():
