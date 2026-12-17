@@ -20,7 +20,7 @@ from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.publish_worker import seal_and_publish_partitioned
 from optionsbeta.storage.records import StoredDecisionFrame, StoredRecord
-from optionsbeta.storage.rights import Provenance, RightsFence
+from optionsbeta.storage.rights import Provenance, RightsFence, Sink
 from optionsbeta.storage.writer_authority import hold_writer
 
 _CAPTURE_BOUND = 256
@@ -184,12 +184,25 @@ class ProductionCapture:
                 if isinstance(record, PendingCapture)
                 else record.provenance.value
             )
+            request_ns = (
+                record.material.get("request_ns")
+                if isinstance(record, PendingCapture)
+                else getattr(record, "request_ns", None)
+            )
+            if record.dataset == "candles":
+                feed = "underlying M1 candles"
+            elif request_ns is not None:
+                feed = "OpenAPI REST"
+            else:
+                feed = "OpenAPI stream"
             payload = {
                 "symbol": symbol,
                 "sequence": sequence,
                 "reason": "dropped_gap",
                 "provenance": provenance,
                 "dataset": record.dataset,
+                "session_date": record.session_date,
+                "feed": feed,
             }
             if len(self._pending_gaps) >= _CAPTURE_BOUND:
                 self.stats.gap_loss_watermark += 1
@@ -244,14 +257,26 @@ class ProductionCapture:
         path = Path(self._publisher.root) / "journal" / "capture_gaps.jsonl"
         rows = list(self._pending_gaps)
         if self.stats.gap_loss_watermark:
+            provenances = tuple(
+                sorted({str(row.get("provenance")) for row in rows if row.get("provenance")})
+            )
             rows.append(
                 {
                     "reason": "gap_loss_watermark",
                     "lost": self.stats.gap_loss_watermark,
-                    "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+                    "provenance": provenances[0] if len(provenances) == 1 else Provenance.UNKNOWN.value,
                 }
             )
         rows = rows[-_CAPTURE_BOUND:]
+        if any(str(row.get("provenance")) == Provenance.REAL.value for row in rows):
+            sample = next(row for row in rows if str(row.get("provenance")) == Provenance.REAL.value)
+            self._fence.allow_persist(
+                Provenance.REAL,
+                Sink.DERIVED,
+                session_date=str(sample.get("session_date") or ""),
+                dataset=str(sample.get("dataset") or "underlying_quotes"),
+                feed=str(sample.get("feed") or ""),
+            )
         with hold_writer(self._publisher.root):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("w", encoding="utf-8") as handle:
