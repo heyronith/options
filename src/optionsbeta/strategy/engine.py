@@ -867,7 +867,7 @@ def _forecast_still_clears(
     decision = score_bound_research(
         cutoff_ns=later_request.cutoff_ns,
         now_ns=pair.book.available_ns,
-        now_mono_ns=later_request.mono_ns,
+        now_mono_ns=now_mono_ns,
         request=later_request,
         forecasts=later_forecasts,
         pricing_batches=(later_pricing_batch,),

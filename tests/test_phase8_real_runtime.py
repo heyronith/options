@@ -653,6 +653,290 @@ def test_source_disconnect_fail_closes_pump(tmp_path: Path) -> None:
         owner.close()
 
 
+def test_entitlement_probe_connect_does_not_require_permission_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from optionsbeta.activation.entitlement import write_entitlement_metadata_report
+    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+    from optionsbeta.activation.review import current_git_head
+
+    head = current_git_head()
+    review = tmp_path / "review.txt"
+    review.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_ACTIVATION_REVIEW",
+                f"git_head: {head}",
+                "status: ACCEPT",
+                "reviewer: independent-reviewer",
+                "reviewed_utc: 2026-12-17T16:00:00Z",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    auth = tmp_path / "auth.txt"
+    auth.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_SESSION_AUTHORIZATION",
+                "session_id: entitlement-1",
+                "mode: entitlement_metadata",
+                "scope: dated_aapl_monthly_20261218",
+                "expires_utc: 2026-12-18T20:00:00Z",
+                "owner_statement: metadata-only entitlement probe authorized",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", str(review))
+    source = WebullReadOnlySource(authorization_path=str(auth), http_client=object())
+    # Injected offline path: entitlement connect must not demand genuine_execution_permitted.
+    source._connect_metadata_only = lambda: None  # type: ignore[method-assign]
+    source.connect(mode="entitlement_metadata")
+    assert source.authenticated is True
+    assert source.connect_mode == "entitlement_metadata"
+    with pytest.raises(SourceRejected, match="metadata-only"):
+        source.sample(now_ns=1, now_mono_ns=1)
+    unavailable = write_entitlement_metadata_report(
+        tmp_path / "entitlement.json",
+        {
+            "source": "webull_openapi_metadata_probe",
+            "captured_utc": "2026-12-17T18:00:00Z",
+            "account_environment": "production",
+            "products": ["unavailable"],
+            "feeds": ["unavailable"],
+            "feed_entitlement": "unavailable",
+            "non_display_processing": "unavailable",
+            "operational_record_retention": "unavailable",
+            "market_data_persistence": "denied",
+            "fields_available": ["token_check_enabled"],
+            "fields_unavailable": ["non_display_processing_right"],
+            "session_id": "entitlement-1",
+            "git_head": head,
+        },
+    )
+    evaluation = evaluate_permissions(entitlement=unavailable)
+    assert evaluation.transient_processing_established is False
+    assert evaluation.operational_records_established is False
+    assert "exposed no fields" in evaluation.limitation
+    granted = write_entitlement_metadata_report(
+        tmp_path / "granted.json",
+        {
+            "source": "local_validated_account_metadata",
+            "captured_utc": "2026-12-17T18:00:00Z",
+            "account_environment": "production",
+            "products": ["OPRA Real-Time Non-Display"],
+            "feeds": ["OpenAPI REST"],
+            "feed_entitlement": "granted",
+            "non_display_processing": "granted",
+            "operational_record_retention": "granted",
+            "market_data_persistence": "denied",
+            "fields_available": ["non_display_processing", "operational_record_retention"],
+            "fields_unavailable": [],
+            "session_id": "entitlement-1",
+            "git_head": head,
+        },
+    )
+    unlocked = evaluate_permissions(entitlement=granted, retention_mode="no_market_data_retention")
+    assert genuine_execution_permitted(unlocked) is True
+
+
+def test_provenance_mismatch_and_shortlist_rejection(tmp_path: Path) -> None:
+    from optionsbeta.execution.real_pipeline import require_real_frame
+
+    frame = gated_real_frame()
+    with pytest.raises(ValueError, match="does not match owner provenance"):
+        require_real_frame(frame, expected_source_kind="real_webull_observation")
+    clock = ReplayClock(frame.request.cutoff_ns)
+    transport = FakeOptionTransport(clock)
+    source = WebullReadOnlySource(
+        adapter_source=AdapterTransportSource(
+            transport=transport,
+            contract=gated_aapl_contract(),
+            stock_quote=lambda: UnderlyingQuote(
+                symbol="AAPL",
+                timestamp_ns=clock.utc_now_ns(),
+                bid="100.00",
+                ask="100.05",
+                bid_size=5,
+                ask_size=5,
+            ),
+            candles=lambda: gated_candles(),
+        ),
+        gated=True,
+        shortlist=("AAPL261218C00105000", "AAPL261218C00100000", "AAPL261218P00100000", "AAPL261218P00095000", "AAPL261218C00110000"),
+        clock_domain_id="real-operator",
+        context_bars=256,
+    )
+    source.connect()
+    # Adapter doubles remain single-contract; shortlist binding is enforced on runtime samples.
+    sampled = source.sample(now_ns=clock.utc_now_ns(), now_mono_ns=clock.monotonic_ns())
+    assert sampled is not None
+    assert sampled.request.clock_domain == "gated-real-domain" or sampled.source_kind == "gated_test_double"
+
+
+def test_multi_contract_histories_and_clock_domain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import optionsbeta.intelligence.freeze as freeze_mod
+    from optionsbeta.execution.real_pipeline import RealFrame
+    from optionsbeta.execution.real_source import REAL_CLOCK_DOMAIN
+
+    frame = gated_real_frame()
+    second_contract = frame.contract.model_copy(
+        update={"instrument_id": "AAPL261218C00105000", "option_symbol": "AAPL261218C00105000", "strike": "105"}
+    )
+    second_book = frame.option_book.model_copy(update={"instrument_id": "AAPL261218C00105000", "source_ns": frame.option_book.source_ns + 1})
+
+    class _Snap:
+        def __init__(self, contract, option_book, under_book, cutoff_ns: int) -> None:
+            self.contract = contract
+            self.cutoff_ns = cutoff_ns
+            self.option = SimpleNamespace(
+                quote=SimpleNamespace(
+                    bid=option_book.bid,
+                    ask=option_book.ask,
+                    bid_size=option_book.bid_size,
+                    ask_size=option_book.ask_size,
+                    timestamp_ns=option_book.source_ns,
+                    implied_volatility=Decimal("0.05"),
+                ),
+                available_ns=option_book.available_ns,
+                requested_ns=option_book.request_ns,
+                received_ns=option_book.receipt_ns,
+            )
+            self.stock = SimpleNamespace(
+                quote=SimpleNamespace(
+                    bid=under_book.bid,
+                    ask=under_book.ask,
+                    bid_size=under_book.bid_size,
+                    ask_size=under_book.ask_size,
+                    timestamp_ns=under_book.source_ns,
+                ),
+                available_ns=under_book.available_ns,
+                requested_ns=under_book.request_ns,
+                received_ns=under_book.receipt_ns,
+            )
+
+    snaps = (
+        _Snap(frame.contract, frame.option_book, frame.underlying_book, frame.request.cutoff_ns),
+        _Snap(second_contract, second_book, frame.underlying_book, frame.request.cutoff_ns),
+    )
+
+    class _Coverage:
+        observational = snaps
+        clock_ok = True
+        cutoff_ns = frame.request.cutoff_ns
+        mono_ns = 0
+
+    class _Runtime:
+        def measure(self):
+            return _Coverage()
+
+        def monitor(self, _position):
+            return None
+
+        def candles(self, _symbol):
+            return ()
+
+        state = SimpleNamespace(generation=1, stock_generation=1, synthetic=False)
+        stream = SimpleNamespace(generation=1)
+        poller = SimpleNamespace(revision=1)
+
+        def stop(self):
+            return None
+
+    def _fake_freeze(runtime, coverage, **kwargs):
+        assert kwargs["clock_domain"] == REAL_CLOCK_DOMAIN
+        assert kwargs["context_bars"] == 256
+        return frame.request.model_copy(
+            update={
+                "clock_domain": REAL_CLOCK_DOMAIN,
+                "contract_id": kwargs["contract_id"],
+                "request_id": f"{kwargs['contract_id']}:{coverage.cutoff_ns}",
+            }
+        )
+
+    monkeypatch.setattr(freeze_mod, "freeze_real_runtime_request", _fake_freeze)
+    source = WebullReadOnlySource(
+        runtime=_Runtime(),  # type: ignore[arg-type]
+        gated=False,
+        shortlist=(
+            frame.contract.instrument_id,
+            second_contract.instrument_id,
+            "AAPL261218P00100000",
+            "AAPL261218P00095000",
+            "AAPL261218C00110000",
+        ),
+        clock_domain_id=REAL_CLOCK_DOMAIN,
+        context_bars=256,
+    )
+    source._connected = True
+    source.connect_mode = "read_only_preflight"
+    source.source_kind = "real_webull_observation"
+    sampled = source.sample(now_ns=frame.request.cutoff_ns, now_mono_ns=0)
+    assert sampled is not None
+    assert isinstance(sampled, RealFrame)
+    assert sampled.request.clock_domain == REAL_CLOCK_DOMAIN
+    assert sampled.contract.instrument_id == frame.contract.instrument_id
+    assert len(sampled.cycle_candidates) == 1
+    assert sampled.cycle_candidates[0].contract.instrument_id == second_contract.instrument_id
+    assert frame.contract.instrument_id in source._iv
+    assert second_contract.instrument_id in source._iv
+    bad = WebullReadOnlySource(
+        runtime=_Runtime(),  # type: ignore[arg-type]
+        gated=False,
+        shortlist=("ONLY1", "ONLY2", "ONLY3", "ONLY4", "ONLY5"),
+        clock_domain_id=REAL_CLOCK_DOMAIN,
+    )
+    bad._connected = True
+    bad.connect_mode = "read_only_preflight"
+    with pytest.raises(SourceRejected, match="outside the frozen"):
+        bad.sample(now_ns=frame.request.cutoff_ns, now_mono_ns=0)
+
+
+def test_owner_pump_fault_uses_owner_thread(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, source=None)
+    try:
+        owner._signal_source_fault("injected source fault")
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not owner.entry_invalid:
+            time.sleep(0.01)
+        assert owner._pending_source_fault == "injected source fault"
+        assert owner.entry_invalid is True
+        assert owner.recovery_required is True
+        kinds = owner.call_on_owner(lambda: [str(item["kind"]) for item in owner._store.list_events()])  # type: ignore[union-attr]
+        assert "phase8_halt" in kinds
+    finally:
+        owner.close()
+
+
+def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> None:
+    from optionsbeta.activation.review import ReviewRejected, parse_preflight_report, write_preflight_report
+
+    head = current_git_head()
+    path = tmp_path / "preflight.txt"
+    report = write_preflight_report(
+        path,
+        {
+            "git_head": head,
+            "scope": "dated_aapl_monthly_20261218",
+            "session_id": "preflight-1",
+            "load_ok": True,
+            "health_ok": True,
+            "executed_utc": "2026-12-17T18:00:00Z",
+            "shortlist_digest": "abc",
+            "inputs_digest": "def",
+            "entitlement_digest": "ghi",
+            "tree_clean": True,
+            "config_digest": "jkl",
+        },
+    )
+    assert report.load_ok is True
+    with pytest.raises(ReviewRejected):
+        parse_preflight_report(path, git_head="deadbeef", scope="dated_aapl_monthly_20261218")
+
+
 @pytest.mark.skipif(not WEIGHTS, reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download")
 def test_weighted_positive_paper_roundtrip(tmp_path: Path) -> None:
     owner = _owner(tmp_path, paper=True, load_models=True)

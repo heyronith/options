@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Mapping
 
 REVIEW_MARKER = "OPTIONSBETA_ACTIVATION_REVIEW"
 PREFLIGHT_MARKER = "OPTIONSBETA_PREFLIGHT_REPORT"
@@ -34,6 +37,11 @@ class PreflightReport:
     health_ok: bool
     executed_utc: datetime
     path: str
+    shortlist_digest: str = ""
+    inputs_digest: str = ""
+    entitlement_digest: str = ""
+    tree_clean: bool = False
+    config_digest: str = ""
 
 
 def current_git_head() -> str:
@@ -113,11 +121,75 @@ def parse_activation_review(path: str | Path | None, *, git_head: str) -> Activa
     )
 
 
+def content_digest(payload: Mapping[str, object] | str | bytes) -> str:
+    if isinstance(payload, bytes):
+        material = payload
+    elif isinstance(payload, str):
+        material = payload.encode("utf-8")
+    else:
+        material = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def git_tree_clean() -> bool:
+    try:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return status.strip() == ""
+
+
+def write_preflight_report(path: Path, fields: Mapping[str, object]) -> PreflightReport:
+    required = (
+        "git_head",
+        "scope",
+        "session_id",
+        "load_ok",
+        "health_ok",
+        "executed_utc",
+        "shortlist_digest",
+        "inputs_digest",
+        "entitlement_digest",
+        "tree_clean",
+        "config_digest",
+    )
+    missing = [name for name in required if name not in fields]
+    if missing:
+        raise ReviewRejected("preflight report fields are incomplete")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [PREFLIGHT_MARKER]
+    for key in required:
+        value = fields[key]
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        else:
+            text = str(value)
+        lines.append(f"{key}: {text}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return parse_preflight_report(path, git_head=str(fields["git_head"]), scope=str(fields["scope"]))
+
+
 def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str) -> PreflightReport:
     if path is None or str(path).strip() == "":
         raise ReviewRejected("authenticated read-only preflight report path is missing")
     fields = _parse_fields(Path(path), PREFLIGHT_MARKER)
-    required = ("git_head", "scope", "session_id", "load_ok", "health_ok", "executed_utc")
+    required = (
+        "git_head",
+        "scope",
+        "session_id",
+        "load_ok",
+        "health_ok",
+        "executed_utc",
+        "shortlist_digest",
+        "inputs_digest",
+        "entitlement_digest",
+        "tree_clean",
+        "config_digest",
+    )
     missing = [name for name in required if name not in fields]
     if missing:
         raise ReviewRejected("preflight report is incomplete")
@@ -127,6 +199,12 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         raise ReviewRejected("preflight report scope mismatch")
     if fields["load_ok"].lower() != "true" or fields["health_ok"].lower() != "true":
         raise ReviewRejected("preflight load or health checks did not pass")
+    if fields["tree_clean"].lower() != "true":
+        raise ReviewRejected("preflight requires a clean git tree")
+    if not fields["shortlist_digest"] or not fields["inputs_digest"] or not fields["entitlement_digest"]:
+        raise ReviewRejected("preflight digests are incomplete")
+    if not fields["config_digest"]:
+        raise ReviewRejected("preflight config digest is missing")
     return PreflightReport(
         git_head=fields["git_head"],
         scope=fields["scope"],
@@ -135,4 +213,9 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         health_ok=True,
         executed_utc=_parse_utc(fields["executed_utc"], label="executed_utc"),
         path=str(path),
+        shortlist_digest=fields["shortlist_digest"],
+        inputs_digest=fields["inputs_digest"],
+        entitlement_digest=fields["entitlement_digest"],
+        tree_clean=True,
+        config_digest=fields["config_digest"],
     )

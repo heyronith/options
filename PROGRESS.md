@@ -1,5 +1,57 @@
 # Project progress
 
+## December 17, 2026 — HOLD 7816206618 genuine activation path; metadata-only entitlement procedure submitted
+
+**Owner instruction:** Resolve remaining activation requirements in review comment 7816206618. Prioritize the functional real-market-data path and eliminate circular activation dependencies. Prepare an independently authorized, read-only Webull entitlement verification procedure without requiring licensing documents. Complete the genuine five-contract market-data pipeline, session enforcement, and position-management integration. Preserve accepted components. Do not expand architecture or add strategy features. Submit complete offline validation evidence and the exact requirements for authorized Webull preflight.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7816206618](https://github.com/heyronith/options/pull/24#issuecomment-7816206618) on exact then-head `1b33a7c50026a728ca38dc855a34ac95e4a9f853`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review.
+
+### Circular activation removed
+
+- `entitlement` operator mode connects for metadata only. It does not require `genuine_execution_permitted` and cannot sample market observations.
+- Permission evaluation parses a validated entitlement metadata JSON schema. It no longer hard-codes false when validated grants exist. Owner attestation remains attestation-only and never unlocks processing or operational retention.
+- If a metadata probe finds no provider fields for non-display processing or operational-record retention, the limitation is recorded as unavailable and genuine execution stays NO-GO. No licensing documents are requested. G1 still gates real persistence.
+- Market-data `preflight` is distinct from shortlist discovery. After processing permission is established, it measures load/health and writes a digest-bound preflight report (SHA, scope, shortlist/inputs/entitlement/config digests, clean tree). Exact authorization requirements: `docs/AUTHORIZED_WEBULL_PREFLIGHT.md`.
+
+### Genuine five-contract source and runtime
+
+- Genuine samples bind the frozen shortlist, shared `real-operator` clock domain, context bars 256, and per-contract IV/premium histories with reobservation handling. Outside-shortlist identities fail closed. Held contracts are prioritized. Decision cycles attach available shortlist candidates for the accepted deterministic tie-break.
+- Owner provenance rejects cross-kind frame injection. Gated and genuine storage roots are isolated (`.local/gated-operator` vs `.local/real-operator`).
+- Source-pump faults are latched through `call_on_owner` / `halt_new_entries` on the owner thread. Session authorization is re-checked continuously. Runtime thread failure clears connected state.
+- Forecast-reversal exits bind to the held instrument, first-fill/entry horizon, and a genuinely later complete publication (`entry publication < later cutoff <= later publication <= now`), then call `manage_exits(..., forecast_still_clears=...)`. Missing later evidence is not reversal. Independent time/risk/emergency/session exits remain.
+
+### Author validation
+
+Observed on this working tree before commit. This is author validation, not independent review. Authenticated Webull access was not performed.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 559 passed, 14 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 571 passed, 2 skipped (live R2), 1 warning
+
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest blockers: no validated entitlement metadata report; unfrozen shortlist;
+# missing verified inputs; missing per-session authorization; missing independent review;
+# missing digest-bound authenticated preflight report.
+# Next bounded request: metadata-only entitlement probe (docs/AUTHORIZED_WEBULL_PREFLIGHT.md).
+# No market collection and no orders in that request.
+```
+
+Defaults remain offline/mock; live orders, R2, and real persistence stay off.
+
 ## December 17, 2026 — HOLD 7813353335 functional real-data runtime submitted; genuine paper session remains NO-GO
 
 **Owner instruction:** Resolve the consolidated independent activation-engineering HOLD in PR #24 review comment 7813353335. Complete the functional real-data trading runtime rather than configuration gates, placeholder commands, or readiness reports. Reuse independently accepted Phase 8 execution mechanisms. Implement functional Webull connectivity, market-data ingestion, automated paper execution, operational controls, and dynamic readiness validation. Evaluate no-market-data-retention mode. Do not request licensing documents again or fabricate permissions. Complete available offline engineering and integration tests before requesting authenticated validation authorization. Preserve financial and safety constraints.

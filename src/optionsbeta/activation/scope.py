@@ -80,3 +80,31 @@ def require_dated_scope(
         shortlist=shortlist,
         frozen=len(shortlist) == SHORTLIST_SIZE,
     )
+
+
+def parameterized_next_dated_scope(
+    *,
+    scope_id: str,
+    expiry: date,
+    rule_revision: str,
+    shortlist: tuple[str, ...] = (),
+) -> DatedAaplScope:
+    """Reviewed next-scope parameterization. Does not auto-roll the active scope."""
+    if scope_id == DATED_SCOPE_ID and expiry == EXPIRY and rule_revision == RULE_REVISION:
+        raise ScopeRejected("next dated scope must differ from the currently reviewed Dec 18 scope")
+    if not scope_id.startswith("dated_aapl_monthly_"):
+        raise ScopeRejected("next dated scope id must remain a dated AAPL monthly identifier")
+    if shortlist and len(shortlist) != SHORTLIST_SIZE:
+        raise ScopeRejected("next dated shortlist must contain exactly five contracts")
+    return DatedAaplScope(
+        scope_id=scope_id,
+        expiry=expiry,
+        rule_revision=rule_revision,
+        shortlist=shortlist,
+        frozen=len(shortlist) == SHORTLIST_SIZE,
+    )
+
+
+def reject_shortlist_change(frozen: tuple[str, ...], observed: tuple[str, ...]) -> None:
+    if frozen and observed != frozen:
+        raise ScopeRejected("observed shortlist identities do not match the frozen five-contract shortlist")

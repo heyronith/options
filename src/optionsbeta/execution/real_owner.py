@@ -92,6 +92,10 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._pump_stop = threading.Event()
         self._pump_thread: threading.Thread | None = None
         self.replay_unavailable_reason: str | None = None
+        self._entry_score: dict[str, object] | None = None
+        self._last_scored_request = None
+        self._last_scored_frame: RealFrame | None = None
+        self._pending_source_fault: str | None = None
 
     def start(self, *, timeout_s: float = 10.0) -> None:
         if self.provenance_mode == REAL_SOURCE:
@@ -103,7 +107,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         super().start(timeout_s=timeout_s)
 
     def _require_admitted_frame(self, frame: RealFrame) -> RealFrame:
-        return require_real_frame(frame)
+        return require_real_frame(frame, expected_source_kind=self.provenance_mode)
 
     def _clone_frame(self, frame: RealFrame, *, option_book, underlying_book, request=None) -> RealFrame:
         return RealFrame(
@@ -114,6 +118,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             observed_iv=frame.observed_iv,
             source_kind=frame.source_kind,
             synthetic=False,
+            cycle_candidates=frame.cycle_candidates,
         )
 
     def _loop_synthetic(self) -> bool:
@@ -135,6 +140,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         return real_pricing(self.config.pricing)
 
     def _score_pipeline(self, computed, **kwargs):
+        self._last_scored_request = computed.request
+        self._last_scored_frame = computed.frame
         return score_real_pipeline(computed, **kwargs)
 
     def _journal_provenance(self) -> Provenance:
@@ -241,17 +248,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             "source_kind": frame.source_kind,
             "fee_version": self.fees.version,
             "policy_id": "research_paper_v1",
+            "cycle_candidates": [
+                {
+                    "instrument_id": item.contract.instrument_id,
+                    "option_book": item.option_book.model_dump(mode="json"),
+                    "observed_iv": None if item.observed_iv is None else format(item.observed_iv, "f"),
+                }
+                for item in frame.cycle_candidates
+            ],
         }
         return frame_content_digest(payload)
-
-    def _health_extra_reasons(self, *, entry: bool) -> tuple[str, ...]:
-        reasons: list[str] = []
-        if self.source_disconnected:
-            reasons.append("market source is disconnected")
-        if self.model_failed:
-            reasons.append("model failure halted new entries")
-        _ = entry
-        return tuple(reasons)
 
     def _compute_off_owner(self, frame: RealFrame, now_ns: int, now_mono_ns: int):
         if self.inference_delay_s > 0:
@@ -308,32 +314,74 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         if loop is None:
             return
         runtime = loop.runtime
+        scored_request = self._last_scored_request
+        scored_frame = self._last_scored_frame
+        complete = (
+            not superseded
+            and result.pricing_batch is not None
+            and bool(result.forecasts)
+            and result.forecast_published_utc_ns is not None
+            and result.pricing_published_utc_ns is not None
+            and scored_request is not None
+            and scored_frame is not None
+        )
+        if complete:
+            publication = max(result.forecast_published_utc_ns, result.pricing_published_utc_ns)
+            if scored_request.cutoff_ns <= publication <= clock.utc_ns:
+                if result.decision.kind.value == "RESEARCH_PAPER_CANDIDATE" or runtime.positions.open_quantity() <= 0:
+                    self._entry_score = {
+                        "request": scored_request,
+                        "forecasts": result.forecasts,
+                        "pricing_batch": result.pricing_batch,
+                        "contract": result.contract,
+                        "forecast_published_utc_ns": result.forecast_published_utc_ns,
+                        "pricing_published_utc_ns": result.pricing_published_utc_ns,
+                        "horizon": int(result.decision.horizon_seconds or 0),
+                    }
         if runtime.positions.open_quantity() <= 0:
             runtime.forecast_exit_evidence = "missing_later_complete_batch"
             return
-        frame = self.last_frame
-        if (
-            superseded
-            or frame is None
-            or result.pricing_batch is None
-            or not result.forecasts
-            or result.forecast_published_utc_ns is None
-            or result.pricing_published_utc_ns is None
+        entry = self._entry_score
+        if entry is None or scored_frame is None or not complete:
+            runtime.forecast_exit_evidence = "missing_later_complete_batch"
+            return
+        later_request = scored_request
+        entry_publication = max(int(entry["forecast_published_utc_ns"]), int(entry["pricing_published_utc_ns"]))
+        publication = max(result.forecast_published_utc_ns, result.pricing_published_utc_ns)
+        # Genuinely later complete evidence: entry publication < later cutoff <= later publication <= now.
+        if not (entry_publication < later_request.cutoff_ns <= publication <= clock.utc_ns):
+            runtime.forecast_exit_evidence = "missing_later_complete_batch"
+            return
+        held_id = None
+        for instrument_id, position in runtime.positions.positions.items():
+            if position.quantity > 0:
+                held_id = instrument_id
+                break
+        if held_id is None:
+            runtime.forecast_exit_evidence = "missing_later_complete_batch"
+            return
+        if scored_frame.contract.instrument_id != held_id and not any(
+            item.contract.instrument_id == held_id for item in scored_frame.cycle_candidates
         ):
             runtime.forecast_exit_evidence = "missing_later_complete_batch"
             return
-        later_request = frame.request
-        if later_request.cutoff_ns <= result.forecast_published_utc_ns:
-            runtime.forecast_exit_evidence = "missing_later_complete_batch"
-            return
-        pair = _position_pair(frame)
+        held_frame = scored_frame
+        if scored_frame.contract.instrument_id != held_id:
+            for item in scored_frame.cycle_candidates:
+                if item.contract.instrument_id == held_id:
+                    held_frame = item
+                    break
+        pair = _position_pair(held_frame)
+        research_contract = entry["contract"]
+        if getattr(research_contract, "instrument_id", None) != held_id:
+            research_contract = result.contract if result.contract.instrument_id == held_id else research_contract
         still_clears = _forecast_still_clears(
             later_request=later_request,
             later_forecasts=result.forecasts,
             later_pricing_batch=result.pricing_batch,
             later_health=self._fence,
             later_registry=self._registry,
-            research_contract=result.contract,
+            research_contract=research_contract,
             pair=pair,
             fees=self.fees,
             cash=runtime.ledger.cash,
@@ -342,7 +390,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             now_mono_ns=clock.mono_ns,
             forecasting=self._forecasting,
             pricing=self._pricing,
-            held_horizon=_held_horizon(runtime, result),
+            held_horizon=int(entry["horizon"] or _held_horizon(runtime, result)),
             research_mode="real",
         )
         if still_clears is None:
@@ -350,16 +398,15 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             return
         runtime.forecast_exit_evidence = "evaluated_later_complete_batch"
         if forecast_exit_reasons(still_clears=still_clears):
-            for instrument_id, position in list(runtime.positions.positions.items()):
-                if position.quantity <= 0:
-                    continue
-                runtime.manage_exits(
-                    instrument_id=instrument_id,
-                    book=loop.last_book,
-                    clock=clock,
-                    emergency=False,
-                    risk_breached=False,
-                )
+            book = held_frame.option_book if held_frame.contract.instrument_id == held_id else loop.last_book
+            runtime.manage_exits(
+                instrument_id=held_id,
+                book=book,
+                clock=clock,
+                emergency=False,
+                risk_breached=False,
+                forecast_still_clears=still_clears,
+            )
 
     def bind_source(self, source: ObservationSource) -> None:
         self.source = source
@@ -382,31 +429,77 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             self._pump_thread.join(timeout=2)
             self._pump_thread = None
 
+    def _signal_source_fault(self, reason: str) -> None:
+        self.source_disconnected = True
+        self._pending_source_fault = reason
+        try:
+            self.call_on_owner(lambda: self.halt_new_entries(reason), timeout_s=2.0)
+        except Exception:
+            # Owner may already be stopping; fault is latched for the next owner drain.
+            pass
+
+    def _health_extra_reasons(self, *, entry: bool) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if self.source_disconnected:
+            reasons.append("market source is disconnected")
+        if self.model_failed:
+            reasons.append("model failure halted new entries")
+        if self._pending_source_fault:
+            reasons.append(self._pending_source_fault)
+        try:
+            from optionsbeta.activation.authorization import AuthorizationRejected, parse_session_authorization
+            from optionsbeta.activation.authorization import authorization_path_from_env
+
+            if self.provenance_mode == REAL_SOURCE:
+                parse_session_authorization(authorization_path_from_env() or None)
+        except AuthorizationRejected as exc:
+            reasons.append(str(exc))
+        _ = entry
+        return tuple(reasons)
+
     def _pump_source(self) -> None:
         while not self._pump_stop.is_set() and not self._stop.is_set():
             source = self.source
             if source is None:
                 return
             try:
+                if self.provenance_mode == REAL_SOURCE:
+                    from optionsbeta.activation.authorization import AuthorizationRejected, parse_session_authorization
+                    from optionsbeta.activation.authorization import authorization_path_from_env
+
+                    parse_session_authorization(authorization_path_from_env() or None)
+                if hasattr(source, "held_instrument_id") and self.loop is not None:
+                    held = None
+                    for instrument_id, position in self.loop.runtime.positions.positions.items():
+                        if position.quantity > 0:
+                            held = instrument_id
+                            break
+                    source.held_instrument_id = held
                 if not source.connected():
-                    self.source_disconnected = True
-                    self.halt_new_entries("market source is disconnected")
+                    self._signal_source_fault("market source is disconnected")
                     return
                 clock = self.sample_clock()
                 frame = source.sample(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
                 if frame is not None:
                     self.source_disconnected = False
+                    # Admit held/cycle quotes first; submit the decision-cycle frame once.
+                    if frame.cycle_candidates:
+                        for candidate in frame.cycle_candidates:
+                            self.admit_quote(candidate)
                     if not self.admit_quote(frame):
-                        self.halt_new_entries("source pump quote overflow")
+                        self._signal_source_fault("source pump quote overflow")
                     else:
                         self.submit_frame(frame)
-            except SourceRejected:
-                self.source_disconnected = True
-                self.halt_new_entries("market source rejected a sample")
+            except SourceRejected as exc:
+                self._signal_source_fault(str(exc) or "market source rejected a sample")
                 return
-            except Exception:
-                self.source_disconnected = True
-                self.halt_new_entries("source pump fault")
+            except Exception as exc:
+                from optionsbeta.activation.authorization import AuthorizationRejected
+
+                if isinstance(exc, AuthorizationRejected):
+                    self._signal_source_fault(str(exc))
+                    return
+                self._signal_source_fault("source pump fault")
                 return
             time.sleep(SOURCE_PUMP_INTERVAL_S)
 

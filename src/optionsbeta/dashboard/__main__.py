@@ -28,6 +28,7 @@ from optionsbeta.execution.real_source import (
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 
 REAL_RUNTIME_ROOT = Path(".local/real-operator")
+GATED_RUNTIME_ROOT = Path(".local/gated-operator")
 
 
 def _gated_fees() -> VerifiedFeeSchedule:
@@ -49,7 +50,9 @@ def main() -> None:
     path = Path(config.storage.sqlite_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     real_path = REAL_RUNTIME_ROOT / "session.sqlite"
+    gated_path = GATED_RUNTIME_ROOT / "session.sqlite"
     real_path.parent.mkdir(parents=True, exist_ok=True)
+    gated_path.parent.mkdir(parents=True, exist_ok=True)
     fees = VerifiedFeeSchedule(
         version="synthetic-fee-v1",
         per_contract_open="0.01",
@@ -63,7 +66,7 @@ def main() -> None:
     if real_runtime:
         if gated_runtime:
             owner = RealRuntimeOwner(
-                real_path,
+                gated_path,
                 fees=_gated_fees(),
                 config=config,
                 paper_submission_enabled=True,
@@ -90,16 +93,21 @@ def main() -> None:
         else:
             try:
                 inputs = load_verified_inputs(inputs_path_from_env() or None)
+                shortlist = load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
                 require_dated_scope(
                     now_ns=SystemClock().utc_now_ns(),
-                    shortlist=load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH")),
+                    shortlist=shortlist,
                 )
             except (InputsRejected, Exception) as exc:
                 raise SystemExit(f"real dashboard requires bound verified inputs and dated scope: {exc}") from exc
             permissions = evaluate_permissions(retention_mode=retention_mode_from_env())
             if not genuine_execution_permitted(permissions):
                 raise SystemExit(permissions.limitation)
-            source = WebullReadOnlySource()
+            source = WebullReadOnlySource(
+                shortlist=shortlist,
+                clock_domain_id="real-operator",
+                context_bars=config.forecasting.context_bars,
+            )
             try:
                 source.connect(mode="paper_session" if paper_session else "read_only_preflight")
             except SourceRejected as exc:

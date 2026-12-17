@@ -59,6 +59,7 @@ class RealFrame:
     observed_iv: Decimal | None
     source_kind: str
     synthetic: bool = False
+    cycle_candidates: tuple["RealFrame", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +76,10 @@ class RealPipelineCompute:
     forecast_published_utc_ns: int | None
     pricing_published_utc_ns: int | None
     clock_ok: bool
+    pricing_batches: tuple[PricingBatch, ...] = ()
+    contracts: tuple[ResearchContract, ...] = ()
+    option_books: tuple[ResearchBook, ...] = ()
+    underlying_books: tuple[ResearchBook, ...] = ()
 
 
 def real_forecasting(base: ForecastingConfig) -> ForecastingConfig:
@@ -85,7 +90,11 @@ def real_pricing(base: PricingConfig) -> PricingConfig:
     return base.model_copy(update={"enabled": True})
 
 
-def require_real_frame(frame: RealFrame) -> RealFrame:
+def require_real_frame(
+    frame: RealFrame,
+    *,
+    expected_source_kind: str | None = None,
+) -> RealFrame:
     if frame.synthetic or frame.request.synthetic:
         raise ValueError("synthetic frames are denied on the real observation path")
     require_real_observation_request(frame.request)
@@ -93,12 +102,18 @@ def require_real_frame(frame: RealFrame) -> RealFrame:
         raise ValueError("real observation path admits dated AAPL scope only")
     if frame.source_kind not in {"real_webull_observation", "gated_test_double"}:
         raise ValueError("real frame source kind is not admitted")
+    if expected_source_kind is not None and frame.source_kind != expected_source_kind:
+        raise ValueError("real frame source kind does not match owner provenance")
     if not standard(frame.contract):
         raise ValueError("contract is not a standard American physically settled multiplier-100 option")
     if frame.option_book.instrument_id != frame.contract.instrument_id:
         raise ValueError("option book is not bound to the admitted contract")
     if frame.underlying_book.instrument_id != frame.contract.underlying:
         raise ValueError("underlying book is not bound to the admitted underlying")
+    for candidate in frame.cycle_candidates:
+        if candidate.source_kind != frame.source_kind:
+            raise ValueError("cycle candidate provenance mismatch")
+        require_real_frame(candidate, expected_source_kind=expected_source_kind)
     return frame
 
 
@@ -150,6 +165,7 @@ def compute_real_forecast_pricing(
         observed_iv=checked.observed_iv,
         source_kind=checked.source_kind,
         synthetic=False,
+        cycle_candidates=checked.cycle_candidates,
     )
     missing = list(greeks_missing_reasons(checked))
     if not observational_age_ok(option_book, now_ns=now_ns) or not observational_age_ok(underlying_book, now_ns=now_ns):
@@ -263,6 +279,53 @@ def compute_real_forecast_pricing(
     ended = clock.monotonic_ns()
     stages["pricing"] = (started, ended)
     pricing_published = batch.publication_timestamp_ns if batch.publication_timestamp_ns is not None else now_ns
+    batches: list[PricingBatch] = [batch]
+    contracts: list[ResearchContract] = [research]
+    option_books: list[ResearchBook] = [option_book]
+    underlying_books: list[ResearchBook] = [underlying_book]
+    for candidate in checked.cycle_candidates:
+        if candidate.contract.instrument_id == checked.contract.instrument_id:
+            continue
+        if candidate.observed_iv is None:
+            continue
+        cand_option, cand_under = recompute_books(
+            candidate.option_book,
+            candidate.underlying_book,
+            now_ns=now_ns,
+        )
+        if not observational_age_ok(cand_option, now_ns=now_ns) or not observational_age_ok(cand_under, now_ns=now_ns):
+            continue
+        if not observational_skew_ok(cand_option, cand_under):
+            continue
+        # Shared primary request digest: one decision cycle, many contracts.
+        cand_observed = ObservedPricingInputs(
+            cutoff_ns=request.cutoff_ns,
+            underlying_id=request.symbol,
+            contract_id=candidate.contract.instrument_id,
+            spot=cand_under.bid,
+            spot_timestamp_ns=cand_under.source_ns,
+            spot_available_ns=cand_under.available_ns,
+            iv=candidate.observed_iv,
+            iv_timestamp_ns=cand_option.source_ns,
+            iv_available_ns=cand_option.available_ns,
+            synthetic=False,
+        )
+        try:
+            cand_batch = pricing_worker.price_request(
+                request,
+                candidate.contract,
+                observed=cand_observed,
+                kronos=kronos,
+                chronos=chronos,
+            )
+        except (PricingRejected, ForecastRejected, ValueError):
+            continue
+        batches.append(cand_batch)
+        contracts.append(_research_contract(candidate.contract, cutoff_ns=request.cutoff_ns))
+        option_books.append(cand_option)
+        underlying_books.append(cand_under)
+        if cand_batch.publication_timestamp_ns is not None:
+            pricing_published = max(pricing_published, cand_batch.publication_timestamp_ns)
     return RealPipelineCompute(
         frame=admitted,
         request=request,
@@ -276,6 +339,10 @@ def compute_real_forecast_pricing(
         forecast_published_utc_ns=forecast_published,
         pricing_published_utc_ns=pricing_published,
         clock_ok=clock_ok,
+        pricing_batches=tuple(batches),
+        contracts=tuple(contracts),
+        option_books=tuple(option_books),
+        underlying_books=tuple(underlying_books),
     )
 
 
@@ -331,15 +398,22 @@ def score_real_pipeline(
             pricing_published_utc_ns=computed.pricing_published_utc_ns,
         )
     started = clock.monotonic_ns()
+    pricing_batches = computed.pricing_batches or ((computed.pricing_batch,) if computed.pricing_batch is not None else ())
+    contracts = computed.contracts or (computed.contract,)
+    books = computed.option_books or (option_book,)
+    under_books = computed.underlying_books or (underlying_book,)
+    if option_book.instrument_id == books[0].instrument_id:
+        books = (option_book, *books[1:])
+        under_books = (underlying_book, *under_books[1:])
     decision = score_bound_research(
         cutoff_ns=computed.request.cutoff_ns,
         now_ns=now_ns,
         now_mono_ns=now_mono_ns,
         request=computed.request,
         forecasts=computed.forecasts,
-        pricing_batches=(computed.pricing_batch,),
-        contracts=(computed.contract,),
-        books=(option_book,),
+        pricing_batches=pricing_batches,
+        contracts=contracts,
+        books=books,
         fees=fees,
         cash=cash,
         settled_cash=settled_cash,
@@ -351,7 +425,7 @@ def score_real_pipeline(
         pricing=pricing,
         health=fence,
         registry=registry,
-        underlying_books=(underlying_book,),
+        underlying_books=under_books,
     )
     ended = clock.monotonic_ns()
     stages["score"] = (started, ended)

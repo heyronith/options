@@ -541,6 +541,10 @@ class AdapterTransportSource:
         )
 
 
+REAL_CLOCK_DOMAIN = "real-operator"
+REAL_RUN_ID = "webull-aapl"
+
+
 class WebullReadOnlySource:
     """Implemented Webull read-only path. Login stays gated; fake transport is offline."""
 
@@ -553,6 +557,11 @@ class WebullReadOnlySource:
         adapter_source: AdapterTransportSource | None = None,
         gated: bool = False,
         environment: str = "production",
+        shortlist: tuple[str, ...] = (),
+        clock_domain_id: str = REAL_CLOCK_DOMAIN,
+        context_bars: int = 256,
+        held_instrument_id: str | None = None,
+        http_client: object | None = None,
     ) -> None:
         self.authorization_path = authorization_path if authorization_path is not None else authorization_path_from_env()
         self._transport = transport
@@ -560,27 +569,37 @@ class WebullReadOnlySource:
         self._adapter_source = adapter_source
         self.gated = gated or transport is not None or adapter_source is not None
         self.environment = environment
+        self.shortlist = shortlist
+        self.clock_domain_id = clock_domain_id
+        self.context_bars = context_bars
+        self.held_instrument_id = held_instrument_id
+        self._http_client = http_client
         self._connected = False
         self.authenticated = False
+        self.connect_mode: str | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        self._runtime_error: str | None = None
         self.source_kind = GATED_SOURCE if self.gated else REAL_SOURCE
-        self._iv: list[tuple[int, int, Decimal]] = []
-        self._premium: list[tuple[int, int, Decimal]] = []
+        self._iv: dict[str, list[tuple[int, int, Decimal]]] = {}
+        self._premium: dict[str, list[tuple[int, int, Decimal]]] = {}
+        self._last_quote_stamp: dict[str, int] = {}
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
         if self._adapter_source is not None:
             self._adapter_source.connect()
             self._connected = True
             self.authenticated = False
+            self.connect_mode = mode
             return
         if self._transport is not None:
             if self._adapter_source is None:
                 raise SourceRejected("injected adapter transport requires an AdapterTransportSource")
-        if self._runtime is not None:
+        if self._runtime is not None and mode != "entitlement_metadata":
             self._start_runtime(self._runtime)
             self._connected = True
             self.authenticated = False
+            self.connect_mode = mode
             return
         try:
             require_session_authorization(self.authorization_path or None, mode=mode)
@@ -590,16 +609,43 @@ class WebullReadOnlySource:
             parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         except ReviewRejected as exc:
             raise SourceRejected(str(exc)) from exc
-        permissions = evaluate_permissions()
-        if not genuine_execution_permitted(permissions):
-            raise SourceRejected(permissions.limitation)
-        self._connect_authenticated()
+        if mode == "entitlement_metadata":
+            self._connect_metadata_only()
+            self._connected = True
+            self.authenticated = True
+            self.connect_mode = mode
+            return
+        if mode == "paper_session":
+            permissions = evaluate_permissions()
+            if not genuine_execution_permitted(permissions):
+                raise SourceRejected(permissions.limitation)
+        elif mode != "read_only_preflight":
+            raise SourceRejected("unknown Webull source connect mode")
+        # read_only_preflight investigates market load/health after entitlement is separately established
+        # by the operator procedure; it does not require a paper-execution permission verdict.
+        self._connect_authenticated(require_frozen_shortlist=mode == "paper_session")
         self._connected = True
         self.authenticated = True
+        self.connect_mode = mode
 
-    def _connect_authenticated(self) -> None:
+    def _connect_metadata_only(self) -> None:
         import os
 
+        from optionsbeta.core.clock import SystemClock
+        from optionsbeta.market_data.probe import HOSTS, _clients
+        from optionsbeta.market_data.rate_limit import Budgets
+
+        if self.environment not in HOSTS:
+            raise SourceRejected("unknown Webull environment")
+        budgets = Budgets(SystemClock(), environment=self.environment)
+        http, _stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)
+        self._http_client = http
+        # Metadata-only: no MarketRuntime, no quote sampling, no OMS.
+
+    def _connect_authenticated(self, *, require_frozen_shortlist: bool) -> None:
+        import os
+
+        from optionsbeta.activation.scope import SHORTLIST_SIZE, load_frozen_shortlist, require_dated_scope
         from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
         from optionsbeta.config import UniverseConfig
         from optionsbeta.core.clock import SystemClock
@@ -608,8 +654,15 @@ class WebullReadOnlySource:
 
         if self.environment not in HOSTS:
             raise SourceRejected("unknown Webull environment")
+        shortlist = self.shortlist or load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
+        if require_frozen_shortlist:
+            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=shortlist)
+            if len(shortlist) != SHORTLIST_SIZE:
+                raise SourceRejected("paper session requires a frozen five-contract shortlist")
+        self.shortlist = shortlist
         budgets = Budgets(SystemClock(), environment=self.environment)
         http, stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)
+        self._http_client = http
         runtime = MarketRuntime(
             UniverseConfig(tickers=("AAPL",), directions=("CALL", "PUT"), min_dte=0, max_dte=1),
             {"AAPL": "US_STOCK"},
@@ -628,81 +681,109 @@ class WebullReadOnlySource:
             return
         loop = asyncio.new_event_loop()
         self._loop = loop
+        self._runtime_error = None
 
         def _run() -> None:
             asyncio.set_event_loop(loop)
-            loop.run_until_complete(runtime.run())
+            try:
+                loop.run_until_complete(runtime.run())
+            except Exception as exc:  # noqa: BLE001 - propagate via connected()/sample
+                self._runtime_error = str(exc) or "webull runtime thread failed"
+                self._connected = False
 
         self._thread = threading.Thread(target=_run, name="webull-runtime", daemon=True)
         self._thread.start()
 
-    def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
-        if not self._connected:
-            raise SourceRejected("Webull source is not connected")
-        if self._adapter_source is not None:
-            return self._adapter_source.sample(now_ns=now_ns, now_mono_ns=now_mono_ns)
-        if self._runtime is None:
-            raise SourceRejected("Webull runtime is unavailable")
-        coverage = self._runtime.measure()
-        if not coverage.observational:
-            return None
-        snapshot = coverage.observational[0]
+    def _append_series(
+        self,
+        store: dict[str, list[tuple[int, int, Decimal]]],
+        *,
+        contract_id: str,
+        stamp: int,
+        available: int,
+        value: Decimal,
+    ) -> None:
+        rows = store.setdefault(contract_id, [])
+        if rows and stamp < rows[-1][0]:
+            raise SourceRejected(f"out-of-order quote-change history for {contract_id}")
+        if rows and stamp == rows[-1][0] and value == rows[-1][2]:
+            # Identical quote-change reobservation: preserve series, refresh availability only.
+            rows[-1] = (stamp, available, value)
+        elif not rows or stamp > rows[-1][0] or value != rows[-1][2]:
+            rows.append((stamp, available, value))
+        store[contract_id] = rows[-SERIES_MAX:]
+
+    def _series_for(self, store: dict[str, list[tuple[int, int, Decimal]]], contract_id: str):
+        rows = store.get(contract_id) or []
+        if len(rows) < 2:
+            return ()
+        provenance = (
+            SeriesProvenance.GATED_TEST_DOUBLE
+            if self.source_kind == GATED_SOURCE
+            else SeriesProvenance.REAL_WEBULL_OBSERVATION
+        )
+        return trusted_real_observation_series(
+            run_id=REAL_RUN_ID,
+            contract_id=contract_id,
+            timestamps_ns=[item[0] for item in rows],
+            available_ns=[item[1] for item in rows],
+            values=[item[2] for item in rows],
+            provenance=provenance,
+        )
+
+    def _frame_from_snapshot(self, snapshot, *, now_ns: int, now_mono_ns: int, coverage) -> RealFrame | None:
         from optionsbeta.intelligence.freeze import freeze_real_runtime_request
 
+        contract_id = snapshot.contract.instrument_id
+        if self.shortlist and contract_id not in self.shortlist:
+            return None
         iv = snapshot.option.quote.implied_volatility if hasattr(snapshot.option.quote, "implied_volatility") else None
         bid = getattr(snapshot.option.quote, "bid", None)
         ask = getattr(snapshot.option.quote, "ask", None)
         premium = None if bid is None or ask is None else (bid + ask) / Decimal("2")
-        stamp = getattr(snapshot.option.quote, "timestamp_ns", snapshot.cutoff_ns)
-        available = snapshot.option.available_ns or snapshot.cutoff_ns
+        stamp = int(getattr(snapshot.option.quote, "timestamp_ns", snapshot.cutoff_ns))
+        available = int(snapshot.option.available_ns or snapshot.cutoff_ns)
+        request_ns = snapshot.option.requested_ns
+        receipt_ns = snapshot.option.received_ns
         if iv is not None:
-            self._iv.append((int(stamp), int(available), iv if isinstance(iv, Decimal) else Decimal(str(iv))))
-            self._iv = self._iv[-SERIES_MAX:]
+            self._append_series(
+                self._iv,
+                contract_id=contract_id,
+                stamp=stamp,
+                available=available,
+                value=iv if isinstance(iv, Decimal) else Decimal(str(iv)),
+            )
         if premium is not None:
-            self._premium.append((int(stamp), int(available), premium if isinstance(premium, Decimal) else Decimal(str(premium))))
-            self._premium = self._premium[-SERIES_MAX:]
-        iv_series: tuple = ()
-        premium_series: tuple = ()
-        if len(self._iv) >= 2:
-            iv_series = trusted_real_observation_series(
-                run_id="webull-aapl",
-                contract_id=snapshot.contract.instrument_id,
-                timestamps_ns=[item[0] for item in self._iv],
-                available_ns=[item[1] for item in self._iv],
-                values=[item[2] for item in self._iv],
-                provenance=SeriesProvenance.REAL_WEBULL_OBSERVATION,
+            self._append_series(
+                self._premium,
+                contract_id=contract_id,
+                stamp=stamp,
+                available=available,
+                value=premium if isinstance(premium, Decimal) else Decimal(str(premium)),
             )
-        if len(self._premium) >= 2:
-            premium_series = trusted_real_observation_series(
-                run_id="webull-aapl",
-                contract_id=snapshot.contract.instrument_id,
-                timestamps_ns=[item[0] for item in self._premium],
-                available_ns=[item[1] for item in self._premium],
-                values=[item[2] for item in self._premium],
-                provenance=SeriesProvenance.REAL_WEBULL_OBSERVATION,
-            )
+        self._last_quote_stamp[contract_id] = stamp
         try:
             request = freeze_real_runtime_request(
                 self._runtime,
                 coverage,
-                run_id="webull-aapl",
-                clock_domain="webull-operator",
+                run_id=REAL_RUN_ID,
+                clock_domain=self.clock_domain_id,
                 symbol=snapshot.contract.underlying,
-                context_bars=32,
+                context_bars=self.context_bars,
                 health_epoch=1,
-                contract_id=snapshot.contract.instrument_id,
-                iv_series=iv_series,
-                premium_series=premium_series,
+                contract_id=contract_id,
+                iv_series=self._series_for(self._iv, contract_id),
+                premium_series=self._series_for(self._premium, contract_id),
             )
         except Exception:
             return None
         option = _quote_book(
-            instrument_id=snapshot.contract.instrument_id,
+            instrument_id=contract_id,
             quote=snapshot.option.quote,  # type: ignore[arg-type]
-            available_ns=snapshot.option.available_ns or snapshot.cutoff_ns,
-            request_ns=snapshot.option.requested_ns,
-            receipt_ns=snapshot.option.received_ns,
-            clock_domain_id=request.clock_domain,
+            available_ns=available,
+            request_ns=request_ns,
+            receipt_ns=receipt_ns,
+            clock_domain_id=self.clock_domain_id,
         )
         underlying = _quote_book(
             instrument_id=snapshot.contract.underlying,
@@ -710,17 +791,80 @@ class WebullReadOnlySource:
             available_ns=snapshot.stock.available_ns or snapshot.cutoff_ns,
             request_ns=snapshot.stock.requested_ns,
             receipt_ns=snapshot.stock.received_ns,
-            clock_domain_id=request.clock_domain,
+            clock_domain_id=self.clock_domain_id,
         )
         option, underlying = recompute_books(option, underlying, now_ns=now_ns)
         return RealFrame(
-            request=request,
+            request=request.model_copy(update={"mono_ns": now_mono_ns, "clock_domain": self.clock_domain_id}),
             contract=snapshot.contract,
             option_book=option,
             underlying_book=underlying,
-            observed_iv=iv,
+            observed_iv=None if iv is None else (iv if isinstance(iv, Decimal) else Decimal(str(iv))),
             source_kind=self.source_kind,
             synthetic=False,
+        )
+
+    def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
+        if self._runtime_error:
+            self._connected = False
+            raise SourceRejected(self._runtime_error)
+        if not self._connected:
+            raise SourceRejected("Webull source is not connected")
+        if self.connect_mode == "entitlement_metadata":
+            raise SourceRejected("metadata-only entitlement probe cannot sample market observations")
+        if self._adapter_source is not None:
+            return self._adapter_source.sample(now_ns=now_ns, now_mono_ns=now_mono_ns)
+        if self._runtime is None:
+            raise SourceRejected("Webull runtime is unavailable")
+        if self.held_instrument_id:
+            self._runtime.monitor(self.held_instrument_id)
+        coverage = self._runtime.measure()
+        if not coverage.observational:
+            return None
+        by_id = {item.contract.instrument_id: item for item in coverage.observational}
+        if self.shortlist:
+            extras = set(by_id) - set(self.shortlist)
+            if extras:
+                raise SourceRejected("observed contracts are outside the frozen five-contract shortlist")
+            ordered = [by_id[item] for item in self.shortlist if item in by_id]
+        else:
+            ordered = list(coverage.observational)
+        if not ordered:
+            return None
+        if self.held_instrument_id and self.held_instrument_id in by_id:
+            primary_snap = by_id[self.held_instrument_id]
+            others = [item for item in ordered if item.contract.instrument_id != self.held_instrument_id]
+        else:
+            primary_snap = ordered[0]
+            others = ordered[1:]
+        primary = self._frame_from_snapshot(primary_snap, now_ns=now_ns, now_mono_ns=now_mono_ns, coverage=coverage)
+        if primary is None:
+            return None
+        candidates: list[RealFrame] = []
+        for snap in others:
+            frame = self._frame_from_snapshot(snap, now_ns=now_ns, now_mono_ns=now_mono_ns, coverage=coverage)
+            if frame is not None:
+                # Share the primary request identity for one decision cycle.
+                candidates.append(
+                    RealFrame(
+                        request=primary.request,
+                        contract=frame.contract,
+                        option_book=frame.option_book,
+                        underlying_book=frame.underlying_book,
+                        observed_iv=frame.observed_iv,
+                        source_kind=frame.source_kind,
+                        synthetic=False,
+                    )
+                )
+        return RealFrame(
+            request=primary.request,
+            contract=primary.contract,
+            option_book=primary.option_book,
+            underlying_book=primary.underlying_book,
+            observed_iv=primary.observed_iv,
+            source_kind=primary.source_kind,
+            synthetic=False,
+            cycle_candidates=tuple(candidates),
         )
 
     def disconnect(self) -> None:
@@ -728,10 +872,23 @@ class WebullReadOnlySource:
             self._adapter_source.disconnect()
         if self._runtime is not None:
             self._runtime.stop()
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        self._loop = None
         self._connected = False
         self.authenticated = False
+        self.connect_mode = None
 
     def connected(self) -> bool:
+        if self._runtime_error:
+            self._connected = False
+        if self._thread is not None and not self._thread.is_alive() and self.connect_mode not in {None, "entitlement_metadata"}:
+            self._connected = False
+            if self._runtime_error is None:
+                self._runtime_error = "webull runtime thread exited"
         return self._connected
 
 

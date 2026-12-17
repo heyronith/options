@@ -585,6 +585,7 @@ class PaperRuntime:
         emergency: bool = False,
         risk_breached: bool = False,
         horizon_seconds: int | None = None,
+        forecast_still_clears: bool | None = None,
     ) -> PaperOrder | None:
         return self._run(
             "exit apply failed after journal",
@@ -595,6 +596,7 @@ class PaperRuntime:
                 emergency=emergency,
                 risk_breached=risk_breached,
                 horizon_seconds=horizon_seconds,
+                forecast_still_clears=forecast_still_clears,
             ),
         )
 
@@ -607,7 +609,10 @@ class PaperRuntime:
         emergency: bool = False,
         risk_breached: bool = False,
         horizon_seconds: int | None = None,
+        forecast_still_clears: bool | None = None,
     ) -> PaperOrder | None:
+        from optionsbeta.strategy.exit import forecast_exit_reasons
+
         position = self.positions.positions.get(instrument_id)
         if position is None or position.quantity <= 0:
             return None
@@ -623,7 +628,7 @@ class PaperRuntime:
             emergency=emergency or self.emergency_latched,
             latency_ns=LATENCY_V1_NS,
             timeout_ns_span=TIMEOUT_V1_NS,
-        )
+        ) + forecast_exit_reasons(still_clears=forecast_still_clears)
         if not reasons:
             return None
         self._cancel_residual_buys(instrument_id, clock.utc_ns)

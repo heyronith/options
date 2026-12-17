@@ -164,6 +164,7 @@ def build_readiness_packet(
     commands = {
         "readiness": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness",
         "dashboard": "uv run --locked --extra dashboard python -m optionsbeta.operator dashboard",
+        "entitlement": "uv run --locked --extra storage python -m optionsbeta.operator entitlement --authorize-metadata-only",
         "warmup": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup --authorize-read-only",
         "preflight": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator preflight --authorize-read-only",
         "paper": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper",
@@ -183,6 +184,8 @@ def build_readiness_packet(
             "fixture_owner_reuse": True,
             "webull_read_only_path": True,
             "offline_adapter_transport_double": True,
+            "metadata_only_entitlement_probe": True,
+            "five_contract_decision_cycle": True,
             "authenticated_validation_requested": False,
         },
         verified=verified,

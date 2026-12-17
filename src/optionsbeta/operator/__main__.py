@@ -66,13 +66,73 @@ def _discovery_or_scope(*, require_frozen: bool) -> None:
     require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
 
 
+def cmd_entitlement(args: argparse.Namespace) -> None:
+    if not args.authorize_metadata_only:
+        _refuse(
+            "entitlement probe requires --authorize-metadata-only and a per-session "
+            "authorization file with mode entitlement_metadata"
+        )
+    from optionsbeta.activation.entitlement import (
+        entitlement_report_path_from_env,
+        run_metadata_only_probe,
+    )
+    from optionsbeta.activation.retention import evaluate_permissions
+
+    try:
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="entitlement_metadata")
+        parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+    except (AuthorizationRejected, ReviewRejected) as exc:
+        _refuse(str(exc))
+    source = WebullReadOnlySource()
+    try:
+        source.connect(mode="entitlement_metadata")
+        output = Path(entitlement_report_path_from_env() or ".local/webull_entitlement.json")
+        report = run_metadata_only_probe(
+            http_client=source._http_client,
+            session_id=auth.session_id,
+            git_head=current_git_head(),
+            environment=source.environment,
+            output_path=output,
+        )
+        permissions = evaluate_permissions(entitlement=report)
+        print(
+            json.dumps(
+                {
+                    "status": "probed",
+                    "authenticated": source.authenticated,
+                    "probe_kind": "metadata_only",
+                    "report_path": report.path,
+                    "fields_available": list(report.fields_available),
+                    "fields_unavailable": list(report.fields_unavailable),
+                    "transient_processing_established": permissions.transient_processing_established,
+                    "operational_records_established": permissions.operational_records_established,
+                    "limitation": permissions.limitation,
+                    "live_routing": False,
+                    "market_observations": False,
+                },
+                sort_keys=True,
+            )
+        )
+        if not permissions.transient_processing_established or not permissions.operational_records_established:
+            raise SystemExit(1)
+    except Exception as exc:
+        _refuse(str(exc))
+    finally:
+        source.disconnect()
+
+
 def cmd_warmup(args: argparse.Namespace) -> None:
     if not args.authorize_read_only:
         _refuse("warmup requires --authorize-read-only and a later per-session authorization file")
+    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+
     try:
         require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
         _discovery_or_scope(require_frozen=False)
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+        permissions = evaluate_permissions()
+        if not genuine_execution_permitted(permissions):
+            _refuse(permissions.limitation)
     except (AuthorizationRejected, ScopeRejected, ReviewRejected) as exc:
         _refuse(str(exc))
     source = WebullReadOnlySource()
@@ -86,13 +146,28 @@ def cmd_warmup(args: argparse.Namespace) -> None:
 def cmd_preflight(args: argparse.Namespace) -> None:
     if not args.authorize_read_only:
         _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
+    from optionsbeta.activation.inputs import inputs_path_from_env, load_verified_inputs
+    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+    from optionsbeta.activation.review import (
+        content_digest,
+        git_tree_clean,
+        preflight_path_from_env,
+        write_preflight_report,
+    )
+    from optionsbeta.activation.scope import DATED_SCOPE_ID
+    from datetime import datetime, timezone
+
     try:
-        require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
         _discovery_or_scope(require_frozen=False)
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
-    except (AuthorizationRejected, ScopeRejected, ReviewRejected) as exc:
+        permissions = evaluate_permissions()
+        if not genuine_execution_permitted(permissions):
+            _refuse(permissions.limitation)
+        inputs = load_verified_inputs(inputs_path_from_env() or None)
+    except (AuthorizationRejected, ScopeRejected, ReviewRejected, Exception) as exc:
         _refuse(str(exc))
-    source = WebullReadOnlySource()
+    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256)
     try:
         source.connect(mode="read_only_preflight")
         from optionsbeta.activation.discovery import discover_shortlist, freeze_shortlist
@@ -111,12 +186,49 @@ def cmd_preflight(args: argparse.Namespace) -> None:
             _refuse("discovery did not produce a contract universe")
         path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         frozen = freeze_shortlist(path, discovery)
+        source.shortlist = frozen.shortlist
+        load_ok = False
+        health_ok = False
+        sample_deadline = time.monotonic() + 30
+        while time.monotonic() < sample_deadline:
+            coverage = runtime.measure()
+            if coverage.clock_ok and len(coverage.observational) >= 1:
+                health_ok = True
+            candles = runtime.candles("AAPL")
+            if health_ok and len(candles) >= 256:
+                load_ok = True
+                break
+            time.sleep(0.5)
+        if not load_ok or not health_ok:
+            _refuse("preflight load or health checks did not pass")
+        config = load_config("config/system.yaml")
+        entitlement = permissions.entitlement
+        report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
+        report = write_preflight_report(
+            report_path,
+            {
+                "git_head": current_git_head(),
+                "scope": DATED_SCOPE_ID,
+                "session_id": auth.session_id,
+                "load_ok": True,
+                "health_ok": True,
+                "executed_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "shortlist_digest": content_digest({"shortlist": list(frozen.shortlist)}),
+                "inputs_digest": content_digest({"path": inputs.source_path, "fee_version": inputs.fees.version}),
+                "entitlement_digest": content_digest({"path": entitlement.path if entitlement else ""}),
+                "tree_clean": git_tree_clean(),
+                "config_digest": content_digest(config.model_dump(mode="json")),
+            },
+        )
         print(
             json.dumps(
                 {
-                    "status": "discovered",
+                    "status": "preflighted",
                     "shortlist_frozen": frozen.frozen,
                     "shortlist_count": len(frozen.shortlist),
+                    "load_ok": report.load_ok,
+                    "health_ok": report.health_ok,
+                    "report_path": report.path,
                     "next_scope_procedure": next_dated_monthly_procedure(),
                     "live_routing": False,
                 },
@@ -289,6 +401,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("readiness")
     dashboard = sub.add_parser("dashboard")
     dashboard.add_argument("--gated", action="store_true")
+    entitlement = sub.add_parser("entitlement")
+    entitlement.add_argument("--authorize-metadata-only", action="store_true")
     warmup = sub.add_parser("warmup")
     warmup.add_argument("--authorize-read-only", action="store_true")
     preflight = sub.add_parser("preflight")
@@ -309,6 +423,7 @@ def main(argv: list[str] | None = None) -> None:
     commands = {
         "readiness": cmd_readiness,
         "dashboard": cmd_dashboard,
+        "entitlement": cmd_entitlement,
         "warmup": cmd_warmup,
         "preflight": cmd_preflight,
         "paper": cmd_paper,

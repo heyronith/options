@@ -48,6 +48,11 @@ def next_dated_monthly_procedure() -> dict[str, object]:
         "current_scope": "dated_aapl_monthly_20261218",
         "current_expiry": EXPIRY.isoformat(),
         "auto_roll": False,
+        "parameterization": (
+            "Use activation.scope.parameterized_next_dated_scope(scope_id, expiry, "
+            "rule_revision, shortlist) only after independent G5 review accepts the "
+            "replacement dated AAPL monthly. The active Dec 18 scope stays closed."
+        ),
         "procedure": (
             "After the reviewed AAPL 2026-12-18 monthly expires or terms change, "
             "stop the session, keep the current scope closed, and submit the next "
