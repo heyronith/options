@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 
+from optionsbeta.market_data.sessions import market_date
 from optionsbeta.risk.settlement import SettlementUnknown, settlement_open_ns
 from optionsbeta.risk.session_config import STARTING_EQUITY
 
@@ -38,6 +40,10 @@ class CapitalLedger:
     unrealized_pnl: Decimal = Decimal("0")
     daily_loss: Decimal = Decimal("0")
     unknown_settlement: bool = False
+    open_premium: Decimal = Decimal("0")
+    session_day: date | None = None
+    start_of_day_equity: Decimal = STARTING_EQUITY
+    start_of_day_realized: Decimal = Decimal("0")
     reservations: dict[str, Reservation] = field(default_factory=dict)
     unsettled: dict[str, UnsettledCredit] = field(default_factory=dict)
 
@@ -51,6 +57,10 @@ class CapitalLedger:
             "unrealized_pnl": format(self.unrealized_pnl, "f"),
             "daily_loss": format(self.daily_loss, "f"),
             "unknown_settlement": self.unknown_settlement,
+            "open_premium": format(self.open_premium, "f"),
+            "session_day": None if self.session_day is None else self.session_day.isoformat(),
+            "start_of_day_equity": format(self.start_of_day_equity, "f"),
+            "start_of_day_realized": format(self.start_of_day_realized, "f"),
             "reservations": {
                 key: {
                     "amount": format(item.amount, "f"),
@@ -79,7 +89,13 @@ class CapitalLedger:
             unrealized_pnl=Decimal(str(payload["unrealized_pnl"])),
             daily_loss=Decimal(str(payload["daily_loss"])),
             unknown_settlement=bool(payload["unknown_settlement"]),
+            open_premium=Decimal(str(payload.get("open_premium") or "0")),
+            start_of_day_equity=Decimal(str(payload.get("start_of_day_equity") or payload["starting_equity"])),
+            start_of_day_realized=Decimal(str(payload.get("start_of_day_realized") or "0")),
         )
+        session_day = payload.get("session_day")
+        if session_day:
+            ledger.session_day = date.fromisoformat(str(session_day))
         reservations = payload.get("reservations") or {}
         unsettled = payload.get("unsettled") or {}
         if not isinstance(reservations, dict) or not isinstance(unsettled, dict):
@@ -103,8 +119,36 @@ class CapitalLedger:
             )
         return ledger
 
+    def invested_and_reserved(self) -> Decimal:
+        return self.reserved + self.open_premium
+
     def available_settled(self) -> Decimal:
         return self.settled_cash - self.reserved
+
+    def ensure_session_day(self, now_ns: int) -> None:
+        day = market_date(now_ns)
+        if self.session_day is None:
+            self.session_day = day
+            self.start_of_day_equity = self.cash + self.open_premium
+            self.start_of_day_realized = self.realized_pnl
+
+    def roll_session_day(self, now_ns: int) -> None:
+        day = market_date(now_ns)
+        if self.session_day is None:
+            self.ensure_session_day(now_ns)
+            return
+        if day == self.session_day:
+            return
+        if day < self.session_day:
+            raise LedgerError("session day cannot move backward")
+        if self.unknown_settlement:
+            raise LedgerError("unknown settlement blocks day rollover")
+        self.apply_settlements(now_ns)
+        self.session_day = day
+        self.start_of_day_equity = self.cash + self.open_premium
+        self.start_of_day_realized = self.realized_pnl
+        self.daily_loss = Decimal("0")
+        self._refresh_daily_loss()
 
     def reserve(self, reservation_id: str, amount: Decimal) -> None:
         if self.unknown_settlement:
@@ -143,13 +187,24 @@ class CapitalLedger:
         self.reserved -= item.remaining
         item.remaining = Decimal("0")
 
-    def record_buy(self, *, reservation_id: str, cost: Decimal) -> None:
+    def trim_reservation(self, reservation_id: str, keep: Decimal) -> None:
+        item = self.reservations.get(reservation_id)
+        if item is None:
+            return
+        if keep < 0 or keep > item.remaining:
+            raise LedgerError("reservation trim is invalid")
+        released = item.remaining - keep
+        item.remaining = keep
+        self.reserved -= released
+        if item.remaining == 0:
+            self.reservations.pop(reservation_id, None)
+
+    def record_buy(self, *, reservation_id: str, cost: Decimal, premium: Decimal) -> None:
         self.consume_reservation(reservation_id, cost)
+        self.open_premium += premium
         self._refresh_daily_loss()
 
     def record_sell_proceeds(self, *, credit_id: str, proceeds: Decimal, trade_ns: int) -> None:
-        if proceeds < 0:
-            raise LedgerError("sell proceeds cannot be negative")
         try:
             settle_ns = settlement_open_ns(trade_ns)
         except SettlementUnknown:
@@ -158,12 +213,24 @@ class CapitalLedger:
         if credit_id in self.unsettled:
             raise LedgerError("duplicate settlement credit")
         self.cash += proceeds
-        self.unsettled[credit_id] = UnsettledCredit(
-            credit_id=credit_id,
-            amount=proceeds,
-            trade_ns=trade_ns,
-            settle_ns=settle_ns,
-        )
+        if proceeds >= 0:
+            self.unsettled[credit_id] = UnsettledCredit(
+                credit_id=credit_id,
+                amount=proceeds,
+                trade_ns=trade_ns,
+                settle_ns=settle_ns,
+            )
+        else:
+            debit = -proceeds
+            if debit > self.settled_cash:
+                self.unknown_settlement = True
+                raise LedgerError("negative proceeds exceed settled cash")
+            self.settled_cash -= debit
+
+    def record_close_premium(self, premium: Decimal) -> None:
+        if premium < 0 or premium > self.open_premium:
+            raise LedgerError("closing premium exceeds open exposure")
+        self.open_premium -= premium
 
     def apply_settlements(self, now_ns: int) -> None:
         due = [item for item in self.unsettled.values() if now_ns >= item.settle_ns]
@@ -179,6 +246,9 @@ class CapitalLedger:
         self.unrealized_pnl = pnl
         self._refresh_daily_loss()
 
+    def daily_realized(self) -> Decimal:
+        return self.realized_pnl - self.start_of_day_realized
+
     def _refresh_daily_loss(self) -> None:
-        net = self.realized_pnl + self.unrealized_pnl
+        net = self.daily_realized() + self.unrealized_pnl
         self.daily_loss = Decimal("0") if net >= 0 else -net

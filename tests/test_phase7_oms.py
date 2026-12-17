@@ -15,8 +15,8 @@ from optionsbeta.execution.paper_runtime import PaperRuntime
 from optionsbeta.market_data.sessions import instant
 from optionsbeta.risk.capital_ledger import CapitalLedger, LedgerError
 from optionsbeta.risk.session_config import SessionConfigError, SessionTradingConfig, default_session_config
-from optionsbeta.risk.settlement import settlement_open_ns
-from optionsbeta.risk.types import ClockSample
+from optionsbeta.risk.settlement import SettlementUnknown, settlement_open_ns
+from optionsbeta.risk.types import ClockSample, SupervisorState
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
@@ -58,13 +58,13 @@ def _book(*, available: int, ask: str = "0.04", bid: str = "0.03", ask_size: int
     )
 
 
-def _intent(*, submit_ns: int, quantity: int = 1, timeout_ns: int | None = None) -> LimitIntent:
+def _intent(*, submit_ns: int, quantity: int = 1, timeout_ns: int | None = None, limit: str = "0.04") -> LimitIntent:
     return LimitIntent(
         intent_id="paper-entry",
         side=Side.BUY,
         instrument_id="AAPL-OPT",
         quantity=quantity,
-        limit_price="0.04",
+        limit_price=limit,
         submit_ns=submit_ns,
         latency_ns=LATENCY_V1_NS,
         timeout_ns=submit_ns + TIMEOUT_V1_NS if timeout_ns is None else timeout_ns,
@@ -93,8 +93,27 @@ def _runtime(tmp_path: Path, *, paper: bool = True) -> tuple[SqliteOperationalSt
         paper_submission_enabled=paper,
         committed_runtime=True,
     )
+    runtime.reconcile(_clock(OPEN), health_ok=True)
     runtime.start(_clock(OPEN))
     return store, runtime
+
+
+def _enter(
+    runtime: PaperRuntime,
+    *,
+    order_id: str,
+    submit: int,
+    ask: str = "0.04",
+    bid: str = "0.03",
+    quantity: int = 1,
+):
+    return runtime.try_entry(
+        order_id=order_id,
+        intent=_intent(submit_ns=submit, quantity=quantity, limit=ask),
+        book=_book(available=submit, ask=ask, bid=bid),
+        ask=Decimal(ask),
+        clock=_clock(submit),
+    )
 
 
 def test_committed_session_config_preserves_hard_caps() -> None:
@@ -111,6 +130,13 @@ def test_committed_session_config_preserves_hard_caps() -> None:
             allocated_capital="100.00",
             max_risk_per_trade="5.01",
             max_daily_loss="5.00",
+        )
+    with pytest.raises(Exception):
+        SessionTradingConfig(
+            version=1,
+            allocated_capital="20.00",
+            max_risk_per_trade="5.00",
+            max_daily_loss="1.00",
         )
 
 
@@ -142,12 +168,7 @@ def test_profit_target_stops_entries_without_forcing_trades(tmp_path: Path) -> N
         ),
         clock=_clock(OPEN + 1),
     )
-    decision, order = runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=OPEN + 10),
-        ask=Decimal("0.04"),
-        clock=_clock(OPEN + 10),
-    )
+    decision, order = _enter(runtime, order_id="entry-1", submit=OPEN + 10)
     assert decision.approved is False
     assert "profit target" in " ".join(decision.reasons)
     assert order is None
@@ -156,12 +177,7 @@ def test_profit_target_stops_entries_without_forcing_trades(tmp_path: Path) -> N
 
 def test_atomic_reservation_restart_and_no_overspend(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
-    decision, order = runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=OPEN + 10),
-        ask=Decimal("0.04"),
-        clock=_clock(OPEN + 10),
-    )
+    decision, order = _enter(runtime, order_id="entry-1", submit=OPEN + 10)
     assert decision.approved is True
     assert order is not None
     reserved = runtime.ledger.reserved
@@ -178,18 +194,16 @@ def test_atomic_reservation_restart_and_no_overspend(tmp_path: Path) -> None:
     recovered.recover()
     assert recovered.ledger.reserved == reserved
     assert recovered.orders.orders["entry-1"].machine.state is OrderState.WORKING
+    assert recovered.supervisor.state is SupervisorState.RECONCILING
+    recovered.reconcile(_clock(OPEN + 20), health_ok=True)
+    assert recovered.supervisor.state is SupervisorState.READY
     recovered_store.close()
 
 
 def test_pre_arrival_book_does_not_fill_and_timeout_is_not_a_fill(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
     submit = OPEN + 10
-    _, order = runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=submit),
-        ask=Decimal("0.04"),
-        clock=_clock(submit),
-    )
+    _, order = _enter(runtime, order_id="entry-1", submit=submit)
     assert order is not None
     runtime.on_book("entry-1", _book(available=submit), clock=_clock(submit))
     assert runtime.orders.orders["entry-1"].filled_qty == 0
@@ -197,21 +211,15 @@ def test_pre_arrival_book_does_not_fill_and_timeout_is_not_a_fill(tmp_path: Path
     runtime.on_book("entry-1", None, clock=_clock(timeout_at))
     timed = runtime.orders.orders["entry-1"]
     assert timed.filled_qty == 0
-    assert timed.machine.state is OrderState.WORKING
-    assert runtime.ledger.reserved == Decimal("4.02")
+    assert timed.machine.state is OrderState.CANCELED
+    assert runtime.ledger.reserved == Decimal("0")
     store.close()
 
 
 def test_partial_fill_conserves_residual_reservation(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
     submit = OPEN + 10
-    runtime.config = default_session_config()
-    _, order = runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=submit, quantity=2),
-        ask=Decimal("0.02"),
-        clock=_clock(submit),
-    )
+    _, order = _enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01", quantity=2)
     assert order is not None
     fill_at = submit + LATENCY_V1_NS + 3
     runtime.on_book(
@@ -231,43 +239,24 @@ def test_partial_fill_conserves_residual_reservation(tmp_path: Path) -> None:
 def test_cancel_fill_race_keeps_fill_and_unknown_holds_reservation(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
     submit = OPEN + 10
-    runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=submit),
-        ask=Decimal("0.04"),
-        clock=_clock(submit),
-    )
+    _enter(runtime, order_id="entry-1", submit=submit)
     runtime.orders.request_cancel("entry-1", now_ns=submit + 1)
     fill_at = submit + LATENCY_V1_NS + 3
     runtime.on_book("entry-1", _book(available=fill_at), clock=_clock(fill_at))
     runtime.orders.confirm_cancel("entry-1", now_ns=fill_at + 1)
     assert runtime.orders.orders["entry-1"].machine.state is OrderState.FILLED
-    runtime.try_entry(
-        order_id="entry-2",
-        intent=_intent(submit_ns=fill_at + 10),
-        ask=Decimal("0.04"),
-        clock=_clock(fill_at + 10),
-    )
-    # Open position from the first fill blocks a second entry.
-    assert "entry-2" not in runtime.orders.orders
+    decision, order = _enter(runtime, order_id="entry-2", submit=fill_at + 10)
+    assert decision.approved is False
+    assert order is None
 
     store2 = _store(tmp_path / "unknown")
     other = PaperRuntime(store2, fees=FEES, paper_submission_enabled=True)
+    other.reconcile(_clock(OPEN), health_ok=True)
     other.start(_clock(OPEN))
-    other.try_entry(
-        order_id="unk-1",
-        intent=_intent(submit_ns=OPEN + 10),
-        ask=Decimal("0.04"),
-        clock=_clock(OPEN + 10),
-    )
+    _enter(other, order_id="unk-1", submit=OPEN + 10)
     reserved = other.ledger.reserved
     other.orders.mark_unknown("unk-1", now_ns=OPEN + 20)
-    decision, order = other.try_entry(
-        order_id="unk-2",
-        intent=_intent(submit_ns=OPEN + 30),
-        ask=Decimal("0.04"),
-        clock=_clock(OPEN + 30),
-    )
+    decision, order = _enter(other, order_id="unk-2", submit=OPEN + 30)
     assert decision.approved is False
     assert order is None
     assert other.ledger.reserved == reserved
@@ -278,39 +267,31 @@ def test_cancel_fill_race_keeps_fill_and_unknown_holds_reservation(tmp_path: Pat
 def test_settlement_is_t_plus_one_and_unknown_settlement_freezes(tmp_path: Path) -> None:
     ledger = CapitalLedger()
     ledger.reserve("r1", Decimal("4.02"))
-    ledger.record_buy(reservation_id="r1", cost=Decimal("4.02"))
+    ledger.record_buy(reservation_id="r1", cost=Decimal("4.01"), premium=Decimal("4.00"))
     proceeds = Decimal("3.00")
     ledger.record_sell_proceeds(credit_id="c1", proceeds=proceeds, trade_ns=OPEN)
-    assert ledger.settled_cash == Decimal("95.98")
-    assert ledger.cash == Decimal("98.98")
+    assert ledger.settled_cash == Decimal("95.99")
+    assert ledger.cash == Decimal("98.99")
     ledger.apply_settlements(OPEN)
-    assert ledger.settled_cash == Decimal("95.98")
+    assert ledger.settled_cash == Decimal("95.99")
     settle_at = settlement_open_ns(OPEN)
     ledger.apply_settlements(settle_at)
-    assert ledger.settled_cash == Decimal("98.98")
+    assert ledger.settled_cash == Decimal("98.99")
 
     store, runtime = _runtime(tmp_path)
     runtime.ledger.unknown_settlement = True
-    decision, order = runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=OPEN + 10),
-        ask=Decimal("0.04"),
-        clock=_clock(OPEN + 10),
-    )
+    decision, order = _enter(runtime, order_id="entry-1", submit=OPEN + 10)
     assert decision.approved is False
     assert order is None
     store.close()
+    with pytest.raises(SettlementUnknown):
+        settlement_open_ns(instant(DAY, 17, 0))
 
 
 def test_emergency_cancels_residual_without_flattening_position(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
     submit = OPEN + 10
-    runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=submit, quantity=2),
-        ask=Decimal("0.02"),
-        clock=_clock(submit),
-    )
+    _enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01", quantity=2)
     fill_at = submit + LATENCY_V1_NS + 3
     runtime.on_book(
         "entry-1",
@@ -328,12 +309,7 @@ def test_emergency_cancels_residual_without_flattening_position(tmp_path: Path) 
 def test_session_end_records_unresolved_and_does_not_flatten(tmp_path: Path) -> None:
     store, runtime = _runtime(tmp_path)
     submit = OPEN + 10
-    runtime.try_entry(
-        order_id="entry-1",
-        intent=_intent(submit_ns=submit),
-        ask=Decimal("0.04"),
-        clock=_clock(submit),
-    )
+    _enter(runtime, order_id="entry-1", submit=submit)
     fill_at = submit + LATENCY_V1_NS + 3
     runtime.on_book("entry-1", _book(available=fill_at), clock=_clock(fill_at))
     runtime.session_end(clock=_clock(fill_at + 1), instrument_id="AAPL-OPT")

@@ -29,10 +29,13 @@ class SessionTradingConfig(ImmutableModel):
     @model_validator(mode="after")
     def hard_limits_remain_binding(self) -> SessionTradingConfig:
         hard_cap = (STARTING_EQUITY * HARD_RISK_PCT) / Decimal("100")
+        alloc_cap = (self.allocated_capital * HARD_RISK_PCT) / Decimal("100")
         if self.allocated_capital > STARTING_EQUITY:
             raise ValueError("allocated capital cannot exceed simulated starting equity")
         if self.max_risk_per_trade > hard_cap or self.max_daily_loss > hard_cap:
             raise ValueError("session risk cannot exceed the binding 5 percent caps")
+        if self.max_risk_per_trade > alloc_cap or self.max_daily_loss > alloc_cap:
+            raise ValueError("session risk cannot exceed 5 percent of allocated capital")
         if self.max_risk_per_trade > self.allocated_capital:
             raise ValueError("max risk per trade cannot exceed allocated capital")
         if self.max_daily_loss > self.allocated_capital:
@@ -59,17 +62,33 @@ def default_session_config() -> SessionTradingConfig:
     )
 
 
+def session_percent_cap(allocated_capital: Decimal) -> Decimal:
+    return (allocated_capital * HARD_RISK_PCT) / Decimal("100")
+
+
 def validate_session_config(
     proposed: SessionTradingConfig,
     *,
     current: SessionTradingConfig | None = None,
     settled_cash: Decimal,
+    invested_and_reserved: Decimal = Decimal("0"),
+    daily_loss: Decimal = Decimal("0"),
+    emergency_latched: bool = False,
+    graceful_latched: bool = False,
 ) -> SessionTradingConfig:
     checked = SessionTradingConfig.model_validate(proposed.model_dump())
     if checked.allocated_capital > settled_cash:
         raise SessionConfigError("allocated capital cannot exceed simulated settled cash")
+    if checked.allocated_capital < invested_and_reserved:
+        raise SessionConfigError("allocated capital cannot fall below invested and reserved exposure")
     if current is not None and checked.version != current.version + 1:
         raise SessionConfigError("session config version must increment by one")
     if current is None and checked.version != 1:
         raise SessionConfigError("initial session config version must be 1")
+    if checked.max_daily_loss < daily_loss:
+        raise SessionConfigError("session config cannot erase already incurred daily risk")
+    if emergency_latched and not checked.emergency_stop:
+        raise SessionConfigError("latched emergency stop cannot be cleared by session config")
+    if graceful_latched and not checked.graceful_stop and not checked.emergency_stop:
+        raise SessionConfigError("latched graceful stop cannot be cleared by session config")
     return checked

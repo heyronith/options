@@ -21,6 +21,9 @@ class RiskDecision:
 
 
 class RiskEngine:
+    def __init__(self, *, committed_runtime: bool = True) -> None:
+        self.committed_runtime = committed_runtime
+
     def evaluate_entry(
         self,
         *,
@@ -37,7 +40,10 @@ class RiskEngine:
         now_ns: int,
     ) -> RiskDecision:
         reasons: list[str] = []
-        if supervisor not in {SupervisorState.READY, SupervisorState.TRADING}:
+        allowed = {SupervisorState.READY}
+        if not self.committed_runtime:
+            allowed.add(SupervisorState.TRADING)
+        if supervisor not in allowed:
             reasons.append("supervisor is not ready for entries")
         if config.emergency_stop:
             reasons.append("emergency stop vetoes entry")
@@ -47,7 +53,7 @@ class RiskEngine:
             reasons.append("trading start has not been reached")
         if (
             config.daily_net_realized_profit_target is not None
-            and ledger.realized_pnl >= config.daily_net_realized_profit_target
+            and ledger.daily_realized() >= config.daily_net_realized_profit_target
         ):
             reasons.append("daily realized profit target stops new entries")
         if stale:

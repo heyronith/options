@@ -303,10 +303,13 @@ class SessionConfig(StrictConfig):
     def session_limits_cannot_weaken_hard_caps(self) -> SessionConfig:
         if self.allocated_capital <= 0 or self.allocated_capital > Decimal("100.00"):
             raise ValueError("allocated capital must be positive and at most simulated starting equity")
+        alloc_cap = (self.allocated_capital * Decimal("5")) / Decimal("100")
         if self.max_risk_per_trade <= 0 or self.max_risk_per_trade > Decimal("5.00"):
             raise ValueError("max risk per trade cannot exceed the binding 5 dollar / 5 percent cap")
         if self.max_daily_loss <= 0 or self.max_daily_loss > Decimal("5.00"):
             raise ValueError("max daily loss cannot exceed the binding 5 dollar / 5 percent cap")
+        if self.max_risk_per_trade > alloc_cap or self.max_daily_loss > alloc_cap:
+            raise ValueError("session risk cannot exceed 5 percent of allocated capital")
         if self.max_risk_per_trade > self.allocated_capital or self.max_daily_loss > self.allocated_capital:
             raise ValueError("session risk cannot exceed allocated capital")
         if self.daily_net_realized_profit_target is not None and self.daily_net_realized_profit_target <= 0:

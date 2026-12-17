@@ -1,5 +1,43 @@
 # Project progress
 
+## December 16, 2026 — Phase 8 plan ACCEPT merged; Phase 7 HOLD 7794727064 submitted for re-review
+
+**Owner instruction:** Phase 8 dashboard plan is independently ACCEPTED at exact head `6566372db32748026dde002b5f8cfa85144d325a`. Merge PR #22 under existing authorization, preserving all binding review requirements. Phase 7 engineering remains on HOLD. Address all four production-critical blockers documented in PR #21 review comment 7794727064. Prioritize transactional capital and order accounting, crash recovery, actual position closing, emergency controls, authoritative risk validation and multi-day session accounting. Reuse accepted Phase 6 components. Do not expand architectural scope. Submit corrected Phase 7 engineering for independent review with completed CI evidence. Phase 8 implementation remains gated on Phase 7 engineering ACCEPT. All real-data activation and live-order restrictions remain binding.
+
+### Phase 8 plan merge
+
+- Independent plan ACCEPT: [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) on exact head `6566372db32748026dde002b5f8cfa85144d325a`.
+- Owner-authorized merge of [PR #22](https://github.com/heyronith/options/pull/22) with `--merge --match-head-commit 6566372db32748026dde002b5f8cfa85144d325a`. Merge commit `f86fd440608a1b282fc2f6f5511cef386f7a5988`.
+- Binding dashboard implementation clarifications from that ACCEPT remain in force and are preserved in the merged plan documents. Plan ACCEPT is not dashboard implementation authorization.
+- Phase 8 implementation remains gated on Phase 7 engineering ACCEPT and later owner authorization. No FastAPI/React dependencies were added.
+
+### Phase 7 HOLD 7794727064 corrections
+
+Independent engineering HOLD on exact head `64eb74582b36ec5fc10831bee34c234a3eb3a86b` / base `f98b5f428b13e513b2079fea4c93951b792094e9`: [PR #21 comment 7794727064](https://github.com/heyronith/options/pull/21#issuecomment-7794727064). This record is the author correction. It is not independent review. PR #21 is not merged.
+
+Production corrections, limited to the four HOLD findings and accepted Phase 6 fill/exit components:
+
+- Recovery replays durable Phase 7 events instead of the latest snapshot only. Reserve and submit events carry the full intent. Crash injection after journal-before-memory keeps reservations and fills. Restart reconstructs `LiquidityLedger` consumption and fill sequence, restores `RECONCILING` rather than `READY`, and requires current health plus reconciliation before new entries. Graceful and emergency stops persist across restart. Snapshot writes occur after halt. Paper runtime mutations share one in-process writer lock; the open operational store remains the process writer.
+- Exits reuse Phase 6 `exit_intent`, `independent_exit_reasons`, `LATENCY_V1_NS`, and `TIMEOUT_V1_NS`. Close quantity is acquired exposure minus pending sells. Missing or invalid contemporaneous bids record unresolved exposure and halt entries with no synthetic flatten. Emergency cancels residual BUY quantity without confirming cancel of `UNKNOWN`, then attempts liquidation or unresolved halt. Graceful stop latches and still permits risk management. Unrealized P&L uses the executable bid.
+- Authoritative admission runs at the final clock. Paper submission is checked before journal or reserve. Entries must be BUY against a validated contemporaneous book whose ask equals the candidate limit. Sizing reserves the max limit all-in cost. Committed runtime admits entries only from `READY`. Stops are latched. Timeout transitions into cancel rather than remaining `WORKING`. `CANCEL_PENDING` partial fills stay `CANCEL_PENDING`. Unknown reconciliation requires fill and remaining evidence.
+- Session trade and daily dollar limits cannot exceed 5 percent of frozen allocated capital or the hard `$5` / `$100` caps. Allocation cannot fall below invested plus reserved exposure. Config cannot erase incurred daily loss or latched stops. Session day identity and start-of-day baselines are recorded. Daily P&L resets only on a verified rollover after reconciliation. Cash and settled balances are not reset daily. T+1 requires an in-session trade timestamp on the supported 2026 calendar. Negative sell proceeds are recorded, not clamped to zero. The `$100` paper bankroll remains binding.
+
+Regression coverage is in `tests/test_hold_pr21.py` and the updated Phase 7 OMS tests. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7794727064 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 427 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 436 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — PR #20 merged; Phase 7 paper OMS submitted for review
 
 **Owner instruction:** Merge independently accepted PR #20 at exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`. Proceed with Phase 7 capital, risk, and execution, including validated session-level configuration for daily allocated trading capital, maximum risk per trade, maximum daily loss, optional daily net realized profit target, and trading start / graceful stop / emergency stop. Profit targets stop new entries and do not force trades. Existing hard risk limits remain binding. Configuration changes must be validated, versioned, and auditable. Prepare the Phase 8 dashboard plan amendment in parallel. Phase 8 engineering waits for Phase 7 engineering ACCEPT. No real orders or unauthorized data persistence.

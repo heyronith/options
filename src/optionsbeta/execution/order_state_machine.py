@@ -20,8 +20,10 @@ class OrderState(StrEnum):
 
 
 _ALLOWED: dict[OrderState, frozenset[OrderState]] = {
-    OrderState.CREATED: frozenset({OrderState.RISK_APPROVED, OrderState.REJECTED}),
-    OrderState.RISK_APPROVED: frozenset({OrderState.SUBMITTING, OrderState.REJECTED, OrderState.CANCELED}),
+    OrderState.CREATED: frozenset({OrderState.RISK_APPROVED, OrderState.REJECTED, OrderState.UNKNOWN}),
+    OrderState.RISK_APPROVED: frozenset(
+        {OrderState.SUBMITTING, OrderState.REJECTED, OrderState.CANCELED, OrderState.UNKNOWN}
+    ),
     OrderState.SUBMITTING: frozenset(
         {OrderState.ACKNOWLEDGED, OrderState.REJECTED, OrderState.UNKNOWN, OrderState.CANCEL_PENDING}
     ),
@@ -69,6 +71,10 @@ class OrderTransitionError(ValueError):
 class OrderStateMachine:
     def __init__(self, state: OrderState = OrderState.CREATED) -> None:
         self.state = state
+
+    @classmethod
+    def restore(cls, state: OrderState) -> OrderStateMachine:
+        return cls(state)
 
     def transition(self, target: OrderState) -> OrderState:
         if target is self.state and self.state is OrderState.PARTIALLY_FILLED:

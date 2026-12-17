@@ -19,6 +19,20 @@ class SafetySupervisor:
         if self.state in {SupervisorState.STARTING, SupervisorState.WARMING_UP, SupervisorState.RECONCILING}:
             self.state = SupervisorState.READY
 
+    def mark_reconciling(self, reason: str) -> None:
+        if self.state is not SupervisorState.HALTED:
+            self.state = SupervisorState.RECONCILING
+            self.reasons = (reason,)
+
+    def halt(self, reason: str) -> None:
+        self.state = SupervisorState.HALTED
+        self.reasons = (reason,)
+
+    def degrade(self, reason: str) -> None:
+        if self.state is not SupervisorState.HALTED:
+            self.state = SupervisorState.DEGRADED
+            self.reasons = (reason,)
+
     def enter_trading(self) -> None:
         if self.committed_runtime:
             raise RuntimeError("committed runtime stays out of TRADING")

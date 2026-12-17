@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from optionsbeta.market_data.sessions import instant, market_date, regular_session
+from optionsbeta.market_data.sessions import in_session, instant, market_date, regular_session
 
 
 class SettlementUnknown(ValueError):
@@ -25,6 +25,8 @@ def settlement_open_ns(trade_ns: int) -> int:
     trade_day = market_date(trade_ns)
     if regular_session(trade_day) is None:
         raise SettlementUnknown("trade timestamp is outside a known regular session")
+    if not in_session(trade_ns):
+        raise SettlementUnknown("trade timestamp is outside the regular session window")
     settle_day = next_regular_session_day(trade_day)
     session = regular_session(settle_day)
     if session is None:
