@@ -670,10 +670,22 @@ def test_deadline_invalid_quote_records_unresolved_without_order(tmp_path: Path)
 
 
 def test_safety_exit_submits_when_model_health_is_not_ready(tmp_path: Path) -> None:
-    opened, runtime = ready_runtime(tmp_path)
+    opened, runtime = ready_runtime(tmp_path / "buy")
     submit = OPEN + 10
-    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
+    enter(runtime, order_id="entry-buy", submit=submit, ask="0.02", bid="0.01")
     fill_at = submit + LATENCY_V1_NS + 3
+    runtime.on_book(
+        "entry-buy",
+        book(available=fill_at, ask="0.02", bid="0.01"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at), ready=False),
+    )
+    assert runtime.orders.orders["entry-buy"].filled_qty == 0
+    runtime.close()
+    opened.close()
+
+    opened, runtime = ready_runtime(tmp_path)
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
     runtime.on_book(
         "entry-1",
         book(available=fill_at, ask="0.02", bid="0.01"),
@@ -691,8 +703,33 @@ def test_safety_exit_submits_when_model_health_is_not_ready(tmp_path: Path) -> N
         book=book(available=deadline, ask="0.04", bid="0.03"),
         health=health(sample, ready=False),
     )
+    assert runtime.mark_available is True
+    assert runtime.ledger.unrealized_pnl == Decimal("0.98")
     sells = [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL]
     assert sells, "safety liquidation must not wait on model or health readiness"
+    sell_id = sells[-1].order_id
+    sell_fill = deadline + LATENCY_V1_NS + 3
+    runtime.on_book(
+        sell_id,
+        book(available=sell_fill, ask="0.02", bid="0.03"),
+        clock=clock(sell_fill),
+        health=health(clock(sell_fill), ready=False),
+    )
+    assert runtime.orders.orders[sell_id].filled_qty == 0
+    assert runtime.positions.open_quantity() == 1
+    runtime.on_book(
+        sell_id,
+        book(available=sell_fill + 1, ask="0.04", bid="0.03"),
+        clock=clock(sell_fill + 1),
+        health=health(clock(sell_fill + 1), ready=False),
+    )
+    assert runtime.orders.orders[sell_id].filled_qty == 1
+    assert runtime.positions.open_quantity() == 0
+    assert runtime.ledger.open_premium == Decimal("0")
+    assert runtime.ledger.reserved == Decimal("0")
+    assert runtime.ledger.cash == Decimal("100.98")
+    assert runtime.ledger.settled_cash == Decimal("97.99")
+    assert runtime.ledger.realized_pnl == Decimal("0.98")
     runtime.close()
     opened.close()
 

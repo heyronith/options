@@ -870,7 +870,7 @@ class PaperRuntime:
         if book is None or book.bid is None:
             self.mark_available = False
             return
-        quote_reason = self._quote_reason(book, clock=clock, health=health)
+        quote_reason = self._exit_quote_reason(book, clock=clock)
         if quote_reason is not None:
             self.mark_available = False
             self.supervisor.halt("mark unavailable")
@@ -1240,7 +1240,10 @@ class PaperRuntime:
     ) -> bool:
         if book is None:
             return False
-        if self._quote_reason(book, clock=clock, health=health) is not None:
+        if order.intent.side is Side.BUY:
+            if self._quote_reason(book, clock=clock, health=health) is not None:
+                return False
+        elif self._exit_quote_reason(book, clock=clock) is not None:
             return False
         if book.instrument_id != order.intent.instrument_id:
             return False

@@ -1,5 +1,35 @@
 # Project progress
 
+## December 16, 2026 — Phase 7 remaining HOLD 7796138407
+
+**Owner instruction:** Resolve the single remaining HOLD in review comment 7796138407. Separate BUY and SELL fill eligibility. Safety exits and position risk marking must remain operational during forecasting model failures, provided market-data and clock validation pass. Extend the existing regression test to demonstrate completed liquidation and exact financial accounting while model health remains false. Preserve all other accepted corrections. No unrelated changes or architectural expansion.
+
+### Phase 7 HOLD 7796138407 corrections
+
+Independent targeted re-review HOLD on exact head `6697908e54ed6e0851f50d3090080f55a56f968f` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7796138407](https://github.com/heyronith/options/pull/21#issuecomment-7796138407). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD finding:
+
+- BUY fill eligibility still requires the full entry health gate, including paired current `HealthSample.ready`. SELL fill eligibility uses independently validated market and clock checks: actual valid book, matching identity, session, causality, freshness, skew, and eligible deadline. Model or health unreadiness cannot block a SELL fill when those market-data checks pass.
+- Position risk marking uses the same market and clock eligibility as safety exits. Forecasting model failure no longer suppresses executable-bid marking when the book and clock are valid.
+- `test_safety_exit_submits_when_model_health_is_not_ready` now proves a BUY cannot fill while model health is false, then that a later safety liquidation completes while model health remains false. After a `$0.02` buy and a deadline SELL at bid `$0.03`, an invalid post-arrival crossed quote leaves the sell unfilled. The subsequent eligible quote fills the close and leaves cash `$100.98`, settled cash `$97.99`, realized P&L `$0.98`, reserved `$0`, open premium `$0`, and quantity 0.
+
+Accepted reconciliation evidence, consumed-liquidity rejection, same-clock mark-before-exit, invalid-book unresolved handling, cost-basis round trips, and writer lifecycle guards were preserved. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7796138407 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 450 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 459 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7795590369 submitted for re-review
 
 **Owner instruction:** Resolve the two remaining targeted HOLD findings in independent review comment 7795590369. Enforce authoritative reconciliation evidence, prevent repeated liquidity consumption, and correct the sequence of mark-to-market calculations and independent risk exits. Preserve all accepted accounting corrections and regression coverage. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence.
