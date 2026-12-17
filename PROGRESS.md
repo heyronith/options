@@ -52,7 +52,11 @@ OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --
 # 10 passed
 
 uv run --locked python scripts/scan.py
-# index and reachable history scan passed (nothing staged; working tree not committed)
+# index and reachable history scan passed
+
+GitHub CI on tip 39e4a96 (includes docs binding correction SHA 60757ca):
+# push  https://github.com/heyronith/options/actions/runs/50167453135  SUCCESS
+# pull_request https://github.com/heyronith/options/actions/runs/50167460939  SUCCESS
 ```
 
 ### Remaining blockers (honest)
