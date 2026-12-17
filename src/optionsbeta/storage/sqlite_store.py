@@ -126,14 +126,34 @@ class SqliteOperationalStore:
         self._fence = fence
         self._budgets = budgets or StorageBudgets()
         self._conn: sqlite3.Connection | None = None
+        self._ownership = None
+        self._owns_catalog = False
+        self._owner_root = (self._path.parent / f".ops-{self._path.name}").resolve()
 
     @property
     def path(self) -> Path:
         return self._path
 
+    def _bind_catalog_owner(self) -> None:
+        from optionsbeta.storage.root_lock import acquire_root_ownership, owner_holds
+
+        catalog = self._fence.catalog
+        existing = catalog._owner_root
+        if existing is not None and owner_holds(existing):
+            self._owns_catalog = False
+            if catalog.seal_count or catalog._dirty:
+                catalog.flush()
+            return
+        self._ownership = acquire_root_ownership(self._owner_root)
+        catalog.bind_owner(self._owner_root)
+        self._owns_catalog = True
+        if catalog.seal_count or catalog._dirty:
+            catalog.flush()
+
     def open(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         ensure_free_space(self._path.parent, self._budgets, projected_write_bytes=_PAGE_SLACK)
+        self._bind_catalog_owner()
         self._conn = sqlite3.connect(self._path, isolation_level=None)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
@@ -145,6 +165,18 @@ class SqliteOperationalStore:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+        if self._owns_catalog:
+            try:
+                self._fence.catalog.flush()
+            except Exception:
+                pass
+            self._fence.catalog.unbind_owner()
+            if self._ownership is not None:
+                from optionsbeta.storage.root_lock import release_root_ownership
+
+                release_root_ownership(self._ownership)
+                self._ownership = None
+            self._owns_catalog = False
 
     def __enter__(self) -> SqliteOperationalStore:
         self.open()

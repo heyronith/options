@@ -2,6 +2,8 @@
 
 Fixture files are accepted in tests. Production evidence is recorded outside
 git only after independent review. A marker string alone is never sufficient.
+Clauses are typed. Unknown products, feeds, sources, or contradictory rights
+fail closed. No actual G1 file is required for fixture engineering.
 """
 
 from __future__ import annotations
@@ -29,6 +31,24 @@ REQUIRED_FIELDS = (
     "fail_closed",
 )
 
+ALLOWED_SCOPES = frozenset({"local_research_opra_nondisplay_no_redistrib"})
+ALLOWED_PRODUCTS = frozenset(
+    {
+        "OPRA Real-Time Non-Display",
+        "Nasdaq Basic Non-Display",
+    }
+)
+ALLOWED_FEEDS = frozenset(
+    {
+        "OpenAPI REST",
+        "OpenAPI stream",
+        "underlying M1 candles",
+    }
+)
+ALLOWED_SOURCE = "Webull OpenAPI non-display"
+ALLOWED_SINKS = frozenset({"local_parquet"})
+FAIL_CLOSED_CLAUSE = "missing_expired_revoked_mismatched_scope_denies_real_persistence"
+
 
 @dataclass(frozen=True, slots=True)
 class RightsEvidence:
@@ -38,20 +58,18 @@ class RightsEvidence:
     source: str
     retention: str
     derived_use: str
+    derived_use_allowed: bool
+    derived_bounds: str
     sinks: tuple[str, ...]
     effective_utc: datetime
     expires_utc: datetime | None
     until_revoked: bool
     review_by_utc: datetime
     revocation: str
+    revocation_status: str
     source_docs: str
     fail_closed: str
     revoked: bool
-
-    @property
-    def derived_use_allowed(self) -> bool:
-        token = self.derived_use.strip().lower()
-        return token.startswith("yes") or token in {"true", "allowed", "private_research"}
 
 
 def _parse_utc(value: str, *, field: str) -> datetime:
@@ -74,6 +92,38 @@ def _split_csv(value: str) -> tuple[str, ...]:
     return parts
 
 
+def _parse_kv_clause(value: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for part in value.split(";"):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise RightsDenied("G1 typed clause is malformed")
+        key, raw = item.split("=", 1)
+        key = key.strip().lower()
+        raw = raw.strip()
+        if not key or not raw:
+            raise RightsDenied("G1 typed clause is empty")
+        if key in parsed:
+            raise RightsDenied("G1 typed clause has duplicate keys")
+        parsed[key] = raw
+    return parsed
+
+
+def _parse_derived_use(value: str) -> tuple[bool, str]:
+    token = value.strip()
+    if token == "no":
+        return False, ""
+    if token.startswith("yes;"):
+        parsed = _parse_kv_clause(token[4:])
+        bounds = parsed.get("bounds", "")
+        if bounds != "private_research":
+            raise RightsDenied("G1 derived_use bounds are unauthorized")
+        return True, bounds
+    raise RightsDenied("G1 derived_use must be typed yes;bounds=private_research or no")
+
+
 def parse_rights_evidence(
     path: str | Path | None,
     *,
@@ -81,6 +131,10 @@ def parse_rights_evidence(
     expected_scope: str | None = None,
 ) -> RightsEvidence:
     """Parse and validate an evidence file. Fail closed on any defect."""
+    if expected_scope is None or expected_scope.strip() == "":
+        raise RightsDenied("G1 expected scope is mandatory")
+    if expected_scope not in ALLOWED_SCOPES:
+        raise RightsDenied("G1 expected scope is unknown")
     if path is None or str(path).strip() == "":
         raise RightsDenied("G1 evidence path is missing")
     evidence_path = Path(path)
@@ -90,11 +144,11 @@ def parse_rights_evidence(
         text = evidence_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise RightsDenied("G1 evidence file could not be read") from exc
-    if G1_MARKER not in text.splitlines() and G1_MARKER not in {line.strip() for line in text.splitlines()}:
+    lines = [line.strip() for line in text.splitlines()]
+    if G1_MARKER not in lines:
         raise RightsDenied("G1 marker is missing")
     fields: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
+    for line in lines:
         if not line or line == G1_MARKER or line.startswith("#"):
             continue
         if ":" not in line:
@@ -110,13 +164,26 @@ def parse_rights_evidence(
     missing = [name for name in REQUIRED_FIELDS if name not in fields]
     if missing:
         raise RightsDenied("G1 evidence is incomplete")
-    fail_closed = fields["fail_closed"].lower()
-    if "den" not in fail_closed and "fail" not in fail_closed:
+    if fields["fail_closed"] != FAIL_CLOSED_CLAUSE:
         raise RightsDenied("G1 fail_closed statement is insufficient")
-    revocation = fields["revocation"].lower()
-    revoked = any(token in revocation for token in ("revoked", "revocation_active", "status=revoked"))
-    if revoked:
+    revocation = _parse_kv_clause(fields["revocation"])
+    status = revocation.get("status")
+    if status not in {"active", "revoked"}:
+        raise RightsDenied("G1 revocation status must be typed active or revoked")
+    if status == "revoked":
         raise RightsDenied("G1 evidence is revoked")
+    products = _split_csv(fields["products"])
+    if any(item not in ALLOWED_PRODUCTS for item in products):
+        raise RightsDenied("G1 product is unknown")
+    feeds = _split_csv(fields["feeds"])
+    if any(item not in ALLOWED_FEEDS for item in feeds):
+        raise RightsDenied("G1 feed is unknown")
+    if fields["source"] != ALLOWED_SOURCE:
+        raise RightsDenied("G1 source is unknown")
+    sinks = tuple(item.lower() for item in _split_csv(fields["sinks"]))
+    if any(item not in ALLOWED_SINKS and item != "r2" for item in sinks):
+        raise RightsDenied("G1 sink is unknown")
+    derived_allowed, derived_bounds = _parse_derived_use(fields["derived_use"])
     expires_raw = fields["expires_utc"]
     until_revoked = expires_raw.strip().lower() == "until_revoked"
     expires_utc = None if until_revoked else _parse_utc(expires_raw, field="expires_utc")
@@ -134,22 +201,24 @@ def parse_rights_evidence(
     if now >= review_by:
         raise RightsDenied("G1 evidence review is overdue")
     scope = fields["scope"]
-    if expected_scope is not None and scope != expected_scope:
+    if scope not in ALLOWED_SCOPES or scope != expected_scope:
         raise RightsDenied("G1 scope mismatch")
-    sinks = tuple(item.lower() for item in _split_csv(fields["sinks"]))
     return RightsEvidence(
         scope=scope,
-        products=_split_csv(fields["products"]),
-        feeds=_split_csv(fields["feeds"]),
+        products=products,
+        feeds=feeds,
         source=fields["source"],
         retention=fields["retention"],
         derived_use=fields["derived_use"],
+        derived_use_allowed=derived_allowed,
+        derived_bounds=derived_bounds,
         sinks=sinks,
         effective_utc=effective,
         expires_utc=expires_utc,
         until_revoked=until_revoked,
         review_by_utc=review_by,
         revocation=fields["revocation"],
+        revocation_status=status,
         source_docs=fields["source_docs"],
         fail_closed=fields["fail_closed"],
         revoked=False,

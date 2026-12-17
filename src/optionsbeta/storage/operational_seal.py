@@ -39,5 +39,8 @@ def register_operational_seal(fence: RightsFence, material: dict[str, Any]) -> s
     if material.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
         raise ValueError("operational seal requires trusted_synthetic provenance")
     seal = content_seal(material)
-    fence.catalog.register(seal)
+    from optionsbeta.storage.root_lock import owner_holds
+
+    owned = fence.catalog._owner_root is not None and owner_holds(fence.catalog._owner_root)
+    fence.catalog.register(seal, persist=owned)
     return seal

@@ -29,7 +29,7 @@ class TrustedSyntheticProducer:
     def __init__(self, fence: RightsFence) -> None:
         self._fence = fence
 
-    def _seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
+    def _seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = False) -> str:
         provenance = payload.get("provenance")
         if provenance != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied("seal_and_register only accepts trusted_synthetic provenance")
