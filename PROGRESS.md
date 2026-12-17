@@ -1,5 +1,116 @@
 # Project progress
 
+## December 16, 2026 — remaining Phase 6 lifecycle HOLD 7793643306 submitted for re-review
+
+**Owner instruction:** Resolve the remaining Phase 6 blockers documented in independent review comment 7793643306. Prioritize chronological event processing, cumulative fill accounting, independent exit scheduling, and accurate performance reporting. Add deterministic numerical regression tests demonstrating correct accounting across multiple partial fills at different prices. Do not introduce new architecture, models, dependencies or strategy policies. No baseline strategy expansion is required if unavailable results are correctly reported. Submit the corrected exact head with completed CI evidence. Phase 7 remains gated.
+
+### Remaining HOLD 7793643306 corrections
+
+Independent targeted HOLD on exact head `4ccc338bb1b43f1c3c98886bc7c49cddf2c76e09` / base `bff776d77939f09f671a5c7d1e721b920d3b6978`: [PR #20 comment 7793643306](https://github.com/heyronith/options/pull/20#issuecomment-7793643306). CI for that submitted head later completed SUCCESS: push 49965132079/job 154009574392 and PR 49965138684/job 154009596028. This record is the author correction of the remaining lifecycle and metric findings. It is not independent review.
+
+Regression tests in `tests/test_hold_pr20_lifecycle.py` were written against the remaining blockers. Production corrections, limited to those findings:
+
+- `_event_loop` applies one chronological state transition per quote or independently scheduled deadline. Entry and exit keep cumulative quantity and consideration; VWAP uses actual notional, not the last fill price. Remaining entry is cancelled when an exit is triggered. Exit quantity is the acquired exposure at that event, and residual exit quantity remains tracked. Partial positions stay open even if the last recorded quote precedes order timeout.
+- Time, session, risk, and emergency deadlines are scheduled independently of later healthy books. A deadline without a valid contemporaneous complete book is unresolved; liquidation is not invented. Forecast exits evaluate a supplied later complete batch through the shared scoring path. If no later complete batch is supplied, `forecast_exit_evidence` is the typed missing-evidence value `missing_later_complete_batch`.
+- Walk-forward baseline PnL stays nullable through aggregation and reporting. Unavailable baseline is distinct from zero. Closed partial-entry trades use true fill accounting. Unresolved positions are not treated as zero return. Drift `UNDERLYING_CLOSE` is compared only to a matching completed candle close; missing exact labels stay unset. Current-IV is reported as static mark error unless an actual horizon reprice exists. Baseline strategy trades remain unsimulated, so baseline PnL stays unset.
+
+Deterministic numerical coverage includes two-price partial entry and exit VWAP/consideration/net, acquired-quantity chronology between partial fills, emergency cancel of remaining entry, independently scheduled TIME_LIMIT without waiting for a later healthy book, closed partial-entry metrics, nullable baseline aggregation, candle-close drift, and static IV labeling. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. No new model, dependency, or strategy policy was added. Phase 7 is not started. PR #20 is not merged.
+
+Author validation after HOLD 7793643306 correction on `phase-06-strategy`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 402 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 411 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
+## December 16, 2026 — Workstream A merged; remaining Phase 6 engineering HOLD submitted for re-review
+
+**Owner instruction:** Workstream A engineering is independently ACCEPTED at exact head `7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`. Merge PR #19 under the existing owner authorization. Preserve all documented activation conditions. Restack PR #20 on the merged main. Resolve the three remaining Phase 6 engineering blockers documented in the independent review. Do not reopen accepted components or expand architectural scope. Submit the corrected exact head for immediate review. Phase 7 remains gated on Phase 6 engineering ACCEPT. All real-data activation and live-order restrictions remain unchanged.
+
+### Workstream A merge and preserved activation conditions
+
+- Independent scoped engineering ACCEPT: [PR #19 comment 7793413836](https://github.com/heyronith/options/pull/19#issuecomment-7793413836) on exact head `7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`.
+- Owner-authorized merge of [PR #19](https://github.com/heyronith/options/pull/19) with `--merge --match-head-commit 7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`. Merge commit `bff776d77939f09f671a5c7d1e721b920d3b6978`. Local and `origin/main` are at `bff776d`.
+- ACCEPT is default-deny fixture engineering and ownership integration only. It is not G1/evidence, real-data activation, or sustained capacity.
+- Binding before real collector activation, not a fixture-engineering reopen:
+  - cap cumulative gap journal bytes before append and reset/durably account watermark without duplicate counting
+  - integrate loss accounting for bridge drops and terminal watermark
+  - verify frame entitlement checks on every read/derive/write
+  - prove retention semantics at actual evidence expiration/revocation (not assume expiry grants indefinite retention or mandates destruction without terms)
+  - fsync deletion directories before removing tombstone
+  - enforce actual per-session authorization and reviewed current scope on the REAL runtime path
+  - run bounded full-load/restart checks
+- Collection, real persistence, R2, strategy, orders, and live trading remain default-off. Phase 7 is not started.
+
+### Phase 6 restack and remaining engineering HOLD corrections
+
+Independent targeted HOLD on exact head `36442c9fcbcd6a0d96104fc7ac24239d3127273e` stacked on A `7021bfa`: [PR #20 comment 7793414304](https://github.com/heyronith/options/pull/20#issuecomment-7793414304).
+
+PR #20 was restacked onto merged main by merging `origin/main` into `phase-06-strategy`. Restack merge commit `0bda2d7a30bd1f0097cef3106400f8c3f3285570`.
+
+Regression tests in `tests/test_hold_pr20_blockers.py` were written first and failed on restacked `0bda2d7` plus the then-current causal-cycle implementation. Production corrections, limited to the three remaining blockers:
+
+- The event loop keeps the actual first fill/partial timestamp and filled quantity. Hold, risk, session, emergency, and time exits are evaluated on later complete frames, including before the candidate horizon. Risk uses executable-bid liquidation against the 5% trade and daily caps. Emergency is a persisted cycle flag. Forecast exits call `forecast_exit_reasons(still_clears=None)` unless a later complete batch is actually supplied. A partial entry that times out with residual quantity remains an open position and can exit.
+- `_load_pairs` binds stored composite refs (`run_id`, clock, dataset, symbol, sequence), checks availability and missing membership, and loads only the session run. Underlying is not joined by option sequence. Durable inputs are immutable `journal/research_session.{run_id}.json` with byte preflight; overwrite or identity mismatch fails closed. Capture provenance is persisted; REAL session data is not serialized as synthetic. The original cycle does not populate `replay_*` by copying its own results. Independent `replay_only=True` reconstructs from durable records; tests compare original results with the reopened replay.
+- Baseline strategy PnL is not reported because baseline trades are not simulated with the same causal limits, fills, and fees. `baseline_no_change_net` and `baseline_drift_net` stay unset. Forecast, no-change, current-IV, structural, and drift comparisons are mark/forecast errors against a stored observation at the forecast target timestamp. A missing aligned label abstains; there is no last-ask fallback.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. This record is not independent review. PR #20 is not merged.
+
+Author validation after remaining Phase 6 HOLD correction on restacked main:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 393 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 402 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
+## December 16, 2026 — remaining causal PR #19/#20 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD reviews:
+
+- PR #19 targeted HOLD on exact head `ed9d85f3fe890fbce394a5233c359b2faf71da0f` ([comment 7793026985](https://github.com/heyronith/options/pull/19#issuecomment-7793026985))
+- PR #20 targeted HOLD on exact head `3ad0b2fe93655e13d2fe667705590ffd4f1822d1` ([comment 7793027493](https://github.com/heyronith/options/pull/20#issuecomment-7793027493))
+
+### Phase 6 remaining causal HOLD corrections
+
+Regression tests in `tests/test_hold_pr20_causal.py` were written first and failed on `3ad0b2f`. Production corrections:
+
+- `score_bound_research` revalidates owner health at the final clock, enforces batch publication and validity deadlines, checks option and underlying observational freshness at the current clock, requires clock identity, exact one batch per contract, and actual target timestamps no later than `decision_end`.
+- `run_research_cycle` is one event-driven path. Original inputs are persisted to `journal/research_session.json`. Replay and restart reconstruct forecasts, pricing, health, and books from durable session plus stored frames and pair refs. Missing underlying books are not cloned from the option. Sequences are assigned from captured pairs, not hardcoded 2/3. Entry and exit intents use `latency_v1` (`50_000_000` ns). Exit decision, reasons, and contemporaneous bid limit are recorded before a later eligible fill book. Holding uses the candidate horizon.
+- Independent restart calls `run_research_cycle(publisher=recovered, replay_only=True)` and does not re-supply caller decision inputs. Journal provenance is taken from stored capture. REAL journal reads use derived authorization, byte preflight, and ownership recheck inside the writer lock. Replay does not append journal rows.
+- Walk-forward baselines are no-change/current-IV mark comparisons and labeled drift forecast differences from the same causal inputs. They are not the replay net of the same strategy. Forecast error uses the later stored option mid versus Chronos mark and is not an executable price.
+
+A labeled synthetic fixture cycle produced a candidate, causal entry and exit fills after nonzero latency and a 60 s hold, identical independent restart reconstruction, and distinct baseline/forecast-error fields. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. Phase 6 is restacked on Workstream A causal HOLD head `7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`. This record is not independent review.
+
+Author validation after causal HOLD correction on the stacked A+Phase 6 working tree:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 386 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 395 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — remaining causal PR #19 HOLD corrections submitted for re-review
 
 **Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.

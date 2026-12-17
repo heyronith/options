@@ -75,6 +75,13 @@ execution:
   order_submission_enabled: false
   live_trading_enabled: false
 
+strategy:
+  enabled: false
+  policy: research_paper_v1
+  fill_model: conservative_limit_v1
+  cost_assumption_version: null
+  request_max_age_ms: 2000
+
 storage:
   enabled: false
   allow_real_market_persistence: false

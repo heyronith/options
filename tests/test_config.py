@@ -41,6 +41,11 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.storage.collection.sink == "local_parquet"
     assert config.storage.collection.session_max_seconds == 0
     assert config.storage.rights_evidence_path == ""
+    assert config.strategy.enabled is False
+    assert config.strategy.policy == "research_paper_v1"
+    assert config.strategy.fill_model == "conservative_limit_v1"
+    assert config.strategy.cost_assumption_version is None
+    assert config.strategy.request_max_age_ms == 2000
 
 
 @pytest.mark.parametrize(

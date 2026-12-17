@@ -61,6 +61,10 @@ jobs:
           assert config.forecasting.chronos_model == "chronos-2"
           assert config.pricing.enabled is False
           assert config.pricing.risk_free_rate is None
+          assert config.strategy.enabled is False
+          assert config.strategy.policy == "research_paper_v1"
+          assert config.strategy.fill_model == "conservative_limit_v1"
+          assert config.strategy.cost_assumption_version is None
           print("offline mock defaults and risk limits are safe")
           PY
 
