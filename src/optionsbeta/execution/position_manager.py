@@ -16,6 +16,10 @@ class OpenPosition:
     consideration: Decimal = Decimal("0")
     fills: list[FillIdentity] = field(default_factory=list)
     unresolved: bool = False
+    reservation_id: str = ""
+    horizon_seconds: int = 900
+    session_decision_end_ns: int = 0
+    open_fees: Decimal = Decimal("0")
 
     @property
     def vwap(self) -> Decimal | None:
@@ -32,26 +36,44 @@ class PositionManager:
     def open_quantity(self) -> int:
         return sum(item.quantity for item in self.positions.values())
 
-    def apply_buy(self, fill: FillIdentity) -> None:
+    def apply_buy(
+        self,
+        fill: FillIdentity,
+        *,
+        reservation_id: str = "",
+        horizon_seconds: int = 900,
+        session_decision_end_ns: int = 0,
+        open_fee: Decimal = Decimal("0"),
+    ) -> None:
         position = self.positions.setdefault(fill.instrument_id, OpenPosition(fill.instrument_id))
         position.quantity += fill.quantity
         position.consideration += fill.consideration
         position.fills.append(fill)
+        if reservation_id:
+            position.reservation_id = reservation_id
+        position.horizon_seconds = horizon_seconds
+        if session_decision_end_ns:
+            position.session_decision_end_ns = session_decision_end_ns
+        position.open_fees += open_fee
 
-    def apply_sell(self, fill: FillIdentity, *, fees: VerifiedFeeSchedule, multiplier: int) -> Decimal:
+    def apply_sell(self, fill: FillIdentity, *, fees: VerifiedFeeSchedule, multiplier: int) -> tuple[Decimal, Decimal]:
         position = self.positions.get(fill.instrument_id)
         if position is None or fill.quantity > position.quantity:
             raise ValueError("closing fill cannot increase or invent exposure")
         unit = position.consideration / Decimal(position.quantity)
         closed_consideration = unit * Decimal(fill.quantity)
         proceeds = fill.consideration * Decimal(multiplier) - fees.per_contract_close * Decimal(fill.quantity)
-        cost = closed_consideration * Decimal(multiplier) + fees.per_contract_open * Decimal(fill.quantity)
+        closed_premium = closed_consideration * Decimal(multiplier)
+        closed_open_fees = fees.per_contract_open * Decimal(fill.quantity)
+        cost = closed_premium + closed_open_fees
         position.quantity -= fill.quantity
         position.consideration -= closed_consideration
+        position.open_fees -= closed_open_fees
         position.fills.append(fill)
         if position.quantity == 0:
             position.consideration = Decimal("0")
-        return proceeds - cost
+            position.open_fees = Decimal("0")
+        return proceeds - cost, closed_premium
 
     def mark_unresolved(self, instrument_id: str) -> None:
         position = self.positions.get(instrument_id)
@@ -68,6 +90,10 @@ class PositionManager:
                     "quantity": item.quantity,
                     "consideration": format(item.consideration, "f"),
                     "unresolved": item.unresolved,
+                    "reservation_id": item.reservation_id,
+                    "horizon_seconds": item.horizon_seconds,
+                    "session_decision_end_ns": item.session_decision_end_ns,
+                    "open_fees": format(item.open_fees, "f"),
                     "fills": [fill.model_dump(mode="json") for fill in item.fills],
                 }
                 for key, item in self.positions.items()

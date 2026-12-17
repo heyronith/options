@@ -40,6 +40,14 @@ class ClockSample(ImmutableModel):
     clock_domain_id: str = Field(min_length=1)
 
 
+class HealthSample(ImmutableModel):
+    utc_ns: TimestampNs
+    mono_ns: int = Field(strict=True, ge=0)
+    clock_domain_id: str = Field(min_length=1)
+    ready: bool
+    reasons: tuple[str, ...] = ()
+
+
 class ControlEvent(ImmutableModel):
     kind: ControlEventKind
     utc_ns: TimestampNs

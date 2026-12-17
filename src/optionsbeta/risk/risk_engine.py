@@ -40,9 +40,10 @@ class RiskEngine:
         now_ns: int,
     ) -> RiskDecision:
         reasons: list[str] = []
-        allowed = {SupervisorState.READY}
-        if not self.committed_runtime:
-            allowed.add(SupervisorState.TRADING)
+        if self.committed_runtime:
+            allowed = {SupervisorState.READY}
+        else:
+            allowed = {SupervisorState.TRADING}
         if supervisor not in allowed:
             reasons.append("supervisor is not ready for entries")
         if config.emergency_stop:

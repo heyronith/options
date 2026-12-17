@@ -232,11 +232,24 @@ class CapitalLedger:
             raise LedgerError("closing premium exceeds open exposure")
         self.open_premium -= premium
 
-    def apply_settlements(self, now_ns: int) -> None:
-        due = [item for item in self.unsettled.values() if now_ns >= item.settle_ns]
+    def due_settlements(self, now_ns: int) -> tuple[UnsettledCredit, ...]:
+        return tuple(item for item in self.unsettled.values() if now_ns >= item.settle_ns)
+
+    def apply_settlements(self, now_ns: int) -> tuple[UnsettledCredit, ...]:
+        due = self.due_settlements(now_ns)
         for item in due:
             self.settled_cash += item.amount
             del self.unsettled[item.credit_id]
+        return due
+
+    def apply_settlement_credit(self, credit_id: str, amount: Decimal) -> None:
+        item = self.unsettled.get(credit_id)
+        if item is None:
+            return
+        if item.amount != amount:
+            raise LedgerError("settlement credit amount mismatch")
+        self.settled_cash += item.amount
+        del self.unsettled[credit_id]
 
     def record_realized(self, pnl: Decimal) -> None:
         self.realized_pnl += pnl

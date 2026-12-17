@@ -11,30 +11,55 @@ from optionsbeta.execution.journal import PaperJournal
 from optionsbeta.execution.order_manager import OrderIdentityConflict, OrderManager, PaperOrder, SimulatedCrash
 from optionsbeta.execution.order_state_machine import OrderState, OrderStateMachine, OrderTransitionError
 from optionsbeta.execution.paper_adapter import LiveRoutingForbidden, PaperAdapter
-from optionsbeta.execution.position_manager import OpenPosition, PositionManager
+from optionsbeta.execution.position_manager import PositionManager
 from optionsbeta.market_data.sessions import in_session, market_date, regular_session
 from optionsbeta.monitoring.safety_supervisor import SafetySupervisor
-from optionsbeta.risk.capital_ledger import CapitalLedger
+from optionsbeta.risk.capital_ledger import CapitalLedger, LedgerError
 from optionsbeta.risk.risk_engine import RiskDecision, RiskEngine
 from optionsbeta.risk.session_config import (
     SessionTradingConfig,
     default_session_config,
     validate_session_config,
 )
-from optionsbeta.risk.types import ClockSample, ControlEvent, ControlEventKind, FillIdentity, SupervisorState
-from optionsbeta.strategy.costs import VerifiedFeeSchedule
+from optionsbeta.risk.types import (
+    ClockSample,
+    ControlEvent,
+    ControlEventKind,
+    FillIdentity,
+    HealthSample,
+    SupervisorState,
+)
+from optionsbeta.strategy.costs import VerifiedFeeSchedule, all_in_entry_reserve
 from optionsbeta.strategy.engine import LATENCY_V1_NS, TIMEOUT_V1_NS
+from optionsbeta.strategy.entry import entry_intent
 from optionsbeta.strategy.exit import exit_intent, independent_exit_reasons
-from optionsbeta.strategy.fills import FRESH_NS
-from optionsbeta.strategy.types import LimitIntent, ResearchBook, Side, UnresolvedExit
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS
+from optionsbeta.strategy.types import (
+    DecisionKind,
+    LimitIntent,
+    ResearchBook,
+    ResearchContract,
+    ResearchDecision,
+    Side,
+    UnresolvedExit,
+)
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 _WRITERS: dict[str, threading.RLock] = {}
+_OWNERS: dict[str, int] = {}
 _WRITERS_GUARD = threading.Lock()
 
 
+class RuntimeInconsistent(RuntimeError):
+    """Durable journal commit succeeded but in-memory apply failed."""
+
+
+def _store_key(path: Path) -> str:
+    return str(path.resolve())
+
+
 def _writer_lock(path: Path) -> threading.RLock:
-    key = str(path.resolve())
+    key = _store_key(path)
     with _WRITERS_GUARD:
         lock = _WRITERS.get(key)
         if lock is None:
@@ -57,6 +82,11 @@ class PaperRuntime:
         if live_trading_enabled:
             raise LiveRoutingForbidden("live trading is disabled")
         self.store = store
+        self._owner_key = _store_key(store._path)
+        with _WRITERS_GUARD:
+            if self._owner_key in _OWNERS:
+                raise RuntimeError("paper runtime already owns this operational store")
+            _OWNERS[self._owner_key] = id(self)
         self._lock = _writer_lock(store._path)
         self.journal = PaperJournal(store)
         self.fees = fees
@@ -80,8 +110,18 @@ class PaperRuntime:
         self.emergency_latched = False
         self.reconciled = False
         self.health_ok = False
+        self.started = False
         self.crash_after: str | None = None
         self.applied_fill_ids: set[str] = set()
+        self.inconsistent = False
+        self.mark_available = False
+        self.forecast_exit_evidence = "missing_later_complete_batch"
+        self.entry_horizon: dict[str, int] = {}
+
+    def close(self) -> None:
+        with _WRITERS_GUARD:
+            if _OWNERS.get(self._owner_key) == id(self):
+                _OWNERS.pop(self._owner_key, None)
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -95,6 +135,7 @@ class PaperRuntime:
             "fill_seq": self.orders._seq,
             "graceful_latched": self.graceful_latched,
             "emergency_latched": self.emergency_latched,
+            "started": self.started,
             "audit": self.audit,
         }
 
@@ -112,178 +153,215 @@ class PaperRuntime:
 
     def recover(self) -> None:
         with self._lock:
-            self._reset_memory()
-            for item in self.journal.events():
-                if item["kind"] == "phase7_snapshot":
-                    continue
-                payload = json.loads(str(item["payload_json"]))
-                self._replay_event(str(item["kind"]), payload)
-            self._restore_liquidity_from_fills()
-            if self.emergency_latched:
-                self.supervisor.halt("durable emergency stop")
-            else:
-                self.supervisor.mark_reconciling("restart requires reconciliation")
-            self.reconciled = False
-            self.health_ok = False
+            try:
+                self._reset_memory()
+                for item in self.journal.events():
+                    if item["kind"] == "phase7_snapshot":
+                        continue
+                    payload = json.loads(str(item["payload_json"]))
+                    self._replay_event(str(item["kind"]), payload)
+                self.orders.restore_intent_state()
+                self._restore_position_meta()
+                if self.positions.open_quantity() == 0:
+                    self.ledger.mark_unrealized(Decimal("0"))
+                    self.mark_available = True
+                else:
+                    self.mark_available = False
+                if self.emergency_latched:
+                    self.supervisor.halt("durable emergency stop")
+                else:
+                    self.supervisor.mark_reconciling("restart requires reconciliation")
+                self.reconciled = False
+                self.health_ok = False
+            except Exception:
+                self._poison("recovery failed from durable journal")
+                raise
 
-    def reconcile(self, clock: ClockSample, *, health_ok: bool) -> SupervisorState:
+    def reconcile(self, clock: ClockSample, *, health: HealthSample | None = None, health_ok: bool | None = None) -> SupervisorState:
         with self._lock:
-            self.ledger.apply_settlements(clock.utc_ns)
-            self.ledger.ensure_session_day(clock.utc_ns)
-            self._mark_incomplete_unknown(clock.utc_ns)
-            self.health_ok = health_ok
-            if self.orders.unknown_orders() or self.ledger.unknown_settlement or self.positions.halt_new_entries:
-                self.supervisor.halt("unknown state after reconciliation")
-                self.reconciled = False
-                self._journal_control(ControlEventKind.UNKNOWN_ORDER, clock, "unknown state after reconciliation")
-                return self.supervisor.state
-            if not health_ok:
-                self.supervisor.degrade("health is not ready")
-                self.reconciled = False
-                return self.supervisor.state
-            if self.emergency_latched:
-                self.supervisor.halt("durable emergency stop")
+            self._require_consistent()
+            sample = self._health_or_legacy(clock, health=health, health_ok=health_ok)
+            try:
+                self._apply_due_settlements(clock.utc_ns)
+                self._ensure_day(clock.utc_ns)
+                self._mark_incomplete_unknown(clock.utc_ns)
+                self.health_ok = bool(sample.ready) and self._health_matches(sample, clock)
+                if self.positions.open_quantity() > 0 and not self.mark_available:
+                    self.supervisor.halt("mark unavailable after recovery")
+                    self.reconciled = False
+                    return self.supervisor.state
+                if self.orders.unknown_orders() or self.ledger.unknown_settlement or self.positions.halt_new_entries:
+                    self.supervisor.halt("unknown state after reconciliation")
+                    self.reconciled = False
+                    self._journal_control(ControlEventKind.UNKNOWN_ORDER, clock, "unknown state after reconciliation")
+                    return self.supervisor.state
+                if not self.health_ok:
+                    self.supervisor.degrade("health is not ready")
+                    self.reconciled = False
+                    return self.supervisor.state
+                if self.emergency_latched:
+                    self.supervisor.halt("durable emergency stop")
+                    self.reconciled = True
+                    return self.supervisor.state
+                self.supervisor.mark_ready()
                 self.reconciled = True
+                self.journal.append(
+                    event_key=f"phase7-reconcile-runtime-{clock.utc_ns}",
+                    kind="phase7_reconcile_runtime",
+                    payload={"utc_ns": clock.utc_ns, "health_ok": self.health_ok},
+                )
+                self.persist_snapshot(event_key=f"phase7-snap-reconcile-{clock.utc_ns}")
                 return self.supervisor.state
-            self.supervisor.mark_ready()
-            self.reconciled = True
-            self.journal.append(
-                event_key=f"phase7-reconcile-runtime-{clock.utc_ns}",
-                kind="phase7_reconcile_runtime",
-                payload={"utc_ns": clock.utc_ns, "health_ok": health_ok},
-            )
-            self.persist_snapshot(event_key=f"phase7-snap-reconcile-{clock.utc_ns}")
-            return self.supervisor.state
+            except Exception:
+                self._poison("reconcile failed after durable state")
+                raise
 
     def apply_session_config(self, proposed: SessionTradingConfig, *, clock: ClockSample) -> SessionTradingConfig:
-        with self._lock:
-            checked = validate_session_config(
-                proposed,
-                current=self.config,
-                settled_cash=self.ledger.settled_cash,
-                invested_and_reserved=self.ledger.invested_and_reserved(),
-                daily_loss=self.ledger.daily_loss,
-                emergency_latched=self.emergency_latched,
-                graceful_latched=self.graceful_latched,
-            )
-            record = {
-                "from_version": self.config.version,
-                "to_version": checked.version,
-                "utc_ns": clock.utc_ns,
-                "mono_ns": clock.mono_ns,
-                "clock_domain_id": clock.clock_domain_id,
-                "config": checked.model_dump(mode="json"),
-            }
-            self.journal.append(
-                event_key=f"phase7-config-{checked.version}",
-                kind="phase7_config",
-                payload={"config": checked.model_dump(mode="json"), "audit": [*self.audit, record]},
-            )
-            self.audit.append(record)
-            self.config = checked
-            if checked.emergency_stop:
-                self.emergency_stop(clock=clock, reason="session emergency_stop")
-            elif checked.graceful_stop:
-                self.graceful_stop(clock=clock, reason="session graceful_stop")
-            self.persist_snapshot(event_key=f"phase7-snap-config-{checked.version}")
-            return checked
+        return self._run("config apply failed after journal", lambda: self._apply_session_config(proposed, clock=clock))
+
+    def _apply_session_config(self, proposed: SessionTradingConfig, *, clock: ClockSample) -> SessionTradingConfig:
+        checked = validate_session_config(
+            proposed,
+            current=self.config,
+            settled_cash=self.ledger.settled_cash,
+            invested_and_reserved=self.ledger.invested_and_reserved(),
+            daily_loss=self.ledger.daily_loss,
+            emergency_latched=self.emergency_latched,
+            graceful_latched=self.graceful_latched,
+        )
+        record = {
+            "from_version": self.config.version,
+            "to_version": checked.version,
+            "utc_ns": clock.utc_ns,
+            "mono_ns": clock.mono_ns,
+            "clock_domain_id": clock.clock_domain_id,
+            "config": checked.model_dump(mode="json"),
+        }
+        self.journal.append(
+            event_key=f"phase7-config-{checked.version}",
+            kind="phase7_config",
+            payload={"config": checked.model_dump(mode="json"), "audit": [*self.audit, record]},
+        )
+        self.audit.append(record)
+        self.config = checked
+        if checked.emergency_stop:
+            self.emergency_stop(clock=clock, reason="session emergency_stop")
+        elif checked.graceful_stop:
+            self.graceful_stop(clock=clock, reason="session graceful_stop")
+        self.persist_snapshot(event_key=f"phase7-snap-config-{checked.version}")
+        return checked
 
     def start(self, clock: ClockSample) -> SupervisorState:
-        with self._lock:
-            if not self.reconciled or not self.health_ok:
-                self.supervisor.degrade("start requires current health and reconciliation")
-                return self.supervisor.state
-            if self.supervisor.state is not SupervisorState.READY:
-                return self.supervisor.state
-            if self.emergency_latched or self.graceful_latched:
-                return self.supervisor.state
-            event = ControlEvent(
-                kind=ControlEventKind.TRADING_START,
-                utc_ns=clock.utc_ns,
-                mono_ns=clock.mono_ns,
-                clock_domain_id=clock.clock_domain_id,
-                reason="trading start",
-            )
-            self.journal.append(
-                event_key=f"phase7-start-{clock.utc_ns}",
-                kind="phase7_control",
-                payload=event.model_dump(mode="json"),
-            )
-            state = self.supervisor.apply(event)
-            self.persist_snapshot(event_key=f"phase7-snap-start-{clock.utc_ns}")
-            return state
+        return self._run("start failed after journal", lambda: self._start(clock))
+
+    def _start(self, clock: ClockSample) -> SupervisorState:
+        if not self.reconciled or not self.health_ok:
+            self.supervisor.degrade("start requires current health and reconciliation")
+            return self.supervisor.state
+        if self.supervisor.state is not SupervisorState.READY:
+            return self.supervisor.state
+        if self.emergency_latched or self.graceful_latched:
+            return self.supervisor.state
+        event = ControlEvent(
+            kind=ControlEventKind.TRADING_START,
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            reason="trading start",
+        )
+        self.journal.append(
+            event_key=f"phase7-start-{clock.utc_ns}",
+            kind="phase7_control",
+            payload=event.model_dump(mode="json"),
+        )
+        self.started = True
+        state = self.supervisor.apply(event)
+        self.persist_snapshot(event_key=f"phase7-snap-start-{clock.utc_ns}")
+        return state
 
     def graceful_stop(self, *, clock: ClockSample, reason: str) -> SupervisorState:
-        with self._lock:
-            self.graceful_latched = True
-            self.config = self.config.model_copy(update={"graceful_stop": True})
-            event = ControlEvent(
-                kind=ControlEventKind.GRACEFUL_STOP,
-                utc_ns=clock.utc_ns,
-                mono_ns=clock.mono_ns,
-                clock_domain_id=clock.clock_domain_id,
-                reason=reason,
-            )
-            self.journal.append(
-                event_key=f"phase7-graceful-{clock.utc_ns}",
-                kind="phase7_control",
-                payload={**event.model_dump(mode="json"), "graceful_latched": True},
-            )
-            state = self.supervisor.apply(event)
-            self.persist_snapshot(event_key=f"phase7-snap-graceful-{clock.utc_ns}")
-            return state
+        return self._run("graceful stop failed after journal", lambda: self._graceful_stop(clock=clock, reason=reason))
+
+    def _graceful_stop(self, *, clock: ClockSample, reason: str) -> SupervisorState:
+        self.graceful_latched = True
+        self.config = self.config.model_copy(update={"graceful_stop": True})
+        event = ControlEvent(
+            kind=ControlEventKind.GRACEFUL_STOP,
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            reason=reason,
+        )
+        self.journal.append(
+            event_key=f"phase7-graceful-{clock.utc_ns}",
+            kind="phase7_control",
+            payload={**event.model_dump(mode="json"), "graceful_latched": True},
+        )
+        state = self.supervisor.apply(event)
+        self.persist_snapshot(event_key=f"phase7-snap-graceful-{clock.utc_ns}")
+        return state
 
     def emergency_stop(self, *, clock: ClockSample, reason: str, book: ResearchBook | None = None) -> SupervisorState:
-        with self._lock:
-            self.emergency_latched = True
-            self.config = self.config.model_copy(update={"emergency_stop": True})
-            event = ControlEvent(
-                kind=ControlEventKind.EMERGENCY_STOP,
-                utc_ns=clock.utc_ns,
-                mono_ns=clock.mono_ns,
-                clock_domain_id=clock.clock_domain_id,
-                reason=reason,
-            )
-            self.journal.append(
-                event_key=f"phase7-emergency-{clock.utc_ns}",
-                kind="phase7_control",
-                payload={**event.model_dump(mode="json"), "emergency_latched": True},
-            )
-            state = self.supervisor.apply(event)
-            for order in list(self.orders.orders.values()):
-                if order.intent.side is Side.BUY and not order.machine.terminal:
-                    if order.machine.state is OrderState.UNKNOWN:
-                        continue
-                    self.orders.request_cancel(order.order_id, now_ns=clock.utc_ns)
-                    try:
-                        self.orders.confirm_cancel(order.order_id, now_ns=clock.utc_ns)
-                    except OrderTransitionError:
-                        self.orders.mark_unknown(order.order_id, now_ns=clock.utc_ns)
-            for instrument_id, position in list(self.positions.positions.items()):
-                if position.quantity <= 0:
+        return self._run(
+            "emergency stop failed after journal",
+            lambda: self._emergency_stop(clock=clock, reason=reason, book=book),
+        )
+
+    def _emergency_stop(self, *, clock: ClockSample, reason: str, book: ResearchBook | None = None) -> SupervisorState:
+        self.emergency_latched = True
+        self.config = self.config.model_copy(update={"emergency_stop": True})
+        event = ControlEvent(
+            kind=ControlEventKind.EMERGENCY_STOP,
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            reason=reason,
+        )
+        self.journal.append(
+            event_key=f"phase7-emergency-{clock.utc_ns}",
+            kind="phase7_control",
+            payload={**event.model_dump(mode="json"), "emergency_latched": True},
+        )
+        state = self.supervisor.apply(event)
+        for order in list(self.orders.orders.values()):
+            if order.intent.side is Side.BUY and not order.machine.terminal:
+                if order.machine.state is OrderState.UNKNOWN:
                     continue
-                self.manage_exits(
-                    instrument_id=instrument_id,
-                    book=book,
-                    clock=clock,
-                    emergency=True,
-                    risk_breached=True,
-                )
-            self.persist_snapshot(event_key=f"phase7-snap-emergency-{clock.utc_ns}")
-            return state
+                self.orders.request_cancel(order.order_id, now_ns=clock.utc_ns)
+                try:
+                    self.orders.confirm_cancel(order.order_id, now_ns=clock.utc_ns)
+                except OrderTransitionError:
+                    self.orders.mark_unknown(order.order_id, now_ns=clock.utc_ns)
+        for instrument_id, position in list(self.positions.positions.items()):
+            if position.quantity <= 0:
+                continue
+            self.manage_exits(
+                instrument_id=instrument_id,
+                book=book,
+                clock=clock,
+                emergency=True,
+                risk_breached=True,
+            )
+        self.persist_snapshot(event_key=f"phase7-snap-emergency-{clock.utc_ns}")
+        return state
 
     def try_entry(
         self,
         *,
         order_id: str,
-        intent: LimitIntent,
-        book: ResearchBook | None = None,
-        ask: Decimal | None = None,
         clock: ClockSample,
+        decision: ResearchDecision | None = None,
+        contract: ResearchContract | None = None,
+        book: ResearchBook | None = None,
+        health: HealthSample | None = None,
+        cost_assumption_version: str | None = None,
+        intent: LimitIntent | None = None,
+        ask: Decimal | None = None,
         stale: bool = False,
         decision_expired: bool = False,
     ) -> tuple[RiskDecision, PaperOrder | None]:
         with self._lock:
+            self._require_consistent()
             self.orders.crash_after = self.crash_after
             if not self.paper_submission_enabled:
                 return (
@@ -292,24 +370,46 @@ class PaperRuntime:
                 )
             existing = self.orders.orders.get(order_id)
             if existing is not None:
-                sized = intent.model_copy(update={"quantity": existing.intent.quantity})
-                if existing.intent.model_dump(mode="json") == sized.model_dump(mode="json"):
-                    return RiskDecision(True, existing.intent.quantity, existing.reserved, ("idempotent retry",)), existing
-                return RiskDecision(False, 0, Decimal("0"), ("order identity reused with a conflicting intent",)), None
-            self.ledger.apply_settlements(clock.utc_ns)
-            self.ledger.ensure_session_day(clock.utc_ns)
+                return RiskDecision(True, existing.intent.quantity, existing.reserved, ("idempotent retry",)), existing
+            try:
+                self._apply_due_settlements(clock.utc_ns)
+                self._ensure_day(clock.utc_ns)
+            except SimulatedCrash:
+                self.inconsistent = True
+                raise
+            except Exception:
+                self._poison("entry settlement apply failed after journal")
+                raise
             reasons = self._admission_reasons(
+                decision=decision,
+                contract=contract,
                 intent=intent,
                 book=book,
                 clock=clock,
+                health=health,
+                cost_assumption_version=cost_assumption_version,
                 stale=stale,
                 decision_expired=decision_expired,
             )
             if reasons:
                 return RiskDecision(False, 0, Decimal("0"), reasons), None
-            assert book is not None
-            decision = self.risk.evaluate_entry(
-                ask=intent.limit_price,
+            assert decision is not None and contract is not None and book is not None
+            built = entry_intent(
+                decision,
+                intent_id=order_id,
+                submit_ns=clock.utc_ns,
+                latency_ns=LATENCY_V1_NS,
+                timeout_ns=clock.utc_ns + TIMEOUT_V1_NS,
+                decision_end_ns=contract.session_decision_end_ns,
+            )
+            if intent is not None and (
+                intent.instrument_id != built.instrument_id
+                or intent.limit_price != built.limit_price
+                or intent.side is not Side.BUY
+            ):
+                return RiskDecision(False, 0, Decimal("0"), ("intent does not match validated candidate",)), None
+            sized = self.risk.evaluate_entry(
+                ask=built.limit_price,
                 multiplier=self.multiplier,
                 fees=self.fees,
                 config=self.config,
@@ -326,37 +426,105 @@ class PaperRuntime:
                     RiskDecision(False, 0, Decimal("0"), ("unknown state freezes entry",)),
                     None,
                 )
-            if not decision.approved:
-                return decision, None
+            if not sized.approved:
+                return sized, None
+            qty = min(sized.quantity, decision.quantity)
+            if qty < 1:
+                return RiskDecision(False, 0, Decimal("0"), ("candidate quantity cannot fund one contract",)), None
+            reserve = all_in_entry_reserve(
+                ask=built.limit_price,
+                quantity=qty,
+                multiplier=self.multiplier,
+                fees=self.fees,
+            )
+            bound = built.model_copy(update={"quantity": qty})
             try:
                 order = self.orders.submit_entry(
                     order_id=order_id,
-                    intent=intent.model_copy(update={"quantity": decision.quantity}),
-                    reserve=decision.reserve,
+                    intent=bound,
+                    reserve=reserve,
                     clock_utc_ns=clock.utc_ns,
                 )
+            except SimulatedCrash:
+                self.inconsistent = True
+                raise
             except OrderIdentityConflict as exc:
                 return RiskDecision(False, 0, Decimal("0"), (str(exc),)), None
+            except Exception:
+                self._poison("entry apply failed after journal")
+                raise
+            self.entry_horizon[order_id] = int(decision.horizon_seconds or 0)
+            self.journal.append(
+                event_key=f"phase7-entry-meta-{order_id}",
+                kind="phase7_entry_meta",
+                payload={
+                    "order_id": order_id,
+                    "horizon_seconds": int(decision.horizon_seconds or 0),
+                    "session_decision_end_ns": contract.session_decision_end_ns,
+                    "cost_assumption_version": self.fees.version,
+                },
+            )
             self.persist_snapshot(event_key=f"phase7-snap-entry-{order_id}")
             _ = ask
-            return decision, order
+            return RiskDecision(True, qty, reserve, ("risk approved",)), order
 
     def on_book(self, order_id: str, book: ResearchBook | None, *, clock: ClockSample) -> PaperOrder:
         with self._lock:
+            self._require_consistent()
             self.orders.crash_after = self.crash_after
-            order = self.orders.apply_book(order_id, book, now_ns=clock.utc_ns)
-            self._apply_new_fills(order, clock=clock)
-            self._mark_from_book(book)
-            if order.intent.side is Side.BUY and self.positions.open_quantity() > 0:
-                self.manage_exits(
-                    instrument_id=order.intent.instrument_id,
-                    book=book,
-                    clock=clock,
-                    emergency=self.emergency_latched,
-                    risk_breached=self._risk_breached(),
-                )
-            self.persist_snapshot(event_key=f"phase7-snap-book-{order_id}-{clock.utc_ns}")
-            return self.orders.orders[order_id]
+            try:
+                order = self.orders.apply_book(order_id, book, now_ns=clock.utc_ns)
+                self._apply_new_fills(order, clock=clock)
+                self._mark_from_book(book, clock=clock)
+                if order.intent.side is Side.SELL and order.machine.state is OrderState.CANCELED:
+                    if self.positions.open_quantity() > 0:
+                        self._record_unresolved(order.intent.instrument_id, clock, "residual sell timeout left unresolved exposure")
+                if order.intent.side is Side.BUY and self.positions.open_quantity() > 0:
+                    self.manage_exits(
+                        instrument_id=order.intent.instrument_id,
+                        book=book,
+                        clock=clock,
+                        emergency=self.emergency_latched,
+                        risk_breached=self._risk_breached(),
+                    )
+                self.persist_snapshot(event_key=f"phase7-snap-book-{order_id}-{clock.utc_ns}")
+                return self.orders.orders[order_id]
+            except SimulatedCrash:
+                self.inconsistent = True
+                raise
+            except Exception:
+                self._poison("book apply failed after journal")
+                raise
+
+    def on_clock(self, clock: ClockSample, *, book: ResearchBook | None = None) -> None:
+        self._run("clock apply failed after journal", lambda: self._on_clock(clock, book=book))
+
+    def _on_clock(self, clock: ClockSample, *, book: ResearchBook | None = None) -> None:
+        self._apply_due_settlements(clock.utc_ns)
+        self._mark_from_book(book, clock=clock)
+        for order in list(self.orders.orders.values()):
+            if order.machine.working and not order.machine.terminal:
+                self.orders.crash_after = self.crash_after
+                updated = self.orders.apply_book(order.order_id, book, now_ns=clock.utc_ns)
+                self._apply_new_fills(updated, clock=clock)
+                if updated.intent.side is Side.SELL and updated.machine.state is OrderState.CANCELED:
+                    if self.positions.open_quantity() > 0:
+                        self._record_unresolved(
+                            updated.intent.instrument_id,
+                            clock,
+                            "residual sell timeout left unresolved exposure",
+                        )
+        for instrument_id, position in list(self.positions.positions.items()):
+            if position.quantity <= 0:
+                continue
+            self.manage_exits(
+                instrument_id=instrument_id,
+                book=book,
+                clock=clock,
+                emergency=self.emergency_latched,
+                risk_breached=self._risk_breached(),
+            )
+        self.persist_snapshot(event_key=f"phase7-snap-clock-{clock.utc_ns}")
 
     def manage_exits(
         self,
@@ -366,18 +534,40 @@ class PaperRuntime:
         clock: ClockSample,
         emergency: bool = False,
         risk_breached: bool = False,
-        horizon_seconds: int = 900,
+        horizon_seconds: int | None = None,
+    ) -> PaperOrder | None:
+        return self._run(
+            "exit apply failed after journal",
+            lambda: self._manage_exits(
+                instrument_id=instrument_id,
+                book=book,
+                clock=clock,
+                emergency=emergency,
+                risk_breached=risk_breached,
+                horizon_seconds=horizon_seconds,
+            ),
+        )
+
+    def _manage_exits(
+        self,
+        *,
+        instrument_id: str,
+        book: ResearchBook | None,
+        clock: ClockSample,
+        emergency: bool = False,
+        risk_breached: bool = False,
+        horizon_seconds: int | None = None,
     ) -> PaperOrder | None:
         position = self.positions.positions.get(instrument_id)
         if position is None or position.quantity <= 0:
             return None
         entry_ns = min((fill.utc_ns for fill in position.fills), default=clock.utc_ns)
-        session = regular_session(market_date(clock.utc_ns))
-        session_end = session.close_ns if session is not None else clock.utc_ns
+        session_end = position.session_decision_end_ns or clock.utc_ns
+        horizon = horizon_seconds if horizon_seconds is not None else position.horizon_seconds
         reasons = independent_exit_reasons(
             now_ns=clock.utc_ns,
             entry_ns=entry_ns,
-            horizon_seconds=horizon_seconds,
+            horizon_seconds=horizon,
             session_decision_end_ns=session_end,
             risk_breached=risk_breached or self._risk_breached(),
             emergency=emergency or self.emergency_latched,
@@ -405,17 +595,10 @@ class PaperRuntime:
                 now_ns=clock.utc_ns,
             )
         except ValueError:
-            self.positions.mark_unresolved(instrument_id)
-            self.supervisor.halt("exit quote is stale or invalid")
+            self._record_unresolved(instrument_id, clock, "exit quote is stale or invalid")
             return None
         if isinstance(intent_or_unresolved, UnresolvedExit):
-            self.positions.mark_unresolved(instrument_id)
-            self.journal.append(
-                event_key=f"phase7-unresolved-{instrument_id}-{clock.utc_ns}",
-                kind="phase7_unresolved",
-                payload={"instrument_id": instrument_id, "reason": intent_or_unresolved.reason, "utc_ns": clock.utc_ns},
-            )
-            self.supervisor.halt("unresolved exit")
+            self._record_unresolved(instrument_id, clock, intent_or_unresolved.reason)
             return None
         order_id = f"exit-{instrument_id}-{clock.utc_ns}"
         if order_id in self.orders.orders:
@@ -424,85 +607,170 @@ class PaperRuntime:
         return order
 
     def session_end(self, *, clock: ClockSample, instrument_id: str, book: ResearchBook | None = None) -> None:
-        with self._lock:
-            self.manage_exits(
-                instrument_id=instrument_id,
-                book=book,
-                clock=clock,
-                emergency=False,
-                risk_breached=False,
-            )
-            event = ControlEvent(
-                kind=ControlEventKind.SESSION_END,
-                utc_ns=clock.utc_ns,
-                mono_ns=clock.mono_ns,
-                clock_domain_id=clock.clock_domain_id,
-                reason="session end",
-            )
-            self.journal.append(
-                event_key=f"phase7-session-end-{clock.utc_ns}",
-                kind="phase7_control",
-                payload=event.model_dump(mode="json"),
-            )
-            self.supervisor.apply(event)
-            if self.positions.open_quantity() > 0:
-                self.positions.mark_unresolved(instrument_id)
-            self.persist_snapshot(event_key=f"phase7-snap-session-end-{clock.utc_ns}")
+        self._run(
+            "session end failed after journal",
+            lambda: self._session_end(clock=clock, instrument_id=instrument_id, book=book),
+        )
+
+    def _session_end(self, *, clock: ClockSample, instrument_id: str, book: ResearchBook | None = None) -> None:
+        self.manage_exits(
+            instrument_id=instrument_id,
+            book=book,
+            clock=clock,
+            emergency=False,
+            risk_breached=False,
+        )
+        event = ControlEvent(
+            kind=ControlEventKind.SESSION_END,
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            reason="session end",
+        )
+        self.journal.append(
+            event_key=f"phase7-session-end-{clock.utc_ns}",
+            kind="phase7_control",
+            payload=event.model_dump(mode="json"),
+        )
+        self.supervisor.apply(event)
+        if self.positions.open_quantity() > 0:
+            self._record_unresolved(instrument_id, clock, "session end left unresolved exposure")
+        self.persist_snapshot(event_key=f"phase7-snap-session-end-{clock.utc_ns}")
 
     def roll_session_day(self, clock: ClockSample) -> None:
-        with self._lock:
-            if not self.reconciled:
-                raise RuntimeError("day rollover requires reconciliation")
-            if self.orders.unknown_orders() or self.ledger.unknown_settlement:
-                raise RuntimeError("day rollover requires resolved unknown state")
-            if not in_session(clock.utc_ns) and regular_session(market_date(clock.utc_ns)) is None:
-                raise RuntimeError("day rollover requires a supported market session identity")
-            self.ledger.roll_session_day(clock.utc_ns)
-            self.journal.append(
-                event_key=f"phase7-day-{clock.utc_ns}",
-                kind="phase7_day",
-                payload={"utc_ns": clock.utc_ns, "session_day": self.ledger.session_day.isoformat() if self.ledger.session_day else None},
-            )
+        self._run("day rollover failed after journal", lambda: self._roll_session_day(clock))
+
+    def _roll_session_day(self, clock: ClockSample) -> None:
+        if not self.reconciled:
+            raise RuntimeError("day rollover requires reconciliation")
+        if self.orders.unknown_orders() or self.ledger.unknown_settlement:
+            raise RuntimeError("day rollover requires resolved unknown state")
+        if self.positions.open_quantity() > 0 or self.orders.pending_entries() or self.positions.halt_new_entries:
+            raise RuntimeError("open, pending, or unresolved exposure cannot reset daily risk")
+        if not in_session(clock.utc_ns) and regular_session(market_date(clock.utc_ns)) is None:
+            raise RuntimeError("day rollover requires a supported market session identity")
+        self._apply_due_settlements(clock.utc_ns)
+        self.ledger.roll_session_day(clock.utc_ns)
+        self.journal.append(
+            event_key=f"phase7-day-{clock.utc_ns}",
+            kind="phase7_day",
+            payload={
+                "utc_ns": clock.utc_ns,
+                "session_day": self.ledger.session_day.isoformat() if self.ledger.session_day else None,
+                "start_of_day_equity": format(self.ledger.start_of_day_equity, "f"),
+                "start_of_day_realized": format(self.ledger.start_of_day_realized, "f"),
+            },
+        )
+
+    def mark_unknown(self, order_id: str, *, clock: ClockSample) -> PaperOrder:
+        return self._run(
+            "unknown mark failed after journal",
+            lambda: self.orders.mark_unknown(order_id, now_ns=clock.utc_ns),
+        )
+
+    def request_cancel(self, order_id: str, *, clock: ClockSample) -> PaperOrder:
+        return self._run(
+            "cancel request failed after journal",
+            lambda: self.orders.request_cancel(order_id, now_ns=clock.utc_ns),
+        )
+
+    def confirm_cancel(self, order_id: str, *, clock: ClockSample) -> PaperOrder:
+        return self._run(
+            "cancel confirm failed after journal",
+            lambda: self.orders.confirm_cancel(order_id, now_ns=clock.utc_ns),
+        )
+
+    def reconcile_unknown(
+        self,
+        order_id: str,
+        *,
+        clock: ClockSample,
+        fills: tuple[FillIdentity, ...] = (),
+        remaining_qty: int,
+        canceled: bool = False,
+        rejected: bool = False,
+    ) -> PaperOrder:
+        return self._run(
+            "unknown reconciliation failed after journal",
+            lambda: self.orders.reconcile_unknown(
+                order_id,
+                now_ns=clock.utc_ns,
+                fills=fills,
+                remaining_qty=remaining_qty,
+                canceled=canceled,
+                rejected=rejected,
+            ),
+        )
 
     def _admission_reasons(
         self,
         *,
-        intent: LimitIntent,
+        decision: ResearchDecision | None,
+        contract: ResearchContract | None,
+        intent: LimitIntent | None,
         book: ResearchBook | None,
         clock: ClockSample,
+        health: HealthSample | None,
+        cost_assumption_version: str | None,
         stale: bool,
         decision_expired: bool,
     ) -> tuple[str, ...]:
         reasons: list[str] = []
+        if not self.started:
+            reasons.append("trading start latch is required")
         if not self.reconciled or not self.health_ok:
             reasons.append("entries require reconciliation and current health")
+        if health is None or not health.ready or not self._health_matches(health, clock):
+            reasons.append("paired current health is required")
         if self.emergency_latched or self.config.emergency_stop:
             reasons.append("emergency stop vetoes entry")
         if self.graceful_latched or self.config.graceful_stop:
             reasons.append("graceful stop vetoes new entries")
-        if intent.side is not Side.BUY:
+        if self.ledger.session_day is not None and market_date(clock.utc_ns) != self.ledger.session_day:
+            reasons.append("session day has not been rolled")
+        if not in_session(clock.utc_ns):
+            reasons.append("entry clock is outside the regular session")
+        if decision is None or decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE:
+            reasons.append("validated research candidate is required")
+            return tuple(reasons)
+        if contract is None or not contract.terms_valid or not contract.dated_aapl_monthly:
+            reasons.append("dated contract terms are required")
+            return tuple(reasons)
+        if decision.instrument_id != contract.instrument_id or contract.multiplier != self.multiplier:
+            reasons.append("candidate contract identity mismatch")
+        if decision.horizon_seconds is None or decision.horizon_seconds <= 0:
+            reasons.append("candidate horizon is required")
+        if decision.buy_limit is None or decision.quantity < 1 or decision.valid_until_ns is None:
+            reasons.append("candidate is missing limit, quantity, or expiry")
+        if clock.utc_ns >= contract.decision_end_ns or clock.utc_ns >= contract.session_decision_end_ns:
+            reasons.append("contract or session decision end has been reached")
+        if cost_assumption_version != self.fees.version:
+            reasons.append("fee schedule binding mismatch")
+        if intent is not None and intent.side is not Side.BUY:
             reasons.append("entry orders must be BUY")
         if book is None:
             reasons.append("validated contemporaneous book is required")
             return tuple(reasons)
-        if intent.clock_domain_id != clock.clock_domain_id or book.clock_domain_id != clock.clock_domain_id:
+        if decision.clock_domain_id != clock.clock_domain_id or book.clock_domain_id != clock.clock_domain_id:
             reasons.append("clock domain mismatch")
-        if intent.instrument_id != book.instrument_id:
+        if decision.instrument_id != book.instrument_id:
             reasons.append("candidate contract identity mismatch")
-        if intent.limit_price != book.ask:
+        if decision.buy_limit != book.ask:
             reasons.append("entry limit must equal the validated candidate ask")
         if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
             reasons.append("stale, crossed, or invalid book")
+        if book.available_ns > clock.utc_ns or book.receipt_ns > clock.utc_ns:
+            reasons.append("future book cannot admit entry")
+        if book.source_ns > clock.utc_ns + CLOCK_LEAD_NS:
+            reasons.append("source stamp leads local now beyond clock-uncertainty bound")
         age = clock.utc_ns - (book.request_ns if book.request_ns is not None else book.receipt_ns)
         if age < 0 or age > FRESH_NS or not book.observational_fresh or not book.observational_skew_ok:
             reasons.append("stale inputs disable entries")
         if stale:
             reasons.append("stale inputs disable entries")
-        valid_until = intent.valid_until_ns if intent.valid_until_ns is not None else intent.timeout_ns
+        valid_until = decision.valid_until_ns or 0
         if decision_expired or clock.utc_ns >= valid_until:
             reasons.append("decision expired")
-        if self.fees.synthetic is not True and not self.fees.version:
-            reasons.append("fee schedule binding mismatch")
         return tuple(reasons)
 
     def _apply_new_fills(self, order: PaperOrder, *, clock: ClockSample) -> None:
@@ -510,9 +778,16 @@ class PaperRuntime:
             if fill.fill_id in self.applied_fill_ids:
                 continue
             if order.intent.side is Side.BUY:
-                self.positions.apply_buy(fill)
+                horizon = self.entry_horizon.get(order.order_id, 900)
+                self.positions.apply_buy(
+                    fill,
+                    reservation_id=order.reservation_id,
+                    horizon_seconds=horizon,
+                    session_decision_end_ns=order.intent.decision_end_ns,
+                    open_fee=self.fees.per_contract_open * Decimal(fill.quantity),
+                )
             else:
-                pnl = self.positions.apply_sell(fill, fees=self.fees, multiplier=self.multiplier)
+                pnl, closed_premium = self.positions.apply_sell(fill, fees=self.fees, multiplier=self.multiplier)
                 proceeds = fill.consideration * Decimal(self.multiplier) - self.fees.per_contract_close * Decimal(
                     fill.quantity
                 )
@@ -521,31 +796,59 @@ class PaperRuntime:
                     proceeds=proceeds,
                     trade_ns=clock.utc_ns,
                 )
-                self.ledger.record_close_premium(fill.consideration * Decimal(self.multiplier))
+                self.ledger.record_close_premium(closed_premium)
                 self.ledger.record_realized(pnl)
-                buy = self._entry_reservation_for(fill.instrument_id)
-                if buy is not None:
+                position = self.positions.positions.get(fill.instrument_id)
+                reservation_id = position.reservation_id if position is not None else self._entry_reservation_for(fill.instrument_id)
+                if reservation_id:
                     keep = self.orders.close_fee_keep(self.positions.open_quantity())
-                    self.ledger.trim_reservation(buy, keep)
+                    self.ledger.trim_reservation(reservation_id, keep)
+                if self.positions.open_quantity() == 0:
+                    self.ledger.mark_unrealized(Decimal("0"))
+                    self.mark_available = True
             self.applied_fill_ids.add(fill.fill_id)
 
     def _entry_reservation_for(self, instrument_id: str) -> str | None:
+        position = self.positions.positions.get(instrument_id)
+        if position is not None and position.reservation_id:
+            return position.reservation_id
         for order in self.orders.orders.values():
             if order.intent.side is Side.BUY and order.intent.instrument_id == instrument_id and order.reservation_id:
                 return order.reservation_id
         return None
 
-    def _mark_from_book(self, book: ResearchBook | None) -> None:
+    def _mark_from_book(self, book: ResearchBook | None, *, clock: ClockSample) -> None:
+        if self.positions.open_quantity() <= 0:
+            self.ledger.mark_unrealized(Decimal("0"))
+            self.mark_available = True
+            return
         if book is None or book.bid is None:
+            self.mark_available = False
+            return
+        if book.available_ns > clock.utc_ns or book.ask < book.bid:
+            self.mark_available = False
+            self.supervisor.halt("mark unavailable")
             return
         total = Decimal("0")
+        marked = False
         for position in self.positions.positions.values():
             if position.quantity <= 0 or position.vwap is None:
                 continue
+            if position.instrument_id != book.instrument_id:
+                continue
             mark = (book.bid - position.vwap) * Decimal(position.quantity) * Decimal(self.multiplier)
-            close_fees = self.fees.per_contract_close * Decimal(position.quantity)
-            total += mark - close_fees
+            total += mark - position.open_fees - self.fees.per_contract_close * Decimal(position.quantity)
+            marked = True
+        if not marked:
+            self.mark_available = False
+            return
         self.ledger.mark_unrealized(total)
+        self.mark_available = True
+        self.journal.append(
+            event_key=f"phase7-mark-{clock.utc_ns}-{book.instrument_id}",
+            kind="phase7_mark",
+            payload={"utc_ns": clock.utc_ns, "instrument_id": book.instrument_id, "unrealized_pnl": format(total, "f")},
+        )
 
     def _risk_breached(self) -> bool:
         cap = min(self.config.max_daily_loss, self.config.allocated_capital)
@@ -592,7 +895,10 @@ class PaperRuntime:
         self.emergency_latched = False
         self.reconciled = False
         self.health_ok = False
+        self.started = False
         self.applied_fill_ids = set()
+        self.mark_available = False
+        self.entry_horizon = {}
 
     def _replay_event(self, kind: str, payload: dict[str, object]) -> None:
         if kind == "phase7_config":
@@ -619,6 +925,7 @@ class PaperRuntime:
             if event_kind is ControlEventKind.TRADING_START:
                 self.supervisor.mark_warming()
                 self.supervisor.mark_ready()
+                self.started = True
             self.supervisor.apply(event)
             return
         if kind == "phase7_reconcile_runtime":
@@ -627,8 +934,22 @@ class PaperRuntime:
             self.reconciled = True
             self.health_ok = bool(payload.get("health_ok"))
             return
+        if kind == "phase7_day_open":
+            self.ledger.ensure_session_day(int(payload["utc_ns"]))
+            return
         if kind == "phase7_day":
             self.ledger.roll_session_day(int(payload["utc_ns"]))
+            return
+        if kind == "phase7_settlement":
+            for item in payload.get("credits") or ():
+                if isinstance(item, dict):
+                    self.ledger.apply_settlement_credit(str(item["credit_id"]), Decimal(str(item["amount"])))
+            return
+        if kind == "phase7_entry_meta":
+            self.entry_horizon[str(payload["order_id"])] = int(payload.get("horizon_seconds") or 0)
+            return
+        if kind == "phase7_mark":
+            self.ledger.mark_unrealized(Decimal(str(payload["unrealized_pnl"])))
             return
         if kind == "phase7_reserve":
             order_id = str(payload["order_id"])
@@ -716,7 +1037,14 @@ class PaperRuntime:
                 resolved=resolved,
                 canceled=bool(payload.get("canceled")),
             )
-            self._apply_new_fills(order, clock=ClockSample(utc_ns=int(payload["utc_ns"]), mono_ns=1, clock_domain_id=order.intent.clock_domain_id))
+            self._apply_new_fills(
+                order,
+                clock=ClockSample(
+                    utc_ns=int(payload["utc_ns"]),
+                    mono_ns=1,
+                    clock_domain_id=order.intent.clock_domain_id,
+                ),
+            )
             return
         if kind == "phase7_unresolved":
             self.positions.mark_unresolved(str(payload["instrument_id"]))
@@ -724,11 +1052,54 @@ class PaperRuntime:
         if kind == "phase7_timeout":
             return
 
-    def _restore_liquidity_from_fills(self) -> None:
+    def _restore_position_meta(self) -> None:
         for order in self.orders.orders.values():
-            for fill in order.fills:
-                # replay consume already happened in fill replay; keep seq
-                self.orders._seq = max(self.orders._seq, int(fill.fill_id.rsplit("-", 1)[-1]) if fill.fill_id.rsplit("-", 1)[-1].isdigit() else 0)
+            if order.intent.side is not Side.BUY:
+                continue
+            position = self.positions.positions.get(order.intent.instrument_id)
+            if position is None:
+                continue
+            position.reservation_id = order.reservation_id
+            position.horizon_seconds = self.entry_horizon.get(order.order_id, position.horizon_seconds)
+            position.session_decision_end_ns = order.intent.decision_end_ns
+
+    def _apply_due_settlements(self, now_ns: int) -> None:
+        due = self.ledger.due_settlements(now_ns)
+        if not due:
+            return
+        self.journal.append(
+            event_key=f"phase7-settlement-{now_ns}-{due[0].credit_id}",
+            kind="phase7_settlement",
+            payload={
+                "utc_ns": now_ns,
+                "credits": [{"credit_id": item.credit_id, "amount": format(item.amount, "f")} for item in due],
+            },
+        )
+        self.ledger.apply_settlements(now_ns)
+
+    def _ensure_day(self, now_ns: int) -> None:
+        if self.ledger.session_day is not None:
+            return
+        self.ledger.ensure_session_day(now_ns)
+        self.journal.append(
+            event_key=f"phase7-day-open-{now_ns}",
+            kind="phase7_day_open",
+            payload={
+                "utc_ns": now_ns,
+                "session_day": self.ledger.session_day.isoformat() if self.ledger.session_day else None,
+                "start_of_day_equity": format(self.ledger.start_of_day_equity, "f"),
+                "start_of_day_realized": format(self.ledger.start_of_day_realized, "f"),
+            },
+        )
+
+    def _record_unresolved(self, instrument_id: str, clock: ClockSample, reason: str) -> None:
+        self.positions.mark_unresolved(instrument_id)
+        self.journal.append(
+            event_key=f"phase7-unresolved-{instrument_id}-{clock.utc_ns}",
+            kind="phase7_unresolved",
+            payload={"instrument_id": instrument_id, "reason": reason, "utc_ns": clock.utc_ns},
+        )
+        self.supervisor.halt("unresolved exit")
 
     def _journal_control(self, kind: ControlEventKind, clock: ClockSample, reason: str) -> None:
         event = ControlEvent(
@@ -745,7 +1116,53 @@ class PaperRuntime:
         )
         self.supervisor.apply(event)
 
-    def _maybe_crash(self, boundary: str) -> None:
-        self.orders.crash_after = self.crash_after
-        if self.crash_after == boundary:
-            raise SimulatedCrash(boundary)
+    def _health_matches(self, health: HealthSample, clock: ClockSample) -> bool:
+        return (
+            health.utc_ns == clock.utc_ns
+            and health.mono_ns == clock.mono_ns
+            and health.clock_domain_id == clock.clock_domain_id
+        )
+
+    def _health_or_legacy(
+        self,
+        clock: ClockSample,
+        *,
+        health: HealthSample | None,
+        health_ok: bool | None,
+    ) -> HealthSample:
+        if health is not None:
+            return health
+        return HealthSample(
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            ready=bool(health_ok),
+            reasons=() if health_ok else ("health not ready",),
+        )
+
+    def _run(self, reason: str, action):
+        with self._lock:
+            self._require_consistent()
+            try:
+                return action()
+            except SimulatedCrash:
+                self.inconsistent = True
+                raise
+            except RuntimeInconsistent:
+                raise
+            except LedgerError:
+                self._poison(reason)
+                raise
+            except (ValueError, OrderTransitionError, OrderIdentityConflict, RuntimeError):
+                raise
+            except Exception:
+                self._poison(reason)
+                raise
+
+    def _require_consistent(self) -> None:
+        if self.inconsistent:
+            raise RuntimeInconsistent("runtime memory is inconsistent with durable journal")
+
+    def _poison(self, reason: str) -> None:
+        self.inconsistent = True
+        self.supervisor.halt(reason)

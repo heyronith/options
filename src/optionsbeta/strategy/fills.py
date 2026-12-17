@@ -75,6 +75,11 @@ class LiquidityLedger:
         ledger._intent_terminal = {str(key): str(value) for key, value in terminal.items()}
         return ledger
 
+    def restore_intent(self, intent_id: str, *, remaining: int, terminal: str | None) -> None:
+        self._intent_remaining[intent_id] = max(0, remaining)
+        if terminal is not None or remaining <= 0:
+            self._intent_terminal[intent_id] = terminal or "filled"
+
     def restore_consume(
         self,
         *,
