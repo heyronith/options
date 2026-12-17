@@ -81,7 +81,10 @@ class RuntimeAnalyticsBridge:
     ) -> BridgeStats:
         """Publish observational snapshots and one decision frame from ``measure()``."""
         self.stats.samples += 1
-        if runtime is None or not runtime.state.synthetic:
+        if runtime is None:
+            self.stats.denied += 1
+            return self.stats
+        if not runtime.state.synthetic and not getattr(self._fence, "_allow_real", False):
             self.stats.denied += 1
             return self.stats
         if self.stats.run_closed:
@@ -120,7 +123,7 @@ class RuntimeAnalyticsBridge:
         live_pairs: list[dict[str, object]] = []
         candle_refs: list[dict[str, object]] = []
         for snap in coverage.observational:
-            if not snap.synthetic:
+            if not snap.synthetic and not getattr(self._fence, "_allow_real", False):
                 self.stats.denied += 1
                 continue
             pair = self._enqueue_snapshot(snap, cutoff_ns=coverage.cutoff_ns, runtime=runtime)
@@ -165,7 +168,7 @@ class RuntimeAnalyticsBridge:
         Timestamps are a real paired clock sample from ``runtime.clock`` unless the
         caller supplies both ``cutoff_ns`` and ``mono_ns``. Never invents cutoff=1.
         """
-        if not runtime.state.synthetic:
+        if not runtime.state.synthetic and not getattr(self._fence, "_allow_real", False):
             self.stats.denied += 1
             return self.stats
         if self.stats.run_closed:
@@ -206,8 +209,13 @@ class RuntimeAnalyticsBridge:
             "attempted_so_far": self.stats.frames_attempted,
             "run_closed": True,
             "observation_kind": ObservationKind.DECISION_FRAME.value,
-            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "provenance": (
+                Provenance.REAL.value
+                if not runtime.state.synthetic
+                else Provenance.TRUSTED_SYNTHETIC.value
+            ),
         }
+        authorized_real = not runtime.state.synthetic
         result = self._tap.try_enqueue(
             PendingCapture.from_runtime_bridge(
                 dataset="decision_frames",
@@ -218,8 +226,11 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
-                synthetic_session=True,
-                observation_quality=DataQuality.SYNTHETIC,
+                synthetic_session=not authorized_real,
+                observation_quality=(
+                    DataQuality.COMPLETE_FIELDS if authorized_real else DataQuality.SYNTHETIC
+                ),
+                authorized_real=authorized_real,
             )
         )
         self._account(result)
@@ -255,14 +266,23 @@ class RuntimeAnalyticsBridge:
         if not isinstance(stock.quote, UnderlyingQuote) or not isinstance(option.quote, OptionQuote):
             self.stats.denied += 1
             return None
-        if not snap.synthetic:
+        authorized_real = (not snap.synthetic) or (not runtime.state.synthetic)
+        if authorized_real and not getattr(self._fence, "_allow_real", False):
             self.stats.denied += 1
             return None
         stock_quality = getattr(stock.quote, "data_quality", DataQuality.PARTIAL)
         option_quality = getattr(option.quote, "data_quality", DataQuality.PARTIAL)
-        if stock_quality is not DataQuality.SYNTHETIC or option_quality is not DataQuality.SYNTHETIC:
+        if authorized_real:
+            if (
+                stock_quality is not DataQuality.COMPLETE_FIELDS
+                or option_quality is not DataQuality.COMPLETE_FIELDS
+            ):
+                self.stats.denied += 1
+                return None
+        elif stock_quality is not DataQuality.SYNTHETIC or option_quality is not DataQuality.SYNTHETIC:
             self.stats.denied += 1
             return None
+        provenance = Provenance.REAL.value if authorized_real else Provenance.TRUSTED_SYNTHETIC.value
         if snap.contract.strike is None or snap.contract.right is None:
             self.stats.denied += 1
             return None
@@ -298,7 +318,7 @@ class RuntimeAnalyticsBridge:
             "bid_size": stock.quote.bid_size,
             "ask_size": stock.quote.ask_size,
             "observation_kind": stock_kind.value,
-            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "provenance": provenance,
             "mono_delta_ns": _mono_delta(stock),
             "gap_id": gap_id,
         }
@@ -312,8 +332,9 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=stock_material,
-                synthetic_session=runtime.state.synthetic,
+                synthetic_session=not authorized_real,
                 observation_quality=stock_quality,
+                authorized_real=authorized_real,
             )
         )
         self._account(stock_result)
@@ -359,7 +380,7 @@ class RuntimeAnalyticsBridge:
             "bid_size": option.quote.bid_size,
             "ask_size": option.quote.ask_size,
             "observation_kind": opt_kind.value,
-            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "provenance": provenance,
             "mono_delta_ns": _mono_delta(option),
             "gap_id": gap_id,
         }
@@ -371,7 +392,9 @@ class RuntimeAnalyticsBridge:
             "vega": _dec(option.quote.vega),
             "rho": _dec(option.quote.rho),
         }
-        if any(value is not None for value in observed.values()):
+        opt_schema = 1
+        if authorized_real or any(value is not None for value in observed.values()):
+            opt_schema = 2
             opt_material["schema_version"] = 2
             opt_material.update(observed)
             opt_material.update(
@@ -389,11 +412,12 @@ class RuntimeAnalyticsBridge:
                 symbol=option.quote.symbol,
                 session_date=session_date,
                 run_id=self._run_id,
-                schema_version=1,
+                schema_version=opt_schema,
                 producer_version=PRODUCER_VERSION,
                 material=opt_material,
-                synthetic_session=runtime.state.synthetic,
+                synthetic_session=not authorized_real,
                 observation_quality=option_quality,
+                authorized_real=authorized_real,
             )
         )
         self._account(opt_result)
@@ -462,7 +486,11 @@ class RuntimeAnalyticsBridge:
         *,
         cutoff_ns: int,
     ) -> list[dict[str, object]]:
-        if not runtime.state.synthetic or not snap.synthetic:
+        authorized_real = (not runtime.state.synthetic) or (not snap.synthetic)
+        if authorized_real and not getattr(self._fence, "_allow_real", False):
+            self.stats.denied += 1
+            return []
+        if not authorized_real and (not runtime.state.synthetic or not snap.synthetic):
             self.stats.denied += 1
             return []
         symbol = snap.stock.quote.symbol if isinstance(snap.stock.quote, UnderlyingQuote) else None
@@ -496,9 +524,15 @@ class RuntimeAnalyticsBridge:
             self.stats.denied += 1
             return None
         quality = getattr(candle, "data_quality", DataQuality.PARTIAL)
-        if quality is not DataQuality.SYNTHETIC:
+        authorized_real = not runtime.state.synthetic
+        if authorized_real:
+            if not getattr(self._fence, "_allow_real", False) or quality is not DataQuality.COMPLETE_FIELDS:
+                self.stats.denied += 1
+                return None
+        elif quality is not DataQuality.SYNTHETIC:
             self.stats.denied += 1
             return None
+        provenance = Provenance.REAL.value if authorized_real else Provenance.TRUSTED_SYNTHETIC.value
         content_digest = _candle_content_digest(candle)
         key = (str(candle.instrument_id), int(candle.start_ns), int(candle.end_ns))
         prior = self._seen_candle.get(key)
@@ -546,7 +580,7 @@ class RuntimeAnalyticsBridge:
             "cutoff_ns": cutoff_ns,
             "provider_as_of_ns": None,
             "observation_kind": kind.value,
-            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "provenance": provenance,
             "gap_id": self._active_gap_id,
         }
         result = self._tap.try_enqueue(
@@ -559,8 +593,9 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
-                synthetic_session=runtime.state.synthetic,
+                synthetic_session=not authorized_real,
                 observation_quality=quality,
+                authorized_real=authorized_real,
             )
         )
         self._account(result)
@@ -602,10 +637,16 @@ class RuntimeAnalyticsBridge:
         state_generation: int | None,
         frame_gap_id: str | None,
     ) -> None:
-        if not runtime.state.synthetic:
+        authorized_real = not runtime.state.synthetic
+        if authorized_real and not getattr(self._fence, "_allow_real", False):
+            self.stats.denied += 1
+            return
+        if not authorized_real and not runtime.state.synthetic:
             self.stats.denied += 1
             return
         expected = _expected_candidates(runtime)
+        provenance = Provenance.REAL.value if authorized_real else Provenance.TRUSTED_SYNTHETIC.value
+        frame_quality = DataQuality.COMPLETE_FIELDS if authorized_real else DataQuality.SYNTHETIC
         live_symbols = {str(item["option_symbol"]) for item in live_pairs}
         missing = [
             {**item, "reason": "not_admitted_at_cutoff"}
@@ -669,7 +710,7 @@ class RuntimeAnalyticsBridge:
             "attempted_so_far": self.stats.frames_attempted,
             "run_closed": False,
             "observation_kind": ObservationKind.DECISION_FRAME.value,
-            "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+            "provenance": provenance,
         }
         result = self._tap.try_enqueue(
             PendingCapture.from_runtime_bridge(
@@ -681,8 +722,9 @@ class RuntimeAnalyticsBridge:
                 schema_version=1,
                 producer_version=PRODUCER_VERSION,
                 material=material,
-                synthetic_session=True,
-                observation_quality=DataQuality.SYNTHETIC,
+                synthetic_session=not authorized_real,
+                observation_quality=frame_quality,
+                authorized_real=authorized_real,
             )
         )
         self._account(result)

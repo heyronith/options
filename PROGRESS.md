@@ -1,35 +1,29 @@
 # Project progress
 
-## December 16, 2026 — remaining PR #19/#20 HOLD corrections submitted for re-review
+## December 16, 2026 — remaining causal PR #19 HOLD corrections submitted for re-review
 
-**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. Prioritize actual production integration over additional standalone helpers. Demonstrate a complete deterministic fixture cycle containing valid forecast and pricing outputs, opportunity selection, causal entry and exit fills, cost accounting, durable capture, and identical replay outcomes. Include adversarial tests for incomplete forecasts, missing quote evidence, stale inputs, storage failures, partial fills, and restart recovery. Do not reopen accepted models, pricing algorithms, strategy policy, or architectural decisions. Resolve the existing acceptance requirements without expanding project scope. Submit corrected heads for independent review. Phase 7 remains gated.
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
 
-Remaining HOLD reviews:
+Remaining HOLD review:
 
-- PR #19 targeted HOLD on exact head `e773b3ab4ea9b5c778b9ad20e7e590341bd6997d`
-- PR #20 targeted HOLD on exact head `54c91c901436d356216eef78881909e0c6eb54e9`
+- PR #19 targeted HOLD on exact head `ed9d85f3fe890fbce394a5233c359b2faf71da0f` ([comment 7793026985](https://github.com/heyronith/options/pull/19#issuecomment-7793026985))
 
-### Phase 6 remaining HOLD corrections
+### Workstream A remaining causal HOLD corrections
 
-Regression tests in `tests/test_hold_pr20_remaining.py` were written first and failed on `54c91c9`. Production corrections:
+Regression tests in `tests/test_hold_pr19_causal.py` were written first and failed on `ed9d85f`. Production corrections:
 
-- `score_bound_research` requires ForecastingConfig, PricingConfig, and Phase 5 health; incomplete Kronos/Chronos batches fail closed; publication/handoff/health, exact batch/source/quantile/observed identity, final cutoff freshness/skew, and actual target timestamps bind the candidate. Dividend eligibility is taken from the forecast-batch schedule. Diagnostic batches cannot enter the paper path.
-- Replay rejects missing sizes/timestamps and computes observational freshness from request-start/receipt rather than fabricating currency. Pair skew for later entry/exit books is computed from stored option and underlying request/receipt stamps; missing pair evidence fails closed.
-- Partial residuals survive timeout/cancel/reject. Ledger bound and observational freshness/skew remain required.
-- `ResearchOutcomeJournal.record()` durably records candidates, rejects, fills, no-fills, costs, and unresolved outcomes under writer ownership and bounded retention.
-- Walk-forward honors the filled flag, builds metrics from cycle replay outcomes, reports uncertainty, uses the frozen protocol, and treats fewer than 20 filled sessions as insufficient. Synthetic profit is not edge.
-- `run_research_cycle` persists the observed book and stored frame arrival refs, reruns score/fill on replayed inputs, records actual outcomes, accounts costs, and yields identical replay outcomes. Restart recovery reloads the durable cycle.
+- Fixture-unlocked nonsynthetic runtime observations traverse the same `RuntimeAnalyticsBridge` → `PendingCapture.from_runtime_bridge` → schema-v2 adapter used by later gated collection. Collection stays off. Authorized REAL runtime origin persists `REAL`, not a synthetic relabel. Synthetic sessions remain `SYNTHETIC`.
+- Gap journals are run-scoped (`journal/capture_gaps.{run_id}.jsonl`), append-only, per-row REAL authorized, ownership-rechecked inside the writer lock, bounded, and preserved across restart. Watermarks stay non-market.
+- Retention selects expired REAL derived journals and staging independently of doomed parquet, including expired-not-only-revoked evidence. Tombstones use atomic replace and directory fsync. Object and side paths go through `_safe_join`. Recovery rechecks ownership inside the lock.
 
-A complete labeled synthetic fixture cycle produced a `RESEARCH_PAPER_CANDIDATE`, causal entry and exit fills, net cost-accounted P&L, identical replay decision/fill/net, and restart recovery. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. Phase 6 is restacked on Workstream A remaining HOLD head `ed9d85f3fe890fbce394a5233c359b2faf71da0f`.
+Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. This record is not independent review.
 
-Author validation after remaining HOLD correction on the stacked A+Phase 6 working tree:
+Author validation on the Workstream A branch after the causal HOLD correction:
 
 ```text
 uv lock --check --python 3.12.13
-uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 376 passed, 11 skipped
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 385 passed, 2 skipped (live R2)
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q tests/test_hold_pr19.py tests/test_hold_pr19_remaining.py tests/test_hold_pr19_causal.py tests/test_workstream_a.py tests/test_storage_runtime_integration.py tests/test_decision_frame_replay.py tests/test_review_regressions.py tests/test_parquet_writer.py tests/test_replay_from_parquet.py tests/test_rights_fence.py
+# 81 passed
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
 ```
@@ -48,10 +42,10 @@ Remaining HOLD review:
 
 Regression tests in `tests/test_hold_pr19_remaining.py` were written first and failed on `e773b3a`. Production corrections:
 
-- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark.
+- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark and keeps dropped-row provenance. REAL gap journals bind dataset/feed before persist.
 - `publish_measure` updates capture stats from the AnalyticsTap/runtime path and records stored frame arrival refs, including observed IV/Greeks when present.
 - Authorized REAL fixture pending captures persist as REAL and are not relabeled synthetic.
-- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads.
+- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads. Derived REAL journals and staging leftovers are included in the tombstone commit.
 - DuckDB bounds use one authorized snapshot. Unknown retention/derived/revocation keys and flags deny. Identity rebuild uses `feed_for_record`. Decision frames bind referenced products and feeds.
 
 G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off. Phase 7 is not started.
@@ -60,7 +54,7 @@ Author validation after remaining HOLD correction on the Workstream A branch:
 
 ```text
 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 338 passed, 11 skipped
+# 339 passed, 11 skipped
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
 ```
@@ -104,7 +98,7 @@ Regression tests in `tests/test_hold_pr20.py` were written first and failed on t
 - `ResearchOutcomeJournal` durably records unresolved outcomes under writer ownership
 - Walk-forward uses frozen eval config, time-overlap purge, fixture cost-aware metrics, and treats one session as insufficient
 
-Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started. Phase 6 is restacked on Workstream A HOLD head `e773b3ab4ea9b5c778b9ad20e7e590341bd6997d`.
+Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started.
 
 Author validation after HOLD correction:
 

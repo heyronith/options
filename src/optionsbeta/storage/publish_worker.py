@@ -36,13 +36,17 @@ class PartitionPublishError(RuntimeError):
 
 
 def _materialize_real_pending(capture: PendingCapture, *, fence: RightsFence) -> StoredRecord:
-    from optionsbeta.storage.pending import ORIGIN_AUTHORIZED_REAL_FIXTURE, _AUTHORIZED_ORIGINS
+    from optionsbeta.storage.pending import (
+        ORIGIN_AUTHORIZED_REAL_FIXTURE,
+        ORIGIN_RUNTIME_BRIDGE,
+        _AUTHORIZED_ORIGINS,
+    )
     from optionsbeta.storage.producer import _record_from_material
 
     if capture.origin not in _AUTHORIZED_ORIGINS:
         raise RightsDenied("unauthorized capture origin for REAL materialize")
-    if capture.origin is not ORIGIN_AUTHORIZED_REAL_FIXTURE:
-        raise RightsDenied("REAL pending capture requires authorized fixture origin")
+    if capture.origin not in {ORIGIN_AUTHORIZED_REAL_FIXTURE, ORIGIN_RUNTIME_BRIDGE}:
+        raise RightsDenied("REAL pending capture requires runtime or authorized fixture origin")
     if capture.material.get("provenance") != Provenance.REAL.value:
         raise RightsDenied("REAL pending capture provenance mismatch")
     material = {key: value for key, value in dict(capture.material).items() if key != "source_authority"}
