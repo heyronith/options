@@ -1,5 +1,36 @@
 # Project progress
 
+## December 16, 2026 — remaining PR #19 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. Prioritize actual production integration over additional standalone helpers. Do not reopen accepted models, pricing algorithms, strategy policy, or architectural decisions. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD review:
+
+- PR #19 targeted HOLD on exact head `e773b3ab4ea9b5c778b9ad20e7e590341bd6997d`
+
+### Workstream A remaining HOLD corrections
+
+Regression tests in `tests/test_hold_pr19_remaining.py` were written first and failed on `e773b3a`. Production corrections:
+
+- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark.
+- `publish_measure` updates capture stats from the AnalyticsTap/runtime path and records stored frame arrival refs, including observed IV/Greeks when present.
+- Authorized REAL fixture pending captures persist as REAL and are not relabeled synthetic.
+- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads.
+- DuckDB bounds use one authorized snapshot. Unknown retention/derived/revocation keys and flags deny. Identity rebuild uses `feed_for_record`. Decision frames bind referenced products and feeds.
+
+G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off. Phase 7 is not started.
+
+Author validation after remaining HOLD correction on the Workstream A branch:
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 338 passed, 11 skipped
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — PR #19/#20 HOLD corrections submitted for re-review
 
 **Owner instruction:** independent engineering HOLD reviews are posted on PRs #19 and #20. Address all documented blockers in parallel. Implement actual production components, not disconnected helpers. Demonstrate cumulative integration from market observations through forecasting, pricing, opportunity scoring, causal fills and replay. Add regression tests reproducing each identified defect before correcting it. Do not reopen accepted Kronos, Chronos-2 or CRR algorithms. Avoid unnecessary scope expansion. Submit corrected exact heads for independent review. Phase 7 remains gated on Phase 6 engineering ACCEPT and ownership integration. Preserve all existing safety constraints and the December 17 engineering target.

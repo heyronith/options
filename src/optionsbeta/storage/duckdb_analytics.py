@@ -62,9 +62,9 @@ class DuckDBAnalytics:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _validate_all_rows(self, dataset: str) -> int:
-        """Validate every committed row's seal before any aggregate."""
-        paths = self._reader.verified_paths(dataset=dataset)
+    def _authorized_snapshot(self, dataset: str) -> tuple[tuple[Path, ...], int]:
+        """One authorized immutable snapshot for the whole query."""
+        paths = tuple(self._reader.verified_paths(dataset=dataset))
         total = 0
         for path in paths:
             meta = pq.ParquetFile(path).metadata
@@ -84,6 +84,7 @@ class DuckDBAnalytics:
                     dataset=dataset,
                     feed=feed_for_record(record),
                 )
+                self._fence.require_frame_bindings(record)
                 self._fence.allow_persist(
                     provenance,
                     Sink.DERIVED,
@@ -93,16 +94,20 @@ class DuckDBAnalytics:
                     dataset=dataset,
                     feed=feed_for_record(record),
                 )
+        return paths, total
+
+    def _validate_all_rows(self, dataset: str) -> int:
+        """Validate every committed row's seal before any aggregate."""
+        _paths, total = self._authorized_snapshot(dataset)
         return total
 
     def count_committed_rows(self, dataset: str) -> int:
         return self._validate_all_rows(dataset)
 
     def available_ns_bounds(self, dataset: str) -> tuple[int, int] | None:
-        total = self._validate_all_rows(dataset)
+        paths, total = self._authorized_snapshot(dataset)
         if total == 0:
             return None
-        paths = self._reader.verified_paths(dataset=dataset)
         files = ", ".join(f"'{path.as_posix()}'" for path in paths)
         row = self._conn.execute(
             f"""

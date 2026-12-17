@@ -363,6 +363,25 @@ class RuntimeAnalyticsBridge:
             "mono_delta_ns": _mono_delta(option),
             "gap_id": gap_id,
         }
+        observed = {
+            "implied_volatility": _dec(option.quote.implied_volatility),
+            "delta": _dec(option.quote.delta),
+            "gamma": _dec(option.quote.gamma),
+            "theta": _dec(option.quote.theta),
+            "vega": _dec(option.quote.vega),
+            "rho": _dec(option.quote.rho),
+        }
+        if any(value is not None for value in observed.values()):
+            opt_material["schema_version"] = 2
+            opt_material.update(observed)
+            opt_material.update(
+                {
+                    "volume": None if option.quote.volume is None else str(option.quote.volume),
+                    "open_interest": option.quote.open_interest,
+                    "last": _dec(option.quote.last),
+                    "last_trade_ns": option.quote.last_trade_timestamp_ns,
+                }
+            )
         opt_result = self._tap.try_enqueue(
             PendingCapture.from_runtime_bridge(
                 dataset="option_quotes",
@@ -424,6 +443,12 @@ class RuntimeAnalyticsBridge:
                 "bid_size": option.quote.bid_size,
                 "ask_size": option.quote.ask_size,
                 "observation_kind": opt_kind.value,
+                "implied_volatility": _dec(option.quote.implied_volatility),
+                "delta": _dec(option.quote.delta),
+                "gamma": _dec(option.quote.gamma),
+                "theta": _dec(option.quote.theta),
+                "vega": _dec(option.quote.vega),
+                "rho": _dec(option.quote.rho),
             },
             "stream_generation": snap.stream_generation,
             "state_generation": snap.generation,

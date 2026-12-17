@@ -2,6 +2,7 @@
 
 Owner loop enqueues immutable observations into AnalyticsTap and returns.
 The worker publishes under exclusive ownership. Gaps are recorded, not filled.
+Gap durability happens on the background drain/close path.
 """
 
 from __future__ import annotations
@@ -16,9 +17,10 @@ from pathlib import Path
 from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.pending import PendingCapture
 from optionsbeta.storage.publish_worker import seal_and_publish_partitioned
 from optionsbeta.storage.records import StoredDecisionFrame, StoredRecord
-from optionsbeta.storage.rights import RightsFence
+from optionsbeta.storage.rights import Provenance, RightsFence
 from optionsbeta.storage.writer_authority import hold_writer
 
 _CAPTURE_BOUND = 256
@@ -38,8 +40,57 @@ class CaptureStats:
     dropped_gap: int = 0
     denied: int = 0
     published: int = 0
+    gap_loss_watermark: int = 0
     gap_log: deque[tuple[str, int]] = field(default_factory=lambda: deque(maxlen=_CAPTURE_BOUND))
     frame_refs: deque[FrameArrivalRef] = field(default_factory=lambda: deque(maxlen=_CAPTURE_BOUND))
+
+
+def _arrival_refs_from_frame(frame: StoredDecisionFrame | PendingCapture) -> tuple[FrameArrivalRef, ...]:
+    if isinstance(frame, PendingCapture):
+        sequence = int(frame.sequence)
+        admitted_raw = str(frame.material.get("admitted_json", "[]"))
+    else:
+        sequence = int(frame.sequence)
+        admitted_raw = frame.admitted_json
+    try:
+        admitted = json.loads(admitted_raw)
+    except json.JSONDecodeError:
+        return ()
+    refs: list[FrameArrivalRef] = []
+    if not isinstance(admitted, list):
+        return ()
+    for item in admitted:
+        if isinstance(item, dict):
+            option_ref = item.get("option_ref") if isinstance(item.get("option_ref"), dict) else {}
+            underlying_ref = item.get("underlying_ref") if isinstance(item.get("underlying_ref"), dict) else {}
+            if option_ref.get("sequence") is not None:
+                refs.append(
+                    FrameArrivalRef(
+                        frame_sequence=sequence,
+                        arrival_sequence=int(option_ref["sequence"]),
+                        instrument_id=str(item.get("option_symbol") or option_ref.get("symbol") or ""),
+                        available_ns=int((item.get("option") or {}).get("available_ns") or 0),
+                    )
+                )
+            if underlying_ref.get("sequence") is not None:
+                refs.append(
+                    FrameArrivalRef(
+                        frame_sequence=sequence,
+                        arrival_sequence=int(underlying_ref["sequence"]),
+                        instrument_id=str(item.get("underlying_symbol") or underlying_ref.get("symbol") or ""),
+                        available_ns=int((item.get("stock") or {}).get("available_ns") or 0),
+                    )
+                )
+        elif isinstance(item, str) and item:
+            refs.append(
+                FrameArrivalRef(
+                    frame_sequence=sequence,
+                    arrival_sequence=sequence,
+                    instrument_id=item,
+                    available_ns=0,
+                )
+            )
+    return tuple(refs)
 
 
 class ProductionCapture:
@@ -67,12 +118,17 @@ class ProductionCapture:
         self._budgets = budgets or StorageBudgets(free_space_reserve_bytes=1)
         self.stats = CaptureStats()
         self._closed = False
+        self._pending_gaps: deque[dict[str, object]] = deque(maxlen=_CAPTURE_BOUND)
 
         def on_batch(batch) -> None:
             sealed = seal_and_publish_partitioned(
                 batch, fence=self._fence, publisher=self._publisher
             )
             self.stats.published += len(sealed)
+            for record in sealed:
+                if isinstance(record, StoredDecisionFrame):
+                    for ref in _arrival_refs_from_frame(record):
+                        self.stats.frame_refs.append(ref)
 
         self._tap = AnalyticsTap(
             fence=fence,
@@ -103,29 +159,49 @@ class ProductionCapture:
         return self._publisher
 
     def enqueue_fixture(self, record: StoredRecord) -> str:
+        return self._enqueue(record)
+
+    def enqueue_pending(self, capture: PendingCapture) -> str:
+        return self._enqueue(capture)
+
+    def _enqueue(self, record: StoredRecord | PendingCapture) -> str:
         result = self._tap.try_enqueue(record)
         if result is TapResult.ACCEPTED:
             self.stats.accepted += 1
-            if not isinstance(record, StoredDecisionFrame):
-                self.stats.frame_refs.append(
-                    FrameArrivalRef(
-                        frame_sequence=int(record.sequence),
-                        arrival_sequence=int(record.sequence),
-                        instrument_id=record.instrument_id,
-                        available_ns=int(record.available_ns),
-                    )
-                )
+            if isinstance(record, StoredDecisionFrame) or (
+                isinstance(record, PendingCapture) and record.dataset == "decision_frames"
+            ):
+                for ref in _arrival_refs_from_frame(record):
+                    self.stats.frame_refs.append(ref)
             return "accepted"
         if result is TapResult.DROPPED_GAP:
             self.stats.dropped_gap += 1
-            self.stats.gap_log.append((record.symbol, int(record.sequence)))
-            self._persist_gap(record.symbol, int(record.sequence), "dropped_gap")
+            symbol = record.symbol
+            sequence = int(record.sequence)
+            self.stats.gap_log.append((symbol, sequence))
+            provenance = (
+                record.material.get("provenance")
+                if isinstance(record, PendingCapture)
+                else record.provenance.value
+            )
+            payload = {
+                "symbol": symbol,
+                "sequence": sequence,
+                "reason": "dropped_gap",
+                "provenance": provenance,
+                "dataset": record.dataset,
+            }
+            if len(self._pending_gaps) >= _CAPTURE_BOUND:
+                self.stats.gap_loss_watermark += 1
+            else:
+                self._pending_gaps.append(payload)
             return "dropped_gap"
         self.stats.denied += 1
         return result.value
 
     def drain_wait(self, *, timeout_s: float = 2.0) -> None:
         self._tap.start_worker()
+        self._persist_pending_gaps()
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             with self._tap._lock:
@@ -136,24 +212,51 @@ class ProductionCapture:
         raise TimeoutError("production capture drain timed out")
 
     def publish_measure(self, coverage, *, runtime) -> None:
+        before = self._tap.stats.accepted
         self._bridge.publish_measure(coverage, runtime=runtime)
+        added = self._tap.stats.accepted - before
+        if added > 0:
+            self.stats.accepted += added
+        with self._tap._lock:
+            queued = list(self._tap._queue)
+        for item in queued:
+            payload = item.item
+            if isinstance(payload, StoredDecisionFrame) or (
+                isinstance(payload, PendingCapture) and payload.dataset == "decision_frames"
+            ):
+                for ref in _arrival_refs_from_frame(payload):
+                    self.stats.frame_refs.append(ref)
+        if self._bridge.stats.dropped:
+            self.stats.dropped_gap += int(self._bridge.stats.dropped)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._tap.start_worker()
+        self._persist_pending_gaps()
         self._tap.close(wait=True)
 
-    def _persist_gap(self, symbol: str, sequence: int, reason: str) -> None:
+    def _persist_pending_gaps(self) -> None:
+        if not self._pending_gaps and self.stats.gap_loss_watermark == 0:
+            return
+        self._publisher._require_open()
         path = Path(self._publisher.root) / "journal" / "capture_gaps.jsonl"
-        line = json.dumps(
-            {"symbol": symbol, "sequence": sequence, "reason": reason},
-            sort_keys=True,
-        )
+        rows = list(self._pending_gaps)
+        if self.stats.gap_loss_watermark:
+            rows.append(
+                {
+                    "reason": "gap_loss_watermark",
+                    "lost": self.stats.gap_loss_watermark,
+                    "provenance": Provenance.TRUSTED_SYNTHETIC.value,
+                }
+            )
+        rows = rows[-_CAPTURE_BOUND:]
         with hold_writer(self._publisher.root):
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            with path.open("w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row, sort_keys=True) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+        self._pending_gaps.clear()
