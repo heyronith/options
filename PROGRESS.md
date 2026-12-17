@@ -4,7 +4,7 @@
 
 **Status:** Corrections for audit [7820974049](https://github.com/heyronith/options/pull/24#issuecomment-7820974049) findings A–G submitted on `phase-08-real-activation` (base `1b21a50`) for independent review on [PR #24](https://github.com/heyronith/options/pull/24). Full finding→correction→test map: [docs/AUDIT_7820974049.md](docs/AUDIT_7820974049.md). Operator runbook: [docs/AUTHORIZED_WEBULL_PREFLIGHT.md](docs/AUTHORIZED_WEBULL_PREFLIGHT.md). Dec 18 session prep: [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). This is an author pass, not an independent review ACCEPT. **Paper GO is still unauthorized.** After independent review ACCEPT of the exact committed SHA, a separately authorized real read-only preflight must reach same-session warmup `READY`, complete 5/5 valid batches with `pipeline_ok`, and leave a digest-bound marker that readiness accepts. No authenticated Webull access, orders, market-data persistence, licensing work, strategy features, merge, or financial-limit changes in this pass. No market data was fabricated; every test book is a labeled gated or synthetic double.
 
-**Exact SHA for independent review:** `60757ca021020ae05cbd015bf770cc090bc59067`
+**Exact SHA for independent review:** `89ff8be03bf4c368d37c404df1fc3dab1207e155`
 
 ### Finding → file map
 
