@@ -46,6 +46,14 @@ class PositionManager:
         open_fee: Decimal = Decimal("0"),
     ) -> None:
         position = self.positions.setdefault(fill.instrument_id, OpenPosition(fill.instrument_id))
+        if position.quantity <= 0:
+            position.fills = []
+            position.consideration = Decimal("0")
+            position.open_fees = Decimal("0")
+            position.unresolved = False
+            position.reservation_id = ""
+            position.horizon_seconds = horizon_seconds
+            position.session_decision_end_ns = session_decision_end_ns
         position.quantity += fill.quantity
         position.consideration += fill.consideration
         position.fills.append(fill)

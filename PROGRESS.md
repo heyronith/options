@@ -1,5 +1,36 @@
 # Project progress
 
+## December 16, 2026 — Phase 7 remaining HOLD 7795328315 submitted for re-review
+
+**Owner instruction:** Address the remaining targeted HOLD findings in independent review comment 7795328315. Focus exclusively on reconciliation accounting, repeated-position lifecycle, authoritative quote validation and writer lifecycle safety. Demonstrate identical financial balances and position quantities during normal execution, reconciliation and restart recovery. Preserve the corrected cost-basis accounting and existing regression coverage. Do not introduce new architecture or reopen accepted components. Submit the corrected exact head with completed CI evidence. Phase 8 remains gated.
+
+### Phase 7 HOLD 7795328315 corrections
+
+Independent targeted re-review HOLD on exact head `8101155bb661cc4930bbcddc4d82a05a64b6281c` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7795328315](https://github.com/heyronith/options/pull/21#issuecomment-7795328315). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD findings:
+
+- Unknown reconciliation now validates existing plus new plus remaining quantity against the original order, globally unique fill IDs, original fill timestamps, deadline eligibility, and simulator liquidity-identity proof before any journal append. Invalid evidence does not append. Live reconciliation applies the same capital and position effects as replay, including BUY cash/position and SELL cash, basis, and realized P&L. Canceled partial residuals become terminal canceled with remaining quantity zero. A two-contract UNKNOWN after one fill that later reconciles a second proven fill leaves cash `$95.98`, premium `$4.00`, reserved `$0.02`, and quantity 2 in both live memory and restart recovery. Canceling the residual after one fill leaves cash `$97.99`, reserved `$0.01`, and quantity 1 in both live memory and restart recovery.
+- A closed same-contract position starts a new lot on the next buy. Independent exits use the first fill of the active lot. Entry metadata is journaled before submission. Duplicate order IDs retry only when the candidate identity matches; a conflicting candidate is rejected.
+- Marks, fills, and final entry quotes reuse the causal book validator plus paired current health, clock domain, freshness, skew, stream lag, and positive size. `_on_clock` applies fills before marking. Stale or ineligible quotes cannot fill. A `$0.02` buy marked at bid `$0.01` leaves unrealized P&L `-$1.02` on the same clock event.
+- `close()` marks the runtime closed and releases store ownership. Later mutations on the closed instance fail. Writer guards cover recover, reconcile, entry, book, clock, exits, and control commands. Any exception after a durable journal commit poisons the runtime.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, cost-basis close accounting, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7795328315 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 446 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 455 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7794984411 submitted for re-review
 
 **Owner instruction:** Resolve the remaining Phase 7 blockers documented in independent review comment 7794984411. Prioritize exact numerical capital accounting, profitable and unprofitable round-trip trades, partial-fill recovery, authoritative risk admission and multi-day settlement consistency. Demonstrate complete transaction lifecycle tests with identical financial balances before and after restart. Do not expand architectural scope or reopen accepted components. Submit the corrected exact head with completed CI evidence. Phase 8 remains gated on Phase 7 engineering ACCEPT.

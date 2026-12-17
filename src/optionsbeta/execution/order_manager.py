@@ -179,11 +179,23 @@ class OrderManager:
         self._maybe_crash("after_journal_working")
         return order
 
-    def apply_book(self, order_id: str, book: ResearchBook | None, *, now_ns: int) -> PaperOrder:
+    def apply_book(
+        self,
+        order_id: str,
+        book: ResearchBook | None,
+        *,
+        now_ns: int,
+        fill_eligible: bool = True,
+    ) -> PaperOrder:
         order = self.orders[order_id]
         if order.machine.terminal:
             return order
         if order.machine.state is OrderState.UNKNOWN or order.unknown:
+            return order
+        if not fill_eligible:
+            valid_until = order.intent.valid_until_ns if order.intent.valid_until_ns is not None else order.intent.timeout_ns
+            if now_ns >= order.intent.timeout_ns or now_ns >= order.intent.decision_end_ns or now_ns >= valid_until:
+                self._timeout_to_cancel(order, now_ns=now_ns)
             return order
         result = self.adapter.fill(
             order.intent,
@@ -366,20 +378,20 @@ class OrderManager:
             return order
         filled_qty = sum(fill.quantity for fill in fills)
         self._validate_reconcile_fills(order, fills=fills, remaining_qty=remaining_qty, now_ns=now_ns, canceled=canceled, rejected=rejected)
-        if filled_qty + remaining_qty != order.intent.quantity and not canceled and not rejected:
+        conserved = order.filled_qty + filled_qty + remaining_qty
+        if conserved != order.intent.quantity:
             raise ValueError("unknown reconciliation requires fill and remaining evidence")
-        if canceled and remaining_qty != order.intent.quantity - filled_qty:
-            raise ValueError("canceled reconciliation remaining quantity mismatches evidence")
         if filled_qty > 0 and any(fill.order_id != order_id for fill in fills):
             raise ValueError("unknown reconciliation fills must belong to the order")
         resolved = OrderState.WORKING
+        total_filled = order.filled_qty + filled_qty
         if rejected:
             resolved = OrderState.REJECTED
-        elif canceled and filled_qty == 0:
+        elif canceled and total_filled == 0:
             resolved = OrderState.CANCELED
-        elif remaining_qty == 0 and filled_qty == order.intent.quantity:
+        elif remaining_qty == 0 and total_filled == order.intent.quantity:
             resolved = OrderState.FILLED
-        elif filled_qty > 0:
+        elif total_filled > 0:
             resolved = OrderState.PARTIALLY_FILLED
         self.journal.append(
             event_key=f"phase7-reconcile-{order_id}-{resolved.value}",
@@ -427,14 +439,27 @@ class OrderManager:
                 quantity=fill.quantity,
             )
         order.remaining_qty = remaining_qty
-        order.machine.transition(resolved if not canceled or remaining_qty == 0 else OrderState.CANCEL_PENDING)
-        if canceled and remaining_qty == 0:
-            if order.machine.state is not OrderState.CANCELED and resolved is OrderState.CANCELED:
-                pass
-        if canceled and filled_qty_of(order) > 0 and remaining_qty == 0:
-            if order.machine.state is OrderState.PARTIALLY_FILLED:
+        if canceled:
+            if order.machine.state is OrderState.UNKNOWN:
+                if order.filled_qty == 0:
+                    order.machine.transition(OrderState.CANCELED)
+                else:
+                    order.machine.transition(OrderState.PARTIALLY_FILLED)
+                    order.machine.transition(OrderState.CANCEL_PENDING)
+                    order.machine.transition(OrderState.CANCELED)
+            elif order.machine.state is OrderState.PARTIALLY_FILLED:
                 order.machine.transition(OrderState.CANCEL_PENDING)
                 order.machine.transition(OrderState.CANCELED)
+            elif order.machine.state is OrderState.WORKING:
+                order.machine.transition(OrderState.CANCEL_PENDING)
+                order.machine.transition(OrderState.CANCELED)
+            elif order.machine.state is OrderState.CANCEL_PENDING:
+                order.machine.transition(OrderState.CANCELED)
+            order.remaining_qty = 0
+            order.cancel_pending = False
+            order.intent = order.intent.model_copy(update={"cancelled": True})
+        elif order.machine.state is not resolved:
+            order.machine.transition(resolved)
         order.unknown = False
         terminal = None
         if order.machine.state is OrderState.FILLED:
@@ -479,30 +504,53 @@ class OrderManager:
         canceled: bool,
         rejected: bool,
     ) -> None:
+        if rejected and (fills or order.filled_qty > 0 or remaining_qty != order.intent.quantity):
+            raise ValueError("rejected reconciliation cannot include fills or residual quantity")
         seen: set[str] = set()
-        last_ns = order.intent.submit_ns
+        last_ns = order.fills[-1].utc_ns if order.fills else order.intent.submit_ns
+        global_ids = {existing.fill_id for item in self.orders.values() for existing in item.fills}
         for fill in fills:
-            if fill.fill_id in seen or any(existing.fill_id == fill.fill_id for existing in order.fills):
+            if fill.fill_id in seen or fill.fill_id in global_ids:
                 raise ValueError("reconciliation fill identities must be unique")
             seen.add(fill.fill_id)
             if fill.order_id != order.order_id or fill.instrument_id != order.intent.instrument_id:
                 raise ValueError("reconciliation fill identity does not match the order")
             if fill.quantity <= 0 or fill.consideration != fill.price * Decimal(fill.quantity):
                 raise ValueError("reconciliation fill notional is inconsistent")
+            deadline = order.intent.timeout_ns
+            if order.intent.valid_until_ns is not None:
+                deadline = min(deadline, order.intent.valid_until_ns)
+            deadline = min(deadline, order.intent.decision_end_ns)
             if fill.utc_ns < order.intent.arrival_ns or fill.utc_ns > now_ns or fill.utc_ns < last_ns:
                 raise ValueError("reconciliation fill chronology is invalid")
+            if fill.utc_ns >= deadline:
+                raise ValueError("reconciliation fill is outside deadline eligibility")
             last_ns = fill.utc_ns
             if order.intent.side is Side.BUY and fill.price > order.intent.limit_price:
                 raise ValueError("reconciliation fill exceeds the buy limit")
             if order.intent.side is Side.SELL and fill.price < order.intent.limit_price:
                 raise ValueError("reconciliation fill is below the sell limit")
-            if fill.liquidity_identity is None:
-                raise ValueError("reconciliation requires causal liquidity identity")
+            self._require_liquidity_proof(order, fill)
         filled_qty = sum(fill.quantity for fill in fills)
-        if remaining_qty < 0 or filled_qty > order.intent.quantity:
+        if remaining_qty < 0 or order.filled_qty + filled_qty > order.intent.quantity:
             raise ValueError("reconciliation quantity is invalid")
-        if not canceled and not rejected and filled_qty + remaining_qty != order.intent.quantity:
+        if order.filled_qty + filled_qty + remaining_qty != order.intent.quantity:
             raise ValueError("unknown reconciliation requires fill and remaining evidence")
+
+    def _require_liquidity_proof(self, order: PaperOrder, fill: FillIdentity) -> None:
+        identity = fill.liquidity_identity
+        if identity is None:
+            raise ValueError("reconciliation requires causal liquidity identity")
+        values = tuple(identity)
+        if len(values) != 6:
+            raise ValueError("reconciliation liquidity identity is not simulator proof")
+        instrument_id, quote_time_ns, bid, ask, bid_size, ask_size = values
+        if str(instrument_id) != fill.instrument_id or int(quote_time_ns) > fill.utc_ns:
+            raise ValueError("reconciliation liquidity identity is not simulator proof")
+        displayed = int(ask_size if order.intent.side is Side.BUY else bid_size)
+        quoted = Decimal(str(ask if order.intent.side is Side.BUY else bid))
+        if displayed < fill.quantity or quoted != fill.price:
+            raise ValueError("reconciliation liquidity identity does not match the fill")
 
     def restore_order(self, order_id: str, payload: dict[str, object]) -> None:
         intent = LimitIntent.model_validate(payload["intent"])

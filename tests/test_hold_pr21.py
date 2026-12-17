@@ -53,7 +53,7 @@ def test_crash_after_fill_journal_keeps_position_and_fill_seq(tmp_path: Path) ->
     runtime.crash_after = "after_journal_fill"
     fill_at = OPEN + 10 + LATENCY_V1_NS + 3
     with pytest.raises(SimulatedCrash):
-        runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at))
+        runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at), health=health(clock(fill_at)))
     runtime.close()
     opened.close()
     recovered_store, recovered = recover_runtime(tmp_path)
@@ -100,12 +100,12 @@ def test_liquidity_reobservation_after_restart_does_not_refill(tmp_path: Path) -
     enter(runtime, order_id="entry-1", submit=OPEN + 10, ask="0.02", bid="0.01", quantity=2)
     fill_at = OPEN + 10 + LATENCY_V1_NS + 3
     observed = book(available=fill_at, ask="0.02", bid="0.01", ask_size=1)
-    runtime.on_book("entry-1", observed, clock=clock(fill_at))
+    runtime.on_book("entry-1", observed, clock=clock(fill_at), health=health(clock(fill_at)))
     assert runtime.orders.orders["entry-1"].filled_qty == 1
     runtime.close()
     opened.close()
     recovered_store, recovered = recover_runtime(tmp_path)
-    recovered.on_book("entry-1", observed, clock=clock(fill_at + 1))
+    recovered.on_book("entry-1", observed, clock=clock(fill_at + 1), health=health(clock(fill_at + 1)))
     assert recovered.orders.orders["entry-1"].filled_qty == 1
     recovered.close()
     recovered_store.close()
@@ -119,7 +119,7 @@ def test_close_path_partial_exit_and_risk_breach(tmp_path: Path) -> None:
         "entry-1",
         book(available=fill_at, ask="0.02", bid="0.01", ask_size=2),
         clock=clock(fill_at),
-    )
+        health=health(clock(fill_at)))
     assert runtime.positions.open_quantity() == 2
     runtime.ledger.mark_unrealized(Decimal("-5.00"))
     exit_at = fill_at + 1
@@ -137,7 +137,7 @@ def test_close_path_partial_exit_and_risk_breach(tmp_path: Path) -> None:
         sell_id,
         book(available=sell_fill_at, ask="0.02", bid="0.01", bid_size=1),
         clock=clock(sell_fill_at),
-    )
+        health=health(clock(sell_fill_at)))
     assert runtime.positions.open_quantity() == 1
     assert runtime.ledger.open_premium == Decimal("2.00")
     runtime.close()
@@ -279,7 +279,7 @@ def test_session_allocation_binds_percent_caps_and_invested_floor(tmp_path: Path
         )
     enter(runtime, order_id="entry-1", submit=OPEN + 10, ask="0.04", bid="0.03")
     fill_at = OPEN + 10 + LATENCY_V1_NS + 3
-    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at))
+    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at), health=health(clock(fill_at)))
     with pytest.raises(SessionConfigError, match="invested"):
         runtime.apply_session_config(
             default_session_config().model_copy(
@@ -328,7 +328,7 @@ def test_cancel_pending_partial_fill_stays_cancel_pending(tmp_path: Path) -> Non
         "entry-1",
         book(available=fill_at, ask="0.02", bid="0.01", ask_size=1),
         clock=clock(fill_at),
-    )
+        health=health(clock(fill_at)))
     assert runtime.orders.orders["entry-1"].machine.state is OrderState.CANCEL_PENDING
     assert runtime.orders.orders["entry-1"].filled_qty == 1
     runtime.close()

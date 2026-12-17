@@ -33,7 +33,7 @@ from optionsbeta.strategy.costs import VerifiedFeeSchedule, all_in_entry_reserve
 from optionsbeta.strategy.engine import LATENCY_V1_NS, TIMEOUT_V1_NS
 from optionsbeta.strategy.entry import entry_intent
 from optionsbeta.strategy.exit import exit_intent, independent_exit_reasons
-from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS
+from optionsbeta.strategy.fills import _causal_book
 from optionsbeta.strategy.types import (
     DecisionKind,
     LimitIntent,
@@ -117,11 +117,14 @@ class PaperRuntime:
         self.mark_available = False
         self.forecast_exit_evidence = "missing_later_complete_batch"
         self.entry_horizon: dict[str, int] = {}
+        self.closed = False
 
     def close(self) -> None:
-        with _WRITERS_GUARD:
-            if _OWNERS.get(self._owner_key) == id(self):
-                _OWNERS.pop(self._owner_key, None)
+        with self._lock:
+            self.closed = True
+            with _WRITERS_GUARD:
+                if _OWNERS.get(self._owner_key) == id(self):
+                    _OWNERS.pop(self._owner_key, None)
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -140,6 +143,7 @@ class PaperRuntime:
         }
 
     def persist_snapshot(self, *, event_key: str) -> None:
+        self._require_writer()
         payload = self.snapshot()
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         if len(encoded) > 4096:
@@ -153,6 +157,7 @@ class PaperRuntime:
 
     def recover(self) -> None:
         with self._lock:
+            self._require_writer()
             try:
                 self._reset_memory()
                 for item in self.journal.events():
@@ -179,7 +184,7 @@ class PaperRuntime:
 
     def reconcile(self, clock: ClockSample, *, health: HealthSample | None = None, health_ok: bool | None = None) -> SupervisorState:
         with self._lock:
-            self._require_consistent()
+            self._require_writer()
             sample = self._health_or_legacy(clock, health=health, health_ok=health_ok)
             try:
                 self._apply_due_settlements(clock.utc_ns)
@@ -361,7 +366,7 @@ class PaperRuntime:
         decision_expired: bool = False,
     ) -> tuple[RiskDecision, PaperOrder | None]:
         with self._lock:
-            self._require_consistent()
+            self._require_writer()
             self.orders.crash_after = self.crash_after
             if not self.paper_submission_enabled:
                 return (
@@ -370,6 +375,11 @@ class PaperRuntime:
                 )
             existing = self.orders.orders.get(order_id)
             if existing is not None:
+                if not self._same_entry_retry(existing, decision=decision, contract=contract, book=book):
+                    return (
+                        RiskDecision(False, 0, Decimal("0"), ("order identity reused with a conflicting candidate",)),
+                        None,
+                    )
                 return RiskDecision(True, existing.intent.quantity, existing.reserved, ("idempotent retry",)), existing
             try:
                 self._apply_due_settlements(clock.utc_ns)
@@ -438,21 +448,6 @@ class PaperRuntime:
                 fees=self.fees,
             )
             bound = built.model_copy(update={"quantity": qty})
-            try:
-                order = self.orders.submit_entry(
-                    order_id=order_id,
-                    intent=bound,
-                    reserve=reserve,
-                    clock_utc_ns=clock.utc_ns,
-                )
-            except SimulatedCrash:
-                self.inconsistent = True
-                raise
-            except OrderIdentityConflict as exc:
-                return RiskDecision(False, 0, Decimal("0"), (str(exc),)), None
-            except Exception:
-                self._poison("entry apply failed after journal")
-                raise
             self.entry_horizon[order_id] = int(decision.horizon_seconds or 0)
             self.journal.append(
                 event_key=f"phase7-entry-meta-{order_id}",
@@ -464,18 +459,43 @@ class PaperRuntime:
                     "cost_assumption_version": self.fees.version,
                 },
             )
+            try:
+                order = self.orders.submit_entry(
+                    order_id=order_id,
+                    intent=bound,
+                    reserve=reserve,
+                    clock_utc_ns=clock.utc_ns,
+                )
+            except SimulatedCrash:
+                self.inconsistent = True
+                raise
+            except OrderIdentityConflict as exc:
+                self._poison("entry metadata committed before conflicting submit")
+                return RiskDecision(False, 0, Decimal("0"), (str(exc),)), None
+            except Exception:
+                self._poison("entry apply failed after journal")
+                raise
             self.persist_snapshot(event_key=f"phase7-snap-entry-{order_id}")
             _ = ask
             return RiskDecision(True, qty, reserve, ("risk approved",)), order
 
-    def on_book(self, order_id: str, book: ResearchBook | None, *, clock: ClockSample) -> PaperOrder:
+    def on_book(
+        self,
+        order_id: str,
+        book: ResearchBook | None,
+        *,
+        clock: ClockSample,
+        health: HealthSample | None = None,
+    ) -> PaperOrder:
         with self._lock:
-            self._require_consistent()
+            self._require_writer()
             self.orders.crash_after = self.crash_after
             try:
-                order = self.orders.apply_book(order_id, book, now_ns=clock.utc_ns)
+                order = self.orders.orders[order_id]
+                eligible = self._fill_eligible(order, book, clock=clock, health=health)
+                order = self.orders.apply_book(order_id, book, now_ns=clock.utc_ns, fill_eligible=eligible)
                 self._apply_new_fills(order, clock=clock)
-                self._mark_from_book(book, clock=clock)
+                self._mark_from_book(book, clock=clock, health=health)
                 if order.intent.side is Side.SELL and order.machine.state is OrderState.CANCELED:
                     if self.positions.open_quantity() > 0:
                         self._record_unresolved(order.intent.instrument_id, clock, "residual sell timeout left unresolved exposure")
@@ -496,16 +516,33 @@ class PaperRuntime:
                 self._poison("book apply failed after journal")
                 raise
 
-    def on_clock(self, clock: ClockSample, *, book: ResearchBook | None = None) -> None:
-        self._run("clock apply failed after journal", lambda: self._on_clock(clock, book=book))
+    def on_clock(
+        self,
+        clock: ClockSample,
+        *,
+        book: ResearchBook | None = None,
+        health: HealthSample | None = None,
+    ) -> None:
+        self._run("clock apply failed after journal", lambda: self._on_clock(clock, book=book, health=health))
 
-    def _on_clock(self, clock: ClockSample, *, book: ResearchBook | None = None) -> None:
+    def _on_clock(
+        self,
+        clock: ClockSample,
+        *,
+        book: ResearchBook | None = None,
+        health: HealthSample | None = None,
+    ) -> None:
         self._apply_due_settlements(clock.utc_ns)
-        self._mark_from_book(book, clock=clock)
         for order in list(self.orders.orders.values()):
             if order.machine.working and not order.machine.terminal:
                 self.orders.crash_after = self.crash_after
-                updated = self.orders.apply_book(order.order_id, book, now_ns=clock.utc_ns)
+                eligible = self._fill_eligible(order, book, clock=clock, health=health)
+                updated = self.orders.apply_book(
+                    order.order_id,
+                    book,
+                    now_ns=clock.utc_ns,
+                    fill_eligible=eligible,
+                )
                 self._apply_new_fills(updated, clock=clock)
                 if updated.intent.side is Side.SELL and updated.machine.state is OrderState.CANCELED:
                     if self.positions.open_quantity() > 0:
@@ -522,8 +559,9 @@ class PaperRuntime:
                 book=book,
                 clock=clock,
                 emergency=self.emergency_latched,
-                risk_breached=self._risk_breached(),
-            )
+                    risk_breached=self._risk_breached(),
+                )
+        self._mark_from_book(book, clock=clock, health=health)
         self.persist_snapshot(event_key=f"phase7-snap-clock-{clock.utc_ns}")
 
     def manage_exits(
@@ -690,17 +728,19 @@ class PaperRuntime:
         canceled: bool = False,
         rejected: bool = False,
     ) -> PaperOrder:
-        return self._run(
-            "unknown reconciliation failed after journal",
-            lambda: self.orders.reconcile_unknown(
+        def _apply() -> PaperOrder:
+            order = self.orders.reconcile_unknown(
                 order_id,
                 now_ns=clock.utc_ns,
                 fills=fills,
                 remaining_qty=remaining_qty,
                 canceled=canceled,
                 rejected=rejected,
-            ),
-        )
+            )
+            self._apply_new_fills(order, clock=clock)
+            return order
+
+        return self._run("unknown reconciliation failed after journal", _apply)
 
     def _admission_reasons(
         self,
@@ -757,15 +797,11 @@ class PaperRuntime:
             reasons.append("candidate contract identity mismatch")
         if decision.buy_limit != book.ask:
             reasons.append("entry limit must equal the validated candidate ask")
+        quote_reason = self._quote_reason(book, clock=clock, health=health)
+        if quote_reason is not None:
+            reasons.append(quote_reason)
         if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
             reasons.append("stale, crossed, or invalid book")
-        if book.available_ns > clock.utc_ns or book.receipt_ns > clock.utc_ns:
-            reasons.append("future book cannot admit entry")
-        if book.source_ns > clock.utc_ns + CLOCK_LEAD_NS:
-            reasons.append("source stamp leads local now beyond clock-uncertainty bound")
-        age = clock.utc_ns - (book.request_ns if book.request_ns is not None else book.receipt_ns)
-        if age < 0 or age > FRESH_NS or not book.observational_fresh or not book.observational_skew_ok:
-            reasons.append("stale inputs disable entries")
         if stale:
             reasons.append("stale inputs disable entries")
         valid_until = decision.valid_until_ns or 0
@@ -794,7 +830,7 @@ class PaperRuntime:
                 self.ledger.record_sell_proceeds(
                     credit_id=fill.fill_id,
                     proceeds=proceeds,
-                    trade_ns=clock.utc_ns,
+                    trade_ns=fill.utc_ns,
                 )
                 self.ledger.record_close_premium(closed_premium)
                 self.ledger.record_realized(pnl)
@@ -817,7 +853,13 @@ class PaperRuntime:
                 return order.reservation_id
         return None
 
-    def _mark_from_book(self, book: ResearchBook | None, *, clock: ClockSample) -> None:
+    def _mark_from_book(
+        self,
+        book: ResearchBook | None,
+        *,
+        clock: ClockSample,
+        health: HealthSample | None = None,
+    ) -> None:
         if self.positions.open_quantity() <= 0:
             self.ledger.mark_unrealized(Decimal("0"))
             self.mark_available = True
@@ -825,7 +867,8 @@ class PaperRuntime:
         if book is None or book.bid is None:
             self.mark_available = False
             return
-        if book.available_ns > clock.utc_ns or book.ask < book.bid:
+        quote_reason = self._quote_reason(book, clock=clock, health=health)
+        if quote_reason is not None:
             self.mark_available = False
             self.supervisor.halt("mark unavailable")
             return
@@ -1140,9 +1183,69 @@ class PaperRuntime:
             reasons=() if health_ok else ("health not ready",),
         )
 
+    def _same_entry_retry(
+        self,
+        existing: PaperOrder,
+        *,
+        decision: ResearchDecision | None,
+        contract: ResearchContract | None,
+        book: ResearchBook | None,
+    ) -> bool:
+        if decision is None or contract is None or book is None:
+            return False
+        return (
+            existing.intent.side is Side.BUY
+            and existing.intent.instrument_id == decision.instrument_id
+            and existing.intent.limit_price == decision.buy_limit
+            and existing.intent.instrument_id == contract.instrument_id
+            and existing.intent.instrument_id == book.instrument_id
+            and decision.buy_limit == book.ask
+        )
+
+    def _quote_reason(
+        self,
+        book: ResearchBook,
+        *,
+        clock: ClockSample,
+        health: HealthSample | None,
+    ) -> str | None:
+        if health is None or not health.ready or not self._health_matches(health, clock):
+            return "paired current health is required"
+        if book.clock_domain_id != clock.clock_domain_id:
+            return "clock domain mismatch"
+        causal = _causal_book(book, now_ns=clock.utc_ns, clock_domain_id=clock.clock_domain_id)
+        if causal is not None:
+            return causal
+        if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
+            return "stale, crossed, or invalid book"
+        if not book.observational_fresh or not book.observational_skew_ok:
+            return "stale inputs disable entries"
+        return None
+
+    def _fill_eligible(
+        self,
+        order: PaperOrder,
+        book: ResearchBook | None,
+        *,
+        clock: ClockSample,
+        health: HealthSample | None,
+    ) -> bool:
+        if book is None:
+            return False
+        if self._quote_reason(book, clock=clock, health=health) is not None:
+            return False
+        if book.instrument_id != order.intent.instrument_id:
+            return False
+        if not in_session(clock.utc_ns):
+            return False
+        if clock.utc_ns >= order.intent.decision_end_ns:
+            return False
+        return True
+
     def _run(self, reason: str, action):
         with self._lock:
-            self._require_consistent()
+            self._require_writer()
+            before = self.journal.append_count
             try:
                 return action()
             except SimulatedCrash:
@@ -1150,14 +1253,18 @@ class PaperRuntime:
                 raise
             except RuntimeInconsistent:
                 raise
-            except LedgerError:
-                self._poison(reason)
-                raise
-            except (ValueError, OrderTransitionError, OrderIdentityConflict, RuntimeError):
-                raise
             except Exception:
-                self._poison(reason)
+                if self.journal.append_count > before:
+                    self._poison(reason)
                 raise
+
+    def _require_writer(self) -> None:
+        if self.closed:
+            raise RuntimeError("paper runtime is closed")
+        with _WRITERS_GUARD:
+            if _OWNERS.get(self._owner_key) != id(self):
+                raise RuntimeError("paper runtime is closed")
+        self._require_consistent()
 
     def _require_consistent(self) -> None:
         if self.inconsistent:

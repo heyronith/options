@@ -121,10 +121,10 @@ def test_pre_arrival_book_does_not_fill_and_timeout_is_not_a_fill(tmp_path: Path
     submit = OPEN + 10
     _, order = enter(runtime, order_id="entry-1", submit=submit, ask="0.04", bid="0.03")
     assert order is not None
-    runtime.on_book("entry-1", book(available=submit), clock=clock(submit))
+    runtime.on_book("entry-1", book(available=submit), clock=clock(submit), health=health(clock(submit)))
     assert runtime.orders.orders["entry-1"].filled_qty == 0
     timeout_at = submit + TIMEOUT_V1_NS
-    runtime.on_book("entry-1", None, clock=clock(timeout_at))
+    runtime.on_book("entry-1", None, clock=clock(timeout_at), health=health(clock(timeout_at)))
     timed = runtime.orders.orders["entry-1"]
     assert timed.filled_qty == 0
     assert timed.machine.state is OrderState.CANCELED
@@ -143,7 +143,7 @@ def test_partial_fill_conserves_residual_reservation(tmp_path: Path) -> None:
         "entry-1",
         book(available=fill_at, ask="0.02", bid="0.01", ask_size=1),
         clock=clock(fill_at),
-    )
+        health=health(clock(fill_at)))
     filled = runtime.orders.orders["entry-1"]
     assert filled.filled_qty == 1
     assert filled.remaining_qty >= 1
@@ -160,7 +160,7 @@ def test_cancel_fill_race_keeps_fill_and_unknown_holds_reservation(tmp_path: Pat
     enter(runtime, order_id="entry-1", submit=submit, ask="0.04", bid="0.03")
     runtime.orders.request_cancel("entry-1", now_ns=submit + 1)
     fill_at = submit + LATENCY_V1_NS + 3
-    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at))
+    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at), health=health(clock(fill_at)))
     runtime.orders.confirm_cancel("entry-1", now_ns=fill_at + 1)
     assert runtime.orders.orders["entry-1"].machine.state is OrderState.FILLED
     decision, order = enter(runtime, order_id="entry-2", submit=fill_at + 10, ask="0.04", bid="0.03")
@@ -218,7 +218,7 @@ def test_emergency_cancels_residual_without_flattening_position(tmp_path: Path) 
         "entry-1",
         book(available=fill_at, ask="0.02", bid="0.01", ask_size=1),
         clock=clock(fill_at),
-    )
+        health=health(clock(fill_at)))
     assert runtime.positions.open_quantity() == 1
     runtime.emergency_stop(clock=clock(fill_at + 1), reason="owner emergency")
     assert runtime.orders.orders["entry-1"].machine.state is OrderState.CANCELED
@@ -233,7 +233,7 @@ def test_session_end_records_unresolved_and_does_not_flatten(tmp_path: Path) -> 
     submit = OPEN + 10
     enter(runtime, order_id="entry-1", submit=submit, ask="0.04", bid="0.03")
     fill_at = submit + LATENCY_V1_NS + 3
-    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at))
+    runtime.on_book("entry-1", book(available=fill_at), clock=clock(fill_at), health=health(clock(fill_at)))
     runtime.session_end(clock=clock(fill_at + 1), instrument_id="AAPL-OPT")
     assert runtime.positions.positions["AAPL-OPT"].unresolved is True
     assert runtime.positions.open_quantity() == 1
