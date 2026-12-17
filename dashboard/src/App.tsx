@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  acceptSnapshotVersion,
   commandFailed,
   displayHealthValue,
   displayMetric,
@@ -24,8 +25,22 @@ export function App() {
   const [tradeRisk, setTradeRisk] = useState("5.00");
   const [dailyLoss, setDailyLoss] = useState("5.00");
   const [profitTarget, setProfitTarget] = useState("");
+  const latestRef = useRef<DashboardSnapshot | null>(snapshot);
+  latestRef.current = snapshot;
+  const pendingCommand = useRef<{ id: string; kind: string; extra: Record<string, unknown> } | null>(null);
 
   function acceptSnapshot(next: DashboardSnapshot) {
+    const previous = latestRef.current;
+    if (
+      !acceptSnapshotVersion(
+        previous?.snapshot_version ?? null,
+        next.snapshot_version,
+        previous?.owner_epoch ?? null,
+        next.owner_epoch,
+      )
+    ) {
+      return;
+    }
     setSnapshot(next);
     setReceivedAtMs(Date.now());
   }
@@ -72,31 +87,48 @@ export function App() {
       return;
     }
     void fetchSnapshot(token);
-    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(`${protocol}://${window.location.host}/api/ws`);
-    socket.onopen = () => {
-      socket.send(JSON.stringify({ token }));
-      setStatus("authenticating");
-    };
-    socket.onmessage = (event) => {
-      const next = JSON.parse(event.data) as DashboardSnapshot;
-      const previousVersion = snapshot?.snapshot_version ?? null;
-      if (needsResync(previousVersion, next.snapshot_version, next.gap || next.resync)) {
-        void fetchSnapshot(token);
+    let cancelled = false;
+    let socket: WebSocket | null = null;
+    let retryMs = 250;
+    const connect = () => {
+      if (cancelled) {
+        return;
       }
-      acceptSnapshot(next);
-      setConnected(true);
-      setStatus("connected");
+      const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+      socket = new WebSocket(`${protocol}://${window.location.host}/api/ws`);
+      socket.onopen = () => {
+        socket?.send(JSON.stringify({ token }));
+        setStatus("authenticating");
+        retryMs = 250;
+      };
+      socket.onmessage = (event) => {
+        const next = JSON.parse(event.data) as DashboardSnapshot;
+        const previous = latestRef.current;
+        if (needsResync(previous?.snapshot_version ?? null, next.snapshot_version, next.gap || next.resync)) {
+          void fetchSnapshot(token);
+        }
+        acceptSnapshot(next);
+        setConnected(true);
+        setStatus("connected");
+      };
+      socket.onclose = () => {
+        setConnected(false);
+        setStatus("disconnected");
+        if (!cancelled) {
+          window.setTimeout(connect, retryMs);
+          retryMs = Math.min(retryMs * 2, 2000);
+        }
+      };
+      socket.onerror = () => {
+        setConnected(false);
+        setStatus("disconnected");
+      };
     };
-    socket.onclose = () => {
-      setConnected(false);
-      setStatus("disconnected");
+    connect();
+    return () => {
+      cancelled = true;
+      socket?.close();
     };
-    socket.onerror = () => {
-      setConnected(false);
-      setStatus("disconnected");
-    };
-    return () => socket.close();
   }, [token]);
 
   const stale = isSnapshotStale(receivedAtMs, nowMs);
@@ -116,25 +148,41 @@ export function App() {
   }, [connected, snapshot, stale]);
 
   async function send(kind: string, extra: Record<string, unknown> = {}) {
-    const response = await fetch("/api/commands", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-        "X-CSRF-Token": csrf,
-      },
-      body: JSON.stringify({
-        command_id: `${kind}-${Date.now()}`,
-        kind,
-        expected_config_version: snapshot?.session.version,
-        ...extra,
-      }),
-    });
-    const body = (await response.json()) as { status?: string; detail?: string };
-    if (!response.ok || commandFailed(body.status)) {
-      setStatus(`${kind}: failed ${body.status ?? response.status} ${body.detail ?? ""}`.trim());
-    } else {
-      setStatus(`${kind}: ${body.status} ${body.detail ?? ""}`.trim());
+    const command =
+      pendingCommand.current && pendingCommand.current.kind === kind
+        ? pendingCommand.current
+        : { id: `${kind}-${Date.now()}`, kind, extra };
+    pendingCommand.current = command;
+    try {
+      const response = await fetch("/api/commands", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({
+          command_id: command.id,
+          kind,
+          expected_config_version: snapshot?.session.version,
+          ...command.extra,
+        }),
+      });
+      const body = (await response.json()) as { status?: string; detail?: string };
+      if (!response.ok || commandFailed(body.status)) {
+        setStatus(`${kind}: failed ${body.status ?? response.status} ${body.detail ?? ""}`.trim());
+        if (response.status === 409 || body.status === "indeterminate") {
+          pendingCommand.current = command;
+        } else {
+          pendingCommand.current = null;
+        }
+      } else {
+        setStatus(`${kind}: ${body.status} ${body.detail ?? ""}`.trim());
+        pendingCommand.current = null;
+      }
+    } catch {
+      setStatus(`${kind}: timeout; retry the same command_id`);
+      pendingCommand.current = command;
     }
     await fetchSnapshot(token);
   }

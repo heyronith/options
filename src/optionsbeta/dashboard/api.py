@@ -37,10 +37,22 @@ def create_app(
     )
     hub = SnapshotHub()
 
+    def _publish(snapshot: dict[str, object]) -> None:
+        try:
+            owner.hub_dropped = hub.dropped
+            hub.publish_threadsafe(snapshot)
+        except Exception:
+            owner.hub_dropped += 1
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         hub.bind_loop(asyncio.get_running_loop())
-        yield
+        owner.set_publish_hook(_publish)
+        try:
+            yield
+        finally:
+            owner.set_publish_hook(None)
+            hub.bind_loop(None)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.owner = owner
@@ -64,24 +76,28 @@ def create_app(
         age = snapshot.get("snapshot_age_ns")
         stamp = snapshot.get("snapshot_utc_ns")
         clock = owner.sample_clock()
+        heartbeat_mono = owner.heartbeat_mono_ns if owner.heartbeat_mono_ns is not None else snapshot.get("heartbeat_mono_ns")
+        mono_age = None
+        if isinstance(heartbeat_mono, int):
+            mono_age = max(0, time.monotonic_ns() - heartbeat_mono)
+            snapshot["heartbeat_age_mono_ns"] = mono_age
         if isinstance(stamp, int):
             age = max(0, clock.utc_ns - stamp)
             snapshot["snapshot_age_ns"] = age
-        if not connected or (isinstance(age, int) and age > STALE_NS):
+        stale = (isinstance(age, int) and age > STALE_NS) or (isinstance(mono_age, int) and mono_age > STALE_NS)
+        if not connected or stale:
             snapshot["readiness"] = "NOT_READY"
+            snapshot["engine_readiness"] = (
+                "NOT_READY" if snapshot.get("engine_readiness") == "READY" else snapshot.get("engine_readiness")
+            )
             reasons = list(snapshot.get("blocking_reasons") or [])
             if not connected:
                 reasons.append("dashboard snapshot may be stale or disconnected")
-            elif isinstance(age, int) and age > STALE_NS:
+            elif stale:
                 reasons.append("dashboard snapshot is stale")
             snapshot["blocking_reasons"] = reasons
+        snapshot["owner_epoch"] = snapshot.get("owner_epoch") or owner.owner_epoch
         return snapshot
-
-    def _publish(snapshot: dict[str, object]) -> None:
-        owner.hub_dropped = hub.dropped
-        hub.publish_threadsafe(snapshot)
-
-    owner.set_publish_hook(_publish)
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -149,7 +165,11 @@ def create_app(
         except (DashboardAuthError, asyncio.TimeoutError, WebSocketDisconnect, ValueError, TypeError):
             await socket.close(code=4403)
             return
-        subscriber_id, queue = hub.subscribe()
+        try:
+            subscriber_id, queue = hub.subscribe()
+        except RuntimeError:
+            await socket.close(code=1013)
+            return
         hub.clear_gap()
         try:
             await socket.send_json(current_snapshot(connected=True))

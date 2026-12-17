@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 from collections import deque
+
+SHADOW_INTENT_MAX = 256
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -61,7 +63,7 @@ class PaperLoop:
         self.last_book: ResearchBook | None = None
         self.last_contract: ResearchContract | None = None
         self.last_decision: ResearchDecision | None = None
-        self.shadow_intents: list[dict[str, object]] = []
+        self.shadow_intents: deque[dict[str, object]] = deque(maxlen=SHADOW_INTENT_MAX)
         self.health_coverage: dict[str, object] | None = None
 
     def reconcile(self, clock: ClockSample, health: HealthSample) -> SupervisorState:
@@ -151,10 +153,10 @@ class PaperLoop:
         self._record("book", tick.clock, {"order_id": order_id, "state": order.machine.state.value})
         return order
 
-    def on_clock(self, tick: LoopTick) -> None:
+    def on_clock(self, tick: LoopTick, *, event_seq: int | None = None) -> None:
         started = time.monotonic_ns()
         self._observe_tick(tick)
-        self.runtime.on_clock(tick.clock, book=tick.book, health=tick.health)
+        self.runtime.on_clock(tick.clock, book=tick.book, health=tick.health, event_seq=event_seq)
         self.latency.record("clock", start_ns=started, end_ns=time.monotonic_ns())
         self._record("clock", tick.clock, {"open_quantity": self.runtime.positions.open_quantity()})
 

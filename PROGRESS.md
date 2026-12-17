@@ -1,5 +1,36 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7808807227 correction submitted for re-review
+
+**Owner instruction:** Address the consolidated independent review in comment 7808807227. Do not implement isolated symptom-level patches. Resolve the underlying state-management, event-ordering, durability and concurrency invariants across the affected components. Before resubmission, conduct a comprehensive regression and fault-injection review covering every finding, including their interactions. Freeze new features. Preserve accepted forecasting, pricing, strategy, accounting and risk components. Submit one consolidated correction with complete validation evidence. No unrelated architectural expansion or unauthorized activation.
+
+### Phase 8 HOLD 7808807227 corrections
+
+Independent consolidated engineering HOLD on exact head `70a83d9226a360de8cef228456e9c51c5f3f9540` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7808807227](https://github.com/heyronith/options/pull/23#issuecomment-7808807227). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- Quote admission returns `accepted`, `identical_duplicate`, or `rejected` with an immutable content digest and assigned generation. Identity includes underlying, IV, books, fees, and policy. Rejected older or conflicting observations stay rejected on retry and never take the current generation. Only an accepted current generation is computed; duplicates reuse the admitted ref/generation. Entry health is bound to the current publication generation. Superseded publications are invalidated for entry; market-only SELL checks remain independent. Computed candidate and effective veto are recorded separately. Same-UTC owner clock/book transitions use unique event-sequenced OMS keys, and marks occur before exit/risk evaluation.
+- Command recovery fail-closes as `indeterminate` when a Phase 7 mutation may have committed without a durable command binding. The window between mutation and binding is injected and restarted. Incomplete intents halt new entries until explicit reconciliation. Plan-only retries record a new attempt and current clock; they do not infer success from an unrelated control at the old plan timestamp. Reconcile validates the committed event kind, payload, stop reason, config fields including profit target, and bound clock. Durability failure after mutation does not persist a false rejected receipt. Existing start does not claim applied for a later start command.
+- Capture sequence, generation, and event sequence restore on reopen. Admission uses the compute item's frame ref and persists the final decision before execution. Replay waits on recorded quote-applied acknowledgements and generation, follows recorded clock/overflow order, rejects missing acks, tampered refs, and fee-version mismatch, and compares effective decisions, fills, orders, and balances. Sidecar writes preserve the free-space reserve plus projected bytes. Capture/queue faults halt new entries; independent risk/stop continues where the durable OMS path remains available, otherwise recovery is required. Shutdown resolves pending futures and requires writer termination.
+- Dashboard publish is coalesced and bounded at the thread boundary. Hook errors are contained. Lifespan detaches the hook and unbinds the loop. Subscriber count is limited. HTTP readiness uses monotonic owner heartbeat age and does not treat an HTTP-generated stamp as engine liveness. The UI ignores snapshot-version regressions unless the owner epoch changes, reconnects, resyncs, and retains the same command ID on ambiguous timeout.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 506 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 517 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
 ## December 17, 2026 — Phase 8 HOLD 7799831830 correction submitted for re-review
 
 **Owner instruction:** Resolve the three residual HOLD defects documented in review comment 7799831830. Preserve the existing architecture and accepted implementations. Focus on deterministic event ordering, generation-bound forecasts, exact command recovery and crash-safe replay. Regression tests must demonstrate the identified failure scenarios, not merely successful normal execution. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.

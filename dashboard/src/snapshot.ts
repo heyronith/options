@@ -15,8 +15,11 @@ export const STALE_MS = 2000;
 export type DashboardSnapshot = {
   snapshot_utc_ns: number | null;
   snapshot_version?: number | null;
+  owner_epoch?: number | null;
   heartbeat?: boolean;
   snapshot_age_ns?: number | null;
+  heartbeat_age_mono_ns?: number | null;
+  heartbeat_mono_ns?: number | null;
   fixture_readiness?: string;
   paper_readiness?: string;
   gap?: boolean;
@@ -107,6 +110,21 @@ export function needsResync(
     return false;
   }
   return nextVersion > previousVersion + 1;
+}
+
+export function acceptSnapshotVersion(
+  previousVersion: number | null,
+  nextVersion: number | null | undefined,
+  previousEpoch: number | null,
+  nextEpoch: number | null | undefined,
+): boolean {
+  if (previousEpoch != null && nextEpoch != null && nextEpoch !== previousEpoch) {
+    return true;
+  }
+  if (previousVersion == null || nextVersion == null) {
+    return true;
+  }
+  return nextVersion >= previousVersion;
 }
 
 export function commandFailed(status: string | undefined): boolean {

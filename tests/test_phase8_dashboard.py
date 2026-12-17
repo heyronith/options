@@ -321,6 +321,59 @@ def test_publication_age_is_not_reset_by_heartbeat(tmp_path: Path) -> None:
     owner.close()
 
 
+def test_closed_api_loop_does_not_stop_owner(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path)
+    owner.ingest_default_frame()
+    with client:
+        snapshot = client.get("/api/snapshot", headers=READ)
+        assert snapshot.status_code == 200
+    before = owner.snapshot_version
+    owner.ingest_default_frame()
+    assert owner.snapshot_version > before
+    assert owner.writer_terminated() is False
+    owner.close()
+
+
+def test_stale_owner_heartbeat_is_not_engine_ready(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path)
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-stale-hb", "kind": "trading_start"})
+    assert start.status in {"applied", "rejected"}
+    owner.heartbeat_hold = True
+    frozen = owner.heartbeat_mono_ns
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        if owner.heartbeat_mono_ns == frozen:
+            time.sleep(0.05)
+            if owner.heartbeat_mono_ns == frozen:
+                break
+        frozen = owner.heartbeat_mono_ns
+        time.sleep(0.01)
+    owner.heartbeat_mono_ns = time.monotonic_ns() - 3_000_000_000
+    snapshot = client.get("/api/snapshot", headers=READ).json()
+    assert snapshot["readiness"] == "NOT_READY"
+    assert snapshot["engine_readiness"] != "READY"
+    assert snapshot["heartbeat_age_mono_ns"] > 2_000_000_000
+    owner.close()
+
+
+def test_hub_coalesces_threadsafe_publishes(tmp_path: Path) -> None:
+    hub = SnapshotHub(max_queue=2)
+
+    async def _run() -> None:
+        hub.bind_loop(asyncio.get_running_loop())
+        _id, queue = hub.subscribe()
+        for index in range(20):
+            hub.publish_threadsafe({"snapshot_utc_ns": index, "snapshot_version": index + 1})
+        await asyncio.sleep(0.05)
+        assert queue.qsize() <= 2
+        hub.unsubscribe(_id)
+        hub.bind_loop(None)
+
+    asyncio.run(_run())
+    _ = tmp_path
+
+
 def test_concurrent_dashboard_load_and_slow_client_isolation(tmp_path: Path) -> None:
     owner, client = _client(tmp_path)
     hub = client.app.state.hub

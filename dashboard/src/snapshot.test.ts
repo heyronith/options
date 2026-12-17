@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  acceptSnapshotVersion,
   commandFailed,
   displayHealthValue,
   displayMetric,
@@ -83,7 +84,11 @@ describe("backend snapshot rendering", () => {
     expect(needsResync(4, 6, false)).toBe(true);
     expect(needsResync(4, 5, true)).toBe(true);
     expect(needsResync(4, 5, false)).toBe(false);
+    expect(acceptSnapshotVersion(5, 4, 1, 1)).toBe(false);
+    expect(acceptSnapshotVersion(5, 5, 1, 1)).toBe(true);
+    expect(acceptSnapshotVersion(5, 1, 1, 2)).toBe(true);
     expect(commandFailed("rejected")).toBe(true);
+    expect(commandFailed("indeterminate")).toBe(true);
     expect(commandFailed("applied")).toBe(false);
   });
 });

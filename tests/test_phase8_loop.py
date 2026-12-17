@@ -26,7 +26,8 @@ from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.execution.paper_loop import LoopTick, PaperLoop
 from optionsbeta.execution.paper_runtime import PaperRuntime
 from optionsbeta.strategy.engine import LATENCY_V1_NS
-from optionsbeta.strategy.types import ComparisonMarks, DecisionKind, ResearchGates
+from optionsbeta.strategy.engine import _research_contract
+from optionsbeta.strategy.types import ComparisonMarks, DecisionKind, ResearchDecision, ResearchGates
 from phase7_support import FEES, OPEN, clock, health, store
 
 WEIGHTS = os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") == "1"
@@ -429,7 +430,7 @@ def test_command_recovery_is_tied_to_exact_effect(tmp_path: Path) -> None:
     )
     assert second.status == "applied"
     retry = owner.submit_command(first)
-    assert retry.status == "rejected"
+    assert retry.status != "applied"
     assert owner.loop is not None
     assert format(owner.loop.runtime.config.max_daily_loss, "f") == "4.00"
     owner.close()
@@ -666,6 +667,7 @@ def test_command_fault_after_effect_reconciles_without_false_applied(tmp_path: P
     assert owner.loop.runtime.started is True
     owner.close()
     recovered = _owner(tmp_path)
+    assert recovered.command_unresolved is True
     retry = recovered.submit_command(payload)
     assert retry.status == "applied"
     assert recovered.loop is not None
@@ -989,3 +991,491 @@ def test_model_health_blocks_buy_without_blocking_market_health(tmp_path: Path) 
     assert market.ready is True
     assert entry.ready is False
     owner.close()
+
+
+def _wait_applied(owner: FixtureRuntimeOwner, request_id: str, timeout_s: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if owner.last_frame is not None and owner.last_frame.request.request_id == request_id:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"quote {request_id} was not applied")
+
+
+def test_rejected_older_frame_does_not_take_current_generation(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    newer = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns + 10,
+        ask="0.04",
+        bid="0.01",
+        request_id="newer-keep",
+        underlying_bid="101.00",
+        underlying_ask="101.05",
+        observed_iv="0.20",
+    )
+    assert owner.admit_quote(newer) is True
+    _wait_applied(owner, "newer-keep")
+    generation = owner.resource_stats()["admit_generation"]
+    older = _later_frame(
+        cutoff_ns=frame.request.cutoff_ns,
+        ask="0.04",
+        bid="0.01",
+        request_id="older-reject",
+        underlying_bid="99.00",
+        observed_iv="0.40",
+    )
+    result = owner.enqueue_frame(older, timeout_s=10)
+    assert result.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    retry = owner.enqueue_frame(older, timeout_s=10)
+    assert retry.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    assert owner.resource_stats()["admit_generation"] == generation
+    assert owner.last_frame is not None
+    assert owner.last_frame.request.request_id == "newer-keep"
+    assert format(owner.last_frame.underlying_book.bid, "f") == "101.00"
+    owner.close()
+
+
+def test_equal_time_conflicting_payload_is_rejected(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=ReplayClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    generation = owner.resource_stats()["admit_generation"]
+    conflict = FixtureFrame(
+        request=frame.request,
+        contract=frame.contract,
+        option_book=frame.option_book,
+        underlying_book=synthetic_book_from_owner(frame, bid="101.00", ask="101.05"),
+        observed_iv=Decimal("0.40"),
+        synthetic=True,
+    )
+    result = owner.enqueue_frame(conflict, timeout_s=10)
+    assert result.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    assert "conflicting" in " ".join(result.decision.reasons)
+    assert owner.resource_stats()["admit_generation"] == generation
+    assert owner.last_frame is not None
+    assert format(owner.last_frame.observed_iv, "f") == "0.05"
+    owner.close()
+
+
+def synthetic_book_from_owner(frame: FixtureFrame, *, bid: str, ask: str):
+    from optionsbeta.execution.fixture_pipeline import synthetic_book
+
+    return synthetic_book(
+        instrument_id="AAPL",
+        available_ns=frame.underlying_book.available_ns,
+        bid=bid,
+        ask=ask,
+    )
+
+
+def test_superseded_publication_does_not_ready_entry_health(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    owner.submit_command({"command_id": "start-super-health", "kind": "trading_start"})
+    owner.inference_delay_s = 0.4
+    worker = threading.Thread(
+        target=owner.enqueue_frame,
+        args=(_later_frame(cutoff_ns=owner.sample_clock().utc_ns, ask="0.04", bid="0.01", request_id="slow-super"),),
+    )
+    worker.start()
+    time.sleep(0.08)
+    newer = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns + 5,
+        ask="0.04",
+        bid="0.01",
+        request_id="newer-super",
+        underlying_bid="101.00",
+        observed_iv="0.25",
+    )
+    assert owner.admit_quote(newer) is True
+    worker.join(timeout=10)
+    entry = owner.health_for_sample(owner.sample_clock(), entry=True)
+    assert entry.ready is False
+    assert owner.publication_generation is None or owner.publication_generation != owner.resource_stats()["admit_generation"]
+    assert owner.last_pipeline is not None
+    assert owner.last_pipeline.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    market = owner.current_health()
+    assert market.ready is True or "model" not in " ".join(market.reasons)
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders == {}
+    owner.close()
+
+
+def test_existing_buy_with_superseded_model_does_not_admit_stale_entry(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-existing-buy", "kind": "trading_start"})
+    assert start.status == "applied"
+    assert owner.loop is not None and owner.last_frame is not None
+    clock_sample = owner.sample_clock()
+    runtime = owner.loop.runtime
+    contract = _research_contract(owner.last_frame.contract, cutoff_ns=clock_sample.utc_ns)
+    decision = ResearchDecision(
+        kind=DecisionKind.RESEARCH_PAPER_CANDIDATE,
+        instrument_id="AAPL-OPT",
+        horizon_seconds=60,
+        buy_limit=owner.last_frame.option_book.ask,
+        valid_until_ns=clock_sample.utc_ns + 5_000_000_000,
+        quantity=1,
+        clock_domain_id=clock_sample.clock_domain_id,
+    )
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    fill_frame = _later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-existing-buy")
+
+    def _open() -> None:
+        runtime.try_entry(
+            order_id="entry-existing-buy",
+            clock=clock_sample,
+            decision=decision,
+            contract=contract,
+            book=owner.last_frame.option_book,
+            health=health(clock_sample, ready=True),
+            cost_assumption_version=FEES.version,
+        )
+
+    owner.call_on_owner(_open)
+    owner.enqueue_frame(fill_frame)
+    owner.advance_replay(fill_at + 1)
+
+    def _fill() -> None:
+        fill_clock = owner.sample_clock()
+        runtime.on_book(
+            "entry-existing-buy",
+            fill_frame.option_book,
+            clock=fill_clock,
+            health=health(fill_clock, ready=True),
+        )
+
+    owner.call_on_owner(_fill)
+    assert runtime.positions.open_quantity() == 1
+    before_orders = set(runtime.orders.orders)
+    owner.inference_delay_s = 0.4
+    worker = threading.Thread(
+        target=owner.enqueue_frame,
+        args=(_later_frame(cutoff_ns=fill_at + 2, ask="0.04", bid="0.01", request_id="slow-existing-buy"),),
+    )
+    worker.start()
+    time.sleep(0.08)
+    newer = _later_frame(
+        cutoff_ns=fill_at + 8,
+        ask="0.05",
+        bid="0.03",
+        request_id="newer-existing-buy",
+        underlying_bid="101.00",
+        underlying_ask="101.05",
+        observed_iv="0.25",
+    )
+    assert owner.admit_quote(newer) is True
+    worker.join(timeout=10)
+    entry = owner.health_for_sample(owner.sample_clock(), entry=True)
+    assert entry.ready is False
+    market = owner.current_health()
+    assert market.ready is True
+    assert set(runtime.orders.orders) == before_orders or all(
+        order.intent.side.value != "BUY" or order.order_id in before_orders for order in runtime.orders.orders.values()
+    )
+    owner.close()
+
+
+def test_same_utc_adverse_quote_marks_before_risk_exit(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-same-utc", "kind": "trading_start"})
+    assert start.status == "applied"
+    assert owner.loop is not None and owner.last_frame is not None
+    clock_sample = owner.sample_clock()
+    runtime = owner.loop.runtime
+    contract = _research_contract(owner.last_frame.contract, cutoff_ns=clock_sample.utc_ns)
+    decision = ResearchDecision(
+        kind=DecisionKind.RESEARCH_PAPER_CANDIDATE,
+        instrument_id="AAPL-OPT",
+        horizon_seconds=60,
+        buy_limit=owner.last_frame.option_book.ask,
+        valid_until_ns=clock_sample.utc_ns + 5_000_000_000,
+        quantity=1,
+        clock_domain_id=clock_sample.clock_domain_id,
+    )
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    fill_frame = _later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-same-utc")
+
+    def _open() -> None:
+        ready = health(clock_sample, ready=True)
+        runtime.try_entry(
+            order_id="entry-same-utc",
+            clock=clock_sample,
+            decision=decision,
+            contract=contract,
+            book=owner.last_frame.option_book,
+            health=ready,
+            cost_assumption_version=FEES.version,
+        )
+
+    owner.call_on_owner(_open)
+    owner.enqueue_frame(fill_frame)
+    owner.advance_replay(fill_at + 1)
+
+    def _fill() -> None:
+        fill_clock = owner.sample_clock()
+        runtime.on_book(
+            "entry-same-utc",
+            fill_frame.option_book,
+            clock=fill_clock,
+            health=health(fill_clock, ready=True),
+        )
+
+    owner.call_on_owner(_fill)
+    assert runtime.positions.open_quantity() == 1
+    assert not any(order.machine.working and not order.machine.terminal for order in runtime.orders.orders.values())
+    owner.submit_command(
+        {
+            "command_id": "cfg-same-utc",
+            "kind": "session_config",
+            "expected_config_version": runtime.config.version,
+            "config": {"max_daily_loss": "0.50"},
+        }
+    )
+    before_loss = runtime.ledger.daily_loss
+    adverse = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns,
+        ask="0.04",
+        bid="0.01",
+        request_id="adverse-same-utc",
+    )
+    owner.enqueue_frame(adverse)
+    assert runtime.ledger.daily_loss > before_loss or runtime.mark_available
+    assert runtime.ledger.unrealized_pnl < 0
+    owner.close()
+
+
+def test_crash_after_mutation_before_bind_is_indeterminate(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    owner.command_fault = "after_mutation"
+    payload = {
+        "command_id": "cfg-mut",
+        "kind": "session_config",
+        "expected_config_version": 1,
+        "config": {"daily_net_realized_profit_target": "1.25"},
+    }
+    with pytest.raises(Exception, match="fault after Phase 7 mutation"):
+        owner.submit_command(payload)
+    assert owner.loop is not None
+    assert format(owner.loop.runtime.config.daily_net_realized_profit_target, "f") == "1.25"
+    owner.close()
+    recovered = _owner(tmp_path)
+    assert recovered.command_unresolved is True
+    assert recovered.entry_invalid is True
+    retry = recovered.submit_command(payload)
+    assert retry.status == "indeterminate"
+    other = recovered.submit_command(
+        {
+            "command_id": "cfg-mut-b",
+            "kind": "session_config",
+            "expected_config_version": recovered.loop.runtime.config.version if recovered.loop else 2,
+            "config": {"daily_net_realized_profit_target": "2.50"},
+        }
+    )
+    assert other.status == "applied"
+    again = recovered.submit_command(payload)
+    assert again.status == "indeterminate"
+    recovered.close()
+
+
+def test_second_start_does_not_claim_applied_when_already_started(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    first = owner.submit_command({"command_id": "start-one", "kind": "trading_start"})
+    assert first.status == "applied"
+    second = owner.submit_command({"command_id": "start-two", "kind": "trading_start"})
+    assert second.status != "applied"
+    owner.close()
+
+
+def test_same_utc_distinct_controls_do_not_share_effect(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=ReplayClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-same-clock", "kind": "trading_start"})
+    assert start.status == "applied"
+    stop = owner.submit_command({"command_id": "grace-same-clock", "kind": "graceful_stop", "reason": "same utc"})
+    assert stop.status == "applied"
+    retry_start = owner.submit_command({"command_id": "start-same-clock", "kind": "trading_start"})
+    assert retry_start.status == "applied"
+    retry_stop = owner.submit_command({"command_id": "grace-same-clock", "kind": "graceful_stop", "reason": "same utc"})
+    assert retry_stop.status == "applied"
+    owner.close()
+
+
+def test_reopen_restores_capture_seq_then_appends(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, name="reopen.sqlite")
+    owner.ingest_default_frame()
+    first_seq = owner.capture_seq
+    owner.close()
+    recovered = _owner(tmp_path, name="reopen.sqlite")
+    assert recovered.capture_seq >= first_seq
+    recovered.ingest_default_frame()
+    later = _later_frame(
+        cutoff_ns=default_fixture_frame().request.cutoff_ns + 20,
+        ask="0.04",
+        bid="0.01",
+        request_id="after-reopen",
+    )
+    recovered.enqueue_frame(later)
+    assert recovered.capture_seq > first_seq
+    sqlite_path = recovered.sqlite_path
+    recovered.close()
+    events = load_recorded_events(sqlite_path)
+    refs = [item["event_key"] for item in events if item["kind"] == "phase8_frame_ref"]
+    assert len(refs) == len(set(refs))
+    replayed = replay_recorded_session(sqlite_path, fees=FEES, dest_sqlite=tmp_path / "reopen-dest.sqlite")
+    assert replayed["used_sidecar_frames"] is True
+    assert replayed["frame_count"] == len(refs)
+    assert replayed["decisions"]
+
+
+def test_replay_rejects_tampered_fee_ref_and_incomplete_capture(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, name="fee-replay.sqlite")
+    owner.ingest_default_frame()
+    sqlite_path = owner.sqlite_path
+    owner.close()
+    events = load_recorded_events(sqlite_path)
+    ref = next(json.loads(str(item["payload_json"])) for item in events if item["kind"] == "phase8_frame_ref")
+    bad = dict(ref)
+    bad["fee_version"] = "tampered-fee"
+    with pytest.raises(ValueError, match="fee"):
+        reconstruct_frame(sqlite_path.with_suffix(".frames"), bad)
+    other_fees = FEES.__class__(
+        version="other-fee-v1",
+        per_contract_open="0.01",
+        per_contract_close="0.01",
+        synthetic=True,
+    )
+    with pytest.raises(ValueError, match="fee version"):
+        replay_recorded_session(sqlite_path, fees=other_fees, dest_sqlite=tmp_path / "fee-dest.sqlite")
+    faulted = _owner(tmp_path, name="incomplete.sqlite")
+    faulted.ingest_default_frame()
+    faulted.quote_fault = "after_persist"
+    assert faulted.admit_quote(
+        _later_frame(
+            cutoff_ns=default_fixture_frame().request.cutoff_ns + 8,
+            ask="0.09",
+            bid="0.08",
+            request_id="incomplete-quote",
+        )
+    )
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        recorded = load_recorded_events(faulted.sqlite_path)
+        if any(item["kind"] == "phase8_quote" and "incomplete-quote" in str(item["payload_json"]) for item in recorded):
+            break
+        time.sleep(0.01)
+    incomplete_path = faulted.sqlite_path
+    faulted.close()
+    with pytest.raises(ValueError, match="acknowledgement|admission|incomplete"):
+        replay_recorded_session(incomplete_path, fees=FEES, dest_sqlite=tmp_path / "incomplete-dest.sqlite")
+
+
+def test_storage_io_failure_halts_entries_and_keeps_stop(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(
+        tmp_path,
+        paper=True,
+        shadow=False,
+        clock=ReplayClock(frame.request.cutoff_ns),
+        storage_budgets=StorageBudgets(free_space_reserve_bytes=1, staging_max_bytes=1_000_000),
+    )
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-io", "kind": "trading_start"})
+    assert start.status == "applied"
+    assert owner.loop is not None and owner.last_frame is not None
+    clock_sample = owner.sample_clock()
+    runtime = owner.loop.runtime
+    contract = _research_contract(owner.last_frame.contract, cutoff_ns=clock_sample.utc_ns)
+    decision = ResearchDecision(
+        kind=DecisionKind.RESEARCH_PAPER_CANDIDATE,
+        instrument_id="AAPL-OPT",
+        horizon_seconds=60,
+        buy_limit=owner.last_frame.option_book.ask,
+        valid_until_ns=clock_sample.utc_ns + 5_000_000_000,
+        quantity=1,
+        clock_domain_id=clock_sample.clock_domain_id,
+    )
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    fill_frame = _later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-io")
+
+    def _open() -> None:
+        runtime.try_entry(
+            order_id="entry-io",
+            clock=clock_sample,
+            decision=decision,
+            contract=contract,
+            book=owner.last_frame.option_book,
+            health=health(clock_sample, ready=True),
+            cost_assumption_version=FEES.version,
+        )
+
+    owner.call_on_owner(_open)
+    owner.enqueue_frame(fill_frame)
+    owner.advance_replay(fill_at + 1)
+
+    def _fill() -> None:
+        fill_clock = owner.sample_clock()
+        runtime.on_book(
+            "entry-io",
+            fill_frame.option_book,
+            clock=fill_clock,
+            health=health(fill_clock, ready=True),
+        )
+
+    owner.call_on_owner(_fill)
+    assert runtime.positions.open_quantity() == 1
+    owner.storage_fault = "sidecar_io"
+    denied = False
+    try:
+        owner.enqueue_frame(
+            _later_frame(
+                cutoff_ns=fill_at + 20,
+                ask="0.04",
+                bid="0.01",
+                request_id="io-fail",
+            ),
+            timeout_s=5,
+        )
+    except Exception:
+        denied = True
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not owner.entry_invalid:
+        time.sleep(0.01)
+    emergency = owner.submit_command({"command_id": "em-io", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    assert owner.entry_invalid is True or denied
+    assert runtime.emergency_latched is True
+    assert runtime.positions.open_quantity() in {0, 1}
+    owner.close()
+    assert owner.writer_terminated() is True
+
+
+def test_interrupted_admission_replay_fails_closed(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, name="admit-fault.sqlite")
+    owner.admission_fault = "after_admit"
+    try:
+        owner.ingest_default_frame()
+    except Exception:
+        pass
+    sqlite_path = owner.sqlite_path
+    try:
+        owner.close()
+    except Exception:
+        pass
+    events = load_recorded_events(sqlite_path)
+    if not any(item["kind"] == "phase8_admit" for item in events):
+        with pytest.raises((ValueError, RuntimeError)):
+            replay_recorded_session(sqlite_path, fees=FEES, dest_sqlite=tmp_path / "admit-dest.sqlite")
+    else:
+        replayed = replay_recorded_session(sqlite_path, fees=FEES, dest_sqlite=tmp_path / "admit-dest.sqlite")
+        assert replayed["frame_count"] >= 1

@@ -42,10 +42,12 @@ def reconstruct_frame(capture_dir: Path, ref: dict[str, object]) -> FixtureFrame
     digest = frame_content_digest(body)
     if digest != str(body.get("digest") or "") or digest != str(ref.get("digest") or ""):
         raise ValueError("captured frame content hash does not match durable ref")
-    if str(body.get("fee_version") or "") != str(ref.get("fee_version") or body.get("fee_version") or ""):
+    if str(body.get("fee_version") or "") != str(ref.get("fee_version") or ""):
         raise ValueError("captured frame fee identity does not match durable ref")
-    if str(body.get("policy_id") or "") != str(ref.get("policy_id") or body.get("policy_id") or ""):
+    if str(body.get("policy_id") or "") != str(ref.get("policy_id") or ""):
         raise ValueError("captured frame policy identity does not match durable ref")
+    if str(ref.get("fee_version") or "") and str(body.get("fee_version") or "") != str(ref.get("fee_version")):
+        raise ValueError("captured fee version mismatch")
     return FixtureFrame(
         request=ForecastRequest.model_validate(body["request"]),
         contract=OptionContract.model_validate(body["contract"]),
@@ -56,14 +58,13 @@ def reconstruct_frame(capture_dir: Path, ref: dict[str, object]) -> FixtureFrame
     )
 
 
-def _wait_quote_drain(owner: FixtureRuntimeOwner) -> None:
-    deadline = time.monotonic() + 2.0
+def _wait_until(predicate, *, timeout_s: float, detail: str) -> None:
+    deadline = time.monotonic() + timeout_s
     while True:
-        stats = owner.resource_stats()
-        if int(stats.get("quote_queue") or 0) == 0:
+        if predicate():
             return
         if time.monotonic() > deadline:
-            raise RuntimeError("replay quote admission did not drain")
+            raise RuntimeError(detail)
         time.sleep(0.005)
 
 
@@ -77,23 +78,57 @@ def replay_recorded_session(
 ) -> dict[str, object]:
     events = load_recorded_events(sqlite_path)
     capture_dir = sqlite_path.with_suffix(".frames")
-    frames: list[FixtureFrame] = []
-    quotes: list[FixtureFrame] = []
+    captured_fee = None
+    captured_policy = None
+    frames: dict[str, FixtureFrame] = {}
+    quotes: dict[str, FixtureFrame] = {}
+    applied_quotes: dict[str, dict[str, object]] = {}
+    admitted_refs: set[str] = set()
     for item in events:
         kind = str(item["kind"])
         body = json.loads(str(item["payload_json"]))
         if kind == "phase8_frame_ref":
-            frames.append(reconstruct_frame(capture_dir, body))
+            frame = reconstruct_frame(capture_dir, body)
+            if captured_fee is None:
+                captured_fee = str(body.get("fee_version") or "")
+                captured_policy = str(body.get("policy_id") or "")
+            elif str(body.get("fee_version") or "") != captured_fee or str(body.get("policy_id") or "") != captured_policy:
+                raise ValueError("recorded session fee or policy identity is inconsistent")
+            frames[str(item["event_key"])] = frame
         elif kind == "phase8_quote" and body.get("file"):
-            quotes.append(reconstruct_frame(capture_dir, body))
+            quotes[str(item["event_key"])] = reconstruct_frame(capture_dir, body)
+            if captured_fee is None:
+                captured_fee = str(body.get("fee_version") or "")
+                captured_policy = str(body.get("policy_id") or "")
+        elif kind == "phase8_quote_applied":
+            frame_ref = str(body.get("frame_ref") or "")
+            if not frame_ref:
+                raise ValueError("recorded quote acknowledgement is missing a frame ref")
+            applied_quotes[frame_ref] = body
+        elif kind == "phase8_admit":
+            frame_ref = str(body.get("frame_ref") or "")
+            if not frame_ref:
+                raise ValueError("recorded admission is missing a frame ref")
+            admitted_refs.add(frame_ref)
     if not frames:
         raise ValueError("recorded session has no durable admitted frames")
+    missing_quotes = [key for key in quotes if key not in applied_quotes]
+    if missing_quotes:
+        raise ValueError("recorded session has captured quotes without applied acknowledgements")
+    missing_admits = [key for key in frames if key not in admitted_refs]
+    if missing_admits:
+        raise ValueError("recorded session has captured frames without durable admission")
+    if captured_fee and fees.version != captured_fee:
+        raise ValueError("supplied fee version does not match captured fee version")
+    if captured_policy and captured_policy != "research_paper_v1":
+        raise ValueError("captured policy identity is not the fixed research_paper_v1 assumption")
+    first_frame = next(iter(frames.values()))
     owner = FixtureRuntimeOwner(
         dest_sqlite,
         fees=fees,
         paper_submission_enabled=paper_submission_enabled,
         shadow=not paper_submission_enabled,
-        clock=ReplayClock(frames[0].request.cutoff_ns),
+        clock=ReplayClock(first_frame.request.cutoff_ns),
         load_models=load_models,
         models_root=Path(__file__).resolve().parents[3],
         hold_publication=True,
@@ -101,44 +136,68 @@ def replay_recorded_session(
     owner.start()
     try:
         decisions: list[dict[str, object]] = []
-        frame_iter = iter(frames)
-        quote_iter = iter(quotes)
-        pending: list[object] = []
-        applied_quotes = 0
+        pending: dict[str, object] = {}
+        applied_quote_count = 0
         for item in events:
             kind = str(item["kind"])
             body = json.loads(str(item["payload_json"]))
             if kind == "phase8_quote" and body.get("file"):
-                frame = next(quote_iter)
-                if not owner.admit_quote(frame):
+                quote_ref = str(item["event_key"])
+                ack = applied_quotes.get(quote_ref)
+                if ack is None:
+                    raise ValueError("recorded quote is missing an applied acknowledgement")
+                frame = quotes[quote_ref]
+                digest = str(ack.get("digest") or owner.frame_digest(frame))
+                generation = int(ack.get("generation") or 0)
+                admitted = owner.admit_quote(frame)
+                if not admitted:
                     raise RuntimeError("replay quote admission overflowed")
-                _wait_quote_drain(owner)
-                applied_quotes += 1
+                _wait_until(
+                    lambda digest=digest, generation=generation: owner.last_applied_quote_digest == digest
+                    and (generation <= 0 or owner.last_applied_quote_generation == generation),
+                    timeout_s=2.0,
+                    detail="replay quote was dequeued without an applied acknowledgement",
+                )
+                applied_quote_count += 1
             elif kind == "phase8_frame_ref":
-                frame = next(frame_iter)
-                pending.append(owner.submit_frame(frame))
+                frame_ref = str(item["event_key"])
+                pending[frame_ref] = owner.submit_frame(frames[frame_ref])
             elif kind == "phase8_command":
                 payload = body.get("payload")
                 if isinstance(payload, dict):
                     owner.submit_command(payload)
             elif kind == "phase8_clock":
                 owner.advance_replay(int(body["utc_ns"]))
+            elif kind == "phase8_overflow":
+                owner.call_on_owner(owner._mark_overflow)
+                _wait_until(
+                    lambda: owner.entry_invalid,
+                    timeout_s=2.0,
+                    detail="replay overflow did not invalidate entry",
+                )
             elif kind == "phase8_admit":
-                if not pending:
-                    raise RuntimeError("recorded admission has no pending frame")
+                frame_ref = str(body.get("frame_ref") or "")
+                future = pending.pop(frame_ref, None)
+                if future is None:
+                    raise RuntimeError("recorded admission has no pending frame ref")
+                recorded_utc = int(body.get("utc_ns") or 0)
+                if recorded_utc > 0:
+                    owner.advance_replay(recorded_utc)
                 owner.release_publication()
-                result = pending.pop(0).result(timeout=30)
+                result = future.result(timeout=30)
                 recorded_kind = str(body.get("decision_kind") or "")
-                recorded_superseded = bool(body.get("superseded"))
-                if result.decision.kind.value != recorded_kind and not recorded_superseded:
+                if result.decision.kind.value != recorded_kind:
                     raise RuntimeError("replay decision does not match recorded admission")
                 decisions.append(
                     {
                         "kind": result.decision.kind.value,
+                        "computed_kind": str(body.get("computed_kind") or recorded_kind),
                         "instrument_id": result.decision.instrument_id,
                         "quantity": result.decision.quantity,
                         "request_id": str(body.get("request_id") or ""),
-                        "superseded": recorded_superseded,
+                        "superseded": bool(body.get("superseded")),
+                        "frame_ref": frame_ref,
+                        "utc_ns": recorded_utc,
                     }
                 )
         if pending:
@@ -167,7 +226,7 @@ def replay_recorded_session(
             "fee_version": fees.version,
             "policy_id": "research_paper_v1",
             "frame_count": len(frames),
-            "quote_count": applied_quotes,
+            "quote_count": applied_quote_count,
             "used_sidecar_frames": True,
         }
     finally:
