@@ -61,7 +61,8 @@ Observed so far:
 uv lock --check --python 3.12.13
 # lock valid
 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 329 passed, 11 skipped (9 weighted + 2 live R2)
+# Workstream A: 314 passed, 11 skipped
+# Phase 6 working tree: 329 passed, 11 skipped (9 weighted + 2 live R2)
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
 defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off
@@ -69,7 +70,7 @@ defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/order
 
 ```text
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 338 passed, 2 skipped (live R2)
+# Combined A+6 working tree weighted: 338 passed, 2 skipped (live R2)
 ```
 
 ## December 16, 2026 — consolidated remaining-architecture plan revision submitted
