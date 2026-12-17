@@ -189,6 +189,8 @@ class FixtureRuntimeOwner:
         self.quote_fault: str | None = None
         self.admission_fault: str | None = None
         self.storage_fault: str | None = None
+        self.journal_fault: str | None = None
+        self._fault_continuation_active = False
         self._command_lock = threading.Lock()
         self.capture_dir = self.sqlite_path.with_suffix(".frames")
         self.capture_seq = 0
@@ -640,9 +642,19 @@ class FixtureRuntimeOwner:
                 replay = self._clock
                 assert isinstance(replay, ReplayClock)
                 replay.advance_to(utc_ns)
-                event_seq = self._persist_clock(utc_ns)
+                try:
+                    event_seq = self._persist_clock(utc_ns)
+                except Exception as exc:
+                    self.halt_new_entries("replay clock persist failed")
+                    self._continue_risk_after_fault()
+                    raise exc
                 self._tick_clock()
-                self._persist_clock_applied(self.sample_clock(), event_seq=event_seq, source="replay_advance")
+                try:
+                    self._persist_clock_applied(self.sample_clock(), event_seq=event_seq, source="replay_advance")
+                except Exception as exc:
+                    self.halt_new_entries("replay clock acknowledgement persist failed")
+                    self._continue_risk_after_fault()
+                    raise exc
                 self._publish_snapshot(heartbeat=True)
                 future.set_result(None)
             except Exception as exc:
@@ -683,6 +695,10 @@ class FixtureRuntimeOwner:
                 self._continue_risk_after_fault()
             item.future.set_exception(exc)
         except Exception as exc:
+            command_id = str(item.payload.get("command_id") or "")
+            if self.load_command_prebind(command_id) is not None or self.load_command_effect(command_id) is not None:
+                self.halt_new_entries("command exception after durable mutation evidence")
+                self._continue_risk_after_fault()
             item.future.set_exception(exc)
         try:
             self._publish_snapshot(heartbeat=False)
@@ -939,21 +955,49 @@ class FixtureRuntimeOwner:
     def _apply_owner_clock(self, tick: LoopTick, *, source: str) -> None:
         loop = self._require_loop()
         event_seq = self._next_event_seq()
+        clock_intent = False
         try:
             self._persist_clock_event(tick.clock, event_seq=event_seq, source=source)
+            clock_intent = True
         except Exception:
             self.halt_new_entries("clock persist failed")
+            if not self._fault_continuation_active:
+                self._continue_risk_after_fault()
+        health = tick.health
+        if (
+            not clock_intent
+            or self.entry_invalid
+            or self.recovery_required
+            or self.command_unresolved
+            or not health.ready
+        ):
+            health = self._entry_veto_health(tick.clock, "clock mutation is unproven or entry is halted")
+            tick = LoopTick(
+                clock=tick.clock,
+                health=health,
+                book=tick.book,
+                contract=tick.contract,
+                gates=tick.gates,
+                marks=tick.marks,
+                synthetic=tick.synthetic,
+                underlying_book=tick.underlying_book,
+                order_id=tick.order_id,
+            )
         loop._observe_tick(tick)
         try:
-            loop.runtime.on_clock(tick.clock, book=tick.book, health=tick.health, event_seq=event_seq)
+            loop.runtime.on_clock(tick.clock, book=tick.book, health=health, event_seq=event_seq)
         except Exception:
             self.halt_new_entries("oms clock transition failed")
             self.recovery_required = True
             raise
+        if not clock_intent:
+            return
         try:
             self._persist_clock_applied(tick.clock, event_seq=event_seq, source=source)
         except Exception:
             self.halt_new_entries("clock acknowledgement persist failed")
+            if not self._fault_continuation_active:
+                self._continue_risk_after_fault()
 
     def _drain_frames(self, *, limit: int) -> None:
         processed = 0
@@ -969,10 +1013,46 @@ class FixtureRuntimeOwner:
                 if not item.future.done():
                     item.future.set_result(result)
             except Exception as exc:
+                self._halt_unproven_admission(item, exc)
                 if not item.future.done():
                     item.future.set_exception(exc)
             self._pending_frame_futures.pop(item.frame_ref, None)
             processed += 1
+
+    def _halt_unproven_admission(self, item: _ComputeItem, exc: BaseException) -> None:
+        self.halt_new_entries("admission or execution mutation is unproven")
+        clock = self.sample_clock()
+        try:
+            store = self._store
+            admitted = store is not None and store.get_event(
+                f"phase8-admit-{item.frame_ref}-{item.frame.request.request_id}-{clock.utc_ns}"
+            )
+            # Admit keys include the admission clock, which may already have advanced.
+            if store is not None and not admitted:
+                admitted = any(
+                    item_event["kind"] == "phase8_admit"
+                    and item.frame_ref in str(item_event["payload_json"])
+                    for item_event in store.list_events()
+                )
+            effect = store is not None and store.get_event(f"phase8-admit-effect-{item.frame_ref}") is not None
+            if admitted and not effect:
+                self._persist_admit_effect(
+                    frame_ref=item.frame_ref,
+                    digest=item.digest,
+                    generation=item.generation,
+                    clock=clock,
+                    decision_kind="ABSTAIN",
+                    outcome={
+                        "submitted": False,
+                        "order_id": None,
+                        "approved": False,
+                        "reasons": [f"admission aborted after unproven mutation: {exc}"],
+                        "order_state": "indeterminate",
+                    },
+                )
+        except Exception:
+            self.recovery_required = True
+        self._continue_risk_after_fault()
 
     def _discard_superseded(self, item: _ComputeItem) -> PipelineResult:
         loop = self._require_loop()
@@ -1217,6 +1297,9 @@ class FixtureRuntimeOwner:
         }
         if not stale:
             outcome = self._auto_submit(tick, result.decision)
+        if self.admission_fault == "after_submit":
+            self.admission_fault = None
+            raise RuntimeError("fault after execution before admission acknowledgement")
         self._persist_admit_effect(
             frame_ref=item.frame_ref,
             digest=item.digest,
@@ -1343,6 +1426,9 @@ class FixtureRuntimeOwner:
         if loop is None:
             self.recovery_required = True
             return
+        if self._fault_continuation_active:
+            return
+        self._fault_continuation_active = True
         try:
             clock = self.sample_clock()
             health = self._entry_veto_health(clock, "fault continuation vetoes BUY fills")
@@ -1361,6 +1447,8 @@ class FixtureRuntimeOwner:
             self.recovery_required = True
             self.entry_invalid = True
             self.command_unresolved = True
+        finally:
+            self._fault_continuation_active = False
 
     def advance_replay(self, utc_ns: int) -> None:
         if not self._replay:
@@ -1466,6 +1554,9 @@ class FixtureRuntimeOwner:
         store = self._store
         if store is None:
             return
+        if self.journal_fault == kind:
+            self.journal_fault = None
+            raise OSError(f"injected journal write failure for {kind}")
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
         if len(payload_json) > 4096:
             raise ValueError("operational payload too large")

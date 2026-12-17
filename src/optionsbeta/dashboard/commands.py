@@ -168,27 +168,15 @@ class CommandQueue:
                         )
             if getattr(owner, "command_fault", None) == "after_effect":
                 raise CommandFault("fault after command effect before receipt")
-        except CommandFault as exc:
-            effect = owner.load_command_effect(command_id)
-            prebind = owner.load_command_prebind(command_id)
-            if effect is not None:
-                owner.halt_new_entries("command receipt incomplete after proven effect")
+        except Exception as exc:
+            result = self._fail_closed_command(
+                owner,
+                command_id,
+                exc,
+                mutated=mutated,
+            )
+            if result is None:
                 raise
-            if prebind is not None or mutated:
-                owner.halt_new_entries("command mutation is unproven")
-                result = CommandResult(
-                    command_id,
-                    "indeterminate",
-                    f"command effect is indeterminate; no reapplication: {exc}",
-                )
-            else:
-                raise
-        except (CommandRejected, SessionConfigError, ValueError, RuntimeError) as exc:
-            if mutated:
-                owner.halt_new_entries("command durability failed after mutation")
-                result = CommandResult(command_id, "indeterminate", str(exc))
-            else:
-                result = CommandResult(command_id, "rejected", str(exc))
         finally:
             if command_id in self._pending:
                 self._pending.remove(command_id)
@@ -205,6 +193,43 @@ class CommandQueue:
                     )
         self._remember(command_id, digest, result)
         return result
+
+    def _fail_closed_command(
+        self,
+        owner,
+        command_id: str,
+        exc: BaseException,
+        *,
+        mutated: bool,
+    ) -> CommandResult | None:
+        effect = owner.load_command_effect(command_id)
+        prebind = owner.load_command_prebind(command_id)
+        if effect is not None:
+            owner.halt_new_entries("command receipt incomplete after proven effect")
+            if isinstance(exc, CommandFault):
+                raise exc
+            return CommandResult(
+                command_id,
+                "indeterminate",
+                f"command receipt is incomplete after a proven effect: {exc}",
+            )
+        if prebind is not None or mutated:
+            owner.halt_new_entries("command mutation is unproven")
+            return CommandResult(
+                command_id,
+                "indeterminate",
+                f"command effect is indeterminate; no reapplication: {exc}",
+            )
+        if isinstance(exc, CommandFault):
+            return None
+        if isinstance(exc, (CommandRejected, SessionConfigError, ValueError, RuntimeError)):
+            return CommandResult(command_id, "rejected", str(exc))
+        owner.halt_new_entries("command durability failed before a proven outcome")
+        return CommandResult(
+            command_id,
+            "indeterminate",
+            f"command outcome is indeterminate after an unproven durability fault: {exc}",
+        )
 
     def _remember(self, command_id: str, digest: str, result: CommandResult) -> None:
         self._results[command_id] = (digest, result)

@@ -58,6 +58,156 @@ def reconstruct_frame(capture_dir: Path, ref: dict[str, object]) -> FixtureFrame
     )
 
 
+def _load_admit_effect(owner: FixtureRuntimeOwner, frame_ref: str) -> dict[str, object]:
+    store = owner._store
+    if store is None:
+        raise ValueError("replay destination journal is unavailable")
+    event = store.get_event(f"phase8-admit-effect-{frame_ref}")
+    if event is None:
+        raise ValueError("replay destination is missing an admission-effect acknowledgement")
+    body = json.loads(str(event["payload_json"]))
+    if not isinstance(body, dict):
+        raise ValueError("replay destination admission-effect acknowledgement is malformed")
+    return body
+
+
+def _load_all_admit_effects(owner: FixtureRuntimeOwner) -> dict[str, dict[str, object]]:
+    store = owner._store
+    if store is None:
+        raise ValueError("replay destination journal is unavailable")
+    effects: dict[str, dict[str, object]] = {}
+    for item in store.list_events():
+        if item["kind"] != "phase8_admit_effect":
+            continue
+        body = json.loads(str(item["payload_json"]))
+        if isinstance(body, dict) and body.get("frame_ref"):
+            effects[str(body["frame_ref"])] = body
+    return effects
+
+
+def _compare_admission_outcome(
+    *,
+    recorded_admit: dict[str, object],
+    recorded_effect: dict[str, object],
+    dest_result,
+    dest_effect: dict[str, object],
+    dest_owner: FixtureRuntimeOwner,
+) -> None:
+    if str(recorded_effect.get("decision_kind") or "") != str(recorded_admit.get("decision_kind") or ""):
+        raise RuntimeError("recorded admission effect does not match recorded decision")
+    if dest_result.decision.kind.value != str(recorded_admit.get("decision_kind") or ""):
+        raise RuntimeError("replay decision does not match recorded admission")
+    if dest_result.decision.instrument_id != recorded_admit.get("instrument_id"):
+        raise RuntimeError("replay decision instrument does not match recorded admission")
+    if dest_result.decision.quantity != recorded_admit.get("quantity"):
+        raise RuntimeError("replay decision quantity does not match recorded admission")
+    if str(dest_effect.get("decision_kind") or "") != str(recorded_effect.get("decision_kind") or ""):
+        raise RuntimeError("replay admission effect decision does not match the recorded effect")
+    if bool(dest_effect.get("submitted")) != bool(recorded_effect.get("submitted")):
+        raise RuntimeError("replay submitted outcome does not match the recorded admission effect")
+    if bool(dest_effect.get("approved")) != bool(recorded_effect.get("approved")):
+        raise RuntimeError("replay approval outcome does not match the recorded admission effect")
+    if dest_effect.get("order_id") != recorded_effect.get("order_id"):
+        raise RuntimeError("replay order identity does not match the recorded admission effect")
+    if dest_effect.get("order_state") != recorded_effect.get("order_state"):
+        raise RuntimeError("replay order state does not match the recorded admission effect")
+    if list(dest_effect.get("reasons") or []) != list(recorded_effect.get("reasons") or []):
+        raise RuntimeError("replay rejection reasons do not match the recorded admission effect")
+    if str(dest_effect.get("fee_version") or "") != str(recorded_effect.get("fee_version") or ""):
+        raise RuntimeError("replay fee identity does not match the recorded admission effect")
+    if dest_owner.loop is None:
+        raise RuntimeError("replay destination runtime is unavailable")
+    order_id = dest_effect.get("order_id")
+    if bool(dest_effect.get("submitted")) and bool(dest_effect.get("approved")):
+        if not isinstance(order_id, str) or order_id not in dest_owner.loop.runtime.orders.orders:
+            raise RuntimeError("replay did not reproduce the recorded submitted order")
+    elif isinstance(order_id, str) and order_id in dest_owner.loop.runtime.orders.orders and bool(dest_effect.get("submitted")):
+        order = dest_owner.loop.runtime.orders.orders[order_id]
+        if dest_effect.get("order_state") not in {None, order.machine.state.value}:
+            raise RuntimeError("replay order state does not match the destination order")
+    elif not bool(dest_effect.get("submitted")) and isinstance(order_id, str) and order_id in dest_owner.loop.runtime.orders.orders:
+        raise RuntimeError("replay created an unexpected order for a non-submitted admission")
+
+
+def _source_order_fill_trace(events: tuple[dict[str, object], ...]) -> tuple[set[str], list[dict[str, object]], dict[str, object] | None]:
+    order_ids: set[str] = set()
+    fills: list[dict[str, object]] = []
+    snapshot: dict[str, object] | None = None
+    for item in events:
+        kind = str(item["kind"])
+        body = json.loads(str(item["payload_json"]))
+        if not isinstance(body, dict):
+            continue
+        if kind == "phase7_submit" and body.get("order_id"):
+            order_ids.add(str(body["order_id"]))
+        elif kind == "phase7_fill":
+            fills.append(
+                {
+                    "fill_id": body.get("fill_id"),
+                    "order_id": body.get("order_id"),
+                    "quantity": body.get("quantity"),
+                    "price": body.get("price"),
+                }
+            )
+        elif kind == "phase7_snapshot":
+            snapshot = body
+    fills.sort(key=lambda item: str(item["fill_id"]))
+    return order_ids, fills, snapshot
+
+
+def _assert_dest_trace_matches_source(
+    runtime,
+    dest_effects: dict[str, dict[str, object]],
+    source_events: tuple[dict[str, object], ...],
+) -> None:
+    source_orders, source_fills, snapshot = _source_order_fill_trace(source_events)
+    dest_orders = set(runtime.orders.orders)
+    if dest_orders != source_orders:
+        raise RuntimeError("replay order identities do not match the recorded source trace")
+    dest_fills = []
+    for order in runtime.orders.orders.values():
+        for fill in order.fills:
+            dest_fills.append(
+                {
+                    "fill_id": fill.fill_id,
+                    "order_id": fill.order_id,
+                    "quantity": fill.quantity,
+                    "price": format(fill.price, "f"),
+                }
+            )
+    dest_fills.sort(key=lambda item: str(item["fill_id"]))
+    normalized_source_fills = [
+        {
+            "fill_id": item.get("fill_id"),
+            "order_id": item.get("order_id"),
+            "quantity": item.get("quantity"),
+            "price": item.get("price") if isinstance(item.get("price"), str) else format(Decimal(str(item.get("price"))), "f")
+            if item.get("price") is not None
+            else None,
+        }
+        for item in source_fills
+    ]
+    if dest_fills != normalized_source_fills:
+        raise RuntimeError("replay fill identities do not match the recorded source trace")
+    if snapshot is not None:
+        ledger = snapshot.get("ledger") if isinstance(snapshot.get("ledger"), dict) else snapshot
+        if isinstance(ledger, dict):
+            if "cash" in ledger and format(runtime.ledger.cash, "f") != str(ledger.get("cash")):
+                raise RuntimeError("replay cash does not match the recorded source snapshot")
+            if "settled_cash" in ledger and format(runtime.ledger.settled_cash, "f") != str(ledger.get("settled_cash")):
+                raise RuntimeError("replay settled cash does not match the recorded source snapshot")
+            if "reserved" in ledger and format(runtime.ledger.reserved, "f") != str(ledger.get("reserved")):
+                raise RuntimeError("replay reserved cash does not match the recorded source snapshot")
+    submitted_ids = {
+        str(effect.get("order_id"))
+        for effect in dest_effects.values()
+        if bool(effect.get("submitted")) and bool(effect.get("approved")) and effect.get("order_id")
+    }
+    missing = [order_id for order_id in submitted_ids if order_id not in dest_orders]
+    if missing:
+        raise RuntimeError("replay is missing a submitted admission-effect order")
+
+
 def _wait_until(predicate, *, timeout_s: float, detail: str) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -231,15 +381,16 @@ def replay_recorded_session(
                 effect = admit_effects.get(frame_ref)
                 if effect is None:
                     raise ValueError("recorded admission is missing a completed execution acknowledgement")
-                if str(effect.get("decision_kind") or "") != recorded_kind:
-                    raise RuntimeError("replay admission effect does not match recorded decision")
-                recorded_submitted = bool(effect.get("submitted"))
-                recorded_order = effect.get("order_id")
-                recorded_approved = bool(effect.get("approved"))
-                if recorded_submitted and recorded_approved:
-                    assert owner.loop is not None
-                    if not isinstance(recorded_order, str) or recorded_order not in owner.loop.runtime.orders.orders:
-                        raise RuntimeError("replay did not reproduce the recorded submitted order")
+                if str(effect.get("order_state") or "") == "indeterminate":
+                    raise ValueError("recorded admission effect is indeterminate")
+                dest_effect = owner.call_on_owner(lambda frame_ref=frame_ref: _load_admit_effect(owner, frame_ref))
+                _compare_admission_outcome(
+                    recorded_admit=body,
+                    recorded_effect=effect,
+                    dest_result=result,
+                    dest_effect=dest_effect,
+                    dest_owner=owner,
+                )
                 decisions.append(
                     {
                         "kind": result.decision.kind.value,
@@ -250,10 +401,11 @@ def replay_recorded_session(
                         "superseded": bool(body.get("superseded")),
                         "frame_ref": frame_ref,
                         "utc_ns": recorded_utc,
-                        "submitted": recorded_submitted,
-                        "order_id": recorded_order,
-                        "approved": recorded_approved,
-                        "order_state": effect.get("order_state"),
+                        "submitted": bool(dest_effect.get("submitted")),
+                        "order_id": dest_effect.get("order_id"),
+                        "approved": bool(dest_effect.get("approved")),
+                        "order_state": dest_effect.get("order_state"),
+                        "reasons": list(dest_effect.get("reasons") or []),
                     }
                 )
         if pending:
@@ -272,6 +424,8 @@ def replay_recorded_session(
                     }
                 )
         fills.sort(key=lambda item: str(item["fill_id"]))
+        dest_effects = owner.call_on_owner(lambda: _load_all_admit_effects(owner))
+        _assert_dest_trace_matches_source(runtime, dest_effects, events)
         return {
             "decisions": decisions,
             "cash": format(runtime.ledger.cash, "f"),

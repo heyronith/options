@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from decimal import Decimal
@@ -1494,8 +1495,11 @@ def test_interrupted_admission_replay_fails_closed(tmp_path: Path) -> None:
         pass
     events = load_recorded_events(sqlite_path)
     assert any(item["kind"] == "phase8_admit" for item in events)
-    assert not any(item["kind"] == "phase8_admit_effect" for item in events)
-    with pytest.raises((ValueError, RuntimeError), match="acknowledgement|execution|incomplete|admission"):
+    effects = [item for item in events if item["kind"] == "phase8_admit_effect"]
+    assert effects == [] or all(
+        json.loads(str(item["payload_json"])).get("order_state") == "indeterminate" for item in effects
+    )
+    with pytest.raises((ValueError, RuntimeError), match="acknowledgement|execution|incomplete|admission|indeterminate"):
         replay_recorded_session(sqlite_path, fees=FEES, dest_sqlite=tmp_path / "admit-dest.sqlite")
 
 
@@ -1539,6 +1543,39 @@ def _submit_pending_buy(owner: FixtureRuntimeOwner, *, order_id: str) -> Decimal
     assert order.fills == []
     assert runtime.ledger.reserved > 0
     return runtime.ledger.reserved
+
+
+def _assert_recovered_pending_buy_does_not_fill(
+    owner: FixtureRuntimeOwner,
+    *,
+    order_id: str,
+    reserved: Decimal,
+) -> None:
+    cutoff = owner.sample_clock().utc_ns + 25
+    if owner.last_frame is not None:
+        cutoff = max(cutoff, owner.last_frame.request.cutoff_ns + 25)
+    first = owner.enqueue_frame(
+        _later_frame(cutoff_ns=cutoff, ask="0.04", bid="0.01", request_id=f"recover-a-{owner.owner_epoch}-{cutoff}")
+    )
+    started = owner.submit_command({"command_id": f"start-{owner.owner_epoch}-{cutoff}", "kind": "trading_start"})
+    assert started.status in {"applied", "rejected", "indeterminate"}
+    owner.enqueue_frame(
+        _later_frame(
+            cutoff_ns=cutoff + 5,
+            ask="0.04",
+            bid="0.01",
+            request_id=f"recover-b-{owner.owner_epoch}-{cutoff}",
+        )
+    )
+    assert first.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE or owner.recovery_required
+    assert owner.loop is not None
+    buys = [order for order in owner.loop.runtime.orders.orders.values() if order.intent.side.value == "BUY"]
+    assert [order.order_id for order in buys] == [order_id]
+    assert owner.loop.runtime.orders.orders[order_id].fills == []
+    assert owner.loop.runtime.positions.open_quantity() == 0
+    assert owner.loop.runtime.ledger.reserved == reserved
+    assert owner.recovery_required is True
+    assert owner.entry_invalid is True
 
 
 def _assert_no_new_buy(owner: FixtureRuntimeOwner) -> None:
@@ -1763,4 +1800,290 @@ def test_unacknowledged_quote_restart_blocks_new_buy(tmp_path: Path) -> None:
     assert recovered.recovery_required is True
     _assert_no_new_buy(recovered)
     recovered.close()
+
+
+def test_clock_journal_failure_vetoes_working_buy_and_latches_restart(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="clock-buy.sqlite")
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-clock-buy", "kind": "trading_start"})
+    assert start.status == "applied"
+    reserved = _submit_pending_buy(owner, order_id="entry-clock-buy")
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    assert owner.admit_quote(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="clock-buy-quote")) is True
+    _wait_request(owner, "clock-buy-quote")
+
+    owner.call_on_owner(lambda: setattr(owner, "journal_fault", "phase8_clock"))
+    with pytest.raises(Exception, match="journal write failure|clock"):
+        owner.advance_replay(fill_at + 1)
+    assert owner._thread is not None and owner._thread.is_alive()
+    assert owner.recovery_required is True
+    assert owner.entry_invalid is True
+    owner.call_on_owner(owner._continue_risk_after_fault)
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders["entry-clock-buy"].fills == []
+    assert owner.loop.runtime.positions.open_quantity() == 0
+    assert owner.loop.runtime.ledger.reserved == reserved
+    sqlite_path = owner.sqlite_path
+    owner.close()
+    recovered = _owner(tmp_path, name="clock-buy.sqlite", clock=ReplayClock(fill_at + 8))
+    assert recovered.recovery_required is True
+    _assert_recovered_pending_buy_does_not_fill(recovered, order_id="entry-clock-buy", reserved=reserved)
+    recovered.close()
+    events = load_recorded_events(sqlite_path)
+    assert any(item["kind"] == "phase8_halt" for item in events)
+
+
+def test_clock_journal_failure_still_liquidates_acquired_exposure(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="clock-sell.sqlite")
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-clock-sell", "kind": "trading_start"})
+    assert start.status == "applied"
+    _submit_pending_buy(owner, order_id="entry-clock-sell")
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    fill_frame = _later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-clock-sell")
+    owner.enqueue_frame(fill_frame)
+    owner.advance_replay(fill_at + 1)
+
+    def _fill() -> None:
+        assert owner.loop is not None
+        fill_clock = owner.sample_clock()
+        owner.loop.runtime.on_book(
+            "entry-clock-sell",
+            fill_frame.option_book,
+            clock=fill_clock,
+            health=health(fill_clock, ready=True),
+        )
+
+    owner.call_on_owner(_fill)
+    assert owner.loop is not None
+    assert owner.loop.runtime.positions.open_quantity() == 1
+    emergency = owner.submit_command({"command_id": "em-clock-sell", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    liq_at = fill_at + LATENCY_V1_NS + 10
+    assert owner.admit_quote(_later_frame(cutoff_ns=liq_at, ask="0.05", bid="0.03", request_id="liq-clock-sell")) is True
+    _wait_request(owner, "liq-clock-sell")
+
+    owner.call_on_owner(lambda: setattr(owner, "journal_fault", "phase8_clock"))
+    with pytest.raises(Exception):
+        owner.advance_replay(liq_at + 1)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and owner.loop.runtime.positions.open_quantity() > 0:
+        owner.call_on_owner(owner._continue_risk_after_fault)
+        time.sleep(0.01)
+    assert owner.recovery_required is True
+    assert owner.loop.runtime.positions.open_quantity() == 0
+    owner.close()
+
+
+def test_clock_ack_failure_vetoes_working_buy_while_owner_running(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="clock-ack.sqlite")
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-clock-ack", "kind": "trading_start"})
+    assert start.status == "applied"
+    reserved = _submit_pending_buy(owner, order_id="entry-clock-ack")
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    assert owner.admit_quote(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="clock-ack-quote")) is True
+    _wait_request(owner, "clock-ack-quote")
+    owner.call_on_owner(lambda: setattr(owner, "journal_fault", "phase8_clock_applied"))
+    owner.advance_replay(fill_at + 1)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not owner.recovery_required:
+        time.sleep(0.01)
+    assert owner._thread is not None and owner._thread.is_alive()
+    assert owner.recovery_required is True
+    assert owner.journal_fault is None
+    owner.call_on_owner(owner._continue_risk_after_fault)
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders["entry-clock-ack"].fills == []
+    assert owner.loop.runtime.ledger.reserved == reserved
+    owner.close()
+    recovered = _owner(tmp_path, name="clock-ack.sqlite", clock=ReplayClock(fill_at + 8))
+    assert recovered.recovery_required is True
+    _assert_recovered_pending_buy_does_not_fill(recovered, order_id="entry-clock-ack", reserved=reserved)
+    recovered.close()
+
+
+def test_admission_faults_halt_running_owner_and_block_buy_fill(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="admit-run.sqlite")
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-admit-run", "kind": "trading_start"})
+    assert start.status == "applied"
+    reserved = _submit_pending_buy(owner, order_id="entry-admit-run")
+    owner.admission_fault = "after_admit"
+    try:
+        owner.enqueue_frame(
+            _later_frame(
+                cutoff_ns=owner.sample_clock().utc_ns + 8,
+                ask="0.04",
+                bid="0.01",
+                request_id="admit-run-frame",
+            ),
+            timeout_s=8,
+        )
+    except Exception:
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not owner.recovery_required:
+        time.sleep(0.01)
+    assert owner._thread is not None and owner._thread.is_alive()
+    assert owner.recovery_required is True
+    fill_at = max(frame.request.cutoff_ns + LATENCY_V1_NS + 3, owner.sample_clock().utc_ns)
+    assert owner.admit_quote(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="admit-run-quote")) is True
+    _wait_request(owner, "admit-run-quote")
+    owner.advance_replay(fill_at + 1)
+    owner.call_on_owner(owner._continue_risk_after_fault)
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders["entry-admit-run"].fills == []
+    assert owner.loop.runtime.ledger.reserved == reserved
+    owner.close()
+    recovered = _owner(tmp_path, name="admit-run.sqlite")
+    assert recovered.recovery_required is True
+    _assert_recovered_pending_buy_does_not_fill(recovered, order_id="entry-admit-run", reserved=reserved)
+    recovered.close()
+
+    submitted = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="submit-run.sqlite")
+    submitted.ingest_default_frame()
+    start = submitted.submit_command({"command_id": "start-submit-run", "kind": "trading_start"})
+    assert start.status == "applied"
+    reserved = _submit_pending_buy(submitted, order_id="entry-submit-run")
+    submitted.admission_fault = "after_submit"
+    try:
+        submitted.enqueue_frame(
+            _later_frame(
+                cutoff_ns=submitted.sample_clock().utc_ns + 8,
+                ask="0.04",
+                bid="0.01",
+                request_id="submit-run-frame",
+            ),
+            timeout_s=8,
+        )
+    except Exception:
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not submitted.recovery_required:
+        time.sleep(0.01)
+    assert submitted.recovery_required is True
+    fill_at = max(frame.request.cutoff_ns + LATENCY_V1_NS + 3, submitted.sample_clock().utc_ns)
+    assert submitted.admit_quote(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="submit-run-quote")) is True
+    _wait_request(submitted, "submit-run-quote")
+    submitted.advance_replay(fill_at + 1)
+    submitted.call_on_owner(submitted._continue_risk_after_fault)
+    assert submitted.loop is not None
+    assert submitted.loop.runtime.orders.orders["entry-submit-run"].fills == []
+    assert submitted.loop.runtime.ledger.reserved == reserved
+    submitted.close()
+
+
+def test_command_oserror_after_prebind_is_indeterminate_while_running(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=ReplayClock(frame.request.cutoff_ns), name="prebind-os.sqlite")
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-prebind-os", "kind": "trading_start"})
+    assert start.status == "applied"
+    reserved = _submit_pending_buy(owner, order_id="entry-prebind-os")
+    assert owner.loop is not None
+    original = owner.loop.apply_session_config
+
+    def _boom(proposed, *, clock):
+        raise OSError("injected command mutation failure after prebind")
+
+    owner.loop.apply_session_config = _boom  # type: ignore[method-assign]
+    result = owner.submit_command(
+        {
+            "command_id": "cfg-prebind-os",
+            "kind": "session_config",
+            "expected_config_version": 1,
+            "config": {"daily_net_realized_profit_target": "1.25"},
+        }
+    )
+    owner.loop.apply_session_config = original
+    assert result.status == "indeterminate"
+    assert owner.recovery_required is True
+    assert owner.command_unresolved is True
+    assert owner._thread is not None and owner._thread.is_alive()
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
+    assert owner.admit_quote(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="prebind-os-quote")) is True
+    _wait_request(owner, "prebind-os-quote")
+    owner.advance_replay(fill_at + 1)
+    owner.call_on_owner(owner._continue_risk_after_fault)
+    assert owner.loop.runtime.orders.orders["entry-prebind-os"].fills == []
+    assert owner.loop.runtime.ledger.reserved == reserved
+    owner.close()
+    recovered = _owner(tmp_path, name="prebind-os.sqlite")
+    assert recovered.recovery_required is True
+    _assert_recovered_pending_buy_does_not_fill(recovered, order_id="entry-prebind-os", reserved=reserved)
+    recovered.close()
+
+
+def test_replay_compares_destination_admission_effects(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, paper=True, shadow=False, name="effect-replay.sqlite")
+    owner.ingest_default_frame()
+    owner.submit_command({"command_id": "start-effect-replay", "kind": "trading_start"})
+    owner.ingest_default_frame()
+    sqlite_path = owner.sqlite_path
+    owner.close()
+    replayed = replay_recorded_session(
+        sqlite_path,
+        fees=FEES,
+        dest_sqlite=tmp_path / "effect-replay-dest.sqlite",
+        paper_submission_enabled=True,
+    )
+    dest_events = load_recorded_events(tmp_path / "effect-replay-dest.sqlite")
+    source_effects = {
+        json.loads(str(item["payload_json"]))["frame_ref"]: json.loads(str(item["payload_json"]))
+        for item in load_recorded_events(sqlite_path)
+        if item["kind"] == "phase8_admit_effect"
+    }
+    dest_effects = {
+        json.loads(str(item["payload_json"]))["frame_ref"]: json.loads(str(item["payload_json"]))
+        for item in dest_events
+        if item["kind"] == "phase8_admit_effect"
+    }
+    assert source_effects
+    assert dest_effects.keys() == source_effects.keys()
+    for frame_ref, source in source_effects.items():
+        dest = dest_effects[frame_ref]
+        assert dest["submitted"] == source["submitted"]
+        assert dest["approved"] == source["approved"]
+        assert dest["order_id"] == source["order_id"]
+        assert dest["order_state"] == source["order_state"]
+        assert dest["reasons"] == source["reasons"]
+    assert all(item["submitted"] is False for item in replayed["decisions"])
+    store_events = load_recorded_events(sqlite_path)
+    tampered_path = tmp_path / "effect-tamper.sqlite"
+    tampered_path.write_bytes(sqlite_path.read_bytes())
+    catalog_src = sqlite_path.with_suffix(".catalog.json")
+    if catalog_src.exists():
+        tampered_path.with_suffix(".catalog.json").write_bytes(catalog_src.read_bytes())
+    frames_src = sqlite_path.with_suffix(".frames")
+    frames_dst = tampered_path.with_suffix(".frames")
+    if frames_src.exists():
+        frames_dst.mkdir(exist_ok=True)
+        for child in frames_src.iterdir():
+            (frames_dst / child.name).write_bytes(child.read_bytes())
+    conn = sqlite3.connect(tampered_path)
+    try:
+        row = conn.execute(
+            "SELECT event_key, payload_json FROM event_journal WHERE kind = ?",
+            ("phase8_admit_effect",),
+        ).fetchone()
+        assert row is not None
+        body = json.loads(row[1])
+        body["submitted"] = True
+        body["approved"] = True
+        body["order_id"] = "fabricated-order"
+        conn.execute(
+            "UPDATE event_journal SET payload_json = ? WHERE event_key = ?",
+            (json.dumps(body, sort_keys=True, separators=(",", ":")), row[0]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises((ValueError, RuntimeError, PermissionError)):
+        replay_recorded_session(tampered_path, fees=FEES, dest_sqlite=tmp_path / "effect-tamper-dest.sqlite")
+    assert store_events
 

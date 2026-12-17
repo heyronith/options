@@ -1,5 +1,41 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7811146145 correction submitted for re-review
+
+**Owner instruction:** Follow the consolidated independent review and activation instructions in PR #23 comment 7811146145. Close the remaining fixture-engineering HOLD first. Do not merge PR #23, start a real-source activation PR against unaccepted `main`, authenticate Webull, persist real observations, or start a paper session without the sequenced independent ACCEPT and later owner authorizations.
+
+### Phase 8 HOLD 7811146145 corrections
+
+Independent scoped engineering HOLD on exact head `fea9bb43b43c5bc6967fd9cf2f15a974c6a3310d` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7811146145](https://github.com/heyronith/options/pull/23#issuecomment-7811146145). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated. Real-source activation remains a later separate PR against accepted `main`.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- `_apply_owner_clock` no longer forwards a ready entry health after a failed clock-intent persist. A missing durable clock intent now applies an explicit entry veto before the OMS tick, still attempts independently validated SELL handling when the durable OMS path remains available, and does not write a clock acknowledgement for an uncommitted intent. Clock-acknowledgement persist failure halts new entries and continues risk with the entry veto.
+- `_drain_frames` now fail-closes on any admission, submit, or acknowledgement exception, including ordinary `RuntimeError`/`OSError`. An admission without a completed effect is aborted with an indeterminate acknowledgement where durability remains available. The running owner remains alive for safety exits.
+- CommandQueue classifies ordinary exceptions from durable prebind/effect evidence. A prebound or otherwise unproven mutation is `indeterminate` and immediately latches recovery. Plan-only `CommandFault` still raises without claiming a mutation. `_apply_command` also latches when a non-`CommandFault` exception escapes after prebind or effect evidence.
+- Replay now compares the destination admission-effect record to the recorded effect in both submitted and non-submitted cases: decision identity and quantity, approval, order id/state, reasons, fee identity, destination order/fill identities, and source snapshot cash/settled/reserved when a complete snapshot exists. Copied source metadata is not reported as replay success. Incomplete or indeterminate admission chains remain unreplayable.
+
+Offline activation inventory, not an activation claim:
+
+- No owner-supplied G1 evidence file was found in the repository, `.local/`, `data/`, or the ignored local runtime paths inspected for this correction. Committed `rights_evidence_path` remains empty. G1 remains unsatisfied. Missing evidence fields are listed in the re-review request; they were not invented.
+- Independent review 7811146145 sequences real-source adapter work, authenticated read-only validation, and the first paper session after Phase 8 scoped ACCEPT, authorized merge, evidence review, activation-PR review, and separate session approval. Those later steps were not started on this fixture PR.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 518 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 529 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection.
+
 ## December 17, 2026 — Phase 8 HOLD 7809891776 correction submitted for re-review
 
 **Owner instruction:** Resolve the three residual safety and recovery defects in independent review comment 7809891776. Concentrate exclusively on fail-closed execution, persistent recovery state and deterministic execution replay. Investigate the two CI timing failures. Preserve all accepted components and avoid unrelated refactoring or architectural expansion. Submit one consolidated correction with complete regression evidence.
