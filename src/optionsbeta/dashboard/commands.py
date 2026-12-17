@@ -1,14 +1,17 @@
-"""Bounded owner command queue. Backend gates remain authoritative."""
+"""Owner-serialized dashboard commands. Backend gates remain authoritative."""
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
+from hashlib import sha256
 
-from optionsbeta.execution.paper_loop import PaperLoop
-from optionsbeta.risk.session_config import SessionConfigError, SessionTradingConfig, default_session_config
-from optionsbeta.risk.types import ClockSample
+from optionsbeta.risk.session_config import SessionConfigError, SessionTradingConfig
+from optionsbeta.storage.sqlite_store import SqliteOperationalStore
+
+FRESH_NS = 2_000_000_000
 
 
 class CommandRejected(ValueError):
@@ -31,48 +34,82 @@ class CommandResult:
         }
 
 
+def payload_digest(payload: dict[str, object]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class CommandQueue:
     def __init__(self, *, max_pending: int = 32) -> None:
         self._max_pending = max_pending
         self._pending: deque[str] = deque()
-        self._results: dict[str, CommandResult] = {}
+        self._results: dict[str, tuple[str, CommandResult]] = {}
 
-    def submit(self, loop: PaperLoop, payload: dict[str, object]) -> CommandResult:
+    def restore(self, store: SqliteOperationalStore) -> None:
+        for item in store.list_events():
+            if item["kind"] != "phase8_command":
+                continue
+            body = json.loads(str(item["payload_json"]))
+            command_id = str(body.get("command_id") or "")
+            payload = body.get("payload")
+            result_body = body.get("result")
+            if not command_id or not isinstance(payload, dict) or not isinstance(result_body, dict):
+                continue
+            result = CommandResult(
+                command_id=command_id,
+                status=str(result_body.get("status") or "rejected"),
+                detail=str(result_body.get("detail") or ""),
+                applied=result_body.get("applied") if isinstance(result_body.get("applied"), dict) else None,
+            )
+            self._results[command_id] = (payload_digest(payload), result)
+
+    def apply_on_owner(self, owner, payload: dict[str, object]) -> CommandResult:
         command_id = str(payload.get("command_id") or "")
         if not command_id:
             raise CommandRejected("command_id is required")
+        digest = payload_digest(payload)
         existing = self._results.get(command_id)
         if existing is not None:
-            return existing
+            prior_digest, prior = existing
+            if prior_digest != digest:
+                raise CommandRejected("command_id reused with a conflicting payload")
+            return prior
         kind = str(payload.get("kind") or "")
         if kind != "emergency_stop" and len(self._pending) >= self._max_pending:
-            raise CommandRejected("command queue is full")
+            return CommandResult(command_id, "rejected", "command queue is full")
         self._pending.append(command_id)
         try:
-            result = self._apply(loop, command_id, kind, payload)
+            result = self._apply(owner, command_id, kind, payload)
         except (CommandRejected, SessionConfigError, ValueError, RuntimeError) as exc:
             result = CommandResult(command_id, "rejected", str(exc))
         finally:
-            if self._pending and self._pending[0] == command_id:
-                self._pending.popleft()
-            elif command_id in self._pending:
+            if command_id in self._pending:
                 self._pending.remove(command_id)
-        self._results[command_id] = result
+        self._results[command_id] = (digest, result)
+        owner.persist_command(result, payload)
         return result
 
     def _apply(
         self,
-        loop: PaperLoop,
+        owner,
         command_id: str,
         kind: str,
         payload: dict[str, object],
     ) -> CommandResult:
-        clock = loop.last_clock
-        if clock is None:
-            raise CommandRejected("paired clock is required")
+        loop = owner.loop
+        if loop is None:
+            raise CommandRejected("owner runtime is unavailable")
+        clock = owner.sample_clock()
+        health = owner.current_health()
         expected = payload.get("expected_config_version")
-        if expected is not None and int(expected) != loop.runtime.config.version:
-            raise CommandRejected("config revision mismatch")
+        if kind == "session_config":
+            if expected is None:
+                raise CommandRejected("expected_config_version is required")
+            if int(expected) != loop.runtime.config.version:
+                raise CommandRejected("config revision mismatch")
+        elif kind not in {"emergency_stop", "graceful_stop"} and expected is not None:
+            if int(expected) != loop.runtime.config.version:
+                raise CommandRejected("config revision mismatch")
         if kind == "emergency_stop":
             state = loop.emergency_stop(clock, reason=str(payload.get("reason") or "operator emergency"))
             return CommandResult(command_id, "applied", "emergency stop latched", {"supervisor": state.value})
@@ -80,11 +117,35 @@ class CommandQueue:
             state = loop.graceful_stop(clock, reason=str(payload.get("reason") or "operator graceful stop"))
             return CommandResult(command_id, "applied", "graceful stop latched", {"supervisor": state.value})
         if kind == "trading_start":
+            if clock.utc_ns <= 0 or health.utc_ns != clock.utc_ns:
+                return CommandResult(command_id, "rejected", "paired current clock and health required")
+            if loop.last_health is not None and clock.utc_ns - loop.last_health.utc_ns > FRESH_NS:
+                return CommandResult(
+                    command_id,
+                    "rejected",
+                    "stale start rejected; current paired health is older than 2 s",
+                    {"started": False},
+                )
+            if not health.ready:
+                return CommandResult(
+                    command_id,
+                    "rejected",
+                    "; ".join(health.reasons) or "current health is not ready",
+                    {"started": False},
+                )
+            if loop.runtime.supervisor.state.value == "DEGRADED":
+                loop.runtime.supervisor.mark_reconciling("fixture health restored")
+            loop.reconcile(clock, health)
             state = loop.start(clock)
             if not loop.runtime.started:
                 reasons = "; ".join(loop.runtime.supervisor.reasons) or "trading start refused"
                 return CommandResult(command_id, "rejected", reasons, {"supervisor": state.value, "started": False})
-            return CommandResult(command_id, "applied", "trading start requested", {"supervisor": state.value, "started": True})
+            return CommandResult(
+                command_id,
+                "applied",
+                "trading start requested",
+                {"supervisor": state.value, "started": True},
+            )
         if kind == "session_config":
             proposed = _session_from_payload(loop, payload)
             applied = loop.apply_session_config(proposed, clock=clock)
@@ -97,7 +158,7 @@ class CommandQueue:
         raise CommandRejected("unknown command")
 
 
-def _session_from_payload(loop: PaperLoop, payload: dict[str, object]) -> SessionTradingConfig:
+def _session_from_payload(loop, payload: dict[str, object]) -> SessionTradingConfig:
     current = loop.runtime.config
     body = payload.get("config")
     if not isinstance(body, dict):
@@ -116,7 +177,3 @@ def _session_from_payload(loop: PaperLoop, payload: dict[str, object]) -> Sessio
         graceful_stop=current.graceful_stop,
         emergency_stop=current.emergency_stop,
     )
-
-
-_ = default_session_config
-_clock = ClockSample

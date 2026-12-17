@@ -10,8 +10,18 @@ export type HealthField = {
   symbol: string | null;
 };
 
+export const STALE_MS = 2000;
+
 export type DashboardSnapshot = {
   snapshot_utc_ns: number | null;
+  snapshot_version?: number | null;
+  heartbeat?: boolean;
+  snapshot_age_ns?: number | null;
+  fixture_readiness?: string;
+  paper_readiness?: string;
+  gap?: boolean;
+  coalesced?: boolean;
+  resync?: boolean;
   mode: string;
   paper_routing: string;
   live_routing: boolean;
@@ -71,6 +81,36 @@ export function displayReadiness(snapshot: DashboardSnapshot, connected: boolean
     return "NOT_READY";
   }
   return snapshot.readiness;
+}
+
+export function snapshotReceiveAgeMs(receivedAtMs: number | null, nowMs: number): number | null {
+  if (receivedAtMs == null) {
+    return null;
+  }
+  return Math.max(0, nowMs - receivedAtMs);
+}
+
+export function isSnapshotStale(receivedAtMs: number | null, nowMs: number, limitMs = STALE_MS): boolean {
+  const age = snapshotReceiveAgeMs(receivedAtMs, nowMs);
+  return age == null || age > limitMs;
+}
+
+export function needsResync(
+  previousVersion: number | null,
+  nextVersion: number | null | undefined,
+  gap: boolean | undefined,
+): boolean {
+  if (gap) {
+    return true;
+  }
+  if (previousVersion == null || nextVersion == null) {
+    return false;
+  }
+  return nextVersion > previousVersion + 1;
+}
+
+export function commandFailed(status: string | undefined): boolean {
+  return status !== "applied";
 }
 
 export function displayMetric(value: string | null | undefined): string {

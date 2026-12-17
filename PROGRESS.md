@@ -1,5 +1,37 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7797062508 correction submitted for re-review
+
+**Owner instruction:** Address the four Phase 8 engineering blockers documented in independent review comment 7797062508. Prioritize continuous automated trading loop using accepted production components; authoritative synchronized dashboard command execution; continuous WebSocket updates, stale-data detection and recovery; actual backend-driven health monitoring and full-pipeline latency measurement. Demonstrate end-to-end operation using permitted fixtures, including automated entries, exits, risk vetoes, restart recovery and dashboard failure isolation. Do not substitute precomputed forecasts or standalone test helpers for integrated production components. Preserve all existing financial risk limits and activation gates. Submit corrected engineering with completed CI evidence.
+
+### Phase 8 HOLD 7797062508 corrections
+
+Independent engineering HOLD on exact head `9b60484358bf501b5fb0b73ed28ba1d9744763f6` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7797062508](https://github.com/heyronith/options/pull/23#issuecomment-7797062508). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections:
+
+- `FixtureRuntimeOwner` is the timestamped event owner. Admitted labeled synthetic AAPL frames run `ForecastWorker` → `PricingWorker` CRR → `score_bound_research` → Phase 7 OMS. Caller-supplied gates/marks are rejected. Nonsynthetic frames fail closed before journal mutation. An independent clock timer drives fills, exits, and heartbeats. Default CI without model weights still executes the production forecast/pricing path and records honest abstention when Kronos/Chronos publications are absent. Weighted local evidence with `OPTIONSBETA_FORECAST_WEIGHTS=1` produced a `research_paper_v1` candidate from actual Kronos/Chronos/CRR publications, auto-submitted quantity 1 at ask `$0.04`, filled to cash `$95.99`, then closed at bid `$0.03` to cash `$98.98` and quantity 0.
+- Dashboard commands enqueue onto the owner thread. HTTP waits for applied/rejected acknowledgment. Commands use the owner's current paired clock and health. Duplicate `command_id` values reuse a result only when the payload digest matches; conflicting reuse fail-closes. `expected_config_version` is required for session config and is not applied to emergency stop. Stale start is rejected. Emergency commands have priority. SQLite remains owner-thread only.
+- Snapshots are immutable, versioned, and published from the owner on engine events and heartbeats, not only after HTTP commands. The hub coalesces slow subscribers and records gaps. WebSocket authentication uses the first message, not a query token. Snapshot and other reads require the local bearer token. The UI treats missing or aged receipts as stale `NOT_READY`, resyncs REST on version gaps, and does not mark connected merely because the socket opened.
+- Health is measured from current books, candle counts, model publication counts, clock uncertainty, writer/queue/drop stats, and process RSS. Invalid books are unavailable. Underlying, gates, and books are replaced per observation rather than retained and relabeled. Remaining trade budget uses `remaining_trade_budget()`. Readiness distinguishes fixture, engine, paper routing, and dashboard connection; paper-disabled routing cannot display overall `READY`.
+- Risk vetoes, restart recovery, command conflict/stale/emergency, slow/disconnected dashboard isolation, and pipeline latency stages are covered with permitted fixtures. Optional stop-loss/take-profit/trailing policies were not added. Phase 9 metrics remain null.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 470 passed, 12 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
 ## December 16, 2026 — Phase 8 integrated loop and dashboard submitted for independent review
 
 **Owner instruction:** Phase 7 engineering is independently ACCEPTED at exact head `e95f98a9b7be973316e5327566e5ba03190c27d5`. Merge PR #21 and verify the resulting main branch. Immediately begin Phase 8 production implementation according to the accepted paper-trading and dashboard plans, including binding requirements in independent acceptance comment 7796516976. Implement the integrated trading loop, React/TypeScript dashboard, FastAPI interface, REST/WebSocket communication, session controls, detailed Webull data health monitoring, positions, orders, P&L and system diagnostics. Prioritize end-to-end integration, operational reliability, backend-authoritative controls, latency and resource efficiency. Submit completed Phase 8 engineering for independent review. Preserve all existing risk limits and real-data activation gates. No live orders or unauthorized persistence.

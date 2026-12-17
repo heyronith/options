@@ -46,6 +46,16 @@ class DashboardSecurity:
         if origin not in self.allowed_origins():
             raise DashboardAuthError("origin is not allowed")
 
+    def require_read(self, *, authorization: str | None) -> None:
+        expected = self.token if self.token is not None else os.environ.get("OPTIONSBETA_DASHBOARD_TOKEN")
+        if not expected:
+            raise DashboardAuthError("dashboard read token is not configured")
+        prefix = "Bearer "
+        if authorization is None or not authorization.startswith(prefix):
+            raise DashboardAuthError("bearer token required")
+        if not secrets.compare_digest(authorization[len(prefix) :], expected):
+            raise DashboardAuthError("bearer token rejected")
+
     def require_mutation(self, *, authorization: str | None, csrf: str | None) -> None:
         expected = self.token if self.token is not None else os.environ.get("OPTIONSBETA_DASHBOARD_TOKEN")
         if not expected:
@@ -64,3 +74,7 @@ class DashboardSecurity:
         expected = self.token if self.token is not None else os.environ.get("OPTIONSBETA_DASHBOARD_TOKEN")
         if not expected or token is None or not secrets.compare_digest(token, expected):
             raise DashboardAuthError("websocket token rejected")
+
+    def require_websocket_transport(self, *, origin: str | None, host: str | None) -> None:
+        self.require_loopback_host(host)
+        self.require_origin(origin, required=True)

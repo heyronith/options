@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  commandFailed,
   displayHealthValue,
   displayMetric,
   displayReadiness,
+  isSnapshotStale,
+  needsResync,
   type DashboardSnapshot,
   type HealthField,
 } from "./snapshot";
@@ -15,10 +18,37 @@ export function App() {
   const [csrf, setCsrf] = useState("");
   const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) ?? "");
   const [status, setStatus] = useState("connecting");
+  const [receivedAtMs, setReceivedAtMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [allocated, setAllocated] = useState("100.00");
   const [tradeRisk, setTradeRisk] = useState("5.00");
   const [dailyLoss, setDailyLoss] = useState("5.00");
   const [profitTarget, setProfitTarget] = useState("");
+
+  function acceptSnapshot(next: DashboardSnapshot) {
+    setSnapshot(next);
+    setReceivedAtMs(Date.now());
+  }
+
+  async function fetchSnapshot(activeToken: string) {
+    if (!activeToken) {
+      return;
+    }
+    const response = await fetch("/api/snapshot", {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    if (!response.ok) {
+      setConnected(false);
+      setStatus(`snapshot failed: ${response.status}`);
+      return;
+    }
+    acceptSnapshot((await response.json()) as DashboardSnapshot);
+  }
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -27,11 +57,6 @@ export function App() {
       const body = (await session.json()) as { csrf: string };
       if (!cancelled) {
         setCsrf(body.csrf);
-      }
-      const response = await fetch("/api/snapshot");
-      const next = (await response.json()) as DashboardSnapshot;
-      if (!cancelled) {
-        setSnapshot(next);
       }
     }
     void boot();
@@ -46,16 +71,22 @@ export function App() {
       setStatus("token required for live updates");
       return;
     }
+    void fetchSnapshot(token);
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(
-      `${protocol}://${window.location.host}/api/ws?token=${encodeURIComponent(token)}`,
-    );
+    const socket = new WebSocket(`${protocol}://${window.location.host}/api/ws`);
     socket.onopen = () => {
-      setConnected(true);
-      setStatus("connected");
+      socket.send(JSON.stringify({ token }));
+      setStatus("authenticating");
     };
     socket.onmessage = (event) => {
-      setSnapshot(JSON.parse(event.data) as DashboardSnapshot);
+      const next = JSON.parse(event.data) as DashboardSnapshot;
+      const previousVersion = snapshot?.snapshot_version ?? null;
+      if (needsResync(previousVersion, next.snapshot_version, next.gap || next.resync)) {
+        void fetchSnapshot(token);
+      }
+      acceptSnapshot(next);
+      setConnected(true);
+      setStatus("connected");
     };
     socket.onclose = () => {
       setConnected(false);
@@ -68,7 +99,9 @@ export function App() {
     return () => socket.close();
   }, [token]);
 
-  const readiness = snapshot ? displayReadiness(snapshot, connected) : "NOT_READY";
+  const stale = isSnapshotStale(receivedAtMs, nowMs);
+  const live = connected && !stale;
+  const readiness = snapshot ? displayReadiness(snapshot, live) : "NOT_READY";
   const reasons = useMemo(() => {
     if (!snapshot) {
       return ["authoritative snapshot unavailable"];
@@ -76,8 +109,11 @@ export function App() {
     if (!connected) {
       return [...snapshot.blocking_reasons, "dashboard disconnected; engine state is not inferred"];
     }
+    if (stale) {
+      return [...snapshot.blocking_reasons, "dashboard snapshot is stale; engine halt is not inferred"];
+    }
     return snapshot.blocking_reasons;
-  }, [connected, snapshot]);
+  }, [connected, snapshot, stale]);
 
   async function send(kind: string, extra: Record<string, unknown> = {}) {
     const response = await fetch("/api/commands", {
@@ -95,9 +131,12 @@ export function App() {
       }),
     });
     const body = (await response.json()) as { status?: string; detail?: string };
-    setStatus(`${kind}: ${body.status ?? response.status} ${body.detail ?? ""}`.trim());
-    const next = await fetch("/api/snapshot");
-    setSnapshot((await next.json()) as DashboardSnapshot);
+    if (!response.ok || commandFailed(body.status)) {
+      setStatus(`${kind}: failed ${body.status ?? response.status} ${body.detail ?? ""}`.trim());
+    } else {
+      setStatus(`${kind}: ${body.status} ${body.detail ?? ""}`.trim());
+    }
+    await fetchSnapshot(token);
   }
 
   return (
@@ -107,9 +146,11 @@ export function App() {
         <span>supervisor {snapshot?.supervisor ?? "unknown"}</span>
         <span>readiness {readiness}</span>
         <span>engine {snapshot?.engine_readiness ?? "unknown"}</span>
-        <span>connection {connected ? "connected" : "disconnected"}</span>
+        <span>fixture {snapshot?.fixture_readiness ?? "unknown"}</span>
+        <span>paper {snapshot?.paper_readiness ?? snapshot?.paper_routing ?? "unknown"}</span>
+        <span>connection {live ? "connected" : "disconnected"}</span>
         <span>snapshot {snapshot?.snapshot_utc_ns ?? "unavailable"}</span>
-        <span>paper {snapshot?.paper_routing ?? "unknown"}</span>
+        <span>version {snapshot?.snapshot_version ?? "unavailable"}</span>
         <span>live routing {snapshot?.live_routing ? "enabled" : "disabled"}</span>
       </section>
       <p>{reasons.join(" · ") || "no blocking reasons"}</p>
@@ -152,14 +193,26 @@ export function App() {
           </p>
           <p>config version {snapshot?.session.version ?? "unavailable"}</p>
           <p>started {String(snapshot?.session.started ?? false)}</p>
-          <input value={allocated} onChange={(event) => setAllocated(event.target.value)} />
-          <input value={tradeRisk} onChange={(event) => setTradeRisk(event.target.value)} />
-          <input value={dailyLoss} onChange={(event) => setDailyLoss(event.target.value)} />
-          <input
-            placeholder="optional profit target"
-            value={profitTarget}
-            onChange={(event) => setProfitTarget(event.target.value)}
-          />
+          <label>
+            allocated capital
+            <input value={allocated} onChange={(event) => setAllocated(event.target.value)} />
+          </label>
+          <label>
+            max risk per trade
+            <input value={tradeRisk} onChange={(event) => setTradeRisk(event.target.value)} />
+          </label>
+          <label>
+            max daily loss
+            <input value={dailyLoss} onChange={(event) => setDailyLoss(event.target.value)} />
+          </label>
+          <label>
+            optional profit target
+            <input
+              placeholder="optional profit target"
+              value={profitTarget}
+              onChange={(event) => setProfitTarget(event.target.value)}
+            />
+          </label>
           <div>
             <button
               type="button"

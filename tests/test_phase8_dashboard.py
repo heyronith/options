@@ -1,4 +1,4 @@
-"""Local dashboard API: authority, security, isolation, and fail-closed commands."""
+"""Local dashboard API: owner authority, security, isolation, and fail-closed commands."""
 
 from __future__ import annotations
 
@@ -10,48 +10,66 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from optionsbeta.config import load_config
+from optionsbeta.core.clock import ReplayClock
 from optionsbeta.dashboard.api import create_app
-from optionsbeta.dashboard.commands import CommandQueue, CommandRejected
+from optionsbeta.dashboard.hub import SnapshotHub
 from optionsbeta.dashboard.security import DashboardSecurity
 from optionsbeta.dashboard.snapshot import build_snapshot
-from optionsbeta.execution.paper_loop import PaperLoop
-from optionsbeta.execution.paper_runtime import PaperRuntime
-from phase7_support import FEES, OPEN, clock, health, store
+from optionsbeta.execution.fixture_pipeline import default_fixture_frame
+from optionsbeta.execution.owner import FixtureRuntimeOwner
+from phase7_support import FEES
 
 TOKEN = "local-dashboard-token"
 HEADERS = {"Host": "127.0.0.1:8787", "Origin": "http://127.0.0.1:8787"}
+READ = {**HEADERS, "Authorization": f"Bearer {TOKEN}"}
 
 
-def _client(tmp_path: Path) -> tuple[object, PaperLoop, TestClient]:
-    opened = store(tmp_path)
-    runtime = PaperRuntime(opened, fees=FEES, paper_submission_enabled=True, committed_runtime=True)
-    loop = PaperLoop(runtime, fees=FEES)
-    sample = clock(OPEN)
-    loop.reconcile(sample, health(sample))
+def _owner(tmp_path: Path, *, paper: bool = True) -> FixtureRuntimeOwner:
+    frame = default_fixture_frame()
+    owner = FixtureRuntimeOwner(
+        tmp_path / "ops.sqlite",
+        fees=FEES,
+        config=load_config("config/system.yaml"),
+        paper_submission_enabled=paper,
+        shadow=not paper,
+        clock=ReplayClock(frame.request.cutoff_ns),
+        load_models=False,
+    )
+    owner.start()
+    return owner
+
+
+def _client(tmp_path: Path, *, paper: bool = True) -> tuple[FixtureRuntimeOwner, TestClient]:
+    owner = _owner(tmp_path, paper=paper)
     security = DashboardSecurity(bind_host="127.0.0.1", bind_port=8787, token=TOKEN)
-    app = create_app(loop, config=load_config("config/system.yaml"), security=security)
-    return opened, loop, TestClient(app)
+    app = create_app(owner, config=load_config("config/system.yaml"), security=security)
+    return owner, TestClient(app)
 
 
 def test_snapshot_is_backend_authoritative_and_fail_closed_on_missing_health(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
-    response = client.get("/api/snapshot", headers={"Host": "127.0.0.1:8787"})
+    owner, client = _client(tmp_path, paper=False)
+    denied = client.get("/api/snapshot", headers={"Host": "127.0.0.1:8787"})
+    assert denied.status_code == 403
+    response = client.get("/api/snapshot", headers=READ)
     assert response.status_code == 200
     body = response.json()
     assert body["live_routing"] is False
     assert body["pnl"]["baseline"] is None
     assert body["pnl"]["edge_claimed"] is False
+    assert body["paper_readiness"] == "NOT_READY"
     entitlement = next(item for item in body["health_matrix"] if item["field_id"] == "webull.entitlement")
     assert entitlement["available"] is False
     assert entitlement["value"] == "unknown"
     greeks = next(item for item in body["health_matrix"] if item["field_id"] == "option.observed_greeks")
     assert greeks["required"] is False
-    loop.runtime.close()
-    opened.close()
+    remaining = body["ledger"]["remaining_trade_budget"]
+    assert remaining == "5.00"
+    owner.close()
 
 
 def test_mutations_require_token_origin_and_csrf(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
+    owner, client = _client(tmp_path)
+    owner.ingest_default_frame()
 
     async def _run() -> None:
         transport = httpx.ASGITransport(app=client.app)
@@ -84,14 +102,19 @@ def test_mutations_require_token_origin_and_csrf(tmp_path: Path) -> None:
                 json={"command_id": "start-1", "kind": "trading_start"},
             )
             assert retry.json()["command_id"] == "start-1"
+            conflict = await async_client.post(
+                "/api/commands",
+                headers={**HEADERS, "Authorization": f"Bearer {TOKEN}", "X-CSRF-Token": csrf},
+                json={"command_id": "start-1", "kind": "graceful_stop"},
+            )
+            assert conflict.status_code == 409
 
     asyncio.run(_run())
-    loop.runtime.close()
-    opened.close()
+    owner.close()
 
 
 def test_session_command_cannot_raise_caps_or_bankroll(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
+    owner, client = _client(tmp_path)
 
     async def _run() -> None:
         transport = httpx.ASGITransport(app=client.app)
@@ -123,27 +146,34 @@ def test_session_command_cannot_raise_caps_or_bankroll(tmp_path: Path) -> None:
             assert bankroll.json()["status"] == "rejected"
 
     asyncio.run(_run())
-    loop.runtime.close()
-    opened.close()
+    owner.close()
 
 
 def test_dashboard_disconnect_does_not_halt_engine(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
-    loop.start(clock(OPEN))
-    before = loop.runtime.supervisor.state
-    snapshot = build_snapshot(loop, config=load_config("config/system.yaml"), dashboard_connected=False)
+    owner, client = _client(tmp_path)
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-iso", "kind": "trading_start"})
+    assert start.status == "applied"
+    assert owner.loop is not None
+    before = owner.loop.runtime.supervisor.state
+    snapshot = build_snapshot(
+        owner.loop,
+        config=load_config("config/system.yaml"),
+        dashboard_connected=False,
+        owner=owner,
+    )
     assert snapshot["readiness"] == "NOT_READY"
     assert snapshot["engine_readiness"] == "READY"
     assert snapshot["supervisor"] != "HALTED"
-    assert loop.runtime.supervisor.state is before
+    assert owner.loop.runtime.supervisor.state is before
     assert snapshot["engine_continues_without_dashboard"] is True
-    loop.runtime.close()
-    opened.close()
+    owner.close()
+    _ = client
 
 
 def test_health_matrix_does_not_invent_vendor_quotes_or_entitlement(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
-    response = client.get("/api/snapshot", headers={"Host": "127.0.0.1:8787"})
+    owner, client = _client(tmp_path)
+    response = client.get("/api/snapshot", headers=READ)
     body = response.json()
     fields = {item["field_id"]: item for item in body["health_matrix"]}
     assert fields["underlying.bbo"]["available"] is False
@@ -153,14 +183,15 @@ def test_health_matrix_does_not_invent_vendor_quotes_or_entitlement(tmp_path: Pa
     assert fields["webull.rate_limit"]["available"] is False
     assert fields["webull.coverage"]["available"] is False
     assert fields["webull.gaps"]["available"] is False
+    assert fields["hardware.pressure"]["available"] is True
+    assert fields["storage.writer"]["available"] is True
     assert "Access-Control-Allow-Origin" not in response.headers
-    loop.runtime.close()
-    opened.close()
+    owner.close()
 
 
 def test_host_and_config_revision_fail_closed(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
-    denied = client.get("/api/snapshot", headers={"Host": "evil.example"})
+    owner, client = _client(tmp_path)
+    denied = client.get("/api/snapshot", headers={"Host": "evil.example", "Authorization": f"Bearer {TOKEN}"})
     assert denied.status_code == 403
 
     async def _run() -> None:
@@ -181,54 +212,71 @@ def test_host_and_config_revision_fail_closed(tmp_path: Path) -> None:
             assert mismatch.json()["status"] == "rejected"
 
     asyncio.run(_run())
-    loop.runtime.close()
-    opened.close()
+    owner.close()
 
 
 def test_hub_drop_does_not_block_publisher(tmp_path: Path) -> None:
-    from optionsbeta.dashboard.hub import SnapshotHub
-
     hub = SnapshotHub(max_queue=1)
     _id, queue = hub.subscribe()
-    hub.publish({"snapshot_utc_ns": 1})
-    hub.publish({"snapshot_utc_ns": 2})
+    hub.publish({"snapshot_utc_ns": 1, "snapshot_version": 1})
+    hub.publish({"snapshot_utc_ns": 2, "snapshot_version": 2})
     assert hub.dropped >= 1
     assert queue.qsize() == 1
     payload = queue.get_nowait()
     assert payload.get("gap") is True or payload.get("coalesced") is True
+    _ = tmp_path
 
 
-
-def test_websocket_requires_token_and_origin(tmp_path: Path) -> None:
-    opened, loop, client = _client(tmp_path)
+def test_websocket_requires_first_message_token_and_origin(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path)
     try:
         with client.websocket_connect(
-            "/api/ws?token=wrong",
+            "/api/ws",
             headers={"Host": "127.0.0.1:8787", "Origin": "http://127.0.0.1:8787"},
-        ):
+        ) as socket:
+            socket.send_json({"token": "wrong"})
+            socket.receive_json()
             raise AssertionError("unauthenticated websocket must close")
     except WebSocketDisconnect as exc:
         assert exc.code == 4403
     with client.websocket_connect(
-        f"/api/ws?token={TOKEN}",
+        "/api/ws",
         headers={"Host": "127.0.0.1:8787", "Origin": "http://127.0.0.1:8787"},
     ) as socket:
+        socket.send_json({"token": TOKEN})
         payload = socket.receive_json()
         assert payload["mode"] == "offline_replay"
-    loop.runtime.close()
-    opened.close()
+        version = payload.get("snapshot_version")
+        owner.ingest_default_frame()
+        update = socket.receive_json()
+        assert update.get("snapshot_version") is None or update.get("snapshot_version") >= (version or 0)
+    owner.close()
 
 
 def test_command_queue_bound_and_emergency_priority(tmp_path: Path) -> None:
-    opened, loop, _client_unused = _client(tmp_path)
-    queue = CommandQueue(max_pending=1)
-    queue._pending.append("busy")
-    try:
-        queue.submit(loop, {"command_id": "cfg-busy", "kind": "session_config", "config": {}})
-        raise AssertionError("full command queue must reject")
-    except CommandRejected as exc:
-        assert "full" in str(exc)
-    applied = queue.submit(loop, {"command_id": "em-1", "kind": "emergency_stop"})
+    owner, _client_unused = _client(tmp_path)
+    owner.commands._pending.append("busy")
+    owner.commands._max_pending = 1
+    rejected = owner.submit_command(
+        {"command_id": "cfg-busy", "kind": "session_config", "expected_config_version": 1, "config": {}}
+    )
+    assert rejected.status == "rejected"
+    applied = owner.submit_command({"command_id": "em-1", "kind": "emergency_stop"})
     assert applied.status == "applied"
-    loop.runtime.close()
-    opened.close()
+    owner.close()
+
+
+def test_slow_or_disconnected_dashboard_does_not_block_owner(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path)
+    hub = client.app.state.hub
+    _id, queue = hub.subscribe()
+    for index in range(8):
+        hub.publish({"snapshot_utc_ns": index + 1, "snapshot_version": index + 1})
+    before = owner.snapshot_version
+    owner.ingest_default_frame()
+    assert owner.snapshot_version > before
+    assert queue.qsize() <= hub._max_queue
+    hub.unsubscribe(_id)
+    owner.advance_replay(default_fixture_frame().request.cutoff_ns + 1)
+    assert owner.loop is not None
+    owner.close()

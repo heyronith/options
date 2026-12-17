@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -10,15 +13,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from optionsbeta.config import AppConfig, load_config
-from optionsbeta.dashboard.commands import CommandQueue, CommandRejected
+from optionsbeta.dashboard.commands import CommandRejected
 from optionsbeta.dashboard.hub import SnapshotHub
 from optionsbeta.dashboard.security import DashboardAuthError, DashboardSecurity
-from optionsbeta.dashboard.snapshot import build_snapshot
-from optionsbeta.execution.paper_loop import PaperLoop
+from optionsbeta.execution.owner import FixtureRuntimeOwner
+
+STALE_NS = 2_000_000_000
 
 
 def create_app(
-    loop: PaperLoop,
+    owner: FixtureRuntimeOwner,
     *,
     config: AppConfig | None = None,
     security: DashboardSecurity | None = None,
@@ -32,21 +36,52 @@ def create_app(
         token=None,
     )
     hub = SnapshotHub()
-    commands = CommandQueue()
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.loop = loop
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        hub.bind_loop(asyncio.get_running_loop())
+        yield
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.owner = owner
     app.state.hub = hub
-    app.state.commands = commands
     app.state.security = guard
     app.state.config = app_config
 
-    def snapshot(*, connected: bool) -> dict[str, object]:
-        return build_snapshot(
-            loop,
-            config=app_config,
-            dashboard_connected=connected,
-            websocket_connected=hub.connected,
-        )
+    def current_snapshot(*, connected: bool) -> dict[str, object]:
+        payload = owner.copy_snapshot()
+        if payload is None:
+            return {
+                "readiness": "NOT_READY",
+                "engine_readiness": "NOT_READY",
+                "blocking_reasons": ["owner snapshot unavailable"],
+                "dashboard_connected": connected,
+                "live_routing": False,
+            }
+        snapshot = dict(payload)
+        snapshot["dashboard_connected"] = connected
+        snapshot["websocket_connected"] = hub.connected
+        age = snapshot.get("snapshot_age_ns")
+        stamp = snapshot.get("snapshot_utc_ns")
+        clock = owner.sample_clock()
+        if isinstance(stamp, int):
+            age = max(0, clock.utc_ns - stamp)
+            snapshot["snapshot_age_ns"] = age
+        if not connected or (isinstance(age, int) and age > STALE_NS):
+            snapshot["readiness"] = "NOT_READY"
+            reasons = list(snapshot.get("blocking_reasons") or [])
+            if not connected:
+                reasons.append("dashboard snapshot may be stale or disconnected")
+            elif isinstance(age, int) and age > STALE_NS:
+                reasons.append("dashboard snapshot is stale")
+            snapshot["blocking_reasons"] = reasons
+        return snapshot
+
+    def _publish(snapshot: dict[str, object]) -> None:
+        owner.hub_dropped = hub.dropped
+        hub.publish_threadsafe(snapshot)
+
+    owner.set_publish_hook(_publish)
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -64,11 +99,17 @@ def create_app(
         return {"csrf": guard.issue_csrf(), "bind": "loopback"}
 
     @app.get("/api/snapshot")
-    async def get_snapshot() -> dict[str, object]:
+    async def get_snapshot(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        try:
+            guard.require_read(authorization=authorization)
+        except DashboardAuthError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         started = time.monotonic_ns()
-        payload = snapshot(connected=True)
-        loop.latency.record("dashboard_snapshot", start_ns=started, end_ns=time.monotonic_ns())
-        payload["latency"] = loop.latency.snapshot()
+        payload = current_snapshot(connected=True)
+        owner.latency.record("dashboard_snapshot", start_ns=started, end_ns=time.monotonic_ns())
+        payload["latency"] = owner.latency.snapshot()
         return payload
 
     @app.post("/api/commands")
@@ -79,32 +120,51 @@ def create_app(
     ) -> dict[str, object]:
         try:
             guard.require_mutation(authorization=authorization, csrf=x_csrf_token)
-            result = commands.submit(loop, payload)
+            result = await asyncio.to_thread(owner.submit_command, payload)
         except DashboardAuthError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except CommandRejected as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        hub.publish(snapshot(connected=hub.connected))
         return result.dump()
 
     @app.websocket("/api/ws")
     async def websocket_updates(socket: WebSocket) -> None:
-        token = socket.query_params.get("token")
         try:
-            guard.require_websocket(
+            guard.require_websocket_transport(
                 origin=socket.headers.get("origin"),
                 host=socket.headers.get("host"),
-                token=token,
             )
         except DashboardAuthError:
             await socket.close(code=4403)
             return
         await socket.accept()
-        subscriber_id, queue = hub.subscribe()
         try:
-            await socket.send_json(snapshot(connected=True))
+            auth = await asyncio.wait_for(socket.receive_json(), timeout=2)
+            token = None if not isinstance(auth, dict) else auth.get("token")
+            guard.require_websocket(
+                origin=socket.headers.get("origin"),
+                host=socket.headers.get("host"),
+                token=None if token is None else str(token),
+            )
+        except (DashboardAuthError, asyncio.TimeoutError, WebSocketDisconnect, ValueError, TypeError):
+            await socket.close(code=4403)
+            return
+        subscriber_id, queue = hub.subscribe()
+        hub.clear_gap()
+        try:
+            await socket.send_json(current_snapshot(connected=True))
             while True:
-                update = await queue.get()
+                try:
+                    update = await asyncio.wait_for(queue.get(), timeout=2)
+                except asyncio.TimeoutError:
+                    await socket.send_json(
+                        {
+                            **current_snapshot(connected=True),
+                            "heartbeat": True,
+                            "resync": True,
+                        }
+                    )
+                    continue
                 await socket.send_json(update)
         except WebSocketDisconnect:
             pass

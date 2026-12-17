@@ -50,6 +50,7 @@ class HealthMonitor:
         self._gates: ResearchGates | None = None
         self._synthetic = False
         self._coverage: dict[str, object] | None = None
+        self._stats: dict[str, object] | None = None
 
     def observe(
         self,
@@ -62,19 +63,19 @@ class HealthMonitor:
         gates: ResearchGates | None = None,
         underlying_book: ResearchBook | None = None,
         coverage: dict[str, object] | None = None,
+        stats: dict[str, object] | None = None,
     ) -> None:
         self._clock = clock
         self._health = health
         self._book = book
         self._synthetic = synthetic
-        if contract is not None:
-            self._contract = contract
-        if gates is not None:
-            self._gates = gates
-        if underlying_book is not None:
-            self._underlying = underlying_book
+        self._contract = contract
+        self._gates = gates
+        self._underlying = underlying_book
         if coverage is not None:
             self._coverage = coverage
+        if stats is not None:
+            self._stats = stats
 
     def matrix(self) -> tuple[HealthField, ...]:
         clock = self._clock
@@ -115,17 +116,7 @@ class HealthMonitor:
                 symbol=underlying_symbol,
                 missing="underlying BBO is unavailable; option quotes are not substituted",
             ),
-            HealthField(
-                field_id="underlying.completed_ohlcv",
-                required=True,
-                source="webull",
-                kind="vendor",
-                available=False,
-                value={"context_bars": self._config.forecasting.context_bars, "completed_count": None},
-                missing_reason="completed candle context is unavailable",
-                last_valid_utc_ns=None,
-                symbol=underlying_symbol,
-            ),
+            _context_field(self._stats, configured=self._config.forecasting.min_context_bars, symbol=underlying_symbol, synthetic=self._synthetic),
             _contract_field(self._contract),
             _book_field(
                 "option.quote_size",
@@ -137,23 +128,7 @@ class HealthMonitor:
                 symbol=symbol,
                 missing="no admitted option book",
             ),
-            HealthField(
-                field_id="option.observed_iv",
-                required=True,
-                source="webull",
-                kind="vendor",
-                available=bool(self._gates is not None and self._gates.observed_iv_present and not self._synthetic),
-                value=None
-                if self._gates is None or not self._gates.observed_iv_present or self._synthetic
-                else {"present": True},
-                missing_reason=None
-                if self._gates is not None and self._gates.observed_iv_present and not self._synthetic
-                else "observed IV is unavailable",
-                last_valid_utc_ns=now
-                if self._gates is not None and self._gates.observed_iv_present and not self._synthetic
-                else None,
-                symbol=symbol,
-            ),
+            _iv_field(self._stats, synthetic=self._synthetic, now=now, symbol=symbol, gates=self._gates),
             _missing(
                 "option.observed_greeks",
                 required=False,
@@ -192,23 +167,7 @@ class HealthMonitor:
                     "kind": "local_assumption",
                 },
             ),
-            HealthField(
-                field_id="clock.paired",
-                required=True,
-                source="local_clock",
-                kind="local",
-                available=clock is not None,
-                value=None
-                if clock is None
-                else {
-                    "utc_ns": clock.utc_ns,
-                    "mono_ns": clock.mono_ns,
-                    "clock_domain_id": clock.clock_domain_id,
-                    "uncertainty_bound_ms": 150,
-                },
-                missing_reason=None if clock is not None else "paired clock sample missing",
-                last_valid_utc_ns=now,
-            ),
+            _clock_field(clock=clock, book=book, health=health),
             HealthField(
                 field_id="clock.health_sample",
                 required=True,
@@ -252,25 +211,27 @@ class HealthMonitor:
                 if collection_off
                 else "gap status unpublished",
             ),
-            HealthField(
-                field_id="forecast.workers",
-                required=True,
-                source="local_model",
-                kind="model",
-                available=False,
-                value={"kronos": self._config.forecasting.kronos_model, "chronos": self._config.forecasting.chronos_model},
-                missing_reason="forecasting remains disabled" if forecasting_off else "forecast publication missing",
-                last_valid_utc_ns=None,
+            _publication_field(
+                "forecast.workers",
+                coverage=self._stats,
+                key="forecast_publications",
+                committed_disabled=forecasting_off,
+                value={
+                    "kronos": self._config.forecasting.kronos_model,
+                    "chronos": self._config.forecasting.chronos_model,
+                    "committed_enabled": self._config.forecasting.enabled,
+                },
             ),
-            HealthField(
-                field_id="pricing.workers",
-                required=True,
-                source="local_model",
-                kind="model",
-                available=False,
-                value={"engine": self._config.pricing.engine_preference, "required_inputs": ["risk_free_rate", "dividend"]},
-                missing_reason="pricing remains disabled" if pricing_off else "pricing publication missing",
-                last_valid_utc_ns=None,
+            _publication_field(
+                "pricing.workers",
+                coverage=self._stats,
+                key="pricing_publications",
+                committed_disabled=pricing_off,
+                value={
+                    "engine": self._config.pricing.engine_preference,
+                    "committed_enabled": self._config.pricing.enabled,
+                    "required_inputs": ["risk_free_rate", "dividend"],
+                },
             ),
             HealthField(
                 field_id="storage.rights_fence",
@@ -297,13 +258,8 @@ class HealthMonitor:
                 missing_reason="forecast reversal remains unavailable until a later complete publication",
                 last_valid_utc_ns=None,
             ),
-            _missing(
-                "hardware.pressure",
-                required=False,
-                source="local_host",
-                kind="measured",
-                reason="hardware pressure is unmeasured",
-            ),
+            _hardware_field(self._stats),
+            _writer_field(self._stats),
         ]
         return tuple(fields)
 
@@ -392,12 +348,14 @@ def _book_field(
 ) -> HealthField:
     if book is None:
         return _missing(field_id, required=required, source=source, kind="quote", reason=missing, symbol=symbol)
+    valid = book.bid > 0 and book.ask > 0 and book.ask >= book.bid and book.bid_size > 0 and book.ask_size > 0
+    last_valid = book.request_ns if book.request_ns is not None else book.receipt_ns
     return HealthField(
         field_id=field_id,
         required=required,
         source=source,
         kind="quote",
-        available=True,
+        available=valid,
         value={
             "instrument_id": book.instrument_id,
             attr: format(getattr(book, attr), "f"),
@@ -406,9 +364,11 @@ def _book_field(
             "bid_size": book.bid_size,
             "ask_size": book.ask_size,
             "synthetic": source == "synthetic_fixture",
+            "request_ns": book.request_ns,
+            "receipt_ns": book.receipt_ns,
         },
-        missing_reason=None,
-        last_valid_utc_ns=now if now is not None else book.available_ns,
+        missing_reason=None if valid else "book failed size, side, or cross validation",
+        last_valid_utc_ns=last_valid if valid else None,
         symbol=book.instrument_id,
     )
 
@@ -532,6 +492,172 @@ def _coverage_field(coverage: dict[str, object] | None, *, collection_off: bool)
         available=True,
         value=coverage,
         missing_reason=None,
+        last_valid_utc_ns=None,
+    )
+
+
+def _context_field(
+    coverage: dict[str, object] | None,
+    *,
+    configured: int,
+    symbol: str | None,
+    synthetic: bool,
+) -> HealthField:
+    count = None if coverage is None else coverage.get("context_bars")
+    available = isinstance(count, int) and count >= configured
+    return HealthField(
+        field_id="underlying.completed_ohlcv",
+        required=True,
+        source="synthetic_fixture" if synthetic else "webull",
+        kind="vendor" if not synthetic else "fixture",
+        available=available,
+        value={"min_context_bars": configured, "completed_count": count},
+        missing_reason=None if available else "completed candle context is unavailable",
+        last_valid_utc_ns=None if coverage is None else coverage.get("context_last_ns"),  # type: ignore[arg-type]
+        symbol=symbol,
+    )
+
+
+def _iv_field(
+    coverage: dict[str, object] | None,
+    *,
+    synthetic: bool,
+    now: int | None,
+    symbol: str | None,
+    gates: ResearchGates | None,
+) -> HealthField:
+    fixture_iv = None if coverage is None else coverage.get("observed_iv")
+    if synthetic and fixture_iv is not None:
+        return HealthField(
+            field_id="option.observed_iv",
+            required=True,
+            source="synthetic_fixture",
+            kind="fixture",
+            available=True,
+            value={"iv": str(fixture_iv), "kind": "fixture_input"},
+            missing_reason=None,
+            last_valid_utc_ns=None if coverage is None else coverage.get("observed_iv_ns"),  # type: ignore[arg-type]
+            symbol=symbol,
+        )
+    vendor_ok = gates is not None and gates.observed_iv_present and not synthetic
+    return HealthField(
+        field_id="option.observed_iv",
+        required=True,
+        source="webull",
+        kind="vendor",
+        available=vendor_ok,
+        value={"present": True} if vendor_ok else None,
+        missing_reason=None if vendor_ok else "observed IV is unavailable",
+        last_valid_utc_ns=None if not vendor_ok else now,
+        symbol=symbol,
+    )
+
+
+def _clock_field(
+    *,
+    clock: ClockSample | None,
+    book: ResearchBook | None,
+    health: HealthSample | None,
+) -> HealthField:
+    if clock is None:
+        return _missing(
+            "clock.paired",
+            required=True,
+            source="local_clock",
+            kind="local",
+            reason="paired clock sample missing",
+        )
+    lead_ns = None
+    uncertainty_ok = True
+    if book is not None:
+        lead_ns = book.source_ns - clock.utc_ns
+        uncertainty_ok = lead_ns <= CLOCK_UNCERTAINTY_NS
+    health_ok = health is not None and health.clock_domain_id == clock.clock_domain_id
+    available = uncertainty_ok and health_ok
+    return HealthField(
+        field_id="clock.paired",
+        required=True,
+        source="local_clock",
+        kind="local",
+        available=available,
+        value={
+            "utc_ns": clock.utc_ns,
+            "mono_ns": clock.mono_ns,
+            "clock_domain_id": clock.clock_domain_id,
+            "uncertainty_bound_ms": 150,
+            "source_lead_ns": lead_ns,
+            "health_domain_match": health_ok,
+        },
+        missing_reason=None if available else "clock uncertainty or paired health domain failed",
+        last_valid_utc_ns=clock.utc_ns if available else None,
+    )
+
+
+def _publication_field(
+    field_id: str,
+    *,
+    coverage: dict[str, object] | None,
+    key: str,
+    committed_disabled: bool,
+    value: dict[str, object],
+) -> HealthField:
+    count = None if coverage is None else coverage.get(key)
+    available = isinstance(count, int) and count > 0
+    reason = "forecasting remains disabled" if committed_disabled and field_id.startswith("forecast") else None
+    if committed_disabled and field_id.startswith("pricing"):
+        reason = "pricing remains disabled"
+    if not available:
+        reason = reason or "model publication missing"
+    payload = dict(value)
+    payload["publication_count"] = count
+    if coverage is not None:
+        payload["publication_age_ns"] = coverage.get(f"{key}_age_ns")
+    return HealthField(
+        field_id=field_id,
+        required=True,
+        source="local_model",
+        kind="model",
+        available=available,
+        value=payload,
+        missing_reason=None if available else reason,
+        last_valid_utc_ns=None if coverage is None else coverage.get(f"{key}_utc_ns"),  # type: ignore[arg-type]
+    )
+
+
+def _hardware_field(coverage: dict[str, object] | None) -> HealthField:
+    rss = None if coverage is None else coverage.get("rss_max")
+    available = isinstance(rss, int) and rss > 0
+    return HealthField(
+        field_id="hardware.pressure",
+        required=False,
+        source="local_host",
+        kind="measured",
+        available=available,
+        value=None if coverage is None else {"rss_max": rss, "sqlite_bytes": coverage.get("sqlite_bytes")},
+        missing_reason=None if available else "hardware pressure is unmeasured",
+        last_valid_utc_ns=None,
+    )
+
+
+def _writer_field(coverage: dict[str, object] | None) -> HealthField:
+    appends = None if coverage is None else coverage.get("journal_appends")
+    available = isinstance(appends, int)
+    return HealthField(
+        field_id="storage.writer",
+        required=True,
+        source="storage",
+        kind="measured",
+        available=available,
+        value=None
+        if coverage is None
+        else {
+            "journal_appends": appends,
+            "command_queue": coverage.get("command_queue"),
+            "frame_queue": coverage.get("frame_queue"),
+            "hub_dropped": coverage.get("hub_dropped"),
+            "pipeline_runs": coverage.get("pipeline_runs"),
+        },
+        missing_reason=None if available else "writer statistics are unpublished",
         last_valid_utc_ns=None,
     )
 

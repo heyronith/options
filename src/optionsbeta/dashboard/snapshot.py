@@ -6,7 +6,10 @@ from decimal import Decimal
 
 from optionsbeta.config import AppConfig
 from optionsbeta.execution.paper_loop import PaperLoop
+from optionsbeta.risk.exposure_limits import remaining_trade_budget
 from optionsbeta.risk.types import SupervisorState
+
+FRESH_NS = 2_000_000_000
 
 
 def build_snapshot(
@@ -15,28 +18,57 @@ def build_snapshot(
     config: AppConfig,
     dashboard_connected: bool,
     websocket_connected: bool | None = None,
+    owner=None,
+    snapshot_version: int | None = None,
+    heartbeat: bool = False,
+    snapshot_age_ns: int | None = None,
 ) -> dict[str, object]:
     runtime = loop.runtime
     snap = runtime.snapshot()
     ledger = runtime.ledger
     supervisor = runtime.supervisor.state
     reasons = list(runtime.supervisor.reasons)
+    health_fields = tuple(loop.health.matrix())
+    required_missing = [
+        field.field_id
+        for field in health_fields
+        if field.required and not field.available
+    ]
+    engine_ready_states = {SupervisorState.READY, SupervisorState.TRADING}
     if supervisor is SupervisorState.HALTED:
         engine_readiness = "HALTED"
-    elif runtime.reconciled and runtime.health_ok and runtime.started and supervisor is SupervisorState.READY:
+    elif (
+        runtime.reconciled
+        and runtime.health_ok
+        and runtime.started
+        and supervisor in engine_ready_states
+    ):
         engine_readiness = "READY"
     else:
         engine_readiness = "NOT_READY"
+        if not runtime.started:
+            reasons.append("trading start latch is off")
+        if required_missing:
+            reasons.append("required health fields unavailable: " + ",".join(required_missing[:8]))
+    fixture_admitted = owner is not None and owner.last_frame is not None
+    fixture_readiness = "READY" if fixture_admitted and runtime.health_ok else "NOT_READY"
+    paper_readiness = "READY" if runtime.paper_submission_enabled and runtime.started else "NOT_READY"
+    if not runtime.paper_submission_enabled:
+        reasons.append("paper routing is disabled")
+    stale = snapshot_age_ns is not None and snapshot_age_ns > FRESH_NS
+    if stale:
+        reasons.append("dashboard snapshot is stale")
     if not dashboard_connected:
         readiness = "NOT_READY"
         reasons.append("dashboard snapshot may be stale or disconnected")
+    elif stale or paper_readiness != "READY" or engine_readiness != "READY":
+        readiness = "NOT_READY"
     else:
-        readiness = engine_readiness
+        readiness = "READY"
     allocated = runtime.config.allocated_capital
     trade_pct = _pct(runtime.config.max_risk_per_trade, allocated)
     daily_pct = _pct(runtime.config.max_daily_loss, allocated)
-    occupied = ledger.open_premium + ledger.reserved
-    remaining = max(Decimal("0"), runtime.config.max_risk_per_trade - occupied)
+    remaining = remaining_trade_budget(runtime.config, ledger)
     open_qty = runtime.positions.open_quantity()
     unrealized: str | None
     if open_qty > 0 and not runtime.mark_available:
@@ -49,8 +81,12 @@ def build_snapshot(
         if position.unresolved and position.quantity > 0
     ]
     ws_connected = dashboard_connected if websocket_connected is None else websocket_connected
+    snapshot_utc = None if loop.last_clock is None else loop.last_clock.utc_ns
     return {
-        "snapshot_utc_ns": None if loop.last_clock is None else loop.last_clock.utc_ns,
+        "snapshot_utc_ns": snapshot_utc,
+        "snapshot_version": snapshot_version,
+        "heartbeat": heartbeat,
+        "snapshot_age_ns": snapshot_age_ns,
         "mode": config.system.mode.value,
         "broker": config.broker.provider.value,
         "paper_routing": "simulated_paper" if runtime.paper_submission_enabled else "disabled",
@@ -58,6 +94,8 @@ def build_snapshot(
         "supervisor": supervisor.value,
         "readiness": readiness,
         "engine_readiness": engine_readiness,
+        "fixture_readiness": fixture_readiness,
+        "paper_readiness": paper_readiness,
         "blocking_reasons": reasons,
         "dashboard_connected": dashboard_connected,
         "websocket_connected": ws_connected,
@@ -105,7 +143,7 @@ def build_snapshot(
         },
         "positions": snap["positions"],
         "orders": snap["orders"],
-        "health_matrix": [field.dump() for field in loop.health.matrix()],
+        "health_matrix": [field.dump() for field in health_fields],
         "latency": loop.latency.snapshot(),
         "activity": list(loop.activity),
         "last_decision": None

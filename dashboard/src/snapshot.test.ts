@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  commandFailed,
   displayHealthValue,
   displayMetric,
   displayReadiness,
+  isSnapshotStale,
+  needsResync,
   type DashboardSnapshot,
 } from "./snapshot";
 
 const snapshot = {
   snapshot_utc_ns: 1,
+  snapshot_version: 4,
   mode: "offline_replay",
   paper_routing: "disabled",
   live_routing: false,
@@ -70,5 +74,16 @@ describe("backend snapshot rendering", () => {
     expect(displayMetric(snapshot.pnl.realized_closed_subtotal)).toBe("0.98");
     expect(snapshot.pnl.baseline).toBeNull();
     expect(displayHealthValue(null)).toBe("unavailable");
+  });
+
+  it("treats missing or aged snapshots as stale and requires resync on gaps", () => {
+    expect(isSnapshotStale(null, 5_000)).toBe(true);
+    expect(isSnapshotStale(1_000, 2_500)).toBe(false);
+    expect(isSnapshotStale(1_000, 3_100)).toBe(true);
+    expect(needsResync(4, 6, false)).toBe(true);
+    expect(needsResync(4, 5, true)).toBe(true);
+    expect(needsResync(4, 5, false)).toBe(false);
+    expect(commandFailed("rejected")).toBe(true);
+    expect(commandFailed("applied")).toBe(false);
   });
 });

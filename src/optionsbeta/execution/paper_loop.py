@@ -14,7 +14,6 @@ from optionsbeta.monitoring.kill_switch import KillSwitch
 from optionsbeta.monitoring.latency_monitor import LatencyMonitor
 from optionsbeta.risk.types import ClockSample, HealthSample, SupervisorState
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
-from optionsbeta.strategy.policy import evaluate_research_paper_v1
 from optionsbeta.strategy.types import (
     ComparisonMarks,
     DecisionKind,
@@ -63,6 +62,7 @@ class PaperLoop:
         self.last_contract: ResearchContract | None = None
         self.last_decision: ResearchDecision | None = None
         self.shadow_intents: list[dict[str, object]] = []
+        self.health_coverage: dict[str, object] | None = None
 
     def reconcile(self, clock: ClockSample, health: HealthSample) -> SupervisorState:
         self._observe(clock, health, self.last_book, synthetic=True)
@@ -75,23 +75,16 @@ class PaperLoop:
         self._record("start", clock, {"state": state.value})
         return state
 
-    def evaluate(self, tick: LoopTick) -> ResearchDecision:
+    def evaluate(self, tick: LoopTick, *, decision: ResearchDecision | None = None) -> ResearchDecision:
         started = time.monotonic_ns()
         self._observe_tick(tick)
-        if tick.book is None or tick.contract is None or tick.gates is None:
+        if tick.marks or tick.gates is not None:
+            raise RuntimeError("caller-supplied gates or marks are not a production scoring path")
+        if decision is None:
             decision = ResearchDecision(
                 kind=DecisionKind.ABSTAIN,
-                reasons=("complete forecast, pricing, contract, and book inputs required",),
+                reasons=("identity-bound forecast and pricing publications required",),
                 clock_domain_id=tick.clock.clock_domain_id,
-            )
-        else:
-            decision = evaluate_research_paper_v1(
-                cutoff_ns=tick.clock.utc_ns,
-                contract=tick.contract,
-                book=tick.book,
-                gates=tick.gates,
-                marks_by_horizon=tick.marks,
-                fees=self.fees,
             )
         self.last_decision = decision
         self.latency.record("decision", start_ns=started, end_ns=time.monotonic_ns())
@@ -248,6 +241,8 @@ class PaperLoop:
             contract=contract,
             gates=gates,
             underlying_book=underlying_book,
+            coverage=None,
+            stats=self.health_coverage,
         )
 
     def _record(self, kind: str, clock: ClockSample, payload: dict[str, object]) -> None:
