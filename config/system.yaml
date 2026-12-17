@@ -99,3 +99,7 @@ storage:
   duckdb:
     threads: 2
     memory_limit: "2GB"
+  collection:
+    enabled: false
+    sink: local_parquet
+    session_max_seconds: 0

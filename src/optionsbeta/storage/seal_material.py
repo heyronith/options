@@ -116,6 +116,21 @@ def seal_material(record: StoredRecord) -> dict[str, Any]:
                 "terms_effective_ns": record.terms_effective_ns,
             }
         )
+        if record.schema_version >= 2:
+            base.update(
+                {
+                    "implied_volatility": decimal_to_str(record.implied_volatility),
+                    "delta": decimal_to_str(record.delta),
+                    "gamma": decimal_to_str(record.gamma),
+                    "theta": decimal_to_str(record.theta),
+                    "vega": decimal_to_str(record.vega),
+                    "rho": decimal_to_str(record.rho),
+                    "volume": decimal_to_str(record.volume),
+                    "open_interest": record.open_interest,
+                    "last": decimal_to_str(record.last),
+                    "last_trade_ns": record.last_trade_ns,
+                }
+            )
         # Match producer material keys exactly (including nullables).
     elif not isinstance(record, StoredUnderlyingQuote):
         raise TypeError(f"unsupported record type: {type(record)!r}")

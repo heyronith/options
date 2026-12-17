@@ -8,14 +8,14 @@ import duckdb
 import pyarrow.parquet as pq
 
 from optionsbeta.storage.budgets import StorageBudgets, ensure_path_within_cap
-from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.reader import LocalCommittedReader
 from optionsbeta.storage.records import (
     StoredCandle,
     StoredDecisionFrame,
     StoredOptionQuote,
     StoredUnderlyingQuote,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence
+from optionsbeta.storage.rights import Provenance, RightsFence, Sink, feed_for_record
 from optionsbeta.storage.seal_material import seal_material
 
 
@@ -36,7 +36,7 @@ class DuckDBAnalytics:
         self._fence = fence
         self._budgets = budgets or StorageBudgets()
         self._max_rows = max_rows
-        self._publisher = LocalParquetPublisher(self._root, fence=fence, budgets=self._budgets)
+        self._reader = LocalCommittedReader(self._root, fence=fence, budgets=self._budgets)
         self._spill.mkdir(parents=True, exist_ok=True)
         ensure_path_within_cap(
             self._spill,
@@ -62,9 +62,9 @@ class DuckDBAnalytics:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _validate_all_rows(self, dataset: str) -> int:
-        """Validate every committed row's seal before any aggregate."""
-        paths = self._publisher.verified_paths(dataset=dataset)
+    def _authorized_snapshot(self, dataset: str) -> tuple[tuple[Path, ...], int]:
+        """One authorized immutable snapshot for the whole query."""
+        paths = tuple(self._reader.verified_paths(dataset=dataset))
         total = 0
         for path in paths:
             meta = pq.ParquetFile(path).metadata
@@ -80,17 +80,34 @@ class DuckDBAnalytics:
                     provenance,
                     trust_token=None if token is None else str(token),
                     payload=seal_material(record),
+                    session_date=record.session_date,
+                    dataset=dataset,
+                    feed=feed_for_record(record),
                 )
+                self._fence.require_frame_bindings(record)
+                self._fence.allow_persist(
+                    provenance,
+                    Sink.DERIVED,
+                    trust_token=None if token is None else str(token),
+                    payload=seal_material(record),
+                    session_date=record.session_date,
+                    dataset=dataset,
+                    feed=feed_for_record(record),
+                )
+        return paths, total
+
+    def _validate_all_rows(self, dataset: str) -> int:
+        """Validate every committed row's seal before any aggregate."""
+        _paths, total = self._authorized_snapshot(dataset)
         return total
 
     def count_committed_rows(self, dataset: str) -> int:
         return self._validate_all_rows(dataset)
 
     def available_ns_bounds(self, dataset: str) -> tuple[int, int] | None:
-        total = self._validate_all_rows(dataset)
+        paths, total = self._authorized_snapshot(dataset)
         if total == 0:
             return None
-        paths = self._publisher.verified_paths(dataset=dataset)
         files = ", ".join(f"'{path.as_posix()}'" for path in paths)
         row = self._conn.execute(
             f"""

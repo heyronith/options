@@ -74,6 +74,31 @@ class ManifestStore:
                 return entry
         return None
 
+    def replace(self, manifest: CommitManifest) -> None:
+        """Atomically replace the committed manifest snapshot."""
+        with hold_writer(self._root):
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(manifest.to_dict(), sort_keys=True, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".manifest.",
+                suffix=".tmp",
+                dir=str(self._path.parent),
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self._path)
+                dir_fd = os.open(str(self._path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+
     def publish(self, manifest: CommitManifest) -> None:
         """Atomically publish a full manifest snapshot (idempotent by content hash/key)."""
         with hold_writer(self._root):

@@ -28,12 +28,20 @@ from optionsbeta.storage.records import (
     StoredUnderlyingQuote,
     decimal_to_str,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink, feed_for_record
+from optionsbeta.storage.root_lock import (
+    OwnershipError,
+    RootLock,
+    acquire_root_ownership,
+    release_root_ownership,
+)
 from optionsbeta.storage.schemas_arrow import (
     CANDLE_SCHEMA,
     DECISION_FRAME_SCHEMA,
     OPTION_SCHEMA,
+    OPTION_SCHEMA_V2,
     UNDERLYING_SCHEMA,
+    expected_schema_for,
     schemas_types_equal,
 )
 from optionsbeta.storage.seal_material import seal_material
@@ -128,9 +136,26 @@ def _option_table(records: Sequence[StoredOptionQuote]) -> pa.Table:
         "settlement_type": [r.settlement_type for r in records],
         "terms_effective_ns": [r.terms_effective_ns for r in records],
     }
+    schema_version = records[0].schema_version
+    schema = OPTION_SCHEMA_V2 if schema_version >= 2 else OPTION_SCHEMA
+    if schema_version >= 2:
+        extras.update(
+            {
+                "implied_volatility": [decimal_to_str(r.implied_volatility) for r in records],
+                "delta": [decimal_to_str(r.delta) for r in records],
+                "gamma": [decimal_to_str(r.gamma) for r in records],
+                "theta": [decimal_to_str(r.theta) for r in records],
+                "vega": [decimal_to_str(r.vega) for r in records],
+                "rho": [decimal_to_str(r.rho) for r in records],
+                "volume": [decimal_to_str(r.volume) for r in records],
+                "open_interest": [_i64(r.open_interest) for r in records],
+                "last": [decimal_to_str(r.last) for r in records],
+                "last_trade_ns": [_i64(r.last_trade_ns) for r in records],
+            }
+        )
     combined = {name: base.column(name).to_pylist() for name in base.schema.names}
     combined.update(extras)
-    return pa.Table.from_pydict(combined, schema=OPTION_SCHEMA)
+    return pa.Table.from_pydict(combined, schema=schema)
 
 
 def _candle_table(records: Sequence[StoredCandle]) -> pa.Table:
@@ -211,12 +236,44 @@ class LocalParquetPublisher:
         self._root = Path(root)
         self._fence = fence
         self._budgets = budgets or StorageBudgets()
-        self._manifests = ManifestStore(self._root)
-        self._root.mkdir(parents=True, exist_ok=True)
-        # Manifests are authoritative; rebuild identity from committed parts on every open.
+        self._closed = False
+        # Exclusive OS lock before dataset/manifest/identity mutation.
+        self._ownership: RootLock = acquire_root_ownership(self._root)
+        try:
+            self._fence.catalog.bind_owner(self._root)
+            self._manifests = ManifestStore(self._root)
+            # Manifests are authoritative; rebuild identity from committed parts on every open.
+            with hold_writer(self._root):
+                from optionsbeta.storage.retention import recover_retention_tombstone
+
+                recover_retention_tombstone(self)
+                self._identity_index = self._rebuild_identity_index()
+                self._identity_dirty = False
+                if self._fence.catalog.seal_count or self._fence.catalog._dirty:
+                    self._fence.catalog.flush()
+        except Exception:
+            try:
+                self._fence.catalog.unbind_owner()
+            finally:
+                release_root_ownership(self._ownership)
+            raise
+
+    def close(self) -> None:
+        """Release exclusive ownership. The lock file is not unlinked."""
         with hold_writer(self._root):
-            self._identity_index = self._rebuild_identity_index()
-            self._identity_dirty = False
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._fence.catalog.flush()
+            except Exception:
+                pass
+            self._fence.catalog.unbind_owner()
+            release_root_ownership(self._ownership)
+
+    def _require_open(self) -> None:
+        if self._closed or not self._ownership.held:
+            raise OwnershipError("writer is closed or no longer owns the storage root")
 
     @property
     def root(self) -> Path:
@@ -257,14 +314,32 @@ class LocalParquetPublisher:
             "decision_frames": _row_to_decision_frame,
         }
         for dataset, builder in builders.items():
-            for path in self._verified_paths_locked(dataset=dataset):
+            for path in self._verified_paths_locked(dataset=dataset, skip_expired_real=True):
                 for row in pq.ParquetFile(path).read().to_pylist():
                     record = builder(row)
+                    try:
+                        self._fence.allow_read(
+                            record.provenance,
+                            trust_token=record.trust_token,
+                            payload=seal_material(record),
+                            session_date=record.session_date,
+                            dataset=record.dataset,
+                            feed=feed_for_record(record),
+                        )
+                        self._fence.require_frame_bindings(record)
+                    except RightsDenied as exc:
+                        message = str(exc).lower()
+                        if record.provenance is Provenance.REAL and (
+                            "retention" in message or "expired" in message or "revoked" in message
+                        ):
+                            continue
+                        raise
                     index[self._identity_key(row_identity(record))] = row_content_digest(record)
         return index
 
     def cleanup_orphans(self) -> int:
         """Remove temp/partial parts not listed in the committed manifest."""
+        self._require_open()
         with hold_writer(self._root):
             return self._cleanup_orphans_locked()
 
@@ -295,6 +370,7 @@ class LocalParquetPublisher:
 
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
         with hold_writer(self._root):
+            self._require_open()
             return self._publish_locked(records)
 
     def _publish_locked(self, records: Sequence[StoredRecord]) -> ManifestEntry:
@@ -311,9 +387,10 @@ class LocalParquetPublisher:
             or item.run_id != run_id
             or item.schema_version != schema_version
             or item.producer_version != records[0].producer_version
+            or item.provenance != records[0].provenance
             for item in records
         ):
-            raise ValueError("inconsistent dataset/session/run/version in batch")
+            raise ValueError("inconsistent dataset/session/run/version/provenance in batch")
 
         seen_seq: set[tuple[str, int]] = set()
         new_records: list[StoredRecord] = []
@@ -323,12 +400,17 @@ class LocalParquetPublisher:
                 raise ValueError(f"conflicting sequence reuse in batch: {key}")
             seen_seq.add(key)
             material = seal_material(item)
+            feed = feed_for_record(item)
             self._fence.allow_persist(
                 item.provenance,
                 Sink.PARQUET,
                 trust_token=item.trust_token,
                 payload=material,
+                session_date=item.session_date,
+                dataset=item.dataset,
+                feed=feed,
             )
+            self._fence.require_frame_bindings(item)
             identity = row_identity(item)
             digest = row_content_digest(item)
             prior = self._identity_index.get(self._identity_key(identity))
@@ -395,7 +477,7 @@ class LocalParquetPublisher:
         elif isinstance(records[0], StoredOptionQuote):
             assert all(isinstance(item, StoredOptionQuote) for item in records)
             table = _option_table(records)  # type: ignore[arg-type]
-            expected_schema = OPTION_SCHEMA
+            expected_schema = OPTION_SCHEMA_V2 if int(schema_version) >= 2 else OPTION_SCHEMA
         else:
             assert all(isinstance(item, StoredUnderlyingQuote) for item in records)
             table = _underlying_table(records)  # type: ignore[arg-type]
@@ -451,10 +533,13 @@ class LocalParquetPublisher:
             content_hash=content_hash,
         )
         self._fence.allow_persist(
-            Provenance.TRUSTED_SYNTHETIC,
+            records[0].provenance,
             Sink.MANIFEST,
             trust_token=records[0].trust_token,
             payload=seal_material(records[0]),
+            session_date=records[0].session_date,
+            dataset=records[0].dataset,
+            feed=feed_for_record(records[0]),
         )
         if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             final_path.unlink(missing_ok=True)
@@ -497,10 +582,13 @@ class LocalParquetPublisher:
 
     def verified_paths(self, dataset: str | None = None) -> list[Path]:
         """Return committed paths after checksum/schema/path validation."""
+        self._require_open()
         with hold_writer(self._root):
             return self._verified_paths_locked(dataset)
 
-    def _verified_paths_locked(self, dataset: str | None = None) -> list[Path]:
+    def _verified_paths_locked(
+        self, dataset: str | None = None, *, skip_expired_real: bool = False
+    ) -> list[Path]:
         manifest = self._manifests.load()
         if manifest is None:
             return []
@@ -515,13 +603,46 @@ class LocalParquetPublisher:
             if digest != entry.checksum_sha256:
                 raise ValueError(f"checksum mismatch for {entry.object_key}")
             opened = pq.ParquetFile(path)
-            expected = {
-                "underlying_quotes": UNDERLYING_SCHEMA,
-                "option_quotes": OPTION_SCHEMA,
-                "candles": CANDLE_SCHEMA,
-                "decision_frames": DECISION_FRAME_SCHEMA,
-            }.get(entry.dataset)
+            expected = expected_schema_for(entry.dataset, int(entry.schema_version))
             if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
                 raise ValueError(f"footer schema type mismatch for {entry.object_key}")
+            try:
+                self._authorize_committed_file(entry.dataset, path)
+            except RightsDenied as exc:
+                message = str(exc).lower()
+                if skip_expired_real and (
+                    "retention" in message or "expired" in message or "revoked" in message
+                ):
+                    continue
+                raise
             out.append(path)
         return out
+
+    def _authorize_committed_file(self, dataset: str, path: Path) -> None:
+        from optionsbeta.storage.replay_loader import (
+            _row_to_candle,
+            _row_to_decision_frame,
+            _row_to_option,
+            _row_to_underlying,
+        )
+
+        builders = {
+            "underlying_quotes": _row_to_underlying,
+            "option_quotes": _row_to_option,
+            "candles": _row_to_candle,
+            "decision_frames": _row_to_decision_frame,
+        }
+        builder = builders.get(dataset)
+        if builder is None:
+            return
+        for row in pq.ParquetFile(path).read().to_pylist():
+            record = builder(row)
+            self._fence.allow_read(
+                record.provenance,
+                trust_token=record.trust_token,
+                payload=seal_material(record),
+                session_date=record.session_date,
+                dataset=record.dataset,
+                feed=feed_for_record(record),
+            )
+            self._fence.require_frame_bindings(record)

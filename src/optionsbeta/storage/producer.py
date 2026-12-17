@@ -29,7 +29,7 @@ class TrustedSyntheticProducer:
     def __init__(self, fence: RightsFence) -> None:
         self._fence = fence
 
-    def _seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = True) -> str:
+    def _seal_and_register(self, payload: Mapping[str, object], *, persist_catalog: bool = False) -> str:
         provenance = payload.get("provenance")
         if provenance != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied("seal_and_register only accepts trusted_synthetic provenance")
@@ -160,24 +160,47 @@ class TrustedSyntheticProducer:
         observation_kind: ObservationKind = ObservationKind.SOURCE_CHANGE,
         mono_delta_ns: int | None = 0,
         gap_id: str | None = None,
+        bid: str = "1.00",
+        ask: str = "1.10",
+        bid_size: int = 5,
+        ask_size: int = 5,
+        source_ns: int | None = None,
+        request_ns: int | None = None,
+        receipt_ns: int | None = None,
+        cutoff_ns: int | None = None,
+        right: str = "CALL",
+        strike: str = "100",
+        expiration_ns: int | None = None,
+        session_date: str = "2026-12-15",
+        implied_volatility: str | None = None,
+        delta: str | None = None,
+        gamma: str | None = None,
+        theta: str | None = None,
+        vega: str | None = None,
+        rho: str | None = None,
     ) -> StoredOptionQuote:
-        receipt = available_ns - 10
-        request = receipt - 5
-        source = available_ns - 50
+        receipt = receipt_ns if receipt_ns is not None else available_ns - 10
+        request = request_ns if request_ns is not None else receipt - 5
+        source = source_ns if source_ns is not None else available_ns - 50
+        cutoff = cutoff_ns if cutoff_ns is not None else available_ns
+        expiry = expiration_ns if expiration_ns is not None else max(source + 86_400_000_000_000, 1_800_000_000_000_000_000)
+        schema_version = 2 if any(
+            item is not None for item in (implied_volatility, delta, gamma, theta, vega, rho)
+        ) else 1
         material = _base_payload(
-            schema_version=1,
+            schema_version=schema_version,
             producer_version=PRODUCER_VERSION,
             dataset="option_quotes",
             run_id=run_id,
             clock_domain_id=clock_domain_id,
             sequence=sequence,
-            session_date="2026-12-15",
+            session_date=session_date,
             symbol=symbol,
             instrument_id=symbol,
             underlying=underlying,
-            right="CALL",
-            strike="100",
-            expiration_ns=max(source + 86_400_000_000_000, 1_800_000_000_000_000_000),
+            right=right,
+            strike=strike,
+            expiration_ns=expiry,
             contract_multiplier=100,
             exercise_style="AMERICAN",
             settlement_type="PHYSICAL",
@@ -186,33 +209,49 @@ class TrustedSyntheticProducer:
             request_ns=request,
             receipt_ns=receipt,
             available_ns=available_ns,
-            cutoff_ns=available_ns,
+            cutoff_ns=cutoff,
             provider_as_of_ns=None,
             stream_generation=1,
             state_generation=1,
             polling_revision=0,
-            bid="1.00",
-            ask="1.10",
-            bid_size=5,
-            ask_size=5,
+            bid=bid,
+            ask=ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
             observation_kind=observation_kind.value,
             provenance=Provenance.TRUSTED_SYNTHETIC.value,
             mono_delta_ns=mono_delta_ns,
             gap_id=gap_id,
         )
+        if schema_version >= 2:
+            material.update(
+                {
+                    "implied_volatility": implied_volatility,
+                    "delta": delta,
+                    "gamma": gamma,
+                    "theta": theta,
+                    "vega": vega,
+                    "rho": rho,
+                    "volume": None,
+                    "open_interest": None,
+                    "last": None,
+                    "last_trade_ns": None,
+                }
+            )
         seal = self._seal_and_register(material)
         return StoredOptionQuote(
+            schema_version=schema_version,
             producer_version=PRODUCER_VERSION,
             run_id=run_id,
             clock_domain_id=clock_domain_id,
             sequence=sequence,
-            session_date="2026-12-15",
+            session_date=session_date,
             symbol=symbol,
             instrument_id=symbol,
             underlying=underlying,
-            right="CALL",
-            strike="100",
-            expiration_ns=max(source + 86_400_000_000_000, 1_800_000_000_000_000_000),
+            right=right,
+            strike=strike,
+            expiration_ns=expiry,
             contract_multiplier=100,
             exercise_style="AMERICAN",
             settlement_type="PHYSICAL",
@@ -221,20 +260,26 @@ class TrustedSyntheticProducer:
             request_ns=request,
             receipt_ns=receipt,
             available_ns=available_ns,
-            cutoff_ns=available_ns,
+            cutoff_ns=cutoff,
             provider_as_of_ns=None,
             stream_generation=1,
             state_generation=1,
             polling_revision=0,
-            bid="1.00",
-            ask="1.10",
-            bid_size=5,
-            ask_size=5,
+            bid=bid,
+            ask=ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
             observation_kind=observation_kind,
             provenance=Provenance.TRUSTED_SYNTHETIC,
             trust_token=seal,
             mono_delta_ns=mono_delta_ns,
             gap_id=gap_id,
+            implied_volatility=implied_volatility,
+            delta=delta,
+            gamma=gamma,
+            theta=theta,
+            vega=vega,
+            rho=rho,
         )
 
     def candle(
@@ -424,8 +469,8 @@ def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
             attempted_so_far=int(material.get("attempted_so_far", 0)),
             run_closed=bool(material.get("run_closed", False)),
             observation_kind=ObservationKind.DECISION_FRAME,
-            provenance=Provenance.TRUSTED_SYNTHETIC,
-            trust_token=seal,
+            provenance=Provenance(str(material.get("provenance", Provenance.TRUSTED_SYNTHETIC.value))),
+            trust_token=seal if material.get("provenance") != Provenance.REAL.value else None,
         )
     if dataset == "candles":
         return StoredCandle(
@@ -452,8 +497,8 @@ def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
             cutoff_ns=int(material["cutoff_ns"]),
             provider_as_of_ns=material.get("provider_as_of_ns"),
             observation_kind=ObservationKind(str(material["observation_kind"])),
-            provenance=Provenance.TRUSTED_SYNTHETIC,
-            trust_token=seal,
+            provenance=Provenance(str(material.get("provenance", Provenance.TRUSTED_SYNTHETIC.value))),
+            trust_token=seal if material.get("provenance") != Provenance.REAL.value else None,
             gap_id=material.get("gap_id"),
         )
     if dataset == "option_quotes":
@@ -489,10 +534,16 @@ def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
             bid_size=material.get("bid_size"),
             ask_size=material.get("ask_size"),
             observation_kind=ObservationKind(str(material["observation_kind"])),
-            provenance=Provenance.TRUSTED_SYNTHETIC,
-            trust_token=seal,
+            provenance=Provenance(str(material.get("provenance", Provenance.TRUSTED_SYNTHETIC.value))),
+            trust_token=seal if material.get("provenance") != Provenance.REAL.value else None,
             mono_delta_ns=material.get("mono_delta_ns"),
             gap_id=material.get("gap_id"),
+            implied_volatility=material.get("implied_volatility") if int(material["schema_version"]) >= 2 else None,
+            delta=material.get("delta") if int(material["schema_version"]) >= 2 else None,
+            gamma=material.get("gamma") if int(material["schema_version"]) >= 2 else None,
+            theta=material.get("theta") if int(material["schema_version"]) >= 2 else None,
+            vega=material.get("vega") if int(material["schema_version"]) >= 2 else None,
+            rho=material.get("rho") if int(material["schema_version"]) >= 2 else None,
         )
     return StoredUnderlyingQuote(
         schema_version=int(material["schema_version"]),
@@ -518,8 +569,8 @@ def _record_from_material(material: dict[str, Any], seal: str) -> StoredRecord:
         bid_size=material.get("bid_size"),
         ask_size=material.get("ask_size"),
         observation_kind=ObservationKind(str(material["observation_kind"])),
-        provenance=Provenance.TRUSTED_SYNTHETIC,
-        trust_token=seal,
-        mono_delta_ns=material.get("mono_delta_ns"),
-        gap_id=material.get("gap_id"),
-    )
+            provenance=Provenance(str(material.get("provenance", Provenance.TRUSTED_SYNTHETIC.value))),
+            trust_token=seal if material.get("provenance") != Provenance.REAL.value else None,
+            mono_delta_ns=material.get("mono_delta_ns"),
+            gap_id=material.get("gap_id"),
+        )

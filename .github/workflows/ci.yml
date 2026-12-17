@@ -51,6 +51,10 @@ jobs:
           assert config.risk.max_daily_loss_pct <= Decimal("5")
           assert config.storage.enabled is False
           assert config.storage.allow_real_market_persistence is False
+          assert config.storage.rights_evidence_path == ""
+          assert config.storage.collection.enabled is False
+          assert config.storage.collection.sink == "local_parquet"
+          assert config.storage.collection.session_max_seconds == 0
           assert config.storage.r2.enabled is False
           assert config.forecasting.enabled is False
           assert config.forecasting.kronos_model == "Kronos-mini"

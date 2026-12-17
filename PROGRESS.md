@@ -1,5 +1,193 @@
 # Project progress
 
+## December 16, 2026 — remaining causal PR #19 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD review:
+
+- PR #19 targeted HOLD on exact head `ed9d85f3fe890fbce394a5233c359b2faf71da0f` ([comment 7793026985](https://github.com/heyronith/options/pull/19#issuecomment-7793026985))
+
+### Workstream A remaining causal HOLD corrections
+
+Regression tests in `tests/test_hold_pr19_causal.py` were written first and failed on `ed9d85f`. Production corrections:
+
+- Fixture-unlocked nonsynthetic runtime observations traverse the same `RuntimeAnalyticsBridge` → `PendingCapture.from_runtime_bridge` → schema-v2 adapter used by later gated collection. Collection stays off. Authorized REAL runtime origin persists `REAL`, not a synthetic relabel. Synthetic sessions remain `SYNTHETIC`.
+- Gap journals are run-scoped (`journal/capture_gaps.{run_id}.jsonl`), append-only, per-row REAL authorized, ownership-rechecked inside the writer lock, bounded, and preserved across restart. Watermarks stay non-market.
+- Retention selects expired REAL derived journals and staging independently of doomed parquet, including expired-not-only-revoked evidence. Tombstones use atomic replace and directory fsync. Object and side paths go through `_safe_join`. Recovery rechecks ownership inside the lock.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. This record is not independent review.
+
+Author validation on the Workstream A branch after the causal HOLD correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q tests/test_hold_pr19.py tests/test_hold_pr19_remaining.py tests/test_hold_pr19_causal.py tests/test_workstream_a.py tests/test_storage_runtime_integration.py tests/test_decision_frame_replay.py tests/test_review_regressions.py tests/test_parquet_writer.py tests/test_replay_from_parquet.py tests/test_rights_fence.py
+# 81 passed
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
+## December 16, 2026 — remaining PR #19 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. Prioritize actual production integration over additional standalone helpers. Do not reopen accepted models, pricing algorithms, strategy policy, or architectural decisions. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD review:
+
+- PR #19 targeted HOLD on exact head `e773b3ab4ea9b5c778b9ad20e7e590341bd6997d`
+
+### Workstream A remaining HOLD corrections
+
+Regression tests in `tests/test_hold_pr19_remaining.py` were written first and failed on `e773b3a`. Production corrections:
+
+- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark and keeps dropped-row provenance. REAL gap journals bind dataset/feed before persist.
+- `publish_measure` updates capture stats from the AnalyticsTap/runtime path and records stored frame arrival refs, including observed IV/Greeks when present.
+- Authorized REAL fixture pending captures persist as REAL and are not relabeled synthetic.
+- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads. Derived REAL journals and staging leftovers are included in the tombstone commit.
+- DuckDB bounds use one authorized snapshot. Unknown retention/derived/revocation keys and flags deny. Identity rebuild uses `feed_for_record`. Decision frames bind referenced products and feeds.
+
+G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off. Phase 7 is not started.
+
+Author validation after remaining HOLD correction on the Workstream A branch:
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 339 passed, 11 skipped
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
+## December 16, 2026 — PR #19/#20 HOLD corrections submitted for re-review
+
+**Owner instruction:** independent engineering HOLD reviews are posted on PRs #19 and #20. Address all documented blockers in parallel. Implement actual production components, not disconnected helpers. Demonstrate cumulative integration from market observations through forecasting, pricing, opportunity scoring, causal fills and replay. Add regression tests reproducing each identified defect before correcting it. Do not reopen accepted Kronos, Chronos-2 or CRR algorithms. Avoid unnecessary scope expansion. Submit corrected exact heads for independent review. Phase 7 remains gated on Phase 6 engineering ACCEPT and ownership integration. Preserve all existing safety constraints and the December 17 engineering target.
+
+HOLD reviews:
+
+- PR #19 independent HOLD on exact head `f62df26ca42a4f5ee6cc34e6f8f7a79b11425719`
+- PR #20 independent HOLD on exact head `b4301453ab15ca9446bf5d1b47f2c958e58ac438`
+
+### Workstream A HOLD corrections
+
+Regression tests in `tests/test_hold_pr19.py` were written first and failed on the HOLD head. Production corrections:
+
+- Typed G1 clauses: allowlisted products/feeds/source/sinks, exact `fail_closed`, typed `derived_use` and `revocation`, mandatory expected scope
+- Retention independent of evidence `until_revoked`; unknown/negative/contradictory windows deny
+- REAL sinks limited to parquet/manifest/read/derived/spill/staging; LOG/SQLITE/TEMP deny REAL
+- Per-record dataset/product/feed binding; OPRA-only evidence cannot persist equity underlyings
+- Readers, identity rebuild, DuckDB aggregates, and replay authorize before exposure; DuckDB requires DERIVED
+- `cleanup_expired_real` deletes expired REAL partitions and rewrites the manifest
+- Catalog persist/flush requires live root ownership; factory catalog identity includes root lifetime and reload
+- `close`/`publish` serialize under `hold_writer`; constructor failure releases the lock
+- `ProductionCapture` is the fixture-driven AnalyticsTap path with bounded drop/gap logging; `FixtureCollector` drives that same path; collection remains disabled
+
+G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off.
+
+### Phase 6 HOLD corrections
+
+Regression tests in `tests/test_hold_pr20.py` were written first and failed on the HOLD head. Production corrections:
+
+- `score_bound_research` binds Phase 4/5 request, forecast batch, pricing batch, observed IV, clock, and book identity; fixture fees cannot enter `research_mode="real"`
+- Remaining daily-loss budget constrains `research_quantity`
+- Causal fills: no future `available_ns`, same clock domain, observational age, stream lag, side-specific liquidity, residual/idempotent intents, no fill after `valid_until`
+- Entry expires at `valid_until`; exits validate book identity/freshness; session exits use headroom
+- Exact replay uses recorded `arrival_refs` and reconstructs books; `run_research_cycle` scores/fills/replays the production path
+- `ResearchOutcomeJournal` durably records unresolved outcomes under writer ownership
+- Walk-forward uses frozen eval config, time-overlap purge, fixture cost-aware metrics, and treats one session as insufficient
+
+Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started.
+
+Author validation after HOLD correction:
+
+```text
+uv lock --check --python 3.12.13
+# Workstream A branch: 327 passed, 11 skipped
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Combined A+6 working tree before split: 355 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Combined A+6 working tree: 364 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
+## December 16, 2026 — PR #18 merged; Workstream A and Phase 6 engineering submitted
+
+**Owner instruction:** merge independently accepted PR #18 at exact head `9c4d56897dc384f2e518ec1e5cfc550126511c67`; close superseded PRs #14–#17 unmerged; adopt `research_paper_v1` as the initial unpromoted paper-trading policy; implement Workstream A and Phase 6 in parallel; Phase 7 only after Phase 6 engineering ACCEPT and ownership integration; Phase 8 only after Phase 7 engineering ACCEPT. Remaining engineering phases are authorized subject to independent acceptance. Preserve independent review, risk limits, resource constraints, and activation gates. December 17 remains the architecture target. No real orders, unauthorized expenditure, or real-data persistence before activation gates. Submit each completed engineering workstream for independent review.
+
+Merge verification:
+
+- Independent plan ACCEPT: [PR #18 comment 7791479406](https://github.com/heyronith/options/pull/18#issuecomment-7791479406)
+- Merge used `gh pr merge 18 --merge --match-head-commit 9c4d56897dc384f2e518ec1e5cfc550126511c67`
+- Local/remote `main` after merge: `a4e76e455c1fce3dc1c8e3a8c27149f9393a41ec` with parents `994f0218a626702e700186e490248a98d8e65a45` and `9c4d56897dc384f2e518ec1e5cfc550126511c67`
+- PRs #14–#17 closed unmerged
+
+`research_paper_v1` is adopted as the frozen unpromoted research/paper policy. It is not a validated ranking and is not real money.
+
+### Workstream A engineering (fixtures / default-deny)
+
+Implemented on `phase-03e-3f-real` from merged `main`:
+
+- G1 evidence parser fail-closed on missing marker/fields, expiry, overdue review, revocation, and scope mismatch
+- REAL unlock only with complete evidence plus in-process `allow_real_market_persistence`; committed YAML stays false and `rights_evidence_path` stays empty
+- Incomplete/fake marker files still deny REAL (`test_fake_g1_marker_cannot_unlock_real`)
+- Synthetic trusted paths remain independent of G1
+- OS exclusive root lock before dataset/manifest mutation; lock held until explicit close or process exit; lock file is never unlinked
+- Second in-process constructor and cross-process holder fail closed
+- In-process singleton catalog per resolved catalog path
+- DuckDB and replay readers use `LocalCommittedReader` and do not construct a second writer
+- Schema v2 nullable IV/Greeks/volume/OI/last/last-trade time; schema v1 remains replayable; v1 seals unchanged
+- Fixture collector captures arrivals, frames, membership, missingness, and gaps; collection.enabled remains false
+- Retention/revocation enforced on REAL reads and writes, including derived sinks; unknown retention denies
+- Defaults: storage/real persistence/collection/R2/orders/live off
+
+This submission is not independent engineering ACCEPT. G1 evidence is unrecorded. No collection session, real persistence activation, R2, or orders.
+
+### Phase 6 engineering (fixtures, causal fills, frozen policy)
+
+Implemented stacked on Workstream A ownership:
+
+- `research_paper_v1` frozen rule: both Chronos and CRR marks must clear ask plus verified fees; disagreement above contemporaneous spread abstains; tie-break shortest horizon, then spread, then `instrument_id`
+- PR #18 clarifications encoded: total round-trip fee for actual research quantity via `multiplier * quantity`; all-in reserve; exit attempts scheduled before session/contract decision end with latency/timeout headroom; TIME/SESSION/RISK/EMERGENCY exits independent of new forecast batches; no fill after timeout/cancel or lost eligibility; unresolved exits persisted; source-change liquidity identity
+- `conservative_limit_v1` LIMIT fills from post-arrival books only; displayed size consumed once; reobservation of unchanged BBO+`quote_time` does not replenish
+- `ranking_score` and probabilities remain unset
+- Exact replay rejects missing sequences and lookahead
+- Walk-forward harness and insufficient-real-data report; [docs/FORWARD_EVAL_PROTOCOL_V1.md](docs/FORWARD_EVAL_PROTOCOL_V1.md) frozen before any sample
+- `strategy.enabled` remains false in committed YAML
+
+Phase 7/8 are not started. No paper-loop activation, orders, or promotion claim.
+
+Author validation commands:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+```
+
+Observed so far:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Workstream A: 314 passed, 11 skipped
+# Phase 6 working tree: 329 passed, 11 skipped (9 weighted + 2 live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off
+```
+
+```text
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Combined A+6 working tree weighted: 338 passed, 2 skipped (live R2)
+```
+
 ## December 16, 2026 — consolidated remaining-architecture plan revision submitted
 
 **Owner instruction:** independent reviews are posted on PRs #14–#17. Workstream A and Phase 7 plans are accepted subject to binding requirements. Phases 6 and 8 require targeted revisions. Define an explicit versioned research strategy that can paper trade before profitability is established. Separate production engineering acceptance from empirical strategy validation. Correct conservative fill semantics. Eliminate circular dependencies among engineering acceptance, collection authorization, and forward testing. Consolidate overlapping plan PRs into one documentation head. Do not reopen accepted forecasting or pricing algorithms. Preserve the December 17 engineering target and all safeguards.

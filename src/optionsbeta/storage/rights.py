@@ -16,7 +16,10 @@ import tempfile
 import threading
 from enum import StrEnum
 from pathlib import Path
+from datetime import datetime
 from typing import Mapping
+
+from optionsbeta.storage.root_lock import OwnershipError
 
 
 class Provenance(StrEnum):
@@ -77,7 +80,29 @@ class SyntheticCatalog:
         self._seal_view: frozenset[str] = frozenset()
         self._dirty = False
         self._persist_lock = threading.RLock()
+        self._owner_root: Path | None = None
         self._load()
+
+    def bind_owner(self, root: Path) -> None:
+        self._owner_root = Path(root).resolve()
+
+    def unbind_owner(self) -> None:
+        self._owner_root = None
+
+    def reload(self) -> None:
+        with self._persist_lock:
+            self._seals = set()
+            self._seal_view = frozenset()
+            self._dirty = False
+            self._load()
+
+    def _require_owner(self) -> None:
+        if self._owner_root is None:
+            raise OwnershipError("catalog writes require the storage-root owner")
+        from optionsbeta.storage.root_lock import owner_holds
+
+        if not owner_holds(self._owner_root):
+            raise OwnershipError("catalog writes require a live exclusive root lock")
 
     @property
     def path(self) -> Path:
@@ -113,6 +138,8 @@ class SyntheticCatalog:
         if not seal.startswith("seal:sha256:") or len(seal) != 12 + 64:
             raise ValueError("invalid content seal")
         with self._persist_lock:
+            if persist:
+                self._require_owner()
             if seal in self._seals:
                 return
             if len(self._seals) >= self._max_seals:
@@ -125,6 +152,7 @@ class SyntheticCatalog:
 
     def flush(self) -> None:
         with self._persist_lock:
+            self._require_owner()
             if not self._dirty and self._path.exists():
                 return
             self._persist_locked()
@@ -168,12 +196,81 @@ class SyntheticCatalog:
                 os.unlink(tmp_name)
 
 
-class RightsFence:
-    """Reject real/unknown at every public sink and reader boundary.
+_REAL_SINKS = frozenset(
+    {
+        Sink.PARQUET,
+        Sink.MANIFEST,
+        Sink.READ,
+        Sink.DERIVED,
+        Sink.DUCKDB_SPILL,
+        Sink.STAGING,
+    }
+)
 
-    ``allow_real_market_persistence`` and evidence paths are accepted for config
-    compatibility but **cannot unlock real writes until 3E** (G1 evidence recorded,
-    independently reviewed, and owner-accepted). 3A–3D synthetic foundation is complete.
+_DATASET_PRODUCT = {
+    "option_quotes": "OPRA Real-Time Non-Display",
+    "underlying_quotes": "Nasdaq Basic Non-Display",
+    "candles": "Nasdaq Basic Non-Display",
+    "decision_frames": "OPRA Real-Time Non-Display",
+}
+
+
+def feed_for_record(item: object) -> str:
+    dataset = str(getattr(item, "dataset", ""))
+    if dataset == "candles":
+        return "underlying M1 candles"
+    if getattr(item, "request_ns", None) is not None:
+        return "OpenAPI REST"
+    return "OpenAPI stream"
+
+
+def frame_referenced_entitlements(record: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Bind decision frames to every referenced product and feed."""
+    import json
+
+    products = {"OPRA Real-Time Non-Display"}
+    feeds = {feed_for_record(record)}
+    admitted_raw = str(getattr(record, "admitted_json", "[]"))
+    expected_raw = str(getattr(record, "expected_json", "[]"))
+    candles_raw = str(getattr(record, "candle_refs_json", "[]"))
+    try:
+        admitted = json.loads(admitted_raw)
+        expected = json.loads(expected_raw)
+        candles = json.loads(candles_raw)
+    except json.JSONDecodeError as exc:
+        raise RightsDenied("decision frame membership is malformed") from exc
+    referenced_underlyings = False
+    if isinstance(admitted, list):
+        for item in admitted:
+            if isinstance(item, dict) and item.get("underlying_symbol"):
+                referenced_underlyings = True
+            if isinstance(item, str) and not str(item).endswith("OPT") and item not in {"__frame__"}:
+                # Instrument ids alone are insufficient to drop equity binding when
+                # candle or underlying refs are also present.
+                pass
+    if isinstance(expected, list):
+        for item in expected:
+            if isinstance(item, dict) and (item.get("underlying_symbol") or item.get("dataset") == "underlying_quotes"):
+                referenced_underlyings = True
+            if isinstance(item, str) and item.isalpha():
+                referenced_underlyings = True
+    if isinstance(candles, list) and candles:
+        referenced_underlyings = True
+        feeds.add("underlying M1 candles")
+        products.add("Nasdaq Basic Non-Display")
+    if referenced_underlyings:
+        products.add("Nasdaq Basic Non-Display")
+        feeds.add("OpenAPI REST")
+        feeds.add("OpenAPI stream")
+    return tuple(sorted(products)), tuple(sorted(feeds))
+
+
+class RightsFence:
+    """Reject real/unknown unless complete G1 evidence and in-process unlock hold.
+
+    Committed YAML keeps ``allow_real_market_persistence`` false. Tests may
+    construct an in-process fence with complete fixture evidence. Incomplete
+    evidence never unlocks REAL. Trusted-synthetic paths remain independent of G1.
 
     Trusted-synthetic acceptance is origin-bound at ``PendingCapture`` construction
     (``CaptureOrigin`` tokens + ``source_authority``) and content-seal verified here.
@@ -186,14 +283,61 @@ class RightsFence:
         catalog: SyntheticCatalog,
         allow_real_market_persistence: bool = False,
         rights_evidence_path: str | Path | None = None,
+        now_utc: datetime | None = None,
+        expected_scope: str | None = None,
     ) -> None:
         self._catalog = catalog
-        self._allow_real_ignored = allow_real_market_persistence
-        self._evidence_ignored = rights_evidence_path
+        self._allow_real = allow_real_market_persistence
+        self._evidence_path = rights_evidence_path
+        self._now_utc = now_utc
+        self._expected_scope = expected_scope
 
     @property
     def catalog(self) -> SyntheticCatalog:
         return self._catalog
+
+    def _require_real(
+        self,
+        sink: Sink,
+        *,
+        session_date: str | None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
+    ) -> None:
+        from optionsbeta.storage.evidence import parse_rights_evidence
+        from optionsbeta.storage.retention import enforce_retention
+
+        if not self._allow_real:
+            raise RightsDenied(
+                f"real provenance denied for sink={sink.value}; persistence remains locked"
+            )
+        if self._expected_scope is None or not str(self._expected_scope).strip():
+            raise RightsDenied("G1 expected scope is mandatory")
+        if sink not in _REAL_SINKS:
+            raise RightsDenied(f"real provenance denied for sink={sink.value}")
+        evidence = parse_rights_evidence(
+            self._evidence_path,
+            now_utc=self._now_utc,
+            expected_scope=self._expected_scope,
+        )
+        if "local_parquet" not in evidence.sinks:
+            raise RightsDenied("G1 sinks do not authorize local_parquet")
+        if dataset is None or not str(dataset).strip():
+            raise RightsDenied("real access requires dataset entitlement binding")
+        required_product = product or _DATASET_PRODUCT.get(dataset)
+        if required_product is None or required_product not in evidence.products:
+            raise RightsDenied("G1 products do not authorize this dataset")
+        required_feed = feed or "OpenAPI REST"
+        if required_feed not in evidence.feeds:
+            raise RightsDenied("G1 feeds do not authorize this observation")
+        if sink in {Sink.DERIVED, Sink.DUCKDB_SPILL} and not evidence.derived_use_allowed:
+            raise RightsDenied("G1 derived_use does not authorize derived real access")
+        window = enforce_retention(evidence, session_date=session_date, now_utc=self._now_utc)
+        if dataset in {"candles"} and window.kinds == "quotes":
+            raise RightsDenied("G1 retention kinds do not authorize bar persistence")
+        if dataset in {"option_quotes", "underlying_quotes", "decision_frames"} and window.kinds == "bars":
+            raise RightsDenied("G1 retention kinds do not authorize quote persistence")
 
     def allow_persist(
         self,
@@ -202,6 +346,10 @@ class RightsFence:
         *,
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
+        session_date: str | None = None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
     ) -> None:
         if provenance is Provenance.TRUSTED_SYNTHETIC:
             if trust_token is None or not self._catalog.contains(trust_token):
@@ -219,9 +367,14 @@ class RightsFence:
                     )
             return
         if provenance is Provenance.REAL:
-            raise RightsDenied(
-                f"real provenance denied for sink={sink.value}; 3E unlock not implemented"
+            self._require_real(
+                sink,
+                session_date=session_date,
+                dataset=dataset,
+                product=product,
+                feed=feed,
             )
+            return
         raise RightsDenied(f"unknown provenance denied for sink={sink.value}")
 
     def allow_read(
@@ -230,7 +383,40 @@ class RightsFence:
         *,
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
+        session_date: str | None = None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
     ) -> None:
         self.allow_persist(
-            provenance, Sink.READ, trust_token=trust_token, payload=payload
+            provenance,
+            Sink.READ,
+            trust_token=trust_token,
+            payload=payload,
+            session_date=session_date,
+            dataset=dataset,
+            product=product,
+            feed=feed,
         )
+
+    def require_frame_bindings(self, record: object) -> None:
+        provenance = getattr(record, "provenance", None)
+        if provenance is not Provenance.REAL:
+            return
+        if str(getattr(record, "dataset", "")) != "decision_frames":
+            return
+        from optionsbeta.storage.evidence import parse_rights_evidence
+
+        evidence = parse_rights_evidence(
+            self._evidence_path,
+            now_utc=self._now_utc,
+            expected_scope=self._expected_scope,
+        )
+        products, feeds = frame_referenced_entitlements(record)
+        if any(item not in evidence.products for item in products):
+            raise RightsDenied("G1 products do not authorize referenced decision-frame products")
+        if "underlying M1 candles" in feeds and "underlying M1 candles" not in evidence.feeds:
+            raise RightsDenied("G1 feeds do not authorize referenced candle observations")
+        if any(item in feeds for item in ("OpenAPI REST", "OpenAPI stream")):
+            if not any(item in evidence.feeds for item in ("OpenAPI REST", "OpenAPI stream")):
+                raise RightsDenied("G1 feeds do not authorize referenced equity observations")

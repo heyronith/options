@@ -247,7 +247,9 @@ def test_owner_loop_enqueue_does_not_touch_catalog(tmp_path: Path) -> None:
     tap.start_worker()
     tap.close(wait=True)
     assert sum(published) == 1
-    assert len(LocalParquetPublisher(tmp_path / "data", fence=fence).verified_paths()) == 1
+    from optionsbeta.storage.reader import LocalCommittedReader
+
+    assert len(LocalCommittedReader(tmp_path / "data", fence=fence).verified_paths()) == 1
 
 
 def _risk_event(n: int) -> EventEnvelope[OptionQuote]:
@@ -414,7 +416,8 @@ def test_crash_after_manifest_index_rebuilt_on_fresh_publisher(tmp_path: Path) -
     publisher._crash_after_manifest = True
     with pytest.raises(RuntimeError, match="before identity rebuild"):
         publisher.publish(rows)
-    # Fresh process: manifests authoritative; identity rebuilt; exact retry idempotent.
+    publisher.close()
+    # Fresh writer after explicit close: manifests authoritative; identity rebuilt.
     fresh = LocalParquetPublisher(
         tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
     )

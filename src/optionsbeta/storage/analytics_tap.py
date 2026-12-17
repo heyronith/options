@@ -150,6 +150,8 @@ class AnalyticsTap:
                     Sink.STAGING,
                     trust_token=item.trust_token,
                     payload=seal_material(item),
+                    session_date=item.session_date,
+                    dataset=item.dataset,
                 )
             except Exception:
                 with self._lock:
