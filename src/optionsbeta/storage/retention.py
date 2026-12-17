@@ -225,10 +225,19 @@ def cleanup_expired_real(publisher: object, *, now_utc: datetime | None = None) 
         journal_dir = Path(publisher.root) / "journal"  # type: ignore[attr-defined]
         staging_dir = Path(publisher.root) / "staging"  # type: ignore[attr-defined]
         for folder in (journal_dir, staging_dir):
-            if folder.is_dir():
-                for leftover in folder.rglob("*"):
-                    if leftover.is_file() and leftover.name.endswith(".real"):
-                        side_paths.append(leftover.relative_to(publisher.root).as_posix())  # type: ignore[attr-defined]
+            if not folder.is_dir():
+                continue
+            for leftover in folder.rglob("*"):
+                if not leftover.is_file():
+                    continue
+                rel = leftover.relative_to(publisher.root).as_posix()  # type: ignore[attr-defined]
+                if leftover.name.endswith(".real") or folder == staging_dir:
+                    side_paths.append(rel)
+                    continue
+                if leftover.suffix == ".jsonl":
+                    text = leftover.read_text(encoding="utf-8")
+                    if '"provenance": "real"' in text or '"provenance":"real"' in text:
+                        side_paths.append(rel)
         marker = tombstone_path(Path(publisher.root))  # type: ignore[attr-defined]
         marker.parent.mkdir(parents=True, exist_ok=True)
         import json

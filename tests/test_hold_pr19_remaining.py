@@ -178,6 +178,36 @@ def test_authorized_real_pending_is_not_relabeled_synthetic(tmp_path: Path) -> N
     publisher.close()
 
 
+def test_cleanup_removes_expired_real_derived_journals(tmp_path: Path) -> None:
+    evidence = write_evidence(tmp_path / "g1.txt", retention="kinds=quotes;max_days=0")
+    fence = unlocked_fence(tmp_path, evidence)
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    publisher.publish([real_underlying(session_date="2026-12-16")])
+    journal = Path(publisher.root) / "journal" / "research_outcomes.jsonl"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "kind": "candidate",
+                "instrument_id": "AAPL",
+                "provenance": "real",
+                "session_date": "2026-12-16",
+                "dataset": "underlying_quotes",
+                "feed": "OpenAPI REST",
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    removed = cleanup_expired_real(publisher, now_utc=NOW + timedelta(days=1))
+    assert removed >= 1
+    assert not journal.exists()
+    publisher.close()
+
+
 def test_cleanup_commits_tombstone_before_physical_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     evidence = write_evidence(tmp_path / "g1.txt", retention="kinds=quotes;max_days=0")
     fence = unlocked_fence(tmp_path, evidence)

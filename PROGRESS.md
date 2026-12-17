@@ -12,10 +12,10 @@ Remaining HOLD review:
 
 Regression tests in `tests/test_hold_pr19_remaining.py` were written first and failed on `e773b3a`. Production corrections:
 
-- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark.
+- Capture overflow records bounded in-memory gaps on the owner loop; durability, ownership, provenance, and fsync happen on drain/close. Journal is bounded with a loss watermark and keeps dropped-row provenance. REAL gap journals bind dataset/feed before persist.
 - `publish_measure` updates capture stats from the AnalyticsTap/runtime path and records stored frame arrival refs, including observed IV/Greeks when present.
 - Authorized REAL fixture pending captures persist as REAL and are not relabeled synthetic.
-- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads.
+- Retention cleanup writes a tombstone and replaces the manifest before physical deletion; restart recovers the tombstone. Constructor rebuild skips expired REAL rows so purge can run. Expired/revoked evidence may purge without permitting raw reads. Derived REAL journals and staging leftovers are included in the tombstone commit.
 - DuckDB bounds use one authorized snapshot. Unknown retention/derived/revocation keys and flags deny. Identity rebuild uses `feed_for_record`. Decision frames bind referenced products and feeds.
 
 G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off. Phase 7 is not started.
@@ -24,7 +24,7 @@ Author validation after remaining HOLD correction on the Workstream A branch:
 
 ```text
 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 338 passed, 11 skipped
+# 339 passed, 11 skipped
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
 ```
