@@ -484,8 +484,18 @@ def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> 
     assert cycle.decision.kind.value == "RESEARCH_PAPER_CANDIDATE"
     assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED
     assert cycle.exit_fill is not None and cycle.exit_fill.status is FillStatus.FILLED
-    assert cycle.replay_decision is not None
-    assert cycle.replay_decision.kind == cycle.decision.kind
-    assert cycle.replay_net_cost == cycle.net_cost
+    assert cycle.replayed is False
+    assert cycle.replay_decision is None
+    assert cycle.replay_net_cost is None
     publisher.close()
+    recovered = LocalParquetPublisher(
+        tmp_path / "data",
+        fence=make_fence(tmp_path / "catalog.json"),
+        budgets=StorageBudgets(free_space_reserve_bytes=1),
+    )
+    replayed = run_research_cycle(publisher=recovered, replay_only=True)
+    assert replayed.decision == cycle.decision
+    assert replayed.fill == cycle.fill
+    assert replayed.net_cost == cycle.net_cost
+    recovered.close()
     _ = evaluate_research_paper_v1

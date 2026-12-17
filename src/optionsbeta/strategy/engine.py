@@ -13,7 +13,7 @@ from pathlib import Path
 from optionsbeta.config import ForecastingConfig, PricingConfig
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
-from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest
+from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, TargetKind
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.pricing.types import PricingBatch
 from optionsbeta.storage.budgets import StorageBudgets
@@ -22,10 +22,11 @@ from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.producer import TrustedSyntheticProducer
 from optionsbeta.storage.replay_loader import load_committed
 from optionsbeta.storage.records import FrameKind, StoredDecisionFrame, StoredOptionQuote, StoredUnderlyingQuote
+from optionsbeta.storage.rights import Provenance, feed_for_record
 from optionsbeta.storage.writer_authority import hold_writer
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 from optionsbeta.strategy.entry import entry_intent
-from optionsbeta.strategy.exit import exit_intent, independent_exit_reasons
+from optionsbeta.strategy.exit import exit_intent, forecast_exit_reasons, independent_exit_reasons
 from optionsbeta.strategy.fills import LiquidityLedger, simulate_limit_fill
 from optionsbeta.strategy.journal import ResearchOutcomeJournal
 from optionsbeta.strategy.ownership import require_writer_ownership
@@ -44,7 +45,11 @@ from optionsbeta.strategy.types import (
 
 LATENCY_V1_NS = 50_000_000
 TIMEOUT_V1_NS = 5_000_000_000
-_SESSION_NAME = "research_session.json"
+_SESSION_PREFIX = "research_session."
+_SESSION_SUFFIX = ".json"
+_LEGACY_SESSION_NAME = "research_session.json"
+_STARTING_EQUITY = Decimal("100")
+_SAFE_RUN_ID = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +71,10 @@ class ResearchCycleResult:
     baseline_no_change_net: Decimal | None = None
     baseline_drift_net: Decimal | None = None
     forecast_error: Decimal | None = None
+    no_change_mark_error: Decimal | None = None
+    current_iv_mark_error: Decimal | None = None
+    drift_mark_error: Decimal | None = None
+    structural_mark_error: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +85,8 @@ class _QuotePair:
     book: ResearchBook
     under_book: ResearchBook | None
     cutoff_ns: int
+    run_id: str
+    clock_domain_id: str
 
 
 def _research_contract(contract: OptionContract, *, cutoff_ns: int) -> ResearchContract:
@@ -97,13 +108,36 @@ def _session_date(cutoff_ns: int) -> str:
     return datetime.fromtimestamp(cutoff_ns / 1_000_000_000, tz=timezone.utc).date().isoformat()
 
 
-def _session_path(publisher: LocalParquetPublisher) -> Path:
-    return Path(publisher.root) / "journal" / _SESSION_NAME
+def _safe_run_id(run_id: str) -> str:
+    if not run_id or any(char not in _SAFE_RUN_ID for char in run_id):
+        raise RuntimeError("research session run_id is not a safe path component")
+    return run_id
 
 
-def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
+def _session_path(publisher: LocalParquetPublisher, run_id: str) -> Path:
+    return Path(publisher.root) / "journal" / f"{_SESSION_PREFIX}{_safe_run_id(run_id)}{_SESSION_SUFFIX}"
+
+
+def _session_files(publisher: LocalParquetPublisher) -> tuple[Path, ...]:
+    journal = Path(publisher.root) / "journal"
+    if not journal.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            path
+            for path in journal.glob(f"{_SESSION_PREFIX}*{_SESSION_SUFFIX}")
+            if path.name != _LEGACY_SESSION_NAME
+        )
+    )
+
+
+def _atomic_write_json(path: Path, payload: dict[str, object], *, max_bytes: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        raise RuntimeError("durable research session inputs already exist for this run")
     data = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
+    if len(data) > max_bytes:
+        raise RuntimeError("research session preflight exceeds staging cap")
     fd, tmp_name = tempfile.mkstemp(prefix=".session.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -235,7 +269,11 @@ def _net_cost(
 ) -> Decimal | None:
     if entry is None or exit_fill is None:
         return None
-    if entry.status is not FillStatus.FILLED or exit_fill.status is not FillStatus.FILLED:
+    if entry.filled_qty <= 0 or exit_fill.status is not FillStatus.FILLED:
+        return None
+    if entry.status not in {FillStatus.FILLED, FillStatus.PARTIAL}:
+        return None
+    if exit_fill.filled_qty != entry.filled_qty:
         return None
     if entry.fill_price is None or exit_fill.fill_price is None:
         return None
@@ -304,9 +342,13 @@ def _dump_session(
     forecasting: ForecastingConfig,
     pricing: PricingConfig,
     health: ForecastHealth,
+    emergency: bool = False,
 ) -> dict[str, object]:
     return {
         "request": request.model_dump(mode="json"),
+        "run_id": request.run_id,
+        "clock_domain_id": request.clock_domain,
+        "emergency": emergency,
         "forecasts": [item.model_dump(mode="json") for item in forecasts],
         "pricing_batch": pricing_batch.model_dump(mode="json"),
         "contract": contract.model_dump(mode="json"),
@@ -335,12 +377,26 @@ def _dump_session(
 
 
 def _load_session(publisher: LocalParquetPublisher) -> dict[str, object]:
-    path = _session_path(publisher)
-    if not path.is_file():
-        raise RuntimeError("durable research session inputs are missing")
+    journal = Path(publisher.root) / "journal"
+    legacy = journal / _LEGACY_SESSION_NAME
+    files = _session_files(publisher)
+    if legacy.is_file() and not files:
+        raise RuntimeError("run-bound research session inputs are missing")
+    if len(files) != 1:
+        raise RuntimeError("durable research session inputs are missing or ambiguous")
+    path = files[0]
+    if path.stat().st_size > StorageBudgets(free_space_reserve_bytes=1).staging_max_bytes:
+        raise RuntimeError("research session preflight exceeds staging cap")
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise RuntimeError("durable research session inputs are malformed")
+    run_id = payload.get("run_id")
+    if not isinstance(run_id, str) or path.name != f"{_SESSION_PREFIX}{run_id}{_SESSION_SUFFIX}":
+        raise RuntimeError("durable research session run identity mismatch")
+    if payload.get("clock_domain_id") is None:
+        raise RuntimeError("durable research session clock identity is missing")
+    if payload.get("synthetic") is True and payload.get("capture_provenance") == Provenance.REAL.value:
+        raise RuntimeError("REAL session data cannot be serialized as synthetic")
     return payload
 
 
@@ -452,6 +508,8 @@ def _capture_pairs(
             "underlying_symbol": contract.underlying,
             "option_ref": {
                 "dataset": "option_quotes",
+                "run_id": request.run_id,
+                "clock_domain_id": request.clock_domain,
                 "sequence": sequence,
                 "symbol": quote.instrument_id,
             },
@@ -467,6 +525,8 @@ def _capture_pairs(
         if under is not None:
             admitted["underlying_ref"] = {
                 "dataset": "underlying_quotes",
+                "run_id": request.run_id,
+                "clock_domain_id": request.clock_domain,
                 "sequence": sequence,
                 "symbol": contract.underlying,
             }
@@ -494,54 +554,226 @@ def _capture_pairs(
     capture.close()
 
 
-def _load_pairs(publisher: LocalParquetPublisher) -> tuple[_QuotePair, ...]:
+def _ref_key(ref: object) -> tuple[str, str, str, str, int]:
+    if not isinstance(ref, dict):
+        raise RuntimeError("stored capture ref is malformed")
+    required = ("run_id", "clock_domain_id", "dataset", "symbol", "sequence")
+    if any(ref.get(item) in (None, "") for item in required):
+        raise RuntimeError("stored capture ref is missing composite identity")
+    return (
+        str(ref["run_id"]),
+        str(ref["clock_domain_id"]),
+        str(ref["dataset"]),
+        str(ref["symbol"]),
+        int(ref["sequence"]),
+    )
+
+
+def _quote_key(item: StoredOptionQuote | StoredUnderlyingQuote) -> tuple[str, str, str, str, int]:
+    return (
+        item.run_id,
+        item.clock_domain_id,
+        item.dataset,
+        item.instrument_id,
+        int(item.sequence),
+    )
+
+
+def _index_quotes(
+    rows: list[StoredOptionQuote] | list[StoredUnderlyingQuote],
+) -> dict[tuple[str, str, str, str, int], StoredOptionQuote | StoredUnderlyingQuote]:
+    indexed: dict[tuple[str, str, str, str, int], StoredOptionQuote | StoredUnderlyingQuote] = {}
+    for item in rows:
+        key = _quote_key(item)
+        if key in indexed:
+            raise RuntimeError("duplicate capture identity invalidates replay")
+        indexed[key] = item
+    return indexed
+
+
+def _load_pairs(
+    publisher: LocalParquetPublisher,
+    *,
+    run_id: str,
+    clock_domain_id: str,
+) -> tuple[_QuotePair, ...]:
     loaded = load_committed(publisher.root, fence=publisher._fence)
-    quotes = [item.record for item in loaded if isinstance(item.record, StoredOptionQuote)]
-    unders = [item.record for item in loaded if isinstance(item.record, StoredUnderlyingQuote)]
-    frames = [item.record for item in loaded if isinstance(item.record, StoredDecisionFrame)]
+    quotes = [
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredOptionQuote)
+        and item.record.run_id == run_id
+        and item.record.clock_domain_id == clock_domain_id
+    ]
+    unders = [
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredUnderlyingQuote)
+        and item.record.run_id == run_id
+        and item.record.clock_domain_id == clock_domain_id
+    ]
+    frames = [
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredDecisionFrame)
+        and item.record.run_id == run_id
+        and item.record.clock_domain_id == clock_domain_id
+    ]
     if not quotes or not frames:
         raise RuntimeError("cumulative cycle did not persist capture arrivals and frames")
+    option_by_key = _index_quotes(quotes)
+    under_by_key = _index_quotes(unders)
     arrivals = tuple(_arrival_from_quote(item) for item in sorted(quotes, key=lambda row: row.sequence))
-    under_arrivals = tuple(_arrival_from_quote(item) for item in sorted(unders, key=lambda row: row.sequence))
     replay_frames = tuple(_frame_from_stored(item) for item in sorted(frames, key=lambda row: row.sequence))
     bound = exact_replay(frames=replay_frames, arrivals=arrivals)
-    under_by_seq = {item.sequence: item for item in under_arrivals}
-    option_by_seq = {item.sequence: item for item in arrivals}
-    quote_by_seq = {item.sequence: item for item in quotes}
-    under_quote_by_seq = {item.sequence: item for item in unders}
     from optionsbeta.strategy.replay import _book_from_arrival, observational_pair_skew_ok
 
     pairs: list[_QuotePair] = []
-    for frame, bound_frame in zip(replay_frames, bound, strict=True):
-        if not frame.arrival_refs:
+    for stored, frame, bound_frame in zip(
+        sorted(frames, key=lambda row: row.sequence),
+        replay_frames,
+        bound,
+        strict=True,
+    ):
+        admitted_raw = json.loads(stored.admitted_json)
+        if not isinstance(admitted_raw, list) or not admitted_raw:
             continue
-        sequence = frame.arrival_refs[0]
-        option = quote_by_seq[sequence]
+        row = admitted_raw[0]
+        if not isinstance(row, dict):
+            raise RuntimeError("stored admitted membership is malformed")
+        option_ref = row.get("option_ref")
+        key = _ref_key(option_ref)
+        if key[0] != run_id or key[1] != clock_domain_id or key[2] != "option_quotes":
+            raise RuntimeError("stored option ref identity mismatch")
+        option = option_by_key.get(key)
+        if not isinstance(option, StoredOptionQuote):
+            raise RuntimeError("stored option ref does not resolve")
+        if option.available_ns > frame.cutoff_ns:
+            raise RuntimeError("option availability after frame cutoff")
+        if option_ref.get("available_ns") not in (None, option.available_ns) and int(option_ref["available_ns"]) != option.available_ns:
+            raise RuntimeError("stored option availability mismatch")
         book = bound_frame.books[0]
-        underlying = under_quote_by_seq.get(sequence)
+        missing = set(frame.missing)
+        underlying = None
         under_book = None
         skew_ok = False
-        if sequence in under_by_seq and sequence in option_by_seq:
-            skew_ok = observational_pair_skew_ok(option_by_seq[sequence], under_by_seq[sequence])
+        underlying_ref = row.get("underlying_ref")
+        if stored.symbol in missing or (isinstance(row.get("underlying_symbol"), str) and row["underlying_symbol"] in missing):
+            if underlying_ref is not None:
+                raise RuntimeError("missing underlying cannot carry a stored underlying ref")
+        elif underlying_ref is None:
+            raise RuntimeError("complete pair is missing stored underlying ref")
+        else:
+            under_key = _ref_key(underlying_ref)
+            if under_key[0] != run_id or under_key[1] != clock_domain_id or under_key[2] != "underlying_quotes":
+                raise RuntimeError("stored underlying ref identity mismatch")
+            resolved = under_by_key.get(under_key)
+            if not isinstance(resolved, StoredUnderlyingQuote):
+                raise RuntimeError("stored underlying ref does not resolve")
+            if resolved.available_ns > frame.cutoff_ns:
+                raise RuntimeError("underlying availability after frame cutoff")
+            underlying = resolved
+            option_arrival = _arrival_from_quote(option)
+            under_arrival = _arrival_from_quote(underlying)
+            skew_ok = observational_pair_skew_ok(option_arrival, under_arrival)
             under_book = _book_from_arrival(
-                under_by_seq[sequence],
+                under_arrival,
                 cutoff_ns=frame.cutoff_ns,
                 skew_ok=skew_ok,
             )
             book = book.model_copy(update={"observational_skew_ok": skew_ok})
         pairs.append(
             _QuotePair(
-                sequence=sequence,
+                sequence=frame.sequence,
                 option=option,
                 underlying=underlying,
                 book=book,
                 under_book=under_book,
                 cutoff_ns=frame.cutoff_ns,
+                run_id=run_id,
+                clock_domain_id=clock_domain_id,
             )
         )
     if not pairs:
         raise RuntimeError("durable frames have no bound quote pairs")
     return tuple(pairs)
+
+
+def _forecast_point(
+    forecasts: tuple[Forecast, ...],
+    *,
+    model_name: str,
+    target: TargetKind,
+    horizon: int,
+    instrument: str,
+    target_timestamp_ns: int,
+) -> Decimal | None:
+    matches = [
+        item
+        for item in forecasts
+        if item.model_name == model_name
+        and item.target_variable is target
+        and item.horizon_seconds == horizon
+        and item.instrument_id == instrument
+        and item.target_timestamp_ns == target_timestamp_ns
+    ]
+    if len(matches) != 1:
+        return None
+    point = matches[0].predicted_point if matches[0].predicted_point is not None else matches[0].predicted_median
+    return None if point is None else Decimal(point)
+
+
+def _aligned_pair(pairs: tuple[_QuotePair, ...], *, target_ns: int, instrument_id: str) -> _QuotePair | None:
+    matches = [
+        pair
+        for pair in pairs
+        if pair.book.available_ns == target_ns and pair.book.instrument_id == instrument_id
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _risk_breached(
+    *,
+    book: ResearchBook,
+    fill: FillResult,
+    fees: VerifiedFeeSchedule,
+    multiplier: int,
+    daily_loss: Decimal,
+) -> bool:
+    if fill.fill_price is None or fill.filled_qty <= 0:
+        return False
+    qty = Decimal(fill.filled_qty)
+    proceeds = Decimal(book.bid) * Decimal(multiplier) * qty - fees.per_contract_close * qty
+    cost = Decimal(fill.fill_price) * Decimal(multiplier) * qty + fees.per_contract_open * qty
+    loss = cost - proceeds
+    if loss < 0:
+        loss = Decimal("0")
+    daily_cap = (_STARTING_EQUITY * Decimal("5")) / Decimal("100")
+    return daily_loss + loss >= daily_cap or loss >= daily_cap
+
+
+def _open_fill_from_ledger(
+    *,
+    entry: LimitIntent,
+    ledger: LiquidityLedger,
+    last: FillResult,
+    fill_price: Decimal | None,
+) -> FillResult:
+    remaining = ledger.remaining_intent(entry)
+    filled = entry.quantity - remaining
+    if filled <= 0:
+        return last
+    status = FillStatus.FILLED if remaining == 0 else FillStatus.PARTIAL
+    return FillResult(
+        status=status,
+        filled_qty=filled,
+        remaining_qty=remaining,
+        fill_price=fill_price if fill_price is not None else last.fill_price,
+        liquidity_identity=last.liquidity_identity,
+        reason="post-arrival limit fill" if remaining == 0 else "partial entry remains open after timeout",
+    )
 
 
 def _event_loop(
@@ -562,6 +794,8 @@ def _event_loop(
     pricing: PricingConfig | None,
     health: ForecastHealth | ForecastHealthFence | None,
     registry: ForecastRegistry | None,
+    emergency: bool = False,
+    replayed: bool = False,
 ) -> ResearchCycleResult:
     decision_pair = pairs[0]
     decision = _score(
@@ -585,6 +819,7 @@ def _event_loop(
     )
     entry: LimitIntent | None = None
     fill: FillResult | None = None
+    fill_available_ns: int | None = None
     if decision.kind.value == "RESEARCH_PAPER_CANDIDATE":
         entry = entry_intent(
             decision,
@@ -595,77 +830,109 @@ def _event_loop(
             decision_end_ns=research_contract.session_decision_end_ns,
         )
         ledger = LiquidityLedger()
-        fill_available_ns = now_ns
+        last_price: Decimal | None = None
         for pair in pairs[1:]:
-            if pair.under_book is None or not pair.book.observational_skew_ok:
-                fill = simulate_limit_fill(
+            if pair.book.available_ns >= entry.timeout_ns:
+                timed = simulate_limit_fill(
                     entry,
                     None,
                     ledger,
-                    now_ns=max(pair.book.available_ns, entry.arrival_ns),
+                    now_ns=entry.timeout_ns,
                     session_or_contract_eligible=True,
                 )
+                fill = _open_fill_from_ledger(
+                    entry=entry,
+                    ledger=ledger,
+                    last=fill or timed,
+                    fill_price=last_price,
+                )
+                break
+            if pair.under_book is None or not pair.book.observational_skew_ok:
                 continue
-            fill = simulate_limit_fill(
+            result = simulate_limit_fill(
                 entry,
                 pair.book,
                 ledger,
                 now_ns=pair.book.available_ns,
                 session_or_contract_eligible=True,
             )
-            if fill.status is FillStatus.FILLED:
-                fill_available_ns = pair.book.available_ns
-                break
-        if fill is None:
-            fill = simulate_limit_fill(
+            if result.status in {FillStatus.FILLED, FillStatus.PARTIAL} and result.filled_qty > 0:
+                if fill_available_ns is None:
+                    fill_available_ns = pair.book.available_ns
+                last_price = result.fill_price
+                fill = _open_fill_from_ledger(
+                    entry=entry,
+                    ledger=ledger,
+                    last=result,
+                    fill_price=last_price,
+                )
+                if fill.status is FillStatus.FILLED:
+                    break
+            elif fill is None:
+                fill = result
+        if fill is None or (
+            fill.status is not FillStatus.FILLED and fill.filled_qty <= 0
+        ):
+            timed = simulate_limit_fill(
                 entry,
                 None,
                 ledger,
                 now_ns=entry.timeout_ns,
                 session_or_contract_eligible=True,
             )
+            fill = _open_fill_from_ledger(
+                entry=entry,
+                ledger=ledger,
+                last=fill or timed,
+                fill_price=last_price,
+            )
     exit_reasons: tuple[ExitReason, ...] = ()
     exit_order: LimitIntent | None = None
     exit_fill: FillResult | None = None
     unresolved = False
-    fill_available_ns = now_ns
-    if fill is not None and fill.status is FillStatus.FILLED:
-        for pair in pairs[1:]:
-            if pair.book.available_ns >= (entry.arrival_ns if entry else 0) and (
-                pair.under_book is not None and pair.book.observational_skew_ok
-            ):
-                fill_available_ns = pair.book.available_ns
-                break
+    open_qty = 0 if fill is None else int(fill.filled_qty)
+    if fill is not None and open_qty > 0 and fill_available_ns is not None:
         entry_ns = fill_available_ns
         horizon = int(decision.horizon_seconds or 0)
         for index, pair in enumerate(pairs):
-            if pair.book.available_ns < entry_ns + horizon * 1_000_000_000:
+            if pair.book.available_ns <= entry_ns:
                 continue
-            if pair.under_book is None:
+            if pair.under_book is None or not pair.book.observational_skew_ok:
                 continue
-            exit_reasons = independent_exit_reasons(
+            independent = independent_exit_reasons(
                 now_ns=pair.book.available_ns,
                 entry_ns=entry_ns,
                 horizon_seconds=horizon,
                 session_decision_end_ns=research_contract.session_decision_end_ns,
-                risk_breached=False,
-                emergency=False,
+                risk_breached=_risk_breached(
+                    book=pair.book,
+                    fill=fill,
+                    fees=fees,
+                    multiplier=research_contract.multiplier,
+                    daily_loss=daily_loss,
+                ),
+                emergency=emergency,
                 latency_ns=LATENCY_V1_NS,
                 timeout_ns_span=TIMEOUT_V1_NS,
             )
+            exit_reasons = independent + forecast_exit_reasons(still_clears=None)
             if not exit_reasons:
                 continue
-            exited = exit_intent(
-                intent_id="cycle-exit",
-                instrument_id=research_contract.instrument_id,
-                quantity=fill.filled_qty,
-                book=pair.book,
-                submit_ns=pair.book.available_ns,
-                latency_ns=LATENCY_V1_NS,
-                timeout_ns=pair.book.available_ns + TIMEOUT_V1_NS,
-                decision_end_ns=research_contract.session_decision_end_ns,
-                now_ns=pair.book.available_ns,
-            )
+            try:
+                exited = exit_intent(
+                    intent_id="cycle-exit",
+                    instrument_id=research_contract.instrument_id,
+                    quantity=open_qty,
+                    book=pair.book,
+                    submit_ns=pair.book.available_ns,
+                    latency_ns=LATENCY_V1_NS,
+                    timeout_ns=pair.book.available_ns + TIMEOUT_V1_NS,
+                    decision_end_ns=research_contract.session_decision_end_ns,
+                    now_ns=pair.book.available_ns,
+                )
+            except ValueError:
+                unresolved = True
+                break
             if isinstance(exited, UnresolvedExit):
                 unresolved = True
                 break
@@ -674,7 +941,7 @@ def _event_loop(
             for later in pairs[index + 1 :]:
                 if later.book.request_ns is not None and later.book.request_ns < exit_order.arrival_ns:
                     continue
-                if later.under_book is None:
+                if later.under_book is None or not later.book.observational_skew_ok:
                     continue
                 exit_fill = simulate_limit_fill(
                     exit_order,
@@ -696,11 +963,12 @@ def _event_loop(
         fees=fees,
         multiplier=research_contract.multiplier,
     )
-    baseline_no_change = None
-    baseline_drift = None
     forecast_error = None
-    if fill is not None and fill.status is FillStatus.FILLED and fill.fill_price is not None:
-        qty = Decimal(fill.filled_qty)
+    no_change_mark_error = None
+    current_iv_mark_error = None
+    drift_mark_error = None
+    structural_mark_error = None
+    if fill is not None and fill.filled_qty > 0:
         horizon = int(decision.horizon_seconds or 0)
         marks = next(
             (
@@ -710,82 +978,74 @@ def _event_loop(
             ),
             None,
         )
-        current_iv = pricing_batch.base.theoretical_price
-        if current_iv is not None:
-            baseline_no_change = (
-                (Decimal(current_iv) - Decimal(fill.fill_price)) * Decimal(research_contract.multiplier) * qty
-                - fees.round_trip_total(fill.filled_qty)
+        if marks is not None and marks.target_timestamp_ns is not None:
+            target_ns = int(marks.target_timestamp_ns)
+            aligned = _aligned_pair(
+                pairs,
+                target_ns=target_ns,
+                instrument_id=research_contract.instrument_id,
             )
-        later_mid = None
-        if exit_order is not None:
-            later_mid = (exit_order.limit_price + (pairs[-1].book.ask if pairs else exit_order.limit_price)) / Decimal(2)
-            # Use the contemporaneous exit-decision book, not a later fill book.
-            decision_book = next((pair.book for pair in pairs if pair.book.available_ns == exit_order.submit_ns), None)
-            if decision_book is not None:
-                later_mid = (decision_book.bid + decision_book.ask) / Decimal(2)
-        chronos = next(
-            (
-                item
-                for item in forecasts
-                if item.model_name == "chronos-2"
-                and item.horizon_seconds == horizon
-                and item.instrument_id == research_contract.instrument_id
-            ),
-            None,
-        )
-        if later_mid is not None and chronos is not None and chronos.predicted_point is not None:
-            forecast_error = later_mid - Decimal(chronos.predicted_point)
-        if marks is None or getattr(marks, "direct_chronos_premium", None) is None:
-            baseline_drift = None
-        else:
-            # Drift option reprice is unavailable unless a stored structural mark exists
-            # for the same causal horizon. Do not invent a premium.
-            drift_mark = None
-            for item in forecasts:
-                if item.model_name == "baseline-drift" and item.horizon_seconds == horizon:
-                    drift_mark = item.predicted_point or item.predicted_median
-                    break
-            if drift_mark is None:
-                baseline_drift = None
-            else:
-                baseline_drift = Decimal(drift_mark) - Decimal(fill.fill_price)
-    replay_decision = _score(
-        request=request,
-        forecasts=forecasts,
-        pricing_batch=pricing_batch,
-        research_contract=research_contract,
-        book=decision_pair.book,
-        underlying=decision_pair.under_book,
-        fees=fees,
-        cash=cash,
-        settled_cash=settled_cash,
-        daily_loss=daily_loss,
-        now_ns=now_ns,
-        now_mono_ns=now_mono_ns,
-        open_positions=open_positions,
-        forecasting=forecasting,
-        pricing=pricing,
-        health=health,
-        registry=registry,
-    )
+            if aligned is not None:
+                later_mid = (aligned.book.bid + aligned.book.ask) / Decimal(2)
+                chronos_model = "chronos-2" if forecasting is None else forecasting.chronos_model
+                chronos_point = _forecast_point(
+                    forecasts,
+                    model_name=chronos_model,
+                    target=TargetKind.OBSERVED_MID,
+                    horizon=horizon,
+                    instrument=research_contract.instrument_id,
+                    target_timestamp_ns=target_ns,
+                )
+                no_change_point = _forecast_point(
+                    forecasts,
+                    model_name="baseline-no-change",
+                    target=TargetKind.OBSERVED_MID,
+                    horizon=horizon,
+                    instrument=research_contract.instrument_id,
+                    target_timestamp_ns=target_ns,
+                )
+                if chronos_point is not None:
+                    forecast_error = later_mid - chronos_point
+                if no_change_point is not None:
+                    no_change_mark_error = later_mid - no_change_point
+                current_iv = pricing_batch.base.theoretical_price
+                if current_iv is not None:
+                    current_iv_mark_error = later_mid - Decimal(current_iv)
+                if marks.structural_theoretical is not None:
+                    structural_mark_error = later_mid - Decimal(marks.structural_theoretical)
+                drift_point = _forecast_point(
+                    forecasts,
+                    model_name="baseline-drift",
+                    target=TargetKind.UNDERLYING_CLOSE,
+                    horizon=horizon,
+                    instrument=request.symbol,
+                    target_timestamp_ns=target_ns,
+                )
+                if aligned.under_book is not None and drift_point is not None:
+                    under_mid = (aligned.under_book.bid + aligned.under_book.ask) / Decimal(2)
+                    drift_mark_error = under_mid - drift_point
     return ResearchCycleResult(
         decision=decision,
         fill=fill,
-        replayed=True,
-        replay_ask=decision_pair.book.ask,
+        replayed=replayed,
+        replay_ask=decision_pair.book.ask if replayed else None,
         exit_fill=exit_fill,
         net_cost=net,
-        replay_decision=replay_decision,
-        replay_fill=fill,
-        replay_exit_fill=exit_fill,
-        replay_net_cost=net,
+        replay_decision=decision if replayed else None,
+        replay_fill=fill if replayed else None,
+        replay_exit_fill=exit_fill if replayed else None,
+        replay_net_cost=net if replayed else None,
         unresolved=unresolved,
         entry_intent=entry,
         exit_intent=exit_order,
         exit_reasons=exit_reasons,
-        baseline_no_change_net=baseline_no_change,
-        baseline_drift_net=baseline_drift,
+        baseline_no_change_net=None,
+        baseline_drift_net=None,
         forecast_error=forecast_error,
+        no_change_mark_error=no_change_mark_error,
+        current_iv_mark_error=current_iv_mark_error,
+        drift_mark_error=drift_mark_error,
+        structural_mark_error=structural_mark_error,
     )
 
 
@@ -825,7 +1085,7 @@ def _journal_outcomes(
             provenance=provenance,
             **extra,
         )
-    elif result.fill.status is FillStatus.FILLED:
+    elif result.fill.status in {FillStatus.FILLED, FillStatus.PARTIAL} and result.fill.filled_qty > 0:
         journal.record(
             kind="fill",
             instrument_id=instrument_id,
@@ -905,9 +1165,16 @@ def run_research_cycle(
     exit_decision_book: ResearchBook | None = None,
     exit_decision_underlying: ResearchBook | None = None,
     exit_underlying: ResearchBook | None = None,
+    extra_entry_book: ResearchBook | None = None,
+    extra_entry_underlying: ResearchBook | None = None,
+    extra_label_book: ResearchBook | None = None,
+    extra_label_underlying: ResearchBook | None = None,
+    emergency: bool = False,
     replay_only: bool = False,
 ) -> ResearchCycleResult:
     require_writer_ownership(publisher)
+    budgets = publisher.budgets or StorageBudgets(free_space_reserve_bytes=1)
+    payload: dict[str, object] | None = None
     if replay_only:
         payload = _load_session(publisher)
         (
@@ -927,6 +1194,7 @@ def run_research_cycle(
             health,
             registry,
         ) = _restore_runtime(payload)
+        emergency = bool(payload.get("emergency"))
     else:
         if None in (
             request,
@@ -944,35 +1212,17 @@ def run_research_cycle(
             pricing,
         ):
             raise RuntimeError("original research cycle requires durable decision inputs")
-        snapshot = _health_snapshot(health)
-        with hold_writer(publisher.root):
-            require_writer_ownership(publisher)
-            _atomic_write_json(
-                _session_path(publisher),
-                _dump_session(
-                    request=request,
-                    forecasts=forecasts,
-                    pricing_batch=pricing_batch,
-                    contract=contract,
-                    fees=fees,
-                    cash=cash,
-                    settled_cash=settled_cash,
-                    daily_loss=daily_loss,
-                    now_ns=now_ns,
-                    now_mono_ns=now_mono_ns,
-                    open_positions=open_positions,
-                    forecasting=forecasting,
-                    pricing=pricing,
-                    health=snapshot,
-                ),
-            )
         pairs_in: list[tuple[ResearchBook, ResearchBook | None]] = [(book, underlying_book)]
         if entry_book is not None:
             pairs_in.append((entry_book, entry_underlying))
+        if extra_entry_book is not None:
+            pairs_in.append((extra_entry_book, extra_entry_underlying))
         if exit_decision_book is not None:
             pairs_in.append((exit_decision_book, exit_decision_underlying))
         if exit_book is not None:
             pairs_in.append((exit_book, exit_underlying))
+        if extra_label_book is not None:
+            pairs_in.append((extra_label_book, extra_label_underlying))
         _capture_pairs(
             publisher=publisher,
             request=request,
@@ -992,7 +1242,53 @@ def run_research_cycle(
     assert now_ns is not None
     assert now_mono_ns is not None
     research_contract = _research_contract(contract, cutoff_ns=request.cutoff_ns)
-    pairs = _load_pairs(publisher)
+    pairs = _load_pairs(
+        publisher,
+        run_id=request.run_id,
+        clock_domain_id=request.clock_domain,
+    )
+    provenance = pairs[0].option.provenance
+    feed = feed_for_record(pairs[0].option)
+    if replay_only:
+        assert payload is not None
+        if str(payload.get("capture_provenance")) != provenance.value:
+            raise RuntimeError("durable research session provenance mismatch")
+        if payload.get("synthetic") is True and provenance is Provenance.REAL:
+            raise RuntimeError("REAL session data cannot be serialized as synthetic")
+        if str(payload.get("clock_domain_id")) != request.clock_domain:
+            raise RuntimeError("durable research session clock identity mismatch")
+    else:
+        snapshot = _health_snapshot(health)
+        dumped = _dump_session(
+            request=request,
+            forecasts=forecasts,
+            pricing_batch=pricing_batch,
+            contract=contract,
+            fees=fees,
+            cash=cash,
+            settled_cash=settled_cash,
+            daily_loss=daily_loss,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+            open_positions=open_positions,
+            forecasting=forecasting,
+            pricing=pricing,
+            health=snapshot,
+            emergency=emergency,
+        )
+        dumped["capture_provenance"] = provenance.value
+        dumped["dataset"] = pairs[0].option.dataset
+        dumped["feed"] = feed
+        dumped["synthetic"] = provenance is not Provenance.REAL
+        if dumped["synthetic"] is True and provenance is Provenance.REAL:
+            raise RuntimeError("REAL session data cannot be serialized as synthetic")
+        with hold_writer(publisher.root):
+            require_writer_ownership(publisher)
+            _atomic_write_json(
+                _session_path(publisher, request.run_id),
+                dumped,
+                max_bytes=budgets.staging_max_bytes,
+            )
     result = _event_loop(
         pairs=pairs,
         request=request,
@@ -1010,6 +1306,8 @@ def run_research_cycle(
         pricing=pricing,
         health=health,
         registry=registry,
+        emergency=emergency,
+        replayed=replay_only,
     )
     if not replay_only:
         provenance = pairs[0].option.provenance.value

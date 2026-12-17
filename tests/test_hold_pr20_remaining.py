@@ -669,13 +669,12 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
     assert cycle.exit_fill is not None
     assert cycle.exit_fill.status is FillStatus.FILLED
     assert cycle.net_cost is not None
-    assert cycle.replayed is True
-    assert cycle.replay_decision.kind == cycle.decision.kind
-    assert cycle.replay_fill is not None and cycle.replay_fill.status == cycle.fill.status
-    assert cycle.replay_fill.fill_price == cycle.fill.fill_price
-    assert cycle.replay_net_cost == cycle.net_cost
+    assert cycle.replayed is False
+    assert cycle.replay_decision is None
+    assert cycle.replay_fill is None
+    assert cycle.replay_net_cost is None
     stored_asks = {format(entry_book.ask, "f"), format(decision_book.ask, "f")}
-    assert cycle.replay_ask in {Decimal("0.04"), Decimal("0.06")}
+    assert cycle.replay_ask is None
     journal = ResearchOutcomeJournal(publisher)
     kinds = {item["kind"] for item in journal.load()}
     assert "unresolved_exit" not in kinds or cycle.unresolved is False
@@ -697,8 +696,11 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
     row = metric_row_from_cycle("2026-12-16", cycle)
     assert row.filled is True
     assert row.strategy_pnl == cycle.net_cost
-    assert row.baseline_pnl == cycle.baseline_no_change_net
-    assert row.baseline_pnl != cycle.replay_net_cost
+    assert cycle.baseline_no_change_net is None
+    assert row.baseline_pnl == Decimal("0")
+    replayed_row = metric_row_from_cycle("2026-12-16", replayed)
+    assert replayed.replayed is True
+    assert replayed_row.strategy_pnl == cycle.net_cost
     report = insufficient_real_data_report(prospective_session_count=1, fixture_rows=(row,))
     assert report.insufficient_sample is True
     assert report.promotion is False

@@ -192,10 +192,13 @@ def test_independent_restart_reconstructs_from_durable_inputs(tmp_path: Path) ->
     row = metric_row_from_cycle("2026-12-16", cycle)
     assert row.filled is True
     assert row.strategy_pnl == cycle.net_cost
-    assert row.baseline_pnl != cycle.replay_net_cost or cycle.baseline_no_change_net != cycle.net_cost
-    assert cycle.baseline_no_change_net is not None
-    assert cycle.baseline_drift_net is not None
-    assert cycle.forecast_error is not None
+    assert cycle.replayed is False
+    assert cycle.replay_fill is None
+    assert cycle.baseline_no_change_net is None
+    assert cycle.baseline_drift_net is None
+    assert cycle.forecast_error is None
+    assert replayed.replayed is True
+    assert replayed.decision == cycle.decision
     report = insufficient_real_data_report(prospective_session_count=1, fixture_rows=(row,))
     assert report.insufficient_sample is True
     assert report.promotion is False
