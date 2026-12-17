@@ -194,7 +194,10 @@ export function App() {
         <span>supervisor {snapshot?.supervisor ?? "unknown"}</span>
         <span>readiness {readiness}</span>
         <span>engine {snapshot?.engine_readiness ?? "unknown"}</span>
-        <span>fixture {snapshot?.fixture_readiness ?? "unknown"}</span>
+        <span>
+          {snapshot?.source_mode === "real" ? "source" : "fixture"}{" "}
+          {snapshot?.source_readiness ?? snapshot?.fixture_readiness ?? "unknown"}
+        </span>
         <span>paper {snapshot?.paper_readiness ?? snapshot?.paper_routing ?? "unknown"}</span>
         <span>connection {live ? "connected" : "disconnected"}</span>
         <span>snapshot {snapshot?.snapshot_utc_ns ?? "unavailable"}</span>

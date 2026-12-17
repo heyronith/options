@@ -93,7 +93,7 @@ def generate_joint_scenarios(
                     dependence_model_version=DEPENDENCE_MODEL_VERSION,
                     probability_weight=None,
                     assumptions_version=ASSUMPTIONS_VERSION,
-                    synthetic=True,
+                    synthetic=spot.synthetic and iv.synthetic,
                 )
             )
     if len(scenarios) > max_scenarios:

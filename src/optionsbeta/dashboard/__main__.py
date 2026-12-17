@@ -13,6 +13,7 @@ from optionsbeta.dashboard.api import create_app
 from optionsbeta.dashboard.security import LOOPBACK_HOSTS, DashboardSecurity
 from optionsbeta.execution.fixture_pipeline import default_fixture_frame
 from optionsbeta.execution.owner import FixtureRuntimeOwner
+from optionsbeta.execution.real_owner import RealRuntimeOwner
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 
 
@@ -31,8 +32,21 @@ def main() -> None:
         per_contract_close="0.01",
         synthetic=True,
     )
+    real_runtime = os.environ.get("OPTIONSBETA_REAL_RUNTIME") == "1"
     fixture_runtime = os.environ.get("OPTIONSBETA_FIXTURE_RUNTIME") == "1"
-    if fixture_runtime:
+    if real_runtime:
+        owner = RealRuntimeOwner(
+            path,
+            fees=fees,
+            config=config,
+            paper_submission_enabled=False,
+            shadow=True,
+            clock=SystemClock(),
+            clock_domain_id="real-operator",
+            load_models=os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") == "1",
+        )
+        owner.start()
+    elif fixture_runtime:
         frame = default_fixture_frame()
         owner = FixtureRuntimeOwner(
             path,

@@ -94,7 +94,7 @@ Independent HOLD of the prior Phase 8 plan: [PR #17 comment 7791191930](https://
 
 Independent plan ACCEPT of the dashboard amendment: [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) on exact head `6566372db32748026dde002b5f8cfa85144d325a`. Owner-authorized merge commit `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding dashboard implementation clarifications from that ACCEPT remain in force.
 
-Phase 7 engineering ACCEPT and the owner's proceed instruction now permit Phase 8 engineering, including the accepted dashboard amendment and binding Phase 8 obligations in [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976). Independent HOLD [PR #23 comment 7811146145](https://github.com/heyronith/options/pull/23#issuecomment-7811146145) is corrected and submitted for re-review. This is not Phase 8 engineering ACCEPT, collection authorization, real-quote paper/shadow activation, or live trading. Phase 9 remains gated. Real-source activation remains a later separate PR against accepted `main`.
+Phase 8 fixture engineering is independently ACCEPTED at exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c` ([PR #23 comment 7812162520](https://github.com/heyronith/options/pull/23#issuecomment-7812162520)). Merge requires explicit owner authorization. Offline real-data activation engineering is submitted separately on `phase-08-real-activation`. First real-data paper trading remains NO-GO: G1 evidence is unrecorded, independent activation review is incomplete, and session authorization is missing. Phase 9 remains gated.
 
 ## Consolidated plan review
 

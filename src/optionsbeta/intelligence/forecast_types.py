@@ -13,6 +13,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from optionsbeta.core.schemas import (
     Candle,
+    DataQuality,
     DecimalValue,
     ImmutableModel,
     NonNegativeDecimal,
@@ -55,6 +56,16 @@ class IvUnit(StrEnum):
 
 class SeriesProvenance(StrEnum):
     TRUSTED_SYNTHETIC_FIXTURE = "trusted_synthetic_fixture"
+    REAL_WEBULL_OBSERVATION = "real_webull_observation"
+    GATED_TEST_DOUBLE = "gated_test_double"
+
+
+REAL_SERIES_PROVENANCES = frozenset(
+    {
+        SeriesProvenance.REAL_WEBULL_OBSERVATION,
+        SeriesProvenance.GATED_TEST_DOUBLE,
+    }
+)
 
 
 class InferencePolicy(StrEnum):
@@ -75,8 +86,11 @@ class SeriesPoint(ImmutableModel):
     def trusted_availability(self) -> SeriesPoint:
         if self.available_ns < self.timestamp_ns:
             raise ValueError("series availability cannot precede the observation timestamp")
-        if self.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
-            raise ValueError("series provenance must be a trusted synthetic fixture")
+        if self.provenance not in {
+            SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
+            *REAL_SERIES_PROVENANCES,
+        }:
+            raise ValueError("series provenance is not an admitted forecast source")
         return self
 
 
@@ -111,6 +125,50 @@ def trusted_synthetic_fixture_series(
     return tuple(points)
 
 
+def trusted_real_observation_series(
+    *,
+    run_id: str,
+    contract_id: str,
+    timestamps_ns: Sequence[int],
+    available_ns: Sequence[int],
+    values: Sequence[Decimal],
+    provenance: SeriesProvenance,
+) -> tuple[SeriesPoint, ...]:
+    """Constructor for admitted real or gated-test series. Caller labels alone are not trusted."""
+    if provenance not in REAL_SERIES_PROVENANCES:
+        raise ValueError("real observation series require an admitted real provenance")
+    if not run_id or not contract_id:
+        raise ValueError("real observation series require run and contract identity")
+    if not (len(timestamps_ns) == len(available_ns) == len(values)):
+        raise ValueError("real observation series lengths must match")
+    points = []
+    for stamp, available, value in zip(timestamps_ns, available_ns, values, strict=True):
+        if available < stamp:
+            raise ValueError("series availability cannot precede the observation timestamp")
+        points.append(
+            SeriesPoint(
+                timestamp_ns=stamp,
+                available_ns=available,
+                value=value,
+                instrument_id=contract_id,
+                contract_id=contract_id,
+                run_id=run_id,
+                provenance=provenance,
+            )
+        )
+    return tuple(points)
+
+
+def forecast_limitations(*, synthetic: bool) -> tuple[str, ...]:
+    prefix = "synthetic engineering output" if synthetic else "real-observation engineering output"
+    return (
+        prefix,
+        "not a calibrated signal",
+        "not executable premium",
+        "nominal bar horizon is not elapsed cutoff-to-target time",
+    )
+
+
 class ForecastRequest(ImmutableModel):
     request_id: str = Field(min_length=1)
     cutoff_ns: TimestampNs
@@ -133,8 +191,6 @@ class ForecastRequest(ImmutableModel):
 
     @model_validator(mode="after")
     def synthetic_only_and_units(self) -> ForecastRequest:
-        if not self.synthetic:
-            raise ValueError("Phase 4 requests must be marked synthetic")
         if self.iv_series and self.iv_unit is not IvUnit.ANNUALIZED_DECIMAL:
             raise ValueError("IV series requires iv_unit=annualized_decimal")
         if (self.iv_series or self.premium_series) and not self.contract_id:
@@ -146,11 +202,19 @@ class ForecastRequest(ImmutableModel):
         for item in self.candles:
             if item.generation != self.generation:
                 raise ValueError("candle generation must match the request generation")
+            if self.synthetic and item.candle.data_quality is not DataQuality.SYNTHETIC:
+                raise ValueError("synthetic forecast requests deny non-synthetic candles")
+            if not self.synthetic and item.candle.data_quality is DataQuality.SYNTHETIC:
+                raise ValueError("real forecast requests deny synthetic candles")
         for point in (*self.iv_series, *self.premium_series):
             if point.run_id != self.run_id:
                 raise ValueError("series run identity must match the request run")
             if self.contract_id is not None and point.contract_id != self.contract_id:
                 raise ValueError("series contract identity mismatch")
+            if self.synthetic and point.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
+                raise ValueError("synthetic forecast requests require trusted fixture series")
+            if not self.synthetic and point.provenance not in REAL_SERIES_PROVENANCES:
+                raise ValueError("real forecast requests require admitted real series")
         return self
 
     def input_digest(self) -> str:
@@ -270,8 +334,8 @@ class Forecast(ImmutableModel):
 
     @model_validator(mode="after")
     def distribution_consistency(self) -> Forecast:
-        if not self.synthetic:
-            raise ValueError("Phase 4 forecasts must be marked synthetic")
+        if not isinstance(self.synthetic, bool):
+            raise ValueError("forecast synthetic flag must be boolean")
         if self.calibration_version is not None:
             raise ValueError("calibration_version stays unset until permitted history exists")
         if bool(self.quantile_levels) != bool(self.quantile_values):
@@ -450,3 +514,21 @@ def require_trusted_fixture_request(request: ForecastRequest) -> ForecastRequest
     if not checked.synthetic:
         raise ValueError("non-synthetic forecast request denied")
     return checked
+
+
+def require_real_observation_request(request: ForecastRequest) -> ForecastRequest:
+    """Admitted real or gated-test request. Fixture series stay denied."""
+    checked = revalidate_request(request)
+    if checked.synthetic:
+        raise ValueError("synthetic forecast request denied on the real observation path")
+    if not checked.candles:
+        raise ValueError("real observation request requires complete candles")
+    return checked
+
+
+def require_admitted_request(request: ForecastRequest) -> ForecastRequest:
+    """Dispatch fixture and real admission without mixing provenances."""
+    checked = revalidate_request(request)
+    if checked.synthetic:
+        return require_trusted_fixture_request(checked)
+    return require_real_observation_request(checked)

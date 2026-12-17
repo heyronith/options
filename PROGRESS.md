@@ -1,5 +1,67 @@
 # Project progress
 
+## December 17, 2026 — Offline real-data activation engineering submitted; paper session remains NO-GO
+
+**Owner instruction:** Phase 8 fixture engineering is independently ACCEPTED at exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c`, review comment 7812162520. Upon owner merge authorization, merge the accepted head and verify `main`. Proceed immediately with remaining offline real-data activation engineering under comment 7811146145. Do not reopen accepted engineering without a demonstrated regression. Complete remaining implementation, integration, operational commands and readiness checks possible without authenticated Webull access. Consolidate missing G1 evidence and final activation requirements. Preserve financial limits and safety controls.
+
+### Merge status
+
+Independent scoped engineering ACCEPT: [PR #23 comment 7812162520](https://github.com/heyronith/options/pull/23#issuecomment-7812162520) on exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`. PR #23 remains OPEN and unmerged. Merge requires explicit owner authorization of that exact head. This activation work is on `phase-08-real-activation` from the accepted fixture head. It is a separate activation branch, not additional scope on fixture PR #23. After authorized merge, the activation PR must target the resulting `main`.
+
+### Offline activation engineering
+
+Implemented without authenticated Webull access, without persisting REAL rows, and without enabling live orders:
+
+- Validated real-observation forecast/pricing path beside the accepted fixture path. Fixture freeze, leakage, worker admission, and `FixtureRuntimeOwner` still reject nonsynthetic frames. Real requests require complete observed M1 candles and admitted real or gated-test series provenance. Gated adapter tests use labeled `gated_test_double` frames, not genuine Webull observations.
+- `RealRuntimeOwner` is separate from `FixtureRuntimeOwner`. It keeps one timestamped owner, paired UTC/monotonic clocks, bounded queues, independent clock/risk/session/emergency exits, and fail-closed restart recovery. Scoring uses `score_bound_research` with `research_mode="real"` and rejects synthetic fee schedules. Paper fills remain internal `conservative_limit_v1`. No Webull order adapter.
+- Operator commands: `readiness`, `dashboard`, `warmup`, `preflight`, `paper`, `stop`, `emergency`, `recover`, `report`. Authenticated modes refuse without dated scope, frozen five-contract shortlist, verified fee/rate/dividend inputs, and matching per-session authorization. Even with a later authorization file, this head still blocks Webull login until independent activation review and explicit per-session approval.
+- Dashboard real-source mode is explicit (`OPTIONSBETA_REAL_RUNTIME=1` / operator dashboard). Default `python -m optionsbeta.dashboard` remains fixture/offline. Missing vendor fields stay NOT_READY.
+- Real collector remains default-deny: collection off, persistence off, G1 missing, session authorization missing.
+- Workstream A storage controls already accepted (gap journal, entitlement checks, retention, tombstone fsync, OS exclusive root ownership) remain in force. This head adds actual session-authorization and exact dated-scope checks for the real path.
+
+### Missing G1 evidence
+
+No owner-supplied G1 evidence file was found in the repository, `.local/`, `data/`, or inspected local runtime paths. Committed `rights_evidence_path` remains empty. G1 is unsatisfied. Missing fields, not invented:
+
+- owner-supplied outside-git evidence file path
+- `scope`
+- `products`
+- `feeds`
+- `source`
+- `retention`
+- `derived_use`
+- `sinks` (`local_parquet` only)
+- `effective_utc`
+- `expires_utc` or `until_revoked`
+- `review_by_utc`
+- `revocation`
+- `source_docs`
+- `fail_closed`
+
+Licensing was not reopened and Webull was not contacted.
+
+### Readiness packet
+
+`python -m optionsbeta.operator readiness` is **NO-GO**. Remaining blockers: unconfigured G1 evidence, unfrozen dated AAPL five-contract shortlist, missing verified fee/rate/dividend inputs, missing per-session authorization, independent activation review incomplete, authenticated read-only preflight unauthorized/unexecuted, and no explicit dated owner authorization for the first paper session. Dated AAPL monthly expiry remains 2026-12-18; G5 review is required if that scope expires or changes. Financial limits remain simulated `$100`, 5%/5% caps, one pending/open position, settled cash, long single-leg only, no overnight/leverage/short/forced trades.
+
+### Author validation
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 535 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 546 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness
+# NO-GO; missing G1 fields listed above
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off. No live orders. No authenticated collection. This record is not independent activation review.
+
 ## December 17, 2026 — Phase 8 HOLD 7811146145 correction submitted for re-review
 
 **Owner instruction:** Follow the consolidated independent review and activation instructions in PR #23 comment 7811146145. Close the remaining fixture-engineering HOLD first. Do not merge PR #23, start a real-source activation PR against unaccepted `main`, authenticate Webull, persist real observations, or start a paper session without the sequenced independent ACCEPT and later owner authorizations.

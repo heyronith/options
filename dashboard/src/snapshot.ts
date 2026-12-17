@@ -21,6 +21,8 @@ export type DashboardSnapshot = {
   heartbeat_age_mono_ns?: number | null;
   heartbeat_mono_ns?: number | null;
   fixture_readiness?: string;
+  source_mode?: string;
+  source_readiness?: string;
   paper_readiness?: string;
   gap?: boolean;
   coalesced?: boolean;

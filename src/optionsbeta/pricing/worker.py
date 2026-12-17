@@ -326,6 +326,7 @@ class PricingWorker:
             forecast_ids=tuple(item.forecast_id for item in batch),
             inference_policy_id=batch[0].inference_policy,
             max_path_length=batch[0].max_path_length,
+            synthetic=request.synthetic,
         )
         structural, comparison, date_level, date_level_rejection = price_contract(
             inp, crr_steps=self._pricing.american_crr_steps
@@ -362,6 +363,7 @@ class PricingWorker:
                             forecast_ids=scenario.forecast_ids,
                             inference_policy_id=batch[0].inference_policy,
                             max_path_length=batch[0].max_path_length,
+                            synthetic=request.synthetic,
                         )
                         if contract.exercise_style and contract.exercise_style.value == "AMERICAN":
                             premium = Decimal(str(crr_american_price(future, steps=self._pricing.american_crr_steps)))
@@ -514,6 +516,7 @@ class PricingWorker:
             compute_mono_ns=compute_mono,
             valid=batch_valid,
             rejection_reasons=tuple(reasons),
+            synthetic=request.synthetic,
         )
 
     def publish_batch(

@@ -245,7 +245,7 @@ class PricingConfig(StrictConfig):
             raise ValueError("unsupported day count")
         if self.year_fraction_basis != "actual365fixed_remaining_calendar_ns":
             raise ValueError("unsupported year-fraction basis")
-        if self.dividend_assumption not in {"fail_closed", "explicit_synthetic"}:
+        if self.dividend_assumption not in {"fail_closed", "explicit_synthetic", "explicit_verified"}:
             raise ValueError("unsupported dividend assumption")
         if self.dividend_schedule_kind not in {"unknown", "continuous_yield", "discrete_schedule"}:
             raise ValueError("unsupported dividend schedule kind")

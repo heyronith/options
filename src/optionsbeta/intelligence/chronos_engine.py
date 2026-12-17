@@ -20,6 +20,7 @@ from optionsbeta.intelligence.forecast_types import (
     SeriesPoint,
     TargetKind,
     forecast_identity,
+    forecast_limitations,
     policy_for_grids,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
@@ -293,7 +294,8 @@ class ChronosEngine:
             model_weight_sha256=self._model_hash,
             option_expiration_ns=request.option_expiration_ns,
             iv_unit=request.iv_unit,
-            synthetic=True,
+            synthetic=request.synthetic,
+            limitations=forecast_limitations(synthetic=request.synthetic),
         )
 
 

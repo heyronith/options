@@ -5,6 +5,7 @@ from __future__ import annotations
 from optionsbeta.core.schemas import DataQuality
 from optionsbeta.intelligence.errors import ForecastRejected
 from optionsbeta.intelligence.forecast_types import (
+    REAL_SERIES_PROVENANCES,
     ForecastRequest,
     FrozenCandle,
     SeriesPoint,
@@ -16,8 +17,6 @@ ALLOWED_FUTURE_COVARIATES = frozenset({"minute", "hour", "weekday", "day", "mont
 
 
 def reject_leaky_request(request: ForecastRequest, *, min_context_bars: int) -> None:
-    if not request.synthetic:
-        raise ForecastRejected("non-synthetic forecast request denied")
     if request.known_future_covariates and set(request.known_future_covariates) - ALLOWED_FUTURE_COVARIATES:
         raise ForecastRejected("future covariates may include only known-in-advance calendar fields")
     if len(request.candles) < min_context_bars:
@@ -25,31 +24,44 @@ def reject_leaky_request(request: ForecastRequest, *, min_context_bars: int) -> 
     session = regular_session(market_date(request.cutoff_ns))
     if session is None or not session.contains(request.cutoff_ns):
         raise ForecastRejected("cutoff is outside a verified regular session")
-    _reject_candles(request, session.contains)
+    if request.synthetic:
+        _reject_candles(request, session.contains, quality=DataQuality.SYNTHETIC)
+        expected_provenance = SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE
+        provenances = None
+    else:
+        _reject_candles(request, session.contains, quality=DataQuality.COMPLETE_FIELDS)
+        expected_provenance = None
+        provenances = REAL_SERIES_PROVENANCES
     expected_end = request.candles[-1].candle.end_ns
     _reject_series(
         request.iv_series,
         request,
         expected_end=expected_end,
         min_context_bars=min_context_bars,
+        expected_provenance=expected_provenance,
+        provenances=provenances,
     )
     _reject_series(
         request.premium_series,
         request,
         expected_end=expected_end,
         min_context_bars=min_context_bars,
+        expected_provenance=expected_provenance,
+        provenances=provenances,
     )
 
 
-def _reject_candles(request: ForecastRequest, in_cutoff_session) -> None:
+def _reject_candles(request: ForecastRequest, in_cutoff_session, *, quality: DataQuality) -> None:
     previous_end: int | None = None
     previous_available: int | None = None
     generation = request.candles[0].generation
     for item in request.candles:
         if item.candle.instrument_id != request.symbol:
             raise ForecastRejected("candle symbol mismatch")
-        if item.candle.data_quality is not DataQuality.SYNTHETIC:
-            raise ForecastRejected("non-synthetic candle quality denied")
+        if item.candle.data_quality is not quality:
+            if quality is DataQuality.SYNTHETIC:
+                raise ForecastRejected("non-synthetic candle quality denied")
+            raise ForecastRejected("incomplete or non-observed candle quality denied")
         if not item.candle.is_complete:
             raise ForecastRejected("incomplete candles are excluded")
         if item.candle.end_ns - item.candle.start_ns != MINUTE:
@@ -80,6 +92,8 @@ def _reject_series(
     *,
     expected_end: int,
     min_context_bars: int,
+    expected_provenance: SeriesProvenance | None = SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE,
+    provenances: frozenset[SeriesProvenance] | None = None,
 ) -> None:
     if not points:
         return
@@ -94,7 +108,10 @@ def _reject_series(
             raise ForecastRejected("series point leaks past the cutoff")
         if point.available_ns < point.timestamp_ns:
             raise ForecastRejected("series availability precedes the observation timestamp")
-        if point.provenance is not SeriesProvenance.TRUSTED_SYNTHETIC_FIXTURE:
+        if provenances is not None:
+            if point.provenance not in provenances:
+                raise ForecastRejected("series provenance is not an admitted real observation")
+        elif point.provenance is not expected_provenance:
             raise ForecastRejected("series provenance is not a trusted synthetic fixture")
         if point.run_id != request.run_id:
             raise ForecastRejected("series run identity mismatch")

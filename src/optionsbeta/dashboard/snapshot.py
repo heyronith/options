@@ -94,6 +94,15 @@ def build_snapshot(
     fixture_admitted = owner is not None and owner.last_frame is not None
     fixture_current = fixture_admitted and current_ready
     fixture_readiness = "READY" if fixture_current else "NOT_READY"
+    source_mode = "fixture" if fixture_mode else "real"
+    source_readiness = fixture_readiness
+    if not fixture_mode:
+        if required_missing:
+            reasons.append("real-source required fields unavailable: " + ",".join(required_missing[:8]))
+            source_readiness = "NOT_READY"
+        if owner is None or owner.last_frame is None:
+            reasons.append("admitted real-source frame is unavailable")
+            source_readiness = "NOT_READY"
     profit_blocked = (
         runtime.config.daily_net_realized_profit_target is not None
         and ledger.daily_realized() >= runtime.config.daily_net_realized_profit_target
@@ -173,6 +182,8 @@ def build_snapshot(
         "readiness": readiness,
         "engine_readiness": engine_readiness,
         "fixture_readiness": fixture_readiness,
+        "source_mode": source_mode,
+        "source_readiness": source_readiness,
         "paper_readiness": paper_readiness,
         "blocking_reasons": reasons,
         "dashboard_connected": dashboard_connected,

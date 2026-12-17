@@ -16,13 +16,13 @@ from optionsbeta.config import AppConfig, load_config
 from optionsbeta.dashboard.commands import CommandRejected
 from optionsbeta.dashboard.hub import SnapshotHub
 from optionsbeta.dashboard.security import DashboardAuthError, DashboardSecurity
-from optionsbeta.execution.owner import FixtureRuntimeOwner
+from typing import Any
 
 STALE_NS = 2_000_000_000
 
 
 def create_app(
-    owner: FixtureRuntimeOwner,
+    owner: Any,
     *,
     config: AppConfig | None = None,
     security: DashboardSecurity | None = None,

@@ -21,6 +21,7 @@ from optionsbeta.intelligence.forecast_types import (
     QuantileKind,
     TargetKind,
     forecast_identity,
+    forecast_limitations,
     policy_for_grids,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
@@ -237,7 +238,8 @@ class KronosEngine:
             amount_source=amount_source,
             option_expiration_ns=request.option_expiration_ns,
             iv_unit=request.iv_unit,
-            synthetic=True,
+            synthetic=request.synthetic,
+            limitations=forecast_limitations(synthetic=request.synthetic),
         )
 
 
