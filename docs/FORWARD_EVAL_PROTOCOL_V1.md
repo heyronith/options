@@ -21,6 +21,8 @@ Engineering ACCEPT may report:
 - insufficient sample
 - no promotion
 
+The frozen minimum prospective sample is 20 filled sessions. Two sessions remain insufficient. Sample uncertainty is reported; synthetic profit is not edge.
+
 Synthetic profit is not edge. No ranking score is emitted.
 
 ## Forbidden

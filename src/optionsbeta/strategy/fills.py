@@ -19,6 +19,7 @@ class LiquidityLedger:
         self._intent_remaining: dict[str, int] = {}
         self._intent_terminal: dict[str, str] = {}
         self._max_keys = max_keys
+        self._max_intents = max_keys
 
     def remaining(self, book: ResearchBook, *, side: Side) -> int:
         displayed = int(book.ask_size if side is Side.BUY else book.bid_size)
@@ -32,14 +33,16 @@ class LiquidityLedger:
         self._consumed[key] = self._consumed.get(key, 0) + quantity
 
     def remaining_intent(self, intent: LimitIntent) -> int:
-        if intent.intent_id in self._intent_terminal:
-            return 0
         return self._intent_remaining.get(intent.intent_id, intent.quantity)
 
     def record_intent(self, intent: LimitIntent, *, filled: int, terminal: str | None) -> None:
+        if intent.intent_id not in self._intent_remaining and len(self._intent_remaining) >= self._max_intents:
+            raise ValueError("intent ledger bound exceeded")
         remaining = max(0, self.remaining_intent(intent) - filled)
         self._intent_remaining[intent.intent_id] = remaining
         if terminal is not None or remaining == 0:
+            if intent.intent_id not in self._intent_terminal and len(self._intent_terminal) >= self._max_intents:
+                raise ValueError("intent ledger bound exceeded")
             self._intent_terminal[intent.intent_id] = terminal or "filled"
 
 
@@ -98,21 +101,24 @@ def simulate_limit_fill(
             reason="intent is terminal",
         )
     if intent.cancelled:
+        remaining = ledger.remaining_intent(intent)
         ledger.record_intent(intent, filled=0, terminal="cancelled")
-        return FillResult(status=FillStatus.CANCELLED, remaining_qty=intent.quantity, reason="cancelled")
+        return FillResult(status=FillStatus.CANCELLED, remaining_qty=remaining, reason="cancelled")
     if not intent.eligible or not session_or_contract_eligible:
+        remaining = ledger.remaining_intent(intent)
         ledger.record_intent(intent, filled=0, terminal="rejected")
         return FillResult(
             status=FillStatus.REJECTED,
-            remaining_qty=intent.quantity,
+            remaining_qty=remaining,
             reason="lost contract or session eligibility",
         )
     valid_until = intent.valid_until_ns if intent.valid_until_ns is not None else intent.timeout_ns
     if now_ns >= intent.timeout_ns or now_ns >= intent.decision_end_ns or now_ns >= valid_until:
+        remaining = ledger.remaining_intent(intent)
         ledger.record_intent(intent, filled=0, terminal="timeout")
         return FillResult(
             status=FillStatus.TIMEOUT,
-            remaining_qty=ledger.remaining_intent(intent),
+            remaining_qty=remaining,
             reason="timeout is not a fill",
         )
     remaining_intent = ledger.remaining_intent(intent)
@@ -153,6 +159,12 @@ def simulate_limit_fill(
             status=FillStatus.UNFILLED,
             remaining_qty=remaining_intent,
             reason="availability precedes simulated arrival",
+        )
+    if not book.observational_fresh or not book.observational_skew_ok:
+        return FillResult(
+            status=FillStatus.UNFILLED,
+            remaining_qty=remaining_intent,
+            reason="observational freshness or skew check failed",
         )
     if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
         return FillResult(

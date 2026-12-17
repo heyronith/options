@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from optionsbeta.strategy.fills import FRESH_NS, SKEW_NS
 from optionsbeta.strategy.types import ResearchBook
 
 
@@ -58,28 +59,54 @@ def require_contiguous_sequences(sequences: tuple[int, ...]) -> None:
         expected += 1
 
 
-def _book_from_arrival(arrival: ReplayArrival) -> ResearchBook:
+def _observational_fresh(arrival: ReplayArrival, *, cutoff_ns: int) -> bool:
+    if arrival.available_ns > cutoff_ns:
+        return False
+    if arrival.request_ns is not None:
+        age = cutoff_ns - arrival.request_ns
+    else:
+        if arrival.receipt_ns is None:
+            return False
+        age = cutoff_ns - arrival.receipt_ns
+    return 0 <= age <= FRESH_NS
+
+
+def observational_pair_skew_ok(
+    option: ReplayArrival, underlying: ReplayArrival | None
+) -> bool:
+    if underlying is None:
+        return False
+    option_stamp = option.request_ns if option.request_ns is not None else option.receipt_ns
+    under_stamp = (
+        underlying.request_ns if underlying.request_ns is not None else underlying.receipt_ns
+    )
+    if option_stamp is None or under_stamp is None:
+        return False
+    return abs(option_stamp - under_stamp) <= SKEW_NS
+
+
+def _book_from_arrival(arrival: ReplayArrival, *, cutoff_ns: int, skew_ok: bool) -> ResearchBook:
     if arrival.bid is None or arrival.ask is None:
         raise ReplayInvalid("exact replay cannot invent bid or ask")
-    source = arrival.source_ns if arrival.source_ns is not None else arrival.available_ns
-    receipt = arrival.receipt_ns if arrival.receipt_ns is not None else arrival.available_ns
-    quote_time = arrival.quote_time_ns if arrival.quote_time_ns is not None else source
-    request = arrival.request_ns
+    if arrival.bid_size <= 0 or arrival.ask_size <= 0:
+        raise ReplayInvalid("exact replay cannot invent sizes")
+    if arrival.source_ns is None or arrival.receipt_ns is None or arrival.quote_time_ns is None:
+        raise ReplayInvalid("exact replay cannot invent timestamps")
     return ResearchBook(
         instrument_id=arrival.instrument_id,
         bid=str(arrival.bid),
         ask=str(arrival.ask),
-        bid_size=max(1, arrival.bid_size),
-        ask_size=max(1, arrival.ask_size),
-        source_ns=source,
-        quote_time_ns=quote_time,
-        request_ns=request,
-        receipt_ns=receipt,
+        bid_size=arrival.bid_size,
+        ask_size=arrival.ask_size,
+        source_ns=arrival.source_ns,
+        quote_time_ns=arrival.quote_time_ns,
+        request_ns=arrival.request_ns,
+        receipt_ns=arrival.receipt_ns,
         available_ns=arrival.available_ns,
         clock_domain_id=arrival.clock_domain_id,
         observation_kind=arrival.observation_kind,
-        observational_fresh=True,
-        observational_skew_ok=True,
+        observational_fresh=_observational_fresh(arrival, cutoff_ns=cutoff_ns),
+        observational_skew_ok=skew_ok,
     )
 
 
@@ -106,11 +133,19 @@ def exact_replay(
             if arrival.available_ns > frame.cutoff_ns:
                 raise ReplayInvalid("lookahead: arrival available after frame cutoff")
             refs_by_instrument[arrival.instrument_id] = arrival
+        stamps: list[int] = []
+        pending: list[ReplayArrival] = []
         for instrument in frame.admitted:
             arrival = refs_by_instrument.get(instrument)
             if arrival is None:
                 raise ReplayInvalid("admitted instrument has no recorded arrival reference")
-            books.append(_book_from_arrival(arrival))
+            pending.append(arrival)
+            stamp = arrival.request_ns if arrival.request_ns is not None else arrival.receipt_ns
+            if stamp is not None:
+                stamps.append(stamp)
+        skew_ok = False if len(stamps) <= 1 else (max(stamps) - min(stamps) <= SKEW_NS)
+        for arrival in pending:
+            books.append(_book_from_arrival(arrival, cutoff_ns=frame.cutoff_ns, skew_ok=skew_ok))
         bound.append(
             ReplayBoundFrame(
                 sequence=frame.sequence,

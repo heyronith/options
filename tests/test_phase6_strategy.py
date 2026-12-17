@@ -389,8 +389,32 @@ def test_exact_replay_rejects_missing_sequence_and_lookahead() -> None:
         ),
     )
     arrivals = (
-        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
-        ReplayArrival(sequence=2, available_ns=150, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
+        ReplayArrival(
+            sequence=1,
+            available_ns=90,
+            instrument_id="AAPL-OPT",
+            bid="0.01",
+            ask="0.02",
+            bid_size=1,
+            ask_size=1,
+            source_ns=80,
+            quote_time_ns=80,
+            request_ns=85,
+            receipt_ns=88,
+        ),
+        ReplayArrival(
+            sequence=2,
+            available_ns=150,
+            instrument_id="AAPL-OPT",
+            bid="0.03",
+            ask="0.04",
+            bid_size=1,
+            ask_size=1,
+            source_ns=140,
+            quote_time_ns=140,
+            request_ns=145,
+            receipt_ns=148,
+        ),
     )
     with pytest.raises(ReplayInvalid, match="missing sequence"):
         exact_replay(frames=frames, arrivals=arrivals)
@@ -403,14 +427,62 @@ def test_exact_replay_rejects_missing_sequence_and_lookahead() -> None:
         ),
     )
     late = (
-        ReplayArrival(sequence=1, available_ns=150, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
-        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
+        ReplayArrival(
+            sequence=1,
+            available_ns=150,
+            instrument_id="AAPL-OPT",
+            bid="0.01",
+            ask="0.02",
+            bid_size=1,
+            ask_size=1,
+            source_ns=140,
+            quote_time_ns=140,
+            request_ns=145,
+            receipt_ns=148,
+        ),
+        ReplayArrival(
+            sequence=2,
+            available_ns=160,
+            instrument_id="AAPL-OPT",
+            bid="0.03",
+            ask="0.04",
+            bid_size=1,
+            ask_size=1,
+            source_ns=150,
+            quote_time_ns=150,
+            request_ns=155,
+            receipt_ns=158,
+        ),
     )
     with pytest.raises(ReplayInvalid, match="lookahead"):
         exact_replay(frames=ok_frames, arrivals=late)
     good = (
-        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
-        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
+        ReplayArrival(
+            sequence=1,
+            available_ns=90,
+            instrument_id="AAPL-OPT",
+            bid="0.01",
+            ask="0.02",
+            bid_size=1,
+            ask_size=1,
+            source_ns=80,
+            quote_time_ns=80,
+            request_ns=85,
+            receipt_ns=88,
+        ),
+        ReplayArrival(
+            sequence=2,
+            available_ns=160,
+            instrument_id="AAPL-OPT",
+            bid="0.03",
+            ask="0.04",
+            bid_size=1,
+            ask_size=1,
+            source_ns=150,
+            quote_time_ns=150,
+            request_ns=155,
+            receipt_ns=158,
+        ),
     )
     bound = exact_replay(frames=ok_frames, arrivals=good)
     assert tuple(item.sequence for item in bound) == (1, 2)

@@ -82,6 +82,7 @@ def exit_intent(
     latency_ns: int,
     timeout_ns: int,
     decision_end_ns: int,
+    now_ns: int | None = None,
 ) -> LimitIntent | UnresolvedExit:
     if book is None or book.bid is None:
         return UnresolvedExit(
@@ -90,7 +91,8 @@ def exit_intent(
         )
     if book.instrument_id != instrument_id:
         raise ValueError("exit book identity mismatch")
-    if not _book_fresh(book, now_ns=submit_ns):
+    fresh_at = submit_ns if now_ns is None else now_ns
+    if not _book_fresh(book, now_ns=fresh_at):
         raise ValueError("exit book is stale or future")
     last_submit = last_eligible_exit_submit_ns(
         session_or_contract_end_ns=decision_end_ns,

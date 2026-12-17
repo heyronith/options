@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from optionsbeta.config import ForecastingConfig, PricingConfig
+from optionsbeta.intelligence.errors import ForecastRejected
 from optionsbeta.intelligence.forecast_batch import require_complete_operational_batch
+from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, TargetKind
+from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
+from optionsbeta.pricing.dividends import require_v1_trade_eligible_dividends
+from optionsbeta.pricing.errors import PricingRejected
+from optionsbeta.pricing.handoff import take_complete_forecast_batch
+from optionsbeta.pricing.publication import (
+    require_publication_forecast_identity,
+    require_publication_request_binding,
+)
 from optionsbeta.pricing.types import PricingBatch
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS, SKEW_NS
 from optionsbeta.strategy.types import (
     ComparisonMarks,
     ResearchBook,
@@ -52,6 +64,88 @@ def _point(forecast: Forecast | None) -> Decimal | None:
     return None
 
 
+def _abstain(*reasons: str) -> ResearchDecision:
+    return ResearchDecision(kind="ABSTAIN", reasons=reasons)
+
+
+def _health_matches(health: ForecastHealth | None, request: ForecastRequest) -> bool:
+    if health is None or health.shutdown or not health.clock_ok:
+        return False
+    return (
+        health.epoch == request.health_epoch
+        and health.generation == request.generation
+        and health.stream_generation == request.stream_generation
+        and health.revision == request.revision
+        and health.clock_domain == request.clock_domain
+        and health.run_id == request.run_id
+    )
+
+
+def _complete_forecasts(
+    *,
+    request: ForecastRequest,
+    forecasts: tuple[Forecast, ...],
+    forecasting: ForecastingConfig,
+    pricing: PricingConfig,
+    registry: ForecastRegistry | None,
+    now_ns: int,
+    now_mono_ns: int,
+) -> tuple[Forecast, ...]:
+    kronos = True
+    chronos = True
+    if registry is not None:
+        return take_complete_forecast_batch(
+            registry,
+            request,
+            forecasting=forecasting,
+            pricing=pricing,
+            kronos=kronos,
+            chronos=chronos,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+        )
+    return require_complete_operational_batch(
+        forecasts,
+        request,
+        forecasting,
+        kronos=kronos,
+        chronos=chronos,
+    )
+
+
+def _dividend_eligible(batch: PricingBatch) -> bool:
+    try:
+        require_v1_trade_eligible_dividends(
+            batch.dividend_schedule,
+            as_of_ns=batch.cutoff_ns,
+            contractual_expiration_ns=batch.contractual_expiration_ns,
+            schedule_kind=batch.dividend_schedule_kind,
+        )
+    except PricingRejected:
+        return False
+    return True
+
+
+def _observational_fresh_at_cutoff(book: ResearchBook, *, cutoff_ns: int) -> bool:
+    if book.available_ns > cutoff_ns:
+        return False
+    if book.source_ns > cutoff_ns + CLOCK_LEAD_NS:
+        return False
+    if book.request_ns is not None:
+        age = cutoff_ns - book.request_ns
+    else:
+        age = cutoff_ns - book.receipt_ns
+    return 0 <= age <= FRESH_NS
+
+
+def _book_skew_ok(book: ResearchBook, underlying: ResearchBook | None) -> bool:
+    if underlying is None:
+        return False
+    option_age_stamp = book.request_ns if book.request_ns is not None else book.receipt_ns
+    under_age_stamp = underlying.request_ns if underlying.request_ns is not None else underlying.receipt_ns
+    return abs(option_age_stamp - under_age_stamp) <= SKEW_NS
+
+
 def score_bound_research(
     *,
     cutoff_ns: int,
@@ -70,27 +164,37 @@ def score_bound_research(
     research_mode: str = "fixture",
     chronos_model: str = "chronos-2",
     starting_equity: Decimal = Decimal("100.00"),
+    forecasting: ForecastingConfig | None = None,
+    pricing: PricingConfig | None = None,
+    health: ForecastHealth | ForecastHealthFence | None = None,
+    registry: ForecastRegistry | None = None,
+    underlying_books: tuple[ResearchBook, ...] = (),
 ) -> ResearchDecision:
     if research_mode == "real" and fees.synthetic:
         raise ValueError("fixture fee schedule cannot enter real research")
     if request is None or not forecasts or not pricing_batches or not contracts or not books:
-        return ResearchDecision(
-            kind="ABSTAIN",
-            reasons=("bound forecast, pricing, contract, and book inputs required",),
-        )
+        return _abstain("bound forecast, pricing, contract, and book inputs required")
+    if forecasting is None or pricing is None:
+        return _abstain("configured forecasting and pricing policy required")
+    snapshot = health.snapshot() if isinstance(health, ForecastHealthFence) else health
+    if not _health_matches(snapshot, request):
+        return _abstain("owner health fence unpublished or mismatched")
     if cutoff_ns != request.cutoff_ns or now_ns < cutoff_ns:
-        return ResearchDecision(kind="ABSTAIN", reasons=("scoring cutoff must match the request",))
+        return _abstain("scoring cutoff must match the request")
     try:
-        complete = require_complete_operational_batch(
-            forecasts,
-            request,
-            _forecasting_stub(forecasts),
-            kronos=any(item.model_name.startswith("Kronos") for item in forecasts),
-            chronos=any(item.model_name == chronos_model for item in forecasts),
+        complete = _complete_forecasts(
+            request=request,
+            forecasts=forecasts,
+            forecasting=forecasting,
+            pricing=pricing,
+            registry=registry,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
         )
-    except Exception:
-        complete = forecasts
+    except (ForecastRejected, PricingRejected, ValueError):
+        return _abstain("complete configured operational forecast batch required")
     books_by_id = {item.instrument_id: item for item in books}
+    under_by_id = {item.instrument_id: item for item in underlying_books}
     contracts_by_id = {item.instrument_id: item for item in contracts}
     marks: list[ComparisonMarks] = []
     rejection: list[str] = []
@@ -107,6 +211,21 @@ def score_bound_research(
         if batch.clock_domain != request.clock_domain or batch.run_id != request.run_id:
             rejection.append("pricing batch clock/run identity mismatch")
             continue
+        try:
+            require_publication_request_binding(
+                batch,
+                request,
+                complete,
+                kronos_model=forecasting.kronos_model,
+                chronos_model=forecasting.chronos_model,
+                horizons_seconds=tuple(forecasting.horizons_seconds),
+                candle_interval_seconds=forecasting.candle_interval_seconds,
+            )
+            if batch.scenarios:
+                require_publication_forecast_identity(batch, complete)
+        except PricingRejected as exc:
+            rejection.append(str(exc))
+            continue
         contract = contracts_by_id.get(batch.contract_id)
         book = books_by_id.get(batch.contract_id)
         if contract is None or book is None:
@@ -114,6 +233,28 @@ def score_bound_research(
             continue
         if book.clock_domain_id != request.clock_domain:
             rejection.append("book clock domain does not match the request")
+            continue
+        if book.instrument_id != batch.contract_id:
+            rejection.append("observed book identity does not match the pricing contract")
+            continue
+        if not _observational_fresh_at_cutoff(book, cutoff_ns=cutoff_ns):
+            rejection.append("observed book is not observationally fresh at the cutoff")
+            continue
+        underlying = under_by_id.get(contract.underlying)
+        if not _book_skew_ok(book, underlying):
+            rejection.append("observational skew exceeds 1 s or underlying book missing")
+            continue
+        if batch.observed.contract_id != batch.contract_id or batch.observed.iv is None:
+            rejection.append("observed IV identity missing")
+            continue
+        if batch.observed.iv_available_ns > cutoff_ns or batch.observed.spot_available_ns > cutoff_ns:
+            rejection.append("observed inputs leak past the cutoff")
+            continue
+        if not batch.valid:
+            rejection.append("diagnostic pricing batch is not consumable")
+            continue
+        if not _dividend_eligible(batch):
+            rejection.append("V1 dividend eligibility failed")
             continue
         observed_iv = batch.observed.iv
         for comparison in batch.comparisons:
@@ -141,6 +282,14 @@ def score_bound_research(
             if comparison.direct_forecast_id != chronos.forecast_id:
                 rejection.append(f"{batch.contract_id}:{horizon}:direct forecast identity mismatch")
                 continue
+            if comparison.target_timestamp_ns != chronos.target_timestamp_ns:
+                rejection.append(f"{batch.contract_id}:{horizon}:actual target timestamp mismatch")
+                continue
+            if chronos.quantile_levels and Decimal("0.5") not in {
+                Decimal(str(level)) for level in chronos.quantile_levels
+            }:
+                rejection.append(f"{batch.contract_id}:{horizon}:required quantile missing")
+                continue
             marks.append(
                 ComparisonMarks(
                     instrument_id=batch.contract_id,
@@ -167,7 +316,6 @@ def score_bound_research(
             candidate_log=tuple(rejection),
             clock_domain_id=request.clock_domain,
         )
-    # Global deterministic selection across contracts and horizons.
     chosen: ResearchDecision | None = None
     chosen_key: tuple[int, object, str] | None = None
     logs: list[str] = []
@@ -176,16 +324,21 @@ def score_bound_research(
         if book is None:
             logs.append(f"{contract.instrument_id}:missing book")
             continue
+        contract_batches = tuple(item for item in pricing_batches if item.contract_id == contract.instrument_id)
         contract_marks = tuple(item for item in marks if item.instrument_id == contract.instrument_id)
+        if not contract_marks:
+            logs.append(f"{contract.instrument_id}:no bound comparison marks")
+            continue
+        batch = contract_batches[0]
         gates = ResearchGates(
-            forecast_batch_complete=bool(complete),
+            forecast_batch_complete=True,
             forecast_unexpired=unexpired,
-            pricing_consumable=any(item.valid and item.contract_id == contract.instrument_id for item in pricing_batches),
-            diagnostic_pricing=False,
-            dividend_eligible=True,
-            observed_iv_present=any(item.observed_iv is not None for item in contract_marks),
-            rate_assumption_version=pricing_batches[0].rate_assumption_version,
-            risk_free_rate=pricing_batches[0].risk_free_rate,
+            pricing_consumable=batch.valid and bool(batch.comparisons),
+            diagnostic_pricing=not batch.valid,
+            dividend_eligible=_dividend_eligible(batch),
+            observed_iv_present=batch.observed.iv is not None,
+            rate_assumption_version=batch.rate_assumption_version,
+            risk_free_rate=batch.risk_free_rate,
             cost_assumption_version=fees.version,
             cash=cash,
             settled_cash=settled_cash,
@@ -223,8 +376,4 @@ def score_bound_research(
     return chosen.model_copy(update={"candidate_log": tuple(logs)})
 
 
-def _forecasting_stub(forecasts: tuple[Forecast, ...]):
-    from optionsbeta.config import ForecastingConfig
-
-    horizons = tuple(sorted({item.horizon_seconds for item in forecasts})) or (60, 180, 300, 600, 900)
-    return ForecastingConfig(horizons_seconds=horizons)
+_ = FRESH_NS

@@ -297,13 +297,49 @@ def test_exact_replay_uses_recorded_arrival_refs_not_first_instrument() -> None:
         ),
     )
     arrivals = (
-        ReplayArrival(sequence=1, available_ns=50, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
-        ReplayArrival(sequence=2, available_ns=150, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
+        ReplayArrival(
+            sequence=1,
+            available_ns=50,
+            instrument_id="AAPL-OPT",
+            bid="0.01",
+            ask="0.02",
+            bid_size=1,
+            ask_size=1,
+            source_ns=40,
+            quote_time_ns=40,
+            request_ns=45,
+            receipt_ns=48,
+        ),
+        ReplayArrival(
+            sequence=2,
+            available_ns=150,
+            instrument_id="AAPL-OPT",
+            bid="0.03",
+            ask="0.04",
+            bid_size=1,
+            ask_size=1,
+            source_ns=140,
+            quote_time_ns=140,
+            request_ns=145,
+            receipt_ns=148,
+        ),
     )
     bound = exact_replay(frames=frames, arrivals=arrivals)
     assert bound[0].books[0].ask == Decimal("0.04")
     future = (
-        ReplayArrival(sequence=1, available_ns=250, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
+        ReplayArrival(
+            sequence=1,
+            available_ns=250,
+            instrument_id="AAPL-OPT",
+            bid="0.03",
+            ask="0.04",
+            bid_size=1,
+            ask_size=1,
+            source_ns=240,
+            quote_time_ns=240,
+            request_ns=245,
+            receipt_ns=248,
+        ),
     )
     with pytest.raises(ReplayInvalid):
         exact_replay(
@@ -349,69 +385,14 @@ def test_one_session_is_insufficient_and_purge_uses_time_overlap() -> None:
 
 
 def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> None:
-    from optionsbeta.pricing.handoff import take_complete_forecast_batch
+    from test_hold_pr20_remaining import eligible_fixture
+
     from optionsbeta.strategy.engine import run_research_cycle
 
-    forecasting = load_config(ROOT / "config" / "system.yaml").forecasting
-    pricing = pricing_config()
-    request = synthetic_request()
-    fence = ForecastHealthFence()
-    registry = ForecastRegistry(health=fence)
-    health = ForecastHealth(
-        epoch=1,
-        generation=request.generation,
-        stream_generation=request.stream_generation,
-        revision=request.revision,
-        clock_ok=True,
-        clock_domain=request.clock_domain,
-        run_id=request.run_id,
-        utc_ns=request.cutoff_ns,
-        mono_ns=request.mono_ns,
-    )
-    fence.publish(health)
-    worker = ForecastWorker(
-        config=forecasting,
-        tap=ForecastTap(max_items=2, max_bytes=1_000_000, max_request_bytes=1_000_000),
-        registry=registry,
-        health=fence,
-        kronos=None,
-        chronos=None,
-        clock=ReplayClock(request.cutoff_ns),
-    )
-    forecasts = worker.process_request(request)
-    registry.publish_batch(
-        forecasts,
-        health=health,
-        now_ns=request.cutoff_ns,
-        now_mono_ns=request.mono_ns,
-        expected_digest=request.input_digest(),
-        request=request,
-    )
-    complete = take_complete_forecast_batch(
-        registry,
-        request,
-        forecasting=forecasting,
-        pricing=pricing,
-        kronos=False,
-        chronos=False,
-        now_ns=request.cutoff_ns,
-        now_mono_ns=request.mono_ns,
-    )
-    pricing_worker, published = make_pricing_worker(
-        pricing=pricing,
-        forecasting=forecasting,
-        registry=registry,
-        health=fence,
-        clock=ReplayClock(request.cutoff_ns),
-    )
-    contract = american_contract()
-    batch = pricing_worker.price_request(
-        request,
-        contract,
-        observed=observed_inputs(request, contract),
-        kronos=False,
-        chronos=False,
-    )
+    fixture = eligible_fixture()
+    request = fixture["request"]
+    contract = fixture["contract"]
+    cutoff = request.cutoff_ns
     storage_fence = make_fence(tmp_path / "catalog.json")
     publisher = LocalParquetPublisher(
         tmp_path / "data",
@@ -421,26 +402,54 @@ def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> 
     cycle = run_research_cycle(
         publisher=publisher,
         request=request,
-        forecasts=complete,
-        pricing_batch=batch,
+        forecasts=fixture["forecasts"],
+        pricing_batch=fixture["batch"],
         contract=contract,
         book=_book(
             instrument_id=contract.instrument_id,
-            request_ns=request.cutoff_ns,
-            receipt_ns=request.cutoff_ns,
-            available_ns=request.cutoff_ns,
-            source_ns=request.cutoff_ns,
-            quote_time_ns=request.cutoff_ns,
+            request_ns=cutoff,
+            receipt_ns=cutoff,
+            available_ns=cutoff,
+            source_ns=cutoff,
+            quote_time_ns=cutoff,
             clock_domain_id=request.clock_domain,
         ),
         fees=FEES,
         cash=Decimal("100"),
         settled_cash=Decimal("100"),
         daily_loss=Decimal("0"),
-        now_ns=request.cutoff_ns,
+        now_ns=cutoff,
         now_mono_ns=request.mono_ns,
+        forecasting=fixture["forecasting"],
+        pricing=fixture["pricing"],
+        health=fixture["health"],
+        registry=fixture["registry"],
+        entry_book=_book(
+            instrument_id=contract.instrument_id,
+            request_ns=cutoff + 10,
+            receipt_ns=cutoff + 20,
+            available_ns=cutoff + 30,
+            source_ns=cutoff + 5,
+            quote_time_ns=cutoff + 5,
+            clock_domain_id=request.clock_domain,
+        ),
+        exit_book=_book(
+            instrument_id=contract.instrument_id,
+            bid="0.05",
+            ask="0.06",
+            request_ns=cutoff + 40,
+            receipt_ns=cutoff + 50,
+            available_ns=cutoff + 60,
+            source_ns=cutoff + 35,
+            quote_time_ns=cutoff + 35,
+            clock_domain_id=request.clock_domain,
+        ),
     )
-    assert cycle.decision.kind.value in {"RESEARCH_PAPER_CANDIDATE", "NO_TRADE", "ABSTAIN"}
-    assert cycle.replayed is True
+    assert cycle.decision.kind.value == "RESEARCH_PAPER_CANDIDATE"
+    assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED
+    assert cycle.exit_fill is not None and cycle.exit_fill.status is FillStatus.FILLED
+    assert cycle.replay_decision is not None
+    assert cycle.replay_decision.kind == cycle.decision.kind
+    assert cycle.replay_net_cost == cycle.net_cost
     publisher.close()
-    _ = (published, evaluate_research_paper_v1)
+    _ = evaluate_research_paper_v1
