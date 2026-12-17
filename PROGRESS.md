@@ -1,5 +1,13 @@
 # Project progress
 
+## December 16, 2026 — Phase 8 dashboard plan amendment submitted for review
+
+**Owner instruction:** Prepare a Phase 8 dashboard plan amendment for independent review covering a local React/TypeScript frontend, FastAPI backend, REST commands and WebSocket updates, capital/risk/session controls, positions/orders/P&L, persistent health, Webull connectivity monitoring, model/storage/hardware health, explicit readiness, and Phase 9 performance views. The dashboard must consume authoritative backend state and must not duplicate trading logic, bypass risk controls, or block the trading engine. Phase 8 engineering waits for Phase 7 engineering ACCEPT.
+
+This plan PR is documentation only. FastAPI and React are proposed, not added. No dashboard implementation is started. This record is not independent review.
+
+See [PHASE8_DASHBOARD_PLAN.md](PHASE8_DASHBOARD_PLAN.md).
+
 ## December 16, 2026 — remaining Phase 6 lifecycle HOLD 7793643306 submitted for re-review
 
 **Owner instruction:** Resolve the remaining Phase 6 blockers documented in independent review comment 7793643306. Prioritize chronological event processing, cumulative fill accounting, independent exit scheduling, and accurate performance reporting. Add deterministic numerical regression tests demonstrating correct accounting across multiple partial fills at different prices. Do not introduce new architecture, models, dependencies or strategy policies. No baseline strategy expansion is required if unavailable results are correctly reported. Submit the corrected exact head with completed CI evidence. Phase 7 remains gated.
