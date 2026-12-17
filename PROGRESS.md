@@ -1,5 +1,40 @@
 # Project progress
 
+## December 16, 2026 — PR #20 merged; Phase 7 paper OMS submitted for review
+
+**Owner instruction:** Merge independently accepted PR #20 at exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`. Proceed with Phase 7 capital, risk, and execution, including validated session-level configuration for daily allocated trading capital, maximum risk per trade, maximum daily loss, optional daily net realized profit target, and trading start / graceful stop / emergency stop. Profit targets stop new entries and do not force trades. Existing hard risk limits remain binding. Configuration changes must be validated, versioned, and auditable. Prepare the Phase 8 dashboard plan amendment in parallel. Phase 8 engineering waits for Phase 7 engineering ACCEPT. No real orders or unauthorized data persistence.
+
+### Phase 6 merge
+
+- Independent scoped engineering ACCEPT: [PR #20 comment 7794203595](https://github.com/heyronith/options/pull/20#issuecomment-7794203595) on exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`.
+- Owner-authorized merge of [PR #20](https://github.com/heyronith/options/pull/20) with `--merge --match-head-commit adb29c4f53437c5e41fb910e7281266d881b19c6`. Merge commit `f98b5f428b13e513b2079fea4c93951b792094e9`. Local and `origin/main` are at `f98b5f4`.
+- ACCEPT is unpromoted fixture research engineering, not real-quote readiness, full OMS, or empirical evidence.
+- Binding Phase 7/8 carry-forward from that ACCEPT remains in force: timestamped risk/emergency/session and paired UTC/monotonic clock events; preexisting emergency vetoes entry; emergency at or after the first partial fill cancels residual immediately; preserve individual fill identities, quantity, and notional; halt on unresolved with no synthetic flatten; later forecast exits require a genuinely later complete publication and current paired clock before real-quote research; stale/crossed/invalid books fail closed; metrics remain realized closed-trade subtotals with nullable unavailable baselines.
+
+### Phase 7 engineering
+
+Implementation is on `phase-07-paper-oms` from merged main `f98b5f4`. This record is not independent review.
+
+- Simulated `$100` paper ledger with T+1 settlement, unsettled proceeds not instantly reusable, and unknown settlement freezing entries.
+- Whole-contract sizing under settled cash, allocated capital, remaining trade risk, and remaining daily loss. Hard 5%/5% caps remain binding. Session `max_risk_per_trade` and `max_daily_loss` cannot exceed `$5.00`.
+- Versioned session configuration is validated and audited before apply. Profit targets stop new entries only. Graceful stop blocks new entries. Emergency stop cancels residual entry quantity immediately and does not flatten an open position.
+- Paper/mock order lifecycle persists reservation and intent before simulated side effects. Timeout is not a fill or cancel. Cancel/fill races keep a completed fill. UNKNOWN holds residual reservation until reconciliation. Live Webull submission is unreachable. Committed `paper_submission_enabled`, `order_submission_enabled`, and `live_trading_enabled` remain false. Committed runtime stays out of `TRADING`.
+- Restart reconstructs ledger, orders, positions, and daily risk from durable snapshots. Session end records unresolved exposure and halts new entries.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and accepted Phase 6 fill semantics were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off.
+
+Author validation on `phase-07-paper-oms`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 413 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 422 passed, 2 skipped (live R2)
+```
+
+Scan and CI are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — remaining Phase 6 lifecycle HOLD 7793643306 submitted for re-review
 
 **Owner instruction:** Resolve the remaining Phase 6 blockers documented in independent review comment 7793643306. Prioritize chronological event processing, cumulative fill accounting, independent exit scheduling, and accurate performance reporting. Add deterministic numerical regression tests demonstrating correct accounting across multiple partial fills at different prices. Do not introduce new architecture, models, dependencies or strategy policies. No baseline strategy expansion is required if unavailable results are correctly reported. Submit the corrected exact head with completed CI evidence. Phase 7 remains gated.

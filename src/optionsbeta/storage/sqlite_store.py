@@ -408,6 +408,31 @@ class SqliteOperationalStore:
             except sqlite3.Error:
                 pass
 
+    def list_events(self) -> tuple[dict[str, Any], ...]:
+        conn = self._require()
+        rows = conn.execute(
+            """
+            SELECT id, event_key, kind, payload_json, provenance, trust_token, created_ns, status
+            FROM event_journal
+            WHERE status = ?
+            ORDER BY id ASC
+            """,
+            (JournalStatus.COMMITTED.value,),
+        ).fetchall()
+        return tuple(
+            {
+                "id": row[0],
+                "event_key": row[1],
+                "kind": row[2],
+                "payload_json": row[3],
+                "provenance": row[4],
+                "trust_token": row[5],
+                "created_ns": row[6],
+                "status": row[7],
+            }
+            for row in rows
+        )
+
     def get_event(self, event_key: str) -> dict[str, Any] | None:
         conn = self._require()
         row = conn.execute(
