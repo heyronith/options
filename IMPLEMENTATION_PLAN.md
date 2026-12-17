@@ -57,6 +57,10 @@ Plan accepted (PR #3). **Synthetic foundation 3A–3D COMPLETE** — merged via 
 
 **Deferred by owner sequencing amendment (2026-12-15):** 3E (G1 evidence) and 3F-real (G1+G2 + per-session auth) until licensing is resolved. Further G1 investigation is stopped for now. Real market-data persistence remains default-deny. G1 is **not** satisfied. The original Phase 3 real-persistence acceptance bar is **not** closed.
 
+## Workstream A status (2026-12-16)
+
+Independent architectural ACCEPT of the Workstream A plan: [PR #15 comment 7791190343](https://github.com/heyronith/options/pull/15#issuecomment-7791190343) on `72fd5b4`, subject to binding implementation requirements now recorded in [PHASE3E_3F_REAL_PLAN.md](PHASE3E_3F_REAL_PLAN.md). G1 missing fields block activation, not fixture engineering. Collection sessions remain per-session authorized. Local Parquet only. No R2.
+
 ## Sequencing amendment (owner-authorized, 2026-12-15)
 
 The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthetic engineering validation**. This is a sequencing change only:
@@ -66,13 +70,31 @@ The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthe
 - Real-data accuracy evaluation waits until permitted data exists.
 - Real-data persistence and live trading stay disabled.
 
+The 2026-12-16 owner authorization supersedes the pause on 3E / 3F-real. Phase 4–5 synthetic completion remains valid. Prospective permitted data is the intended path. Purchased historical quotes are not.
+
 ## Phase 4 status
 
 **Phase 4 synthetic engineering COMPLETE** — independently accepted at [PR #10 comment 7759080889](https://github.com/heyronith/options/pull/10#issuecomment-7759080889) on exact head `0e313a0ca3f67bcd2d233dc69931f8c5ef333c09` and merged (`0c50618`) after owner authorization. Plan ACCEPT remains [PR #9 comment 7756900865](https://github.com/heyronith/options/pull/9#issuecomment-7756900865); amendment ACCEPT remains [PR #11 comment 7757793532](https://github.com/heyronith/options/pull/11#issuecomment-7757793532). Defaults remain Kronos-mini / Chronos-2 and `forecasting.enabled=false`. G1 and real-data accuracy remain deferred. No real-data persistence or live trading. Measured pins, hashes, leakage tests, CPU/MPS numbers, and the 2 s publication benchmark are in [PROGRESS.md](PROGRESS.md) and [PHASE4_PLAN.md](PHASE4_PLAN.md).
 
 ## Phase 5 status
 
-Plan independently accepted at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378) on exact head `acfb4b7185e41903542f248270829b538bf91c28` and merged (`0aef851`) after owner authorization. Independent Phase 5 cumulative runtime HOLD [PR #13 comment 7779786898](https://github.com/heyronith/options/pull/13#issuecomment-7779786898) is corrected on `phase-05-pricing` and submitted for independent production-engineering acceptance. Defaults remain `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, and `forecasting.enabled=false`. Structural American marks use remaining-calendar CRR exact time; that engine remains a candidate pending independent acceptance and owner approval before merge. V1 trade eligibility excludes contracts with a scheduled cash ex-date during remaining contractual life, subject to that owner approval. QuantLib American 0DTE remains fail-closed reference evidence because the 1.44 wheel has no intraday Date support. Previously accepted queued measurements remain the capacity evidence in [PROGRESS.md](PROGRESS.md); this correction did not rerun the capacity sweep. Configured occupancy 8 is not 256-bar admission feasibility. The provisional 256-bar occupancy cap is 2. G1 and real-data accuracy remain deferred. No real-data persistence, live trading, merge, or Phase 6.
+Plan independently accepted at [PR #12 comment 7759190378](https://github.com/heyronith/options/pull/12#issuecomment-7759190378) on exact head `acfb4b7185e41903542f248270829b538bf91c28` and merged (`0aef851`) after owner authorization. **Phase 5 synthetic engineering COMPLETE** — independently accepted at [PR #13 comment 7782814596](https://github.com/heyronith/options/pull/13#issuecomment-7782814596) on exact head `9e41c8b0bc58b52f13929f90416dcbfdd86e458c` and merged (`994f021`) after owner approval of CRR, the V1 cash-ex-date eligibility restriction, exclusive single-process writer/catalog ownership, and explicit merge authorization. Defaults remain `pricing.enabled=false`, `risk_free_rate=null`, Kronos-mini / Chronos-2, and `forecasting.enabled=false`. CRR is the accepted American structural engine. QuantLib American 0DTE remains fail-closed reference evidence because the 1.44 wheel has no intraday Date support. Previously accepted queued measurements remain the capacity evidence in [PROGRESS.md](PROGRESS.md); they are not capacity certification. Configured occupancy 8 is not 256-bar admission feasibility. The provisional 256-bar occupancy cap is 2. Accepted forecasting and pricing algorithms are not reopened by remaining-architecture planning. G1 remains an activation gate. No real-data persistence or live trading.
+
+## Phase 6 status
+
+Independent HOLD of the prior Phase 6 plan: [PR #14 comment 7791190877](https://github.com/heyronith/options/pull/14#issuecomment-7791190877). The revised plan is [PHASE6_PLAN.md](PHASE6_PLAN.md). It freezes unpromoted `research_paper_v1`, corrects `conservative_limit_v1` fills, and separates engineering ACCEPT from empirical strategy validation. Implementation is not authorized until the consolidated head is independently accepted and the owner authorizes implementation.
+
+## Phase 7 status
+
+Independent architectural ACCEPT of the Phase 7 plan: [PR #16 comment 7791191382](https://github.com/heyronith/options/pull/16#issuecomment-7791191382) on `b045b35`, subject to binding conditions now recorded in [PHASE7_PLAN.md](PHASE7_PLAN.md). Engineering waits for Phase 6 engineering ACCEPT, not demonstrated edge. Simulated `$100` paper ledger. Live orders remain forbidden.
+
+## Phase 8 status
+
+Independent HOLD of the prior Phase 8 plan: [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930). The revised plan is [PHASE8_PLAN.md](PHASE8_PLAN.md). Engineering ACCEPT is fixture end-to-end. Real-quote activation is a later per-session gate. Phase 9 remains a subsequent evidence review.
+
+## Consolidated plan review
+
+PRs #14–#17 duplicated overlapping documentation and must not be merged independently. The remaining-architecture documentation head is the single review vehicle. Merge requires independent ACCEPT and explicit owner authorization. See [docs/REMAINING_ARCHITECTURE_SEQUENCE.md](docs/REMAINING_ARCHITECTURE_SEQUENCE.md).
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

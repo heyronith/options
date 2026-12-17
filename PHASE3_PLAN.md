@@ -261,11 +261,11 @@ Assert unchanged offline defaults: `offline_replay`, mock broker, settled cash, 
 | **3B** | Versioned Parquet schemas (Finding 2) + local atomic writer + manifests + trusted synthetic fixtures | **DONE** | Synthetic only |
 | **3C** | Owner-loop **AnalyticsTap** + independent queue + worker isolation + MarketRuntime synthetic adapter; **not** an EventBus storage subscriber | **DONE** | Synthetic only |
 | **3D** | DuckDB local manifest queries + replay loader through existing engine + latency/resource baseline | **DONE** | Synthetic only |
-| **3E** | Record G1 scope-specific evidence (retention/derived use/expiration/revocation); narrow unlock path for real provenance | **DEFERRED** — G1 still unsatisfied; investigation stopped until owner reopens licensing work | **G1** for real writes |
+| **3E** | Record G1 scope-specific evidence (retention/derived use/expiration/revocation); narrow unlock path for real provenance | **PLAN ACCEPTED WITH BINDING REQUIREMENTS**; G1 evidence file still unrecorded. Fixture engineering may proceed after consolidated plan ACCEPT. See [PHASE3E_3F_REAL_PLAN.md](PHASE3E_3F_REAL_PLAN.md) | **G1** for real-write activation |
 | **3F-synth** | Optional **G2-only** R2 adapter connectivity with **synthetic** objects | **DONE** — [PR #8](https://github.com/heyronith/options/pull/8) merged at accepted head `371a30f` (merge `71c0752`) | **G2 only** (no real data) |
-| **3F-real** | Real persistence to local and/or R2 | **DEFERRED** by owner sequencing amendment (2026-12-15) until licensing is resolved; still blocked on G1+G2 + per-session auth | **G1+G2** |
+| **3F-real** | Real persistence to local Parquet for targeted prospective collection | **PLAN ACCEPTED WITH BINDING REQUIREMENTS**. Activation still blocked on G1 evidence, exact implementation ACCEPT, and per-session auth. R2 real objects remain closed | **G1** + session auth |
 
-3A–3D deliver the **synthetic foundation** bar. 3F-synth is accepted. 3E / 3F-real remain **deferred**; G1 is not waived. Owner amendment also defers 3E until licensing is resolved and stops further G1 investigation for now.
+3A–3D deliver the **synthetic foundation** bar. 3F-synth is accepted. 3E / 3F-real plan ACCEPT does not waive G1. Real persistence remains default-deny until evidence is recorded, independently reviewed, and later unlocked by explicit owner action.
 
 ---
 
