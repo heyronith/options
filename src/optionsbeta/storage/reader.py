@@ -91,3 +91,4 @@ class LocalCommittedReader:
                 dataset=dataset,
                 feed=feed_for_record(record),
             )
+            self._fence.require_frame_bindings(record)

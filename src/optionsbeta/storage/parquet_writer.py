@@ -28,7 +28,7 @@ from optionsbeta.storage.records import (
     StoredUnderlyingQuote,
     decimal_to_str,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence, Sink, feed_for_record
+from optionsbeta.storage.rights import Provenance, RightsDenied, RightsFence, Sink, feed_for_record
 from optionsbeta.storage.root_lock import (
     OwnershipError,
     RootLock,
@@ -244,6 +244,9 @@ class LocalParquetPublisher:
             self._manifests = ManifestStore(self._root)
             # Manifests are authoritative; rebuild identity from committed parts on every open.
             with hold_writer(self._root):
+                from optionsbeta.storage.retention import recover_retention_tombstone
+
+                recover_retention_tombstone(self)
                 self._identity_index = self._rebuild_identity_index()
                 self._identity_dirty = False
                 if self._fence.catalog.seal_count or self._fence.catalog._dirty:
@@ -311,16 +314,26 @@ class LocalParquetPublisher:
             "decision_frames": _row_to_decision_frame,
         }
         for dataset, builder in builders.items():
-            for path in self._verified_paths_locked(dataset=dataset):
+            for path in self._verified_paths_locked(dataset=dataset, skip_expired_real=True):
                 for row in pq.ParquetFile(path).read().to_pylist():
                     record = builder(row)
-                    self._fence.allow_read(
-                        record.provenance,
-                        trust_token=record.trust_token,
-                        payload=seal_material(record),
-                        session_date=record.session_date,
-                        dataset=record.dataset,
-                    )
+                    try:
+                        self._fence.allow_read(
+                            record.provenance,
+                            trust_token=record.trust_token,
+                            payload=seal_material(record),
+                            session_date=record.session_date,
+                            dataset=record.dataset,
+                            feed=feed_for_record(record),
+                        )
+                        self._fence.require_frame_bindings(record)
+                    except RightsDenied as exc:
+                        message = str(exc).lower()
+                        if record.provenance is Provenance.REAL and (
+                            "retention" in message or "expired" in message or "revoked" in message
+                        ):
+                            continue
+                        raise
                     index[self._identity_key(row_identity(record))] = row_content_digest(record)
         return index
 
@@ -397,6 +410,7 @@ class LocalParquetPublisher:
                 dataset=item.dataset,
                 feed=feed,
             )
+            self._fence.require_frame_bindings(item)
             identity = row_identity(item)
             digest = row_content_digest(item)
             prior = self._identity_index.get(self._identity_key(identity))
@@ -572,7 +586,9 @@ class LocalParquetPublisher:
         with hold_writer(self._root):
             return self._verified_paths_locked(dataset)
 
-    def _verified_paths_locked(self, dataset: str | None = None) -> list[Path]:
+    def _verified_paths_locked(
+        self, dataset: str | None = None, *, skip_expired_real: bool = False
+    ) -> list[Path]:
         manifest = self._manifests.load()
         if manifest is None:
             return []
@@ -590,7 +606,15 @@ class LocalParquetPublisher:
             expected = expected_schema_for(entry.dataset, int(entry.schema_version))
             if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
                 raise ValueError(f"footer schema type mismatch for {entry.object_key}")
-            self._authorize_committed_file(entry.dataset, path)
+            try:
+                self._authorize_committed_file(entry.dataset, path)
+            except RightsDenied as exc:
+                message = str(exc).lower()
+                if skip_expired_real and (
+                    "retention" in message or "expired" in message or "revoked" in message
+                ):
+                    continue
+                raise
             out.append(path)
         return out
 
@@ -621,3 +645,4 @@ class LocalParquetPublisher:
                 dataset=record.dataset,
                 feed=feed_for_record(record),
             )
+            self._fence.require_frame_bindings(record)

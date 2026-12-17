@@ -32,9 +32,15 @@ class CaptureOrigin:
 ORIGIN_RUNTIME_BRIDGE = CaptureOrigin("runtime_bridge")
 ORIGIN_TRUSTED_PRODUCER = CaptureOrigin("trusted_producer")
 ORIGIN_TRUSTED_FIXTURE = CaptureOrigin("trusted_fixture")
+ORIGIN_AUTHORIZED_REAL_FIXTURE = CaptureOrigin("authorized_real_fixture")
 
 _AUTHORIZED_ORIGINS = frozenset(
-    {ORIGIN_RUNTIME_BRIDGE, ORIGIN_TRUSTED_PRODUCER, ORIGIN_TRUSTED_FIXTURE}
+    {
+        ORIGIN_RUNTIME_BRIDGE,
+        ORIGIN_TRUSTED_PRODUCER,
+        ORIGIN_TRUSTED_FIXTURE,
+        ORIGIN_AUTHORIZED_REAL_FIXTURE,
+    }
 )
 
 
@@ -60,7 +66,13 @@ class PendingCapture:
             raise RightsDenied(f"unauthorized capture origin: {self.origin!r}")
         payload = dict(self.material)
         provenance = payload.get("provenance")
-        if provenance != Provenance.TRUSTED_SYNTHETIC.value:
+        if self.origin is ORIGIN_AUTHORIZED_REAL_FIXTURE:
+            if provenance != Provenance.REAL.value:
+                raise RightsDenied(
+                    "authorized REAL fixture capture requires real provenance "
+                    f"(got {provenance!r})"
+                )
+        elif provenance != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied(
                 "PendingCapture only accepts trusted_synthetic provenance "
                 f"(got {provenance!r})"
@@ -170,6 +182,35 @@ class PendingCapture:
             producer_version=producer_version,
             material=payload,
             origin=ORIGIN_TRUSTED_PRODUCER,
+        )
+
+    @classmethod
+    def from_authorized_real_fixture(
+        cls,
+        *,
+        dataset: str,
+        sequence: int,
+        symbol: str,
+        session_date: str,
+        run_id: str,
+        schema_version: int,
+        producer_version: str,
+        material: Mapping[str, Any],
+    ) -> PendingCapture:
+        payload = dict(material)
+        payload["source_authority"] = ORIGIN_AUTHORIZED_REAL_FIXTURE.name
+        if payload.get("provenance") != Provenance.REAL.value:
+            raise RightsDenied("authorized REAL fixture capture requires real provenance")
+        return cls(
+            dataset=dataset,
+            sequence=sequence,
+            symbol=symbol,
+            session_date=session_date,
+            run_id=run_id,
+            schema_version=schema_version,
+            producer_version=producer_version,
+            material=payload,
+            origin=ORIGIN_AUTHORIZED_REAL_FIXTURE,
         )
 
     @classmethod

@@ -224,6 +224,47 @@ def feed_for_record(item: object) -> str:
     return "OpenAPI stream"
 
 
+def frame_referenced_entitlements(record: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Bind decision frames to every referenced product and feed."""
+    import json
+
+    products = {"OPRA Real-Time Non-Display"}
+    feeds = {feed_for_record(record)}
+    admitted_raw = str(getattr(record, "admitted_json", "[]"))
+    expected_raw = str(getattr(record, "expected_json", "[]"))
+    candles_raw = str(getattr(record, "candle_refs_json", "[]"))
+    try:
+        admitted = json.loads(admitted_raw)
+        expected = json.loads(expected_raw)
+        candles = json.loads(candles_raw)
+    except json.JSONDecodeError as exc:
+        raise RightsDenied("decision frame membership is malformed") from exc
+    referenced_underlyings = False
+    if isinstance(admitted, list):
+        for item in admitted:
+            if isinstance(item, dict) and item.get("underlying_symbol"):
+                referenced_underlyings = True
+            if isinstance(item, str) and not str(item).endswith("OPT") and item not in {"__frame__"}:
+                # Instrument ids alone are insufficient to drop equity binding when
+                # candle or underlying refs are also present.
+                pass
+    if isinstance(expected, list):
+        for item in expected:
+            if isinstance(item, dict) and (item.get("underlying_symbol") or item.get("dataset") == "underlying_quotes"):
+                referenced_underlyings = True
+            if isinstance(item, str) and item.isalpha():
+                referenced_underlyings = True
+    if isinstance(candles, list) and candles:
+        referenced_underlyings = True
+        feeds.add("underlying M1 candles")
+        products.add("Nasdaq Basic Non-Display")
+    if referenced_underlyings:
+        products.add("Nasdaq Basic Non-Display")
+        feeds.add("OpenAPI REST")
+        feeds.add("OpenAPI stream")
+    return tuple(sorted(products)), tuple(sorted(feeds))
+
+
 class RightsFence:
     """Reject real/unknown unless complete G1 evidence and in-process unlock hold.
 
@@ -357,3 +398,25 @@ class RightsFence:
             product=product,
             feed=feed,
         )
+
+    def require_frame_bindings(self, record: object) -> None:
+        provenance = getattr(record, "provenance", None)
+        if provenance is not Provenance.REAL:
+            return
+        if str(getattr(record, "dataset", "")) != "decision_frames":
+            return
+        from optionsbeta.storage.evidence import parse_rights_evidence
+
+        evidence = parse_rights_evidence(
+            self._evidence_path,
+            now_utc=self._now_utc,
+            expected_scope=self._expected_scope,
+        )
+        products, feeds = frame_referenced_entitlements(record)
+        if any(item not in evidence.products for item in products):
+            raise RightsDenied("G1 products do not authorize referenced decision-frame products")
+        if "underlying M1 candles" in feeds and "underlying M1 candles" not in evidence.feeds:
+            raise RightsDenied("G1 feeds do not authorize referenced candle observations")
+        if any(item in feeds for item in ("OpenAPI REST", "OpenAPI stream")):
+            if not any(item in evidence.feeds for item in ("OpenAPI REST", "OpenAPI stream")):
+                raise RightsDenied("G1 feeds do not authorize referenced equity observations")

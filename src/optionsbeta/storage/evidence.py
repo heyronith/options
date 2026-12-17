@@ -111,12 +111,19 @@ def _parse_kv_clause(value: str) -> dict[str, str]:
     return parsed
 
 
+_DERIVED_KEYS = frozenset({"bounds"})
+_REVOCATION_KEYS = frozenset({"status", "detect"})
+
+
 def _parse_derived_use(value: str) -> tuple[bool, str]:
     token = value.strip()
     if token == "no":
         return False, ""
     if token.startswith("yes;"):
         parsed = _parse_kv_clause(token[4:])
+        unknown = set(parsed) - _DERIVED_KEYS
+        if unknown:
+            raise RightsDenied("G1 derived_use has unknown typed keys")
         bounds = parsed.get("bounds", "")
         if bounds != "private_research":
             raise RightsDenied("G1 derived_use bounds are unauthorized")
@@ -129,6 +136,7 @@ def parse_rights_evidence(
     *,
     now_utc: datetime | None = None,
     expected_scope: str | None = None,
+    allow_expired_or_revoked: bool = False,
 ) -> RightsEvidence:
     """Parse and validate an evidence file. Fail closed on any defect."""
     if expected_scope is None or expected_scope.strip() == "":
@@ -167,10 +175,15 @@ def parse_rights_evidence(
     if fields["fail_closed"] != FAIL_CLOSED_CLAUSE:
         raise RightsDenied("G1 fail_closed statement is insufficient")
     revocation = _parse_kv_clause(fields["revocation"])
+    unknown_revocation = set(revocation) - _REVOCATION_KEYS
+    if unknown_revocation:
+        raise RightsDenied("G1 revocation has unknown typed keys")
+    if "detect" in revocation and not revocation["detect"].strip():
+        raise RightsDenied("G1 revocation detect clause is empty")
     status = revocation.get("status")
     if status not in {"active", "revoked"}:
         raise RightsDenied("G1 revocation status must be typed active or revoked")
-    if status == "revoked":
+    if status == "revoked" and not allow_expired_or_revoked:
         raise RightsDenied("G1 evidence is revoked")
     products = _split_csv(fields["products"])
     if any(item not in ALLOWED_PRODUCTS for item in products):
@@ -194,11 +207,11 @@ def parse_rights_evidence(
         now = now.replace(tzinfo=timezone.utc)
     else:
         now = now.astimezone(timezone.utc)
-    if now < effective:
+    if now < effective and not allow_expired_or_revoked:
         raise RightsDenied("G1 evidence is not yet effective")
-    if expires_utc is not None and now >= expires_utc:
+    if expires_utc is not None and now >= expires_utc and not allow_expired_or_revoked:
         raise RightsDenied("G1 evidence is expired")
-    if now >= review_by:
+    if now >= review_by and not allow_expired_or_revoked:
         raise RightsDenied("G1 evidence review is overdue")
     scope = fields["scope"]
     if scope not in ALLOWED_SCOPES or scope != expected_scope:
@@ -221,5 +234,5 @@ def parse_rights_evidence(
         revocation_status=status,
         source_docs=fields["source_docs"],
         fail_closed=fields["fail_closed"],
-        revoked=False,
+        revoked=status == "revoked" or (expires_utc is not None and now >= expires_utc),
     )

@@ -14,6 +14,8 @@ from optionsbeta.storage.evidence import RightsEvidence
 from optionsbeta.storage.rights import Provenance, RightsDenied
 
 _ALLOWED_KINDS = frozenset({"quotes", "bars", "quotes_and_bars"})
+_ALLOWED_KEYS = frozenset({"kinds", "max_days", "until_revoked"})
+_ALLOWED_FLAGS = frozenset({"until_revoked"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,9 +59,14 @@ def parse_retention_window(retention: str, *, expires_until_revoked: bool) -> Re
                 raise RightsDenied("retention clause is empty")
             if key in parsed:
                 raise RightsDenied("retention clause has duplicate keys")
+            if key not in _ALLOWED_KEYS:
+                raise RightsDenied("unknown retention clause key denies real access")
             parsed[key] = raw
         else:
-            flags.add(item.lower())
+            flag = item.lower()
+            if flag not in _ALLOWED_FLAGS:
+                raise RightsDenied("unknown retention flag denies real access")
+            flags.add(flag)
     kinds = parsed.get("kinds")
     if kinds not in _ALLOWED_KINDS:
         raise RightsDenied("unknown retention window denies real access")
@@ -104,23 +111,82 @@ def deletion_count_log(*, removed: int, reason: str) -> str:
     return f"retention_delete removed={int(removed)} reason={reason}"
 
 
-def cleanup_expired_real(publisher: object, *, now_utc: datetime | None = None) -> int:
-    """Delete expired REAL committed partitions and rewrite the manifest.
+_TOMBSTONE_NAME = "retention-tombstone.json"
 
-    Counts only are logged. Synthetic rows are left untouched.
-    """
+
+def parse_purge_evidence(fence: object, *, now_utc: datetime | None = None):
+    """Typed evidence for required purge. Expired/revoked evidence still cannot be read."""
     from optionsbeta.storage.evidence import parse_rights_evidence
+
+    return parse_rights_evidence(
+        getattr(fence, "_evidence_path"),
+        now_utc=now_utc or getattr(fence, "_now_utc", None),
+        expected_scope=getattr(fence, "_expected_scope"),
+        allow_expired_or_revoked=True,
+    )
+
+
+def tombstone_path(root: Path) -> Path:
+    return Path(root) / "commits" / _TOMBSTONE_NAME
+
+
+def recover_retention_tombstone(publisher: object) -> int:
+    """Finish a crash between tombstone/manifest commit and physical deletion."""
+    from optionsbeta.storage.manifest import CommitManifest
+    from optionsbeta.storage.writer_authority import hold_writer
+
+    root = Path(publisher.root)  # type: ignore[attr-defined]
+    marker = tombstone_path(root)
+    if not marker.is_file():
+        return 0
+    import json
+
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    keys = tuple(str(item) for item in payload.get("object_keys", ()))
+    removed = 0
+    with hold_writer(root):
+        manifest = publisher.manifests.load()  # type: ignore[attr-defined]
+        if manifest is not None:
+            kept = tuple(entry for entry in manifest.entries if entry.object_key not in set(keys))
+            if len(kept) != len(manifest.entries):
+                publisher.manifests.replace(  # type: ignore[attr-defined]
+                    CommitManifest(
+                        manifest_id=manifest.manifest_id,
+                        schema_version=manifest.schema_version,
+                        entries=kept,
+                    )
+                )
+        for key in keys:
+            path = root / key
+            if path.is_file():
+                path.unlink()
+                removed += 1
+            checksum = path.with_suffix(path.suffix + ".sha256")
+            checksum.unlink(missing_ok=True)
+        for extra in payload.get("side_paths", ()):
+            side = root / str(extra)
+            if side.is_file():
+                side.unlink()
+        marker.unlink(missing_ok=True)
+        publisher._identity_dirty = True  # type: ignore[attr-defined]
+    return removed
+
+
+def cleanup_expired_real(publisher: object, *, now_utc: datetime | None = None) -> int:
+    """Commit a tombstone and manifest before physically deleting expired REAL rows.
+
+    Counts only are logged. Synthetic rows are left untouched. Raw REAL values
+    are not returned to callers.
+    """
     from optionsbeta.storage.manifest import CommitManifest
     from optionsbeta.storage.rights import RightsDenied as _Denied
+    from optionsbeta.storage.writer_authority import hold_writer
 
     fence = publisher._fence  # type: ignore[attr-defined]
     if not getattr(fence, "_allow_real", False):
         raise _Denied("retention cleanup requires in-process REAL unlock")
-    evidence = parse_rights_evidence(
-        fence._evidence_path,
-        now_utc=now_utc or fence._now_utc,
-        expected_scope=fence._expected_scope,
-    )
+    recover_retention_tombstone(publisher)
+    evidence = parse_purge_evidence(fence, now_utc=now_utc)
     window = parse_retention_window(
         evidence.retention, expires_until_revoked=evidence.until_revoked
     )
@@ -129,38 +195,53 @@ def cleanup_expired_real(publisher: object, *, now_utc: datetime | None = None) 
         now = now.replace(tzinfo=timezone.utc)
     as_of = now.astimezone(timezone.utc).date()
     publisher._require_open()  # type: ignore[attr-defined]
-    from optionsbeta.storage.writer_authority import hold_writer
-
     removed = 0
     with hold_writer(publisher.root):  # type: ignore[attr-defined]
         manifest = publisher.manifests.load()
         if manifest is None:
             return 0
         kept = []
+        doomed: list[str] = []
         for entry in manifest.entries:
             path = Path(publisher.root) / entry.object_key
             provenance = None
             if path.is_file():
                 import pyarrow.parquet as pq
 
-                rows = pq.ParquetFile(path).read().to_pylist()
+                rows = pq.ParquetFile(path).read(columns=["provenance"]).to_pylist()
                 if rows:
                     provenance = str(rows[0].get("provenance"))
-            expired = (
-                provenance == Provenance.REAL.value
-                and not window.allows_session(entry.session_date, as_of=as_of)
+            expired = provenance == Provenance.REAL.value and (
+                evidence.revoked or not window.allows_session(entry.session_date, as_of=as_of)
             )
             if expired:
-                path.unlink(missing_ok=True)
-                path.with_suffix(path.suffix + ".sha256").unlink(missing_ok=True)
-                parent = path.parent
-                if parent.is_dir():
-                    for leftover in parent.glob("*"):
-                        if leftover.name.startswith(".") or leftover.suffix.endswith(".tmp"):
-                            leftover.unlink(missing_ok=True)
+                doomed.append(entry.object_key)
                 removed += 1
                 continue
             kept.append(entry)
+        if not doomed:
+            return 0
+        side_paths = []
+        journal_dir = Path(publisher.root) / "journal"  # type: ignore[attr-defined]
+        staging_dir = Path(publisher.root) / "staging"  # type: ignore[attr-defined]
+        for folder in (journal_dir, staging_dir):
+            if folder.is_dir():
+                for leftover in folder.rglob("*"):
+                    if leftover.is_file() and leftover.name.endswith(".real"):
+                        side_paths.append(leftover.relative_to(publisher.root).as_posix())  # type: ignore[attr-defined]
+        marker = tombstone_path(Path(publisher.root))  # type: ignore[attr-defined]
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        import json
+        import os
+
+        marker.write_text(
+            json.dumps({"object_keys": doomed, "side_paths": side_paths, "reason": "retention_expiry"}, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+        with marker.open("a", encoding="utf-8") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
         publisher.manifests.replace(  # type: ignore[attr-defined]
             CommitManifest(
                 manifest_id=manifest.manifest_id,
@@ -168,6 +249,13 @@ def cleanup_expired_real(publisher: object, *, now_utc: datetime | None = None) 
                 entries=tuple(kept),
             )
         )
+        for key in doomed:
+            path = Path(publisher.root) / key  # type: ignore[attr-defined]
+            path.unlink(missing_ok=True)
+            path.with_suffix(path.suffix + ".sha256").unlink(missing_ok=True)
+        for extra in side_paths:
+            (Path(publisher.root) / extra).unlink(missing_ok=True)  # type: ignore[attr-defined]
+        marker.unlink(missing_ok=True)
         publisher._identity_dirty = True  # type: ignore[attr-defined]
     _ = deletion_count_log(removed=removed, reason="retention_expiry")
     return removed
