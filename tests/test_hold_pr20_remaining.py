@@ -29,7 +29,7 @@ from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
-from optionsbeta.strategy.engine import run_research_cycle
+from optionsbeta.strategy.engine import LATENCY_V1_NS, run_research_cycle
 from optionsbeta.strategy.fills import LiquidityLedger, simulate_limit_fill
 from optionsbeta.strategy.journal import ResearchOutcomeJournal
 from optionsbeta.strategy.replay import ReplayArrival, ReplayFrame, ReplayInvalid, exact_replay
@@ -568,6 +568,22 @@ def test_walkforward_ignores_unfilled_and_reports_uncertainty() -> None:
     assert report.sample_uncertainty is not None
 
 
+def _under(book: ResearchBook, *, clock: str) -> ResearchBook:
+    return _book(
+        instrument_id="AAPL",
+        bid="100.00",
+        ask="100.10",
+        bid_size=5,
+        ask_size=5,
+        request_ns=book.request_ns,
+        receipt_ns=book.receipt_ns,
+        available_ns=book.available_ns,
+        source_ns=book.source_ns,
+        quote_time_ns=book.quote_time_ns,
+        clock_domain_id=clock,
+    )
+
+
 def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path) -> None:
     fixture = eligible_fixture()
     request = fixture["request"]
@@ -586,22 +602,34 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
         instrument_id=contract.instrument_id,
         bid="0.03",
         ask="0.04",
-        request_ns=cutoff + 10,
-        receipt_ns=cutoff + 20,
-        available_ns=cutoff + 30,
-        source_ns=cutoff + 5,
-        quote_time_ns=cutoff + 5,
+        request_ns=cutoff + LATENCY_V1_NS + 1,
+        receipt_ns=cutoff + LATENCY_V1_NS + 2,
+        available_ns=cutoff + LATENCY_V1_NS + 3,
+        source_ns=cutoff + LATENCY_V1_NS,
+        quote_time_ns=cutoff + LATENCY_V1_NS,
+        clock_domain_id=request.clock_domain,
+    )
+    hold = cutoff + LATENCY_V1_NS + 3 + 60_000_000_000
+    exit_decision = _book(
+        instrument_id=contract.instrument_id,
+        bid="0.05",
+        ask="0.06",
+        request_ns=hold,
+        receipt_ns=hold + 1,
+        available_ns=hold + 2,
+        source_ns=hold - 1,
+        quote_time_ns=hold - 1,
         clock_domain_id=request.clock_domain,
     )
     exit_book = _book(
         instrument_id=contract.instrument_id,
         bid="0.05",
         ask="0.06",
-        request_ns=cutoff + 40,
-        receipt_ns=cutoff + 50,
-        available_ns=cutoff + 60,
-        source_ns=cutoff + 35,
-        quote_time_ns=cutoff + 35,
+        request_ns=hold + LATENCY_V1_NS + 3,
+        receipt_ns=hold + LATENCY_V1_NS + 4,
+        available_ns=hold + LATENCY_V1_NS + 5,
+        source_ns=hold + LATENCY_V1_NS,
+        quote_time_ns=hold + LATENCY_V1_NS,
         clock_domain_id=request.clock_domain,
     )
     fence = make_fence(tmp_path / "catalog.json")
@@ -625,10 +653,15 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
         now_mono_ns=request.mono_ns,
         forecasting=fixture["forecasting"],
         pricing=fixture["pricing"],
-        health=fixture["health"],
+        health=fixture["health_fence"],
         registry=fixture["registry"],
+        underlying_book=_under(decision_book, clock=request.clock_domain),
         entry_book=entry_book,
+        entry_underlying=_under(entry_book, clock=request.clock_domain),
+        exit_decision_book=exit_decision,
+        exit_decision_underlying=_under(exit_decision, clock=request.clock_domain),
         exit_book=exit_book,
+        exit_underlying=_under(exit_book, clock=request.clock_domain),
     )
     assert cycle.decision.kind.value == "RESEARCH_PAPER_CANDIDATE"
     assert cycle.fill is not None
@@ -648,39 +681,24 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
     assert "unresolved_exit" not in kinds or cycle.unresolved is False
     assert "candidate" in kinds
     assert "fill" in kinds
+    journal_before = journal.load()
     publisher.close()
     recovered = LocalParquetPublisher(
         tmp_path / "data",
         fence=make_fence(tmp_path / "catalog.json"),
         budgets=StorageBudgets(free_space_reserve_bytes=1),
     )
-    replayed = run_research_cycle(
-        publisher=recovered,
-        request=request,
-        forecasts=fixture["forecasts"],
-        pricing_batch=fixture["batch"],
-        contract=contract,
-        book=decision_book,
-        fees=FEES,
-        cash=Decimal("100"),
-        settled_cash=Decimal("100"),
-        daily_loss=Decimal("0"),
-        now_ns=cutoff,
-        now_mono_ns=request.mono_ns,
-        forecasting=fixture["forecasting"],
-        pricing=fixture["pricing"],
-        health=fixture["health"],
-        registry=fixture["registry"],
-        entry_book=entry_book,
-        exit_book=exit_book,
-        replay_only=True,
-    )
-    assert replayed.decision.kind == cycle.decision.kind
+    replayed = run_research_cycle(publisher=recovered, replay_only=True)
+    assert replayed.decision == cycle.decision
+    assert replayed.fill == cycle.fill
+    assert replayed.exit_fill == cycle.exit_fill
     assert replayed.net_cost == cycle.net_cost
+    assert ResearchOutcomeJournal(recovered).load() == journal_before
     row = metric_row_from_cycle("2026-12-16", cycle)
     assert row.filled is True
     assert row.strategy_pnl == cycle.net_cost
-    assert row.baseline_pnl == cycle.replay_net_cost
+    assert row.baseline_pnl == cycle.baseline_no_change_net
+    assert row.baseline_pnl != cycle.replay_net_cost
     report = insufficient_real_data_report(prospective_session_count=1, fixture_rows=(row,))
     assert report.insufficient_sample is True
     assert report.promotion is False
@@ -723,8 +741,9 @@ def test_adversarial_missing_stale_storage_and_partial_cycle(tmp_path: Path) -> 
         now_mono_ns=request.mono_ns,
         forecasting=fixture["forecasting"],
         pricing=fixture["pricing"],
-        health=fixture["health"],
+        health=fixture["health_fence"],
         registry=fixture["registry"],
+        underlying_book=None,
         entry_book=None,
         exit_book=None,
     )
@@ -759,10 +778,13 @@ def test_adversarial_missing_stale_storage_and_partial_cycle(tmp_path: Path) -> 
         now_mono_ns=request.mono_ns,
         forecasting=fixture["forecasting"],
         pricing=fixture["pricing"],
-        health=fixture["health"],
+        health=fixture["health_fence"],
         registry=fixture["registry"],
+        underlying_book=_under(decision_book, clock=request.clock_domain),
         entry_book=decision_book,
+        entry_underlying=_under(decision_book, clock=request.clock_domain),
         exit_book=decision_book,
+        exit_underlying=_under(decision_book, clock=request.clock_domain),
     )
     assert stale.decision.kind.value != "RESEARCH_PAPER_CANDIDATE"
     stale_publisher.close()
@@ -788,8 +810,11 @@ def test_adversarial_missing_stale_storage_and_partial_cycle(tmp_path: Path) -> 
             now_mono_ns=request.mono_ns,
             forecasting=fixture["forecasting"],
             pricing=fixture["pricing"],
-            health=fixture["health"],
+            health=fixture["health_fence"],
             registry=fixture["registry"],
+            underlying_book=_under(decision_book, clock=request.clock_domain),
             entry_book=decision_book,
+            entry_underlying=_under(decision_book, clock=request.clock_domain),
             exit_book=decision_book,
+            exit_underlying=_under(decision_book, clock=request.clock_domain),
         )

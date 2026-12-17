@@ -104,7 +104,7 @@ def metric_row_from_cycle(session_date: str, cycle: object) -> FixtureMetricRow:
     fill = getattr(cycle, "fill", None)
     exit_fill = getattr(cycle, "exit_fill", None)
     net = getattr(cycle, "net_cost", None)
-    replay_net = getattr(cycle, "replay_net_cost", None)
+    no_change = getattr(cycle, "baseline_no_change_net", None)
     filled = (
         fill is not None
         and getattr(fill, "status", None) is FillStatus.FILLED
@@ -113,7 +113,7 @@ def metric_row_from_cycle(session_date: str, cycle: object) -> FixtureMetricRow:
         and net is not None
     )
     strategy = Decimal(net) if filled else Decimal("0")
-    baseline = Decimal(replay_net) if filled and replay_net is not None else Decimal("0")
+    baseline = Decimal(no_change) if filled and no_change is not None else Decimal("0")
     return FixtureMetricRow(
         session_date=session_date,
         baseline_pnl=baseline,

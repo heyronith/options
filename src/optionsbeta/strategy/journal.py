@@ -25,13 +25,21 @@ class ResearchOutcomeJournal:
         self._path = Path(publisher.root) / "journal" / "research_outcomes.jsonl"
         self._budgets = publisher.budgets or StorageBudgets(free_space_reserve_bytes=1)
 
-    def record_unresolved(self, *, instrument_id: str, reason: str) -> dict[str, str]:
+    def record_unresolved(
+        self,
+        *,
+        instrument_id: str,
+        reason: str,
+        provenance: str = Provenance.TRUSTED_SYNTHETIC.value,
+        **fields: str,
+    ) -> dict[str, str]:
         return self.record(
             kind="unresolved_exit",
             instrument_id=instrument_id,
             reason=reason,
-            provenance=Provenance.TRUSTED_SYNTHETIC.value,
+            provenance=provenance,
             halt_new_entries="true",
+            **fields,
         )
 
     def record(
@@ -69,8 +77,13 @@ class ResearchOutcomeJournal:
             **{str(key): str(value) for key, value in fields.items()},
         }
         encoded = json.dumps(payload, sort_keys=True)
+        encoded_bytes = len(encoded.encode("utf-8")) + 1
         with hold_writer(self._publisher.root):
+            require_writer_ownership(self._publisher)
             self._path.parent.mkdir(parents=True, exist_ok=True)
+            current = self._path.stat().st_size if self._path.is_file() else 0
+            if current + encoded_bytes > self._budgets.staging_max_bytes:
+                raise ValueError("research journal preflight exceeds staging cap")
             existing = self._path.read_text(encoding="utf-8").splitlines() if self._path.is_file() else []
             if len([line for line in existing if line.strip()]) >= _JOURNAL_BOUND:
                 raise ValueError("research outcome journal bound exceeded")
@@ -87,30 +100,33 @@ class ResearchOutcomeJournal:
 
     def load(self) -> tuple[dict[str, str], ...]:
         require_writer_ownership(self._publisher)
-        if not self._path.is_file():
-            return ()
-        rows: list[dict[str, str]] = []
-        for line in self._path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            if not isinstance(item, dict):
-                raise ValueError("research outcome journal is malformed")
-            provenance = Provenance(str(item.get("provenance", Provenance.UNKNOWN.value)))
-            if provenance is Provenance.UNKNOWN:
-                raise RightsDenied("research journal provenance is missing")
-            if provenance is Provenance.REAL:
-                dataset = str(item.get("dataset") or "")
-                feed = str(item.get("feed") or "")
-                if not dataset or not feed:
-                    raise RightsDenied("REAL research journal requires dataset and feed binding")
-                self._publisher._fence.allow_read(
-                    provenance,
-                    session_date=str(item.get("session_date") or ""),
-                    dataset=dataset,
-                    feed=feed,
-                )
-            rows.append({str(key): str(value) for key, value in item.items()})
-            if len(rows) > _JOURNAL_BOUND:
-                raise ValueError("research outcome journal bound exceeded")
-        return tuple(rows)
+        with hold_writer(self._publisher.root):
+            require_writer_ownership(self._publisher)
+            if not self._path.is_file():
+                return ()
+            rows: list[dict[str, str]] = []
+            for line in self._path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("research outcome journal is malformed")
+                provenance = Provenance(str(item.get("provenance", Provenance.UNKNOWN.value)))
+                if provenance is Provenance.UNKNOWN:
+                    raise RightsDenied("research journal provenance is missing")
+                if provenance is Provenance.REAL:
+                    dataset = str(item.get("dataset") or "")
+                    feed = str(item.get("feed") or "")
+                    if not dataset or not feed:
+                        raise RightsDenied("REAL research journal requires dataset and feed binding")
+                    self._publisher._fence.allow_persist(
+                        provenance,
+                        Sink.DERIVED,
+                        session_date=str(item.get("session_date") or ""),
+                        dataset=dataset,
+                        feed=feed,
+                    )
+                rows.append({str(key): str(value) for key, value in item.items()})
+                if len(rows) > _JOURNAL_BOUND:
+                    raise ValueError("research outcome journal bound exceeded")
+            return tuple(rows)

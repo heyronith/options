@@ -126,16 +126,27 @@ def _dividend_eligible(batch: PricingBatch) -> bool:
     return True
 
 
-def _observational_fresh_at_cutoff(book: ResearchBook, *, cutoff_ns: int) -> bool:
-    if book.available_ns > cutoff_ns:
+def _observational_fresh_at(book: ResearchBook, *, now_ns: int) -> bool:
+    if book.available_ns > now_ns:
         return False
-    if book.source_ns > cutoff_ns + CLOCK_LEAD_NS:
+    if book.source_ns > now_ns + CLOCK_LEAD_NS:
         return False
     if book.request_ns is not None:
-        age = cutoff_ns - book.request_ns
+        age = now_ns - book.request_ns
     else:
-        age = cutoff_ns - book.receipt_ns
+        age = now_ns - book.receipt_ns
     return 0 <= age <= FRESH_NS
+
+
+def _health_current(health: ForecastHealth | ForecastHealthFence | None, request: ForecastRequest) -> ForecastHealth | None:
+    snapshot = health.snapshot() if isinstance(health, ForecastHealthFence) else health
+    if not _health_matches(snapshot, request):
+        return None
+    if snapshot is None:
+        return None
+    if snapshot.utc_ns > request.cutoff_ns + CLOCK_LEAD_NS:
+        return None
+    return snapshot
 
 
 def _book_skew_ok(book: ResearchBook, underlying: ResearchBook | None) -> bool:
@@ -176,11 +187,13 @@ def score_bound_research(
         return _abstain("bound forecast, pricing, contract, and book inputs required")
     if forecasting is None or pricing is None:
         return _abstain("configured forecasting and pricing policy required")
-    snapshot = health.snapshot() if isinstance(health, ForecastHealthFence) else health
-    if not _health_matches(snapshot, request):
+    snapshot = _health_current(health, request)
+    if snapshot is None:
         return _abstain("owner health fence unpublished or mismatched")
     if cutoff_ns != request.cutoff_ns or now_ns < cutoff_ns:
         return _abstain("scoring cutoff must match the request")
+    if isinstance(health, ForecastHealth) and health.utc_ns + FRESH_NS < now_ns:
+        return _abstain("stale owner health snapshot cannot authorize scoring")
     try:
         complete = _complete_forecasts(
             request=request,
@@ -204,6 +217,12 @@ def score_bound_research(
     for batch in pricing_batches:
         if batch.cutoff_ns != cutoff_ns or batch.request_id != request.request_id:
             rejection.append("pricing batch identity does not match the request cutoff")
+            continue
+        if batch.publication_timestamp_ns is None or now_ns < batch.publication_timestamp_ns:
+            rejection.append("pricing batch is unpublished or used before publication")
+            continue
+        if now_ns >= batch.earliest_forecast_valid_until_ns or now_mono_ns >= batch.earliest_forecast_valid_until_mono_ns:
+            rejection.append("pricing batch validity deadline has expired")
             continue
         if batch.request_digest != request.input_digest():
             rejection.append("pricing batch digest does not match the request")
@@ -237,10 +256,19 @@ def score_bound_research(
         if book.instrument_id != batch.contract_id:
             rejection.append("observed book identity does not match the pricing contract")
             continue
-        if not _observational_fresh_at_cutoff(book, cutoff_ns=cutoff_ns):
-            rejection.append("observed book is not observationally fresh at the cutoff")
+        if not _observational_fresh_at(book, now_ns=now_ns):
+            rejection.append("observed book is not observationally fresh at the scoring clock")
             continue
         underlying = under_by_id.get(contract.underlying)
+        if underlying is None:
+            rejection.append("underlying book missing")
+            continue
+        if underlying.clock_domain_id != request.clock_domain or underlying.clock_domain_id != book.clock_domain_id:
+            rejection.append("underlying clock identity mismatch")
+            continue
+        if not _observational_fresh_at(underlying, now_ns=now_ns):
+            rejection.append("underlying book is not observationally fresh at the scoring clock")
+            continue
         if not _book_skew_ok(book, underlying):
             rejection.append("observational skew exceeds 1 s or underlying book missing")
             continue
@@ -285,6 +313,10 @@ def score_bound_research(
             if comparison.target_timestamp_ns != chronos.target_timestamp_ns:
                 rejection.append(f"{batch.contract_id}:{horizon}:actual target timestamp mismatch")
                 continue
+            session_end = min(contract.decision_end_ns, contract.session_decision_end_ns)
+            if comparison.target_timestamp_ns > session_end:
+                rejection.append(f"{batch.contract_id}:{horizon}:actual target exceeds decision_end")
+                continue
             if chronos.quantile_levels and Decimal("0.5") not in {
                 Decimal(str(level)) for level in chronos.quantile_levels
             }:
@@ -309,6 +341,9 @@ def score_bound_research(
                     current_iv_mark=batch.base.theoretical_price,
                 )
             )
+    snapshot = _health_current(health, request)
+    if snapshot is None:
+        return _abstain("owner health fence unpublished or mismatched at final clock")
     if not marks:
         return ResearchDecision(
             kind="NO_TRADE",
@@ -326,6 +361,9 @@ def score_bound_research(
             continue
         contract_batches = tuple(item for item in pricing_batches if item.contract_id == contract.instrument_id)
         contract_marks = tuple(item for item in marks if item.instrument_id == contract.instrument_id)
+        if len(contract_batches) != 1:
+            logs.append(f"{contract.instrument_id}:exactly one pricing batch per contract required")
+            continue
         if not contract_marks:
             logs.append(f"{contract.instrument_id}:no bound comparison marks")
             continue

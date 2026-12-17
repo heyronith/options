@@ -387,7 +387,7 @@ def test_one_session_is_insufficient_and_purge_uses_time_overlap() -> None:
 def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> None:
     from test_hold_pr20_remaining import eligible_fixture
 
-    from optionsbeta.strategy.engine import run_research_cycle
+    from optionsbeta.strategy.engine import LATENCY_V1_NS, run_research_cycle
 
     fixture = eligible_fixture()
     request = fixture["request"]
@@ -399,21 +399,70 @@ def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> 
         fence=storage_fence,
         budgets=StorageBudgets(free_space_reserve_bytes=1),
     )
+    decision = _book(
+        instrument_id=contract.instrument_id,
+        request_ns=cutoff,
+        receipt_ns=cutoff,
+        available_ns=cutoff,
+        source_ns=cutoff,
+        quote_time_ns=cutoff,
+        clock_domain_id=request.clock_domain,
+    )
+    entry = _book(
+        instrument_id=contract.instrument_id,
+        request_ns=cutoff + LATENCY_V1_NS + 1,
+        receipt_ns=cutoff + LATENCY_V1_NS + 2,
+        available_ns=cutoff + LATENCY_V1_NS + 3,
+        source_ns=cutoff + LATENCY_V1_NS,
+        quote_time_ns=cutoff + LATENCY_V1_NS,
+        clock_domain_id=request.clock_domain,
+    )
+    hold = cutoff + LATENCY_V1_NS + 3 + 60_000_000_000
+    exit_decision = _book(
+        instrument_id=contract.instrument_id,
+        bid="0.05",
+        ask="0.06",
+        request_ns=hold,
+        receipt_ns=hold + 1,
+        available_ns=hold + 2,
+        source_ns=hold - 1,
+        quote_time_ns=hold - 1,
+        clock_domain_id=request.clock_domain,
+    )
+    exit_fill = _book(
+        instrument_id=contract.instrument_id,
+        bid="0.05",
+        ask="0.06",
+        request_ns=hold + LATENCY_V1_NS + 3,
+        receipt_ns=hold + LATENCY_V1_NS + 4,
+        available_ns=hold + LATENCY_V1_NS + 5,
+        source_ns=hold + LATENCY_V1_NS,
+        quote_time_ns=hold + LATENCY_V1_NS,
+        clock_domain_id=request.clock_domain,
+    )
+
+    def under(book):
+        return _book(
+            instrument_id="AAPL",
+            bid="100.00",
+            ask="100.10",
+            bid_size=5,
+            ask_size=5,
+            request_ns=book.request_ns,
+            receipt_ns=book.receipt_ns,
+            available_ns=book.available_ns,
+            source_ns=book.source_ns,
+            quote_time_ns=book.quote_time_ns,
+            clock_domain_id=request.clock_domain,
+        )
+
     cycle = run_research_cycle(
         publisher=publisher,
         request=request,
         forecasts=fixture["forecasts"],
         pricing_batch=fixture["batch"],
         contract=contract,
-        book=_book(
-            instrument_id=contract.instrument_id,
-            request_ns=cutoff,
-            receipt_ns=cutoff,
-            available_ns=cutoff,
-            source_ns=cutoff,
-            quote_time_ns=cutoff,
-            clock_domain_id=request.clock_domain,
-        ),
+        book=decision,
         fees=FEES,
         cash=Decimal("100"),
         settled_cash=Decimal("100"),
@@ -422,28 +471,15 @@ def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> 
         now_mono_ns=request.mono_ns,
         forecasting=fixture["forecasting"],
         pricing=fixture["pricing"],
-        health=fixture["health"],
+        health=fixture["health_fence"],
         registry=fixture["registry"],
-        entry_book=_book(
-            instrument_id=contract.instrument_id,
-            request_ns=cutoff + 10,
-            receipt_ns=cutoff + 20,
-            available_ns=cutoff + 30,
-            source_ns=cutoff + 5,
-            quote_time_ns=cutoff + 5,
-            clock_domain_id=request.clock_domain,
-        ),
-        exit_book=_book(
-            instrument_id=contract.instrument_id,
-            bid="0.05",
-            ask="0.06",
-            request_ns=cutoff + 40,
-            receipt_ns=cutoff + 50,
-            available_ns=cutoff + 60,
-            source_ns=cutoff + 35,
-            quote_time_ns=cutoff + 35,
-            clock_domain_id=request.clock_domain,
-        ),
+        underlying_book=under(decision),
+        entry_book=entry,
+        entry_underlying=under(entry),
+        exit_decision_book=exit_decision,
+        exit_decision_underlying=under(exit_decision),
+        exit_book=exit_fill,
+        exit_underlying=under(exit_fill),
     )
     assert cycle.decision.kind.value == "RESEARCH_PAPER_CANDIDATE"
     assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED

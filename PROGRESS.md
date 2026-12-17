@@ -1,5 +1,39 @@
 # Project progress
 
+## December 16, 2026 — remaining causal PR #19/#20 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD reviews:
+
+- PR #19 targeted HOLD on exact head `ed9d85f3fe890fbce394a5233c359b2faf71da0f` ([comment 7793026985](https://github.com/heyronith/options/pull/19#issuecomment-7793026985))
+- PR #20 targeted HOLD on exact head `3ad0b2fe93655e13d2fe667705590ffd4f1822d1` ([comment 7793027493](https://github.com/heyronith/options/pull/20#issuecomment-7793027493))
+
+### Phase 6 remaining causal HOLD corrections
+
+Regression tests in `tests/test_hold_pr20_causal.py` were written first and failed on `3ad0b2f`. Production corrections:
+
+- `score_bound_research` revalidates owner health at the final clock, enforces batch publication and validity deadlines, checks option and underlying observational freshness at the current clock, requires clock identity, exact one batch per contract, and actual target timestamps no later than `decision_end`.
+- `run_research_cycle` is one event-driven path. Original inputs are persisted to `journal/research_session.json`. Replay and restart reconstruct forecasts, pricing, health, and books from durable session plus stored frames and pair refs. Missing underlying books are not cloned from the option. Sequences are assigned from captured pairs, not hardcoded 2/3. Entry and exit intents use `latency_v1` (`50_000_000` ns). Exit decision, reasons, and contemporaneous bid limit are recorded before a later eligible fill book. Holding uses the candidate horizon.
+- Independent restart calls `run_research_cycle(publisher=recovered, replay_only=True)` and does not re-supply caller decision inputs. Journal provenance is taken from stored capture. REAL journal reads use derived authorization, byte preflight, and ownership recheck inside the writer lock. Replay does not append journal rows.
+- Walk-forward baselines are no-change/current-IV mark comparisons and labeled drift forecast differences from the same causal inputs. They are not the replay net of the same strategy. Forecast error uses the later stored option mid versus Chronos mark and is not an executable price.
+
+A labeled synthetic fixture cycle produced a candidate, causal entry and exit fills after nonzero latency and a 60 s hold, identical independent restart reconstruction, and distinct baseline/forecast-error fields. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. Phase 6 is restacked on Workstream A causal HOLD head `7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`. This record is not independent review.
+
+Author validation after causal HOLD correction on the stacked A+Phase 6 working tree:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 386 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 395 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — remaining causal PR #19 HOLD corrections submitted for re-review
 
 **Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
