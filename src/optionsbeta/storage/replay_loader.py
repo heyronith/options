@@ -19,7 +19,7 @@ from optionsbeta.core.schemas import (
     OptionQuote,
     UnderlyingQuote,
 )
-from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+from optionsbeta.storage.reader import LocalCommittedReader
 from optionsbeta.storage.records import (
     FrameKind,
     ObservationKind,
@@ -102,12 +102,12 @@ def load_committed(
     fence: RightsFence,
     budgets_max_rows: int = 100_000,
 ) -> list[ReplayObservation]:
-    publisher = LocalParquetPublisher(root, fence=fence)
+    reader = LocalCommittedReader(root, fence=fence)
     # Bound before materialization using parquet footers only.
     planned = 0
     path_plan: list[tuple[str, Path]] = []
     for dataset in ("underlying_quotes", "option_quotes", "candles", "decision_frames"):
-        for path in publisher.verified_paths(dataset=dataset):
+        for path in reader.verified_paths(dataset=dataset):
             planned += _count_rows(path)
             if planned > budgets_max_rows:
                 raise ValueError("replay row budget exceeded before materialization")
@@ -129,6 +129,7 @@ def load_committed(
                 Sink.DERIVED,
                 trust_token=record.trust_token,
                 payload=seal_material(record),
+                session_date=record.session_date,
             )
             if isinstance(record, StoredCandle):
                 if record.availability_ns < record.end_ns:
@@ -224,6 +225,16 @@ def _row_to_option(row: dict) -> StoredOptionQuote:
                 None if row["terms_effective_ns"] is None else int(row["terms_effective_ns"])
             ),
             "dataset": "option_quotes",
+            "implied_volatility": _parse_decimal(row.get("implied_volatility")),
+            "delta": _parse_decimal(row.get("delta")),
+            "gamma": _parse_decimal(row.get("gamma")),
+            "theta": _parse_decimal(row.get("theta")),
+            "vega": _parse_decimal(row.get("vega")),
+            "rho": _parse_decimal(row.get("rho")),
+            "volume": _parse_decimal(row.get("volume")),
+            "open_interest": None if row.get("open_interest") is None else int(row["open_interest"]),
+            "last": _parse_decimal(row.get("last")),
+            "last_trade_ns": None if row.get("last_trade_ns") is None else int(row["last_trade_ns"]),
         }
     )
 

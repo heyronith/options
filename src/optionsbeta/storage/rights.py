@@ -16,6 +16,7 @@ import tempfile
 import threading
 from enum import StrEnum
 from pathlib import Path
+from datetime import datetime
 from typing import Mapping
 
 
@@ -168,12 +169,27 @@ class SyntheticCatalog:
                 os.unlink(tmp_name)
 
 
-class RightsFence:
-    """Reject real/unknown at every public sink and reader boundary.
+_REAL_SINKS = frozenset(
+    {
+        Sink.PARQUET,
+        Sink.MANIFEST,
+        Sink.READ,
+        Sink.DERIVED,
+        Sink.DUCKDB_SPILL,
+        Sink.STAGING,
+        Sink.TEMP,
+        Sink.LOG,
+        Sink.SQLITE,
+    }
+)
 
-    ``allow_real_market_persistence`` and evidence paths are accepted for config
-    compatibility but **cannot unlock real writes until 3E** (G1 evidence recorded,
-    independently reviewed, and owner-accepted). 3A–3D synthetic foundation is complete.
+
+class RightsFence:
+    """Reject real/unknown unless complete G1 evidence and in-process unlock hold.
+
+    Committed YAML keeps ``allow_real_market_persistence`` false. Tests may
+    construct an in-process fence with complete fixture evidence. Incomplete
+    evidence never unlocks REAL. Trusted-synthetic paths remain independent of G1.
 
     Trusted-synthetic acceptance is origin-bound at ``PendingCapture`` construction
     (``CaptureOrigin`` tokens + ``source_authority``) and content-seal verified here.
@@ -186,14 +202,47 @@ class RightsFence:
         catalog: SyntheticCatalog,
         allow_real_market_persistence: bool = False,
         rights_evidence_path: str | Path | None = None,
+        now_utc: datetime | None = None,
+        expected_scope: str | None = None,
     ) -> None:
         self._catalog = catalog
-        self._allow_real_ignored = allow_real_market_persistence
-        self._evidence_ignored = rights_evidence_path
+        self._allow_real = allow_real_market_persistence
+        self._evidence_path = rights_evidence_path
+        self._now_utc = now_utc
+        self._expected_scope = expected_scope
 
     @property
     def catalog(self) -> SyntheticCatalog:
         return self._catalog
+
+    def _require_real(
+        self,
+        sink: Sink,
+        *,
+        session_date: str | None,
+    ) -> None:
+        from optionsbeta.storage.evidence import parse_rights_evidence
+        from optionsbeta.storage.retention import enforce_retention
+
+        if not self._allow_real:
+            raise RightsDenied(
+                f"real provenance denied for sink={sink.value}; persistence remains locked"
+            )
+        if sink not in _REAL_SINKS:
+            raise RightsDenied(f"real provenance denied for unknown sink={sink.value}")
+        evidence = parse_rights_evidence(
+            self._evidence_path,
+            now_utc=self._now_utc,
+            expected_scope=self._expected_scope,
+        )
+        if "local_parquet" not in evidence.sinks:
+            raise RightsDenied("G1 sinks do not authorize local_parquet")
+        if "r2" in evidence.sinks:
+            # Evidence may list unused sinks; 3F-real still never writes R2 objects.
+            pass
+        if sink in {Sink.DERIVED, Sink.DUCKDB_SPILL} and not evidence.derived_use_allowed:
+            raise RightsDenied("G1 derived_use does not authorize derived real access")
+        enforce_retention(evidence, session_date=session_date, now_utc=self._now_utc)
 
     def allow_persist(
         self,
@@ -202,6 +251,7 @@ class RightsFence:
         *,
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
+        session_date: str | None = None,
     ) -> None:
         if provenance is Provenance.TRUSTED_SYNTHETIC:
             if trust_token is None or not self._catalog.contains(trust_token):
@@ -219,9 +269,8 @@ class RightsFence:
                     )
             return
         if provenance is Provenance.REAL:
-            raise RightsDenied(
-                f"real provenance denied for sink={sink.value}; 3E unlock not implemented"
-            )
+            self._require_real(sink, session_date=session_date)
+            return
         raise RightsDenied(f"unknown provenance denied for sink={sink.value}")
 
     def allow_read(
@@ -230,7 +279,12 @@ class RightsFence:
         *,
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
+        session_date: str | None = None,
     ) -> None:
         self.allow_persist(
-            provenance, Sink.READ, trust_token=trust_token, payload=payload
+            provenance,
+            Sink.READ,
+            trust_token=trust_token,
+            payload=payload,
+            session_date=session_date,
         )

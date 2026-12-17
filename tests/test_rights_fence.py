@@ -67,8 +67,8 @@ def test_fake_g1_marker_cannot_unlock_real(tmp_path: Path) -> None:
         allow_real_market_persistence=True,
         rights_evidence_path=evidence,
     )
-    with pytest.raises(RightsDenied, match="3E"):
-        fence.allow_persist(Provenance.REAL, Sink.PARQUET)
+    with pytest.raises(RightsDenied):
+        fence.allow_persist(Provenance.REAL, Sink.PARQUET, session_date="2026-12-15")
 
 
 def test_label_alone_insufficient(tmp_path: Path) -> None:

@@ -1,5 +1,77 @@
 # Project progress
 
+## December 16, 2026 — PR #18 merged; Workstream A and Phase 6 engineering submitted
+
+**Owner instruction:** merge independently accepted PR #18 at exact head `9c4d56897dc384f2e518ec1e5cfc550126511c67`; close superseded PRs #14–#17 unmerged; adopt `research_paper_v1` as the initial unpromoted paper-trading policy; implement Workstream A and Phase 6 in parallel; Phase 7 only after Phase 6 engineering ACCEPT and ownership integration; Phase 8 only after Phase 7 engineering ACCEPT. Remaining engineering phases are authorized subject to independent acceptance. Preserve independent review, risk limits, resource constraints, and activation gates. December 17 remains the architecture target. No real orders, unauthorized expenditure, or real-data persistence before activation gates. Submit each completed engineering workstream for independent review.
+
+Merge verification:
+
+- Independent plan ACCEPT: [PR #18 comment 7791479406](https://github.com/heyronith/options/pull/18#issuecomment-7791479406)
+- Merge used `gh pr merge 18 --merge --match-head-commit 9c4d56897dc384f2e518ec1e5cfc550126511c67`
+- Local/remote `main` after merge: `a4e76e455c1fce3dc1c8e3a8c27149f9393a41ec` with parents `994f0218a626702e700186e490248a98d8e65a45` and `9c4d56897dc384f2e518ec1e5cfc550126511c67`
+- PRs #14–#17 closed unmerged
+
+`research_paper_v1` is adopted as the frozen unpromoted research/paper policy. It is not a validated ranking and is not real money.
+
+### Workstream A engineering (fixtures / default-deny)
+
+Implemented on `phase-03e-3f-real` from merged `main`:
+
+- G1 evidence parser fail-closed on missing marker/fields, expiry, overdue review, revocation, and scope mismatch
+- REAL unlock only with complete evidence plus in-process `allow_real_market_persistence`; committed YAML stays false and `rights_evidence_path` stays empty
+- Incomplete/fake marker files still deny REAL (`test_fake_g1_marker_cannot_unlock_real`)
+- Synthetic trusted paths remain independent of G1
+- OS exclusive root lock before dataset/manifest mutation; lock held until explicit close or process exit; lock file is never unlinked
+- Second in-process constructor and cross-process holder fail closed
+- In-process singleton catalog per resolved catalog path
+- DuckDB and replay readers use `LocalCommittedReader` and do not construct a second writer
+- Schema v2 nullable IV/Greeks/volume/OI/last/last-trade time; schema v1 remains replayable; v1 seals unchanged
+- Fixture collector captures arrivals, frames, membership, missingness, and gaps; collection.enabled remains false
+- Retention/revocation enforced on REAL reads and writes, including derived sinks; unknown retention denies
+- Defaults: storage/real persistence/collection/R2/orders/live off
+
+This submission is not independent engineering ACCEPT. G1 evidence is unrecorded. No collection session, real persistence activation, R2, or orders.
+
+### Phase 6 engineering (fixtures, causal fills, frozen policy)
+
+Implemented stacked on Workstream A ownership:
+
+- `research_paper_v1` frozen rule: both Chronos and CRR marks must clear ask plus verified fees; disagreement above contemporaneous spread abstains; tie-break shortest horizon, then spread, then `instrument_id`
+- PR #18 clarifications encoded: total round-trip fee for actual research quantity via `multiplier * quantity`; all-in reserve; exit attempts scheduled before session/contract decision end with latency/timeout headroom; TIME/SESSION/RISK/EMERGENCY exits independent of new forecast batches; no fill after timeout/cancel or lost eligibility; unresolved exits persisted; source-change liquidity identity
+- `conservative_limit_v1` LIMIT fills from post-arrival books only; displayed size consumed once; reobservation of unchanged BBO+`quote_time` does not replenish
+- `ranking_score` and probabilities remain unset
+- Exact replay rejects missing sequences and lookahead
+- Walk-forward harness and insufficient-real-data report; [docs/FORWARD_EVAL_PROTOCOL_V1.md](docs/FORWARD_EVAL_PROTOCOL_V1.md) frozen before any sample
+- `strategy.enabled` remains false in committed YAML
+
+Phase 7/8 are not started. No paper-loop activation, orders, or promotion claim.
+
+Author validation commands:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+uv run --locked python scripts/scan.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+```
+
+Observed so far:
+
+```text
+uv lock --check --python 3.12.13
+# lock valid
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 329 passed, 11 skipped (9 weighted + 2 live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off
+```
+
+```text
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 338 passed, 2 skipped (live R2)
+```
+
 ## December 16, 2026 — consolidated remaining-architecture plan revision submitted
 
 **Owner instruction:** independent reviews are posted on PRs #14–#17. Workstream A and Phase 7 plans are accepted subject to binding requirements. Phases 6 and 8 require targeted revisions. Define an explicit versioned research strategy that can paper trade before profitability is established. Separate production engineering acceptance from empirical strategy validation. Correct conservative fill semantics. Eliminate circular dependencies among engineering acceptance, collection authorization, and forward testing. Consolidate overlapping plan PRs into one documentation head. Do not reopen accepted forecasting or pricing algorithms. Preserve the December 17 engineering target and all safeguards.

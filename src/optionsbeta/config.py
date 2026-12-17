@@ -330,6 +330,22 @@ class StorageDuckDBConfig(StrictConfig):
     memory_limit: str = "2GB"
 
 
+class CollectionConfig(StrictConfig):
+    enabled: bool = False
+    sink: str = "local_parquet"
+    session_max_seconds: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def collection_stays_off(self) -> CollectionConfig:
+        if self.enabled:
+            raise ValueError("storage.collection.enabled remains false until activation ACCEPT")
+        if self.sink != "local_parquet":
+            raise ValueError("collection sink must remain local_parquet")
+        if self.session_max_seconds != 0:
+            raise ValueError("collection session_max_seconds must remain 0 until a session is authorized")
+        return self
+
+
 class StorageConfig(StrictConfig):
     enabled: bool = False
     allow_real_market_persistence: bool = False
@@ -339,6 +355,7 @@ class StorageConfig(StrictConfig):
     budgets: StorageBudgetsConfig = StorageBudgetsConfig()
     r2: StorageR2Config = StorageR2Config()
     duckdb: StorageDuckDBConfig = StorageDuckDBConfig()
+    collection: CollectionConfig = CollectionConfig()
 
     @model_validator(mode="after")
     def real_persistence_stays_off(self) -> StorageConfig:
@@ -346,6 +363,30 @@ class StorageConfig(StrictConfig):
             raise ValueError(
                 "allow_real_market_persistence requires recorded G1 evidence and owner unlock"
             )
+        if self.rights_evidence_path:
+            raise ValueError("rights_evidence_path stays empty in committed YAML")
+        return self
+
+
+class StrategyConfig(StrictConfig):
+    enabled: bool = False
+    policy: str = "research_paper_v1"
+    fill_model: str = "conservative_limit_v1"
+    cost_assumption_version: str | None = None
+    request_max_age_ms: int = Field(default=2_000, gt=0)
+
+    @model_validator(mode="after")
+    def strategy_stays_off(self) -> StrategyConfig:
+        if self.enabled:
+            raise ValueError("strategy.enabled remains false until later activation gates")
+        if self.policy != "research_paper_v1":
+            raise ValueError("unsupported research policy")
+        if self.fill_model != "conservative_limit_v1":
+            raise ValueError("unsupported fill model")
+        if self.cost_assumption_version is not None:
+            raise ValueError("cost_assumption_version stays null in committed YAML")
+        if self.request_max_age_ms != 2000:
+            raise ValueError("strategy request_max_age_ms remains 2000")
         return self
 
 
@@ -358,6 +399,7 @@ class AppConfig(StrictConfig):
     risk: RiskConfig = RiskConfig()
     execution: ExecutionConfig = ExecutionConfig()
     storage: StorageConfig = StorageConfig()
+    strategy: StrategyConfig = StrategyConfig()
 
     @model_validator(mode="after")
     def offline_replay_uses_mock(self) -> AppConfig:

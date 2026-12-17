@@ -59,6 +59,34 @@ OPTION_SCHEMA = pa.schema(
     ]
 )
 
+OPTION_SCHEMA_V2 = pa.schema(
+    list(OPTION_SCHEMA)
+    + [
+        _f("implied_volatility", _STRING, nullable=True),
+        _f("delta", _STRING, nullable=True),
+        _f("gamma", _STRING, nullable=True),
+        _f("theta", _STRING, nullable=True),
+        _f("vega", _STRING, nullable=True),
+        _f("rho", _STRING, nullable=True),
+        _f("volume", _STRING, nullable=True),
+        _f("open_interest", _I64, nullable=True),
+        _f("last", _STRING, nullable=True),
+        _f("last_trade_ns", _I64, nullable=True),
+    ]
+)
+
+
+def expected_schema_for(dataset: str, schema_version: int) -> pa.Schema | None:
+    if dataset == "underlying_quotes":
+        return UNDERLYING_SCHEMA
+    if dataset == "option_quotes":
+        return OPTION_SCHEMA_V2 if schema_version >= 2 else OPTION_SCHEMA
+    if dataset == "candles":
+        return CANDLE_SCHEMA
+    if dataset == "decision_frames":
+        return DECISION_FRAME_SCHEMA
+    return None
+
 CANDLE_SCHEMA = pa.schema(
     [
         _f("schema_version", _I32),

@@ -37,6 +37,10 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.pricing.dividend_schedule_kind == "unknown"
     assert config.pricing.request_max_age_ms == 2000
     assert config.pricing.admission_max_contracts == 8
+    assert config.storage.collection.enabled is False
+    assert config.storage.collection.sink == "local_parquet"
+    assert config.storage.collection.session_max_seconds == 0
+    assert config.storage.rights_evidence_path == ""
 
 
 @pytest.mark.parametrize(

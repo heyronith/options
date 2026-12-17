@@ -117,6 +117,16 @@ class StoredOptionQuote(ImmutableModel):
     trust_token: str | None = None
     mono_delta_ns: int | None = Field(default=None, strict=True)
     gap_id: str | None = None
+    implied_volatility: NonNegativeDecimal | None = None
+    delta: DecimalValue | None = None
+    gamma: DecimalValue | None = None
+    theta: DecimalValue | None = None
+    vega: DecimalValue | None = None
+    rho: DecimalValue | None = None
+    volume: NonNegativeDecimal | None = None
+    open_interest: NonNegativeInt | None = None
+    last: NonNegativeDecimal | None = None
+    last_trade_ns: TimestampNs | None = None
 
     @model_validator(mode="after")
     def validate_order(self) -> StoredOptionQuote:
@@ -134,6 +144,20 @@ class StoredOptionQuote(ImmutableModel):
             raise ValueError("trusted_synthetic requires trust_token")
         if self.mono_delta_ns is not None and self.mono_delta_ns < 0:
             raise ValueError("mono_delta_ns must be non-negative within a clock domain")
+        observed = (
+            self.implied_volatility,
+            self.delta,
+            self.gamma,
+            self.theta,
+            self.vega,
+            self.rho,
+            self.volume,
+            self.open_interest,
+            self.last,
+            self.last_trade_ns,
+        )
+        if self.schema_version < 2 and any(item is not None for item in observed):
+            raise ValueError("schema v1 option rows cannot carry v2 observed fields")
         return self
 
 
