@@ -333,6 +333,23 @@ class CommandQueue:
                     "utc_ns": clock.utc_ns,
                 },
             )
+        if kind == "session_recover":
+            owner.persist_command_prebind(command_id, digest, kind, clock, {"recover": True})
+            state = loop.reconcile(clock, health)
+            resources = owner.resource_stats()
+            return CommandResult(
+                command_id,
+                "applied",
+                "session recover processed",
+                {
+                    "supervisor": state.value,
+                    "reconciled": bool(loop.runtime.reconciled),
+                    "recovery_required": bool(resources.get("recovery_required")),
+                    "started": loop.runtime.started,
+                    "event_key": f"phase7-recover-{clock.utc_ns}",
+                    "utc_ns": clock.utc_ns,
+                },
+            )
         if kind == "session_config":
             proposed = _session_from_payload(loop, payload)
             owner.persist_command_prebind(

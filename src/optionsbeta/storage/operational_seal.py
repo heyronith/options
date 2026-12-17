@@ -36,8 +36,9 @@ def operational_state_material(
 
 
 def register_operational_seal(fence: RightsFence, material: dict[str, Any]) -> str:
-    if material.get("provenance") != Provenance.TRUSTED_SYNTHETIC.value:
-        raise ValueError("operational seal requires trusted_synthetic provenance")
+    provenance = material.get("provenance")
+    if provenance not in {Provenance.TRUSTED_SYNTHETIC.value, Provenance.OPERATIONAL.value}:
+        raise ValueError("operational seal requires trusted_synthetic or operational provenance")
     seal = content_seal(material)
     from optionsbeta.storage.root_lock import owner_holds
 

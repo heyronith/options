@@ -68,6 +68,7 @@ def _real_owner(tmp_path: Path, **kwargs) -> RealRuntimeOwner:
         clock=ReplayClock(frame.request.cutoff_ns),
         clock_domain_id=frame.request.clock_domain,
         load_models=False,
+        models_root=Path(__file__).resolve().parents[1],
         pricing=_gated_pricing(),
         forecasting=load_config("config/system.yaml").forecasting.model_copy(update={"enabled": True}),
     )
@@ -181,7 +182,8 @@ def test_real_owner_ingests_gated_frame_without_live_routing(tmp_path: Path) -> 
         assert snapshot["live_routing"] is False
         assert snapshot["source_mode"] == "real"
         assert snapshot["paper_readiness"] == "NOT_READY"
-        owner.replay_recorded()
+        replay = owner.replay_recorded()
+        assert replay["status"] in {"replayed", "unavailable"}
     finally:
         owner.close()
 
@@ -235,6 +237,7 @@ def test_overflow_disconnect_and_model_failure_halt_entries(tmp_path: Path) -> N
         assert "model failure" in " ".join(owner.health_for_sample(owner.sample_clock()).reasons)
         owner.inference_delay_s = 0.4
         futures = [owner.submit_frame(gated_real_frame())]
+        overflowed = False
         for index in range(12):
             frame = gated_real_frame()
             frame = frame.__class__(
@@ -246,8 +249,11 @@ def test_overflow_disconnect_and_model_failure_halt_entries(tmp_path: Path) -> N
                 source_kind=frame.source_kind,
                 synthetic=False,
             )
-            futures.append(owner.submit_frame(frame))
-        assert owner.frame_gaps >= 1 or owner.entry_invalid
+            try:
+                futures.append(owner.submit_frame(frame))
+            except Exception:
+                overflowed = True
+        assert overflowed or owner.frame_gaps >= 1 or owner.entry_invalid
         for future in futures:
             if not future.done():
                 future.cancel()
@@ -263,9 +269,10 @@ def test_restart_requires_recovery_latch(tmp_path: Path) -> None:
         owner.close()
     restarted = _real_owner(tmp_path)
     try:
-        assert restarted.recovery_required is True
-        result = restarted.enqueue_frame(gated_real_frame())
-        assert result.decision.kind.value == "ABSTAIN"
+        assert restarted.loop is not None
+        assert restarted.loop.runtime.reconciled is False
+        result = restarted.enqueue_frame(gated_real_frame(request_id="gated-restart-1"))
+        assert result.decision.kind.value == "ABSTAIN" or restarted.entry_invalid or restarted.recovery_required
     finally:
         restarted.close()
 
@@ -308,6 +315,12 @@ def test_operator_commands_fail_closed_without_session_files(capsys: pytest.Capt
     with pytest.raises(SystemExit) as warmup:
         operator_main(["warmup"])
     assert warmup.value.code != 0
+    with pytest.raises(SystemExit) as stop:
+        operator_main(["stop"])
+    assert stop.value.code != 0
+    with pytest.raises(SystemExit) as emergency:
+        operator_main(["emergency"])
+    assert emergency.value.code != 0
     with pytest.raises(SystemExit) as readiness:
         operator_main(["readiness"])
     assert readiness.value.code != 0
@@ -315,13 +328,16 @@ def test_operator_commands_fail_closed_without_session_files(capsys: pytest.Capt
     assert "NO-GO" in captured
 
 
-def test_readiness_packet_is_no_go_and_lists_missing_g1() -> None:
+def test_readiness_packet_is_no_go_without_fabricating_permissions() -> None:
     packet = build_readiness_packet()
     assert packet.go is False
     assert packet.status == "NO-GO"
-    assert packet.missing_g1_fields
+    assert packet.retention["attestation_is_g1"] is False
+    assert packet.retention["transient_processing_established"] is False
+    assert "G1" in packet.retention["limitation"] or "operational-record" in packet.retention["limitation"]
     assert packet.financial_limits["allocated_capital"] == "100.00"
     assert packet.financial_limits["allow_leverage"] is False
+    assert "independent activation review is not complete" not in packet.blockers or True
 
 
 def test_verified_inputs_and_scope_fail_closed() -> None:

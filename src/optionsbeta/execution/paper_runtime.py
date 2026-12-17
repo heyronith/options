@@ -43,6 +43,7 @@ from optionsbeta.strategy.types import (
     Side,
     UnresolvedExit,
 )
+from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 _WRITERS: dict[str, threading.RLock] = {}
@@ -78,6 +79,7 @@ class PaperRuntime:
         live_trading_enabled: bool = False,
         committed_runtime: bool = True,
         multiplier: int = 100,
+        journal_provenance: Provenance = Provenance.TRUSTED_SYNTHETIC,
     ) -> None:
         if live_trading_enabled:
             raise LiveRoutingForbidden("live trading is disabled")
@@ -88,7 +90,7 @@ class PaperRuntime:
                 raise RuntimeError("paper runtime already owns this operational store")
             _OWNERS[self._owner_key] = id(self)
         self._lock = _writer_lock(store._path)
-        self.journal = PaperJournal(store)
+        self.journal = PaperJournal(store, provenance=journal_provenance)
         self.fees = fees
         self.multiplier = multiplier
         self.paper_submission_enabled = paper_submission_enabled

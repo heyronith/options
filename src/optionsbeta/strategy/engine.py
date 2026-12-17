@@ -852,6 +852,7 @@ def _forecast_still_clears(
     forecasting: ForecastingConfig | None,
     pricing: PricingConfig | None,
     held_horizon: int,
+    research_mode: str = "fixture",
 ) -> bool | None:
     if (
         later_request is None
@@ -877,7 +878,7 @@ def _forecast_still_clears(
         settled_cash=settled_cash,
         daily_loss=daily_loss,
         open_positions=0,
-        research_mode="fixture",
+        research_mode=research_mode,
         forecasting=forecasting,
         pricing=pricing,
         health=later_health,

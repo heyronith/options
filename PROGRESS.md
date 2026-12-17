@@ -1,5 +1,73 @@
 # Project progress
 
+## December 17, 2026 — HOLD 7813353335 functional real-data runtime submitted; genuine paper session remains NO-GO
+
+**Owner instruction:** Resolve the consolidated independent activation-engineering HOLD in PR #24 review comment 7813353335. Complete the functional real-data trading runtime rather than configuration gates, placeholder commands, or readiness reports. Reuse independently accepted Phase 8 execution mechanisms. Implement functional Webull connectivity, market-data ingestion, automated paper execution, operational controls, and dynamic readiness validation. Evaluate no-market-data-retention mode. Do not request licensing documents again or fabricate permissions. Complete available offline engineering and integration tests before requesting authenticated validation authorization. Preserve financial and safety constraints.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7813353335](https://github.com/heyronith/options/pull/24#issuecomment-7813353335) on exact then-head `dcbf9c522148263f6d9c7a936bd039b1c891d9e5`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review.
+
+### Functional runtime
+
+Implemented without authenticating Webull, without persisting REAL market rows, and without enabling live orders:
+
+- `RealRuntimeOwner` now subclasses the accepted `FixtureRuntimeOwner`. Generation-bound quote admission, digest/causal admission, independent quote/clock/stop processing during slow compute, BUY entry-health versus independent SELL, persist-intent-before-effect, recovery latch, bounded queues, and fail-closed unproven mutation are inherited rather than reimplemented.
+- `WebullReadOnlySource` uses the existing read-only client and `WebullReadOnlyAdapter`. Offline tests inject a fake GET transport at that adapter interface. Authenticated login is implemented and remains gated by session authorization, independent review of the exact SHA, and established processing/operational permissions.
+- A bounded source pump samples admitted frames into the owner quote and frame queues. Disconnect fail-closes new entries.
+- Genuine dashboard/paper start binds verified fee/rate/dividend inputs and dated scope, uses dedicated `.local/real-operator` storage with the accepted OS root lock, and attaches the Webull source only after permission and authorization gates. Current genuine start remains closed.
+- Gated `--gated` paper/dashboard modes use labeled `gated_test_double` frames and are distinct from genuine Webull observations. Live gated samples restamp to the current clock so observational freshness can admit them. Frozen ReplayClock tests keep the 2026-12-14 session window against the dated 2026-12-18 expiry so remaining-time structural marks match the accepted fixture scoring scenario. Accepted `disagreement_exceeds_spread` is unchanged.
+- Operator `stop`, `emergency`, `recover`, and `report` call the authoritative owner through authenticated loopback IPC and report the actual acknowledgement or live session snapshot. An unavailable owner is NO-GO. `recover` issues `session_recover` and reports actual reconciled/recovery state.
+- Discovery preflight can discover a five-contract shortlist without a pre-frozen list, then freeze before paper. Dated scope does not auto-roll. After the reviewed 2026-12-18 AAPL monthly expires or changes, independent G5 review is required before the next dated monthly.
+- Readiness derives GO/NO-GO from current SHA, dated scope, frozen shortlist, verified inputs, session authorization, independent review artifact, actual preflight report path/load-health fields, retention evaluation, and committed safety defaults. Satisfied local gates are omitted. Hardcoded unconditional blockers are not retained when those local artifacts are present.
+
+### Retention evaluation
+
+Requested paper path is `no_market_data_retention`: read-only Webull, transient RAM market inputs and forecasts, internal paper simulation, no quote/bar/derived persistence, no raw logs, no R2. Owner attestation is recorded as attestation and is not accepted G1 evidence. G1 still gates real persistence.
+
+Authenticated Webull account/entitlement metadata was not read because authenticated access is unauthorized in this engineering pass. No local machine-readable entitlement or account-permission record was found. Transient processing permission and minimum durable operational-record permission are therefore not independently established. No-retention mode does not by itself authorize ephemeral use or operational retention. If those permissions cannot later be established from authoritative metadata, genuine execution remains NO-GO. RAM-only unsafe execution and synthetic relabeling are not used.
+
+Gated labeled doubles may persist labeled capture sidecars for durable exact replay. Genuine provenance uses `OPERATIONAL` journal seals for OMS/recovery records and does not use `TRUSTED_SYNTHETIC`. No-retention mode writes metadata-only operational sidecars, reports market-data replay unavailable, and recovers accounting from permitted operational records. Capture-mode exact replay reopens durable sqlite events and sidecars, reconstructs frames, and compares admission effects plus fill traces.
+
+### Remaining genuine-session blockers
+
+`python -m optionsbeta.operator readiness` is **NO-GO**. Current honest blockers include: processing/operational-record permission not independently established; unfrozen shortlist unless a local freeze file is present; missing verified inputs unless supplied outside git; missing paper-session authorization; missing independent activation review artifact for the exact SHA; missing authenticated preflight report. Dated AAPL monthly expiry remains 2026-12-18. Financial limits remain simulated `$100`, 5%/5% caps, one pending/open position, settled cash, long single-leg only, no overnight/leverage/short/forced trades.
+
+Authenticated validation is not requested by this engineering submission.
+
+### Author validation
+
+Observed on this working tree before commit. This is author validation, not independent review.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 554 passed, 14 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 566 passed, 2 skipped (live R2), 1 warning
+# Weighted positive real-data paper roundtrip produced a candidate, fill, and exit on labeled gated frames.
+
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+git check-ignore .env
+# .env is ignored
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest current blockers: processing/operational-record permission not independently established;
+# unfrozen shortlist; missing verified inputs; missing per-session authorization;
+# missing independent activation review; missing authenticated preflight report.
+# Dated scope remains valid through the reviewed 2026-12-18 AAPL monthly.
+# Authenticated validation is not requested.
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off. No live orders. No authenticated collection.
+
 ## December 17, 2026 — Offline real-data activation engineering submitted; paper session remains NO-GO
 
 **Owner instruction:** Phase 8 fixture engineering is independently ACCEPTED at exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c`, review comment 7812162520. Upon owner merge authorization, merge the accepted head and verify `main`. Proceed immediately with remaining offline real-data activation engineering under comment 7811146145. Do not reopen accepted engineering without a demonstrated regression. Complete remaining implementation, integration, operational commands and readiness checks possible without authenticated Webull access. Consolidate missing G1 evidence and final activation requirements. Preserve financial limits and safety controls.

@@ -202,6 +202,7 @@ def build_snapshot(
             else format(runtime.config.daily_net_realized_profit_target, "f"),
             "profit_target_blocks_entries": profit_blocked,
             "started": runtime.started,
+            "reconciled": runtime.reconciled,
             "graceful_latched": runtime.graceful_latched,
             "emergency_latched": runtime.emergency_latched,
             "audit": list(runtime.audit),

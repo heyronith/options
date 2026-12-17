@@ -24,6 +24,7 @@ from optionsbeta.storage.root_lock import OwnershipError
 
 class Provenance(StrEnum):
     TRUSTED_SYNTHETIC = "trusted_synthetic"
+    OPERATIONAL = "operational"
     REAL = "real"
     UNKNOWN = "unknown"
 
@@ -355,6 +356,26 @@ class RightsFence:
             if trust_token is None or not self._catalog.contains(trust_token):
                 raise RightsDenied(
                     f"trusted_synthetic seal missing from durable catalog for sink={sink.value}"
+                )
+            if sink in _PAYLOAD_BOUND_SINKS:
+                if payload is None:
+                    raise RightsDenied(
+                        f"payload required to verify seal for sink={sink.value}"
+                    )
+                if content_seal(payload) != trust_token:
+                    raise RightsDenied(
+                        f"seal does not match payload for sink={sink.value}"
+                    )
+            return
+        if provenance is Provenance.OPERATIONAL:
+            # Minimum paper OMS/recovery records. Not a market-data persistence unlock.
+            if sink not in {Sink.SQLITE, Sink.READ}:
+                raise RightsDenied(
+                    f"operational provenance denied for sink={sink.value}; market sinks stay locked"
+                )
+            if trust_token is None or not self._catalog.contains(trust_token):
+                raise RightsDenied(
+                    f"operational seal missing from durable catalog for sink={sink.value}"
                 )
             if sink in _PAYLOAD_BOUND_SINKS:
                 if payload is None:

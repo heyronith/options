@@ -1,15 +1,16 @@
 # Real-data operator runbook
 
-Defaults stay offline/mock. Dashboard does not auto-start. Live orders stay unreachable. Authenticated Webull access requires later independent activation review and explicit per-session owner authorization.
+Defaults stay offline/mock. Dashboard does not auto-start. Live orders stay unreachable. Authenticated Webull access requires later independent activation review and explicit per-session owner authorization. Gated `--gated` modes use labeled test doubles and are not genuine Webull observations.
 
 ## Commands
 
 ```bash
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness
 uv run --locked --extra dashboard python -m optionsbeta.operator dashboard
-uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup
+uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup --authorize-read-only
 uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator preflight --authorize-read-only
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper --gated
 uv run --locked --extra dashboard python -m optionsbeta.operator stop
 uv run --locked --extra dashboard python -m optionsbeta.operator emergency
 uv run --locked --extra storage python -m optionsbeta.operator recover
@@ -22,14 +23,26 @@ The accepted fixture dashboard remains:
 uv run --locked --extra dashboard python -m optionsbeta.dashboard
 ```
 
+## Runtime
+
+- `RealRuntimeOwner` reuses the accepted `FixtureRuntimeOwner` admission, quote/clock/stop pump, persist-before-effect, and recovery latch.
+- `WebullReadOnlySource` uses the existing read-only client and `WebullReadOnlyAdapter`. Offline tests inject a fake GET transport at that adapter interface.
+- A bounded source pump samples admitted frames into the owner quote and frame queues.
+- Operator `stop`, `emergency`, `recover`, and `report` talk to the live owner through authenticated loopback dashboard IPC and report the actual acknowledgement. `recover` asks the owner to reconcile the session and reports the actual reconciled/recovery state. An unavailable owner is NO-GO. Real operator sessions use the dedicated `.local/real-operator` root.
+- Discovery preflight can discover a five-contract shortlist without a pre-frozen list, then freeze before paper. Scope does not auto-roll. After the reviewed 2026-12-18 AAPL monthly expires or changes, G5 review is required before the next dated monthly.
+
+## Retention
+
+The requested paper path is `no_market_data_retention`: read-only Webull, transient RAM market inputs and forecasts, internal paper simulation, no quote/bar/derived persistence, no raw logs, no R2. Owner attestation is recorded as attestation and is not accepted G1 evidence. G1 still gates real persistence. Transient processing permission and minimum durable operational-record permission are not independently established from local machine-readable entitlement metadata in this engineering pass, so genuine execution remains NO-GO. No licensing documents are requested here.
+
 ## Gates
 
-- `readiness` / `report` emit one GO/NO-GO packet. The current packet is NO-GO.
-- `dashboard` starts `RealRuntimeOwner` in shadow, paper routing off, collection off. Missing vendor fields stay NOT_READY.
-- `warmup`, `preflight`, and `paper` refuse without dated scope, frozen five-contract shortlist, verified fees/rate/dividends, and the matching session authorization file.
-- `preflight` additionally requires `--authorize-read-only`.
-- Real persistence stays default-deny without recorded G1 evidence.
-- Gated adapter tests use labeled `gated_test_double` frames. Those frames are not genuine Webull observations.
+- `readiness` / `report` derive GO/NO-GO from the current SHA, dated scope, frozen shortlist, verified inputs, session authorization, independent review artifact, preflight report, retention evaluation, and committed safety defaults. Satisfied local gates are omitted from blockers. The current packet is NO-GO.
+- Genuine `dashboard` binds verified fees/rates/dividends. It does not substitute synthetic fees.
+- `warmup` and `preflight` require `--authorize-read-only`. Discovery does not require a pre-frozen shortlist.
+- `paper` starts a genuine session only when readiness is GO. `paper --gated` starts the labeled offline paper runtime.
+- Real persistence stays default-deny. Capture-mode exact replay is available only when market sidecars are permitted. No-retention mode reports market-data replay unavailable and verifies operational recovery from permitted records.
+- Gated `--gated` paper/dashboard modes use labeled `gated_test_double` frames restamped to the current sample clock. Those frames are not genuine Webull observations. Frozen ReplayClock tests keep the reviewed 2026-12-14 session window against the dated 2026-12-18 expiry so remaining-time scoring matches the accepted fixture scenario without loosening policy.
 
 ## Session authorization file
 
@@ -39,9 +52,13 @@ Store outside git. Required fields: marker `OPTIONSBETA_SESSION_AUTHORIZATION`, 
 
 Store outside git. Required fields: `fee_version`, `fee_per_contract_open`, `fee_per_contract_close`, `rate_assumption_version`, `risk_free_rate`, `dividend_assumption_version`, `dividend_schedule_kind`, `dividend_yield`. Unknown values reject. Set `OPTIONSBETA_VERIFIED_INPUTS_PATH`.
 
-## Frozen shortlist
+## Other outside-git artifacts
 
-After an authorized read-only discovery, write exactly five OCC symbols, one per line, outside git. Set `OPTIONSBETA_SHORTLIST_PATH`. Do not auto-roll. If the dated AAPL 2026-12-18 monthly scope expires or changes, G5 review is required.
+- Frozen shortlist: `OPTIONSBETA_SHORTLIST_PATH`
+- Independent activation review ACCEPT for the exact SHA: `OPTIONSBETA_ACTIVATION_REVIEW_PATH`
+- Authenticated preflight load/health report: `OPTIONSBETA_PREFLIGHT_REPORT_PATH`
+- Optional owner attestation, recorded as attestation only: `OPTIONSBETA_OWNER_ATTESTATION_PATH`
+- Retention mode: `OPTIONSBETA_RETENTION_MODE` (`no_market_data_retention` default)
 
 ## Financial limits
 

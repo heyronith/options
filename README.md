@@ -38,6 +38,6 @@ uv run --locked --extra dashboard python -m optionsbeta.dashboard
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness
 ```
 
-The default dashboard command remains fixture/offline. Real-source operator modes are documented in [docs/REAL_DATA_OPERATOR.md](docs/REAL_DATA_OPERATOR.md). Readiness is currently NO-GO.
+The default dashboard command remains fixture/offline. Real-source operator modes are documented in [docs/REAL_DATA_OPERATOR.md](docs/REAL_DATA_OPERATOR.md). The functional real-data runtime is implemented for offline gated validation. First genuine paper trading remains NO-GO until permitted processing/recovery, dated scope/inputs/health, independent review, and explicit session authorization.
 
 GitHub Actions runs the locked test suite, lock validation, offline safety checks, and the local dashboard build on phase branch pushes and pull requests to `main`.

@@ -244,6 +244,7 @@ class FixtureRuntimeOwner:
     def close(self) -> None:
         self._stop.set()
         self.writer_alive = False
+        self._on_owner_stop()
         for queue in (self._commands, self._emergency):
             try:
                 queue.put_nowait(None)
@@ -313,7 +314,7 @@ class FixtureRuntimeOwner:
         ready = True
         if loop is None or loop.last_book is None or self.last_frame is None:
             ready = False
-            reasons.append("admitted fixture frame is unavailable")
+            reasons.append(self._frame_unavailable_reason())
         else:
             option, underlying = recompute_books(
                 loop.last_book,
@@ -362,6 +363,10 @@ class FixtureRuntimeOwner:
                     if clock.utc_ns - self.pricing_published_utc_ns > FRESH_NS:
                         ready = False
                         reasons.append("pricing publication is stale")
+        extra = self._health_extra_reasons(entry=entry)
+        if extra:
+            ready = False
+            reasons.extend(extra)
         return HealthSample(
             utc_ns=clock.utc_ns,
             mono_ns=clock.mono_ns,
@@ -373,8 +378,121 @@ class FixtureRuntimeOwner:
     def current_health(self) -> HealthSample:
         return self.health_for_sample(self.sample_clock())
 
+    def _require_admitted_frame(self, frame: FixtureFrame) -> FixtureFrame:
+        return require_synthetic_frame(frame)
+
+    def _clone_frame(
+        self,
+        frame: FixtureFrame,
+        *,
+        option_book,
+        underlying_book,
+        request=None,
+    ) -> FixtureFrame:
+        return FixtureFrame(
+            request=frame.request if request is None else request,
+            contract=frame.contract,
+            option_book=option_book,
+            underlying_book=underlying_book,
+            observed_iv=frame.observed_iv,
+            synthetic=True,
+        )
+
+    def _loop_synthetic(self) -> bool:
+        return True
+
+    def _frame_unavailable_reason(self) -> str:
+        return "admitted fixture frame is unavailable"
+
+    def _awaiting_frame_reason(self) -> str:
+        return "awaiting admitted fixture frame"
+
+    def _forecasting_config(self):
+        return fixture_forecasting(self.config.forecasting)
+
+    def _pricing_config(self):
+        return fixture_pricing()
+
+    def _score_pipeline(self, computed, **kwargs):
+        return score_computed_pipeline(computed, **kwargs)
+
+    def _journal_provenance(self) -> Provenance:
+        return Provenance.TRUSTED_SYNTHETIC
+
+    def _paper_journal_provenance(self) -> Provenance:
+        return Provenance.TRUSTED_SYNTHETIC
+
+    def _persist_market_sidecars(self) -> bool:
+        return True
+
+    def _frame_ref_payload(
+        self,
+        frame: FixtureFrame,
+        *,
+        seq: int,
+        sidecar_digest: str,
+        name: str,
+        generation: int,
+        digest: str,
+    ) -> dict[str, object]:
+        return {
+            "seq": seq,
+            "digest": sidecar_digest,
+            "content_digest": digest,
+            "file": name,
+            "request_id": frame.request.request_id,
+            "cutoff_ns": frame.request.cutoff_ns,
+            "generation": generation,
+            "fee_version": self.fees.version,
+            "policy_id": "research_paper_v1",
+        }
+
+    def _quote_journal_payload(
+        self,
+        frame: FixtureFrame,
+        clock: ClockSample,
+        *,
+        generation: int,
+        digest: str,
+        seq: int,
+        sidecar_digest: str,
+        name: str,
+    ) -> dict[str, object]:
+        return {
+            "request_id": frame.request.request_id,
+            "available_ns": frame.option_book.available_ns,
+            "bid": format(frame.option_book.bid, "f"),
+            "ask": format(frame.option_book.ask, "f"),
+            "utc_ns": clock.utc_ns,
+            "generation": generation,
+            "seq": seq,
+            "digest": sidecar_digest,
+            "content_digest": digest,
+            "file": name,
+            "fee_version": self.fees.version,
+            "policy_id": "research_paper_v1",
+        }
+
+    def _restore_owner_state(self) -> None:
+        self._restore_capture_state()
+        self._restore_incomplete_commands()
+
+    def _on_owner_ready(self) -> None:
+        return None
+
+    def _on_owner_stop(self) -> None:
+        return None
+
+    def _health_extra_reasons(self, *, entry: bool) -> tuple[str, ...]:
+        _ = entry
+        return ()
+
+    def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
+        _ = (result, clock, superseded)
+        return None
+
     def submit_frame(self, frame: FixtureFrame) -> Future[PipelineResult]:
-        require_synthetic_frame(frame)
+        self._require_admitted_frame(frame)
         future: Future[PipelineResult] = Future()
         try:
             self._frames.put_nowait((frame, future))
@@ -388,7 +506,7 @@ class FixtureRuntimeOwner:
         return self.submit_frame(frame).result(timeout=timeout_s)
 
     def admit_quote(self, frame: FixtureFrame) -> bool:
-        require_synthetic_frame(frame)
+        self._require_admitted_frame(frame)
         try:
             self._quotes.put_nowait(frame)
             return True
@@ -549,6 +667,7 @@ class FixtureRuntimeOwner:
             paper_submission_enabled=self.paper_submission_enabled,
             live_trading_enabled=False,
             committed_runtime=True,
+            journal_provenance=self._paper_journal_provenance(),
         )
         runtime.recover()
         loop = PaperLoop(runtime, fees=self.fees, config=self.config, shadow=self.shadow)
@@ -562,13 +681,12 @@ class FixtureRuntimeOwner:
             mono_ns=clock.mono_ns,
             clock_domain_id=clock.clock_domain_id,
             ready=False,
-            reasons=("awaiting admitted fixture frame",),
+            reasons=(self._awaiting_frame_reason(),),
         )
         self.commands.restore(store)
-        self._restore_capture_state()
-        self._restore_incomplete_commands()
-        forecasting = fixture_forecasting(self.config.forecasting)
-        pricing = fixture_pricing()
+        self._restore_owner_state()
+        forecasting = self._forecasting_config()
+        pricing = self._pricing_config()
         kronos = chronos = None
         if self._load_models:
             kronos, chronos = load_fixture_models(forecasting, models_root=self._models_root)
@@ -588,6 +706,7 @@ class FixtureRuntimeOwner:
         self._published = published
         self._publish_snapshot(heartbeat=True)
         self._ready.set()
+        self._on_owner_ready()
         last_clock_mono = time.monotonic()
         last_heartbeat_mono = time.monotonic_ns()
         while not self._stop.is_set():
@@ -856,7 +975,7 @@ class FixtureRuntimeOwner:
         digest = self.frame_digest(frame)
         if loop is None:
             return QuoteAdmission("rejected", digest, self._admit_generation, None, "owner runtime is unavailable")
-        require_synthetic_frame(frame)
+        self._require_admitted_frame(frame)
         ident = self._obs_ident(frame)
         prior = self._applied_quotes.get(ident)
         if prior is not None:
@@ -911,14 +1030,7 @@ class FixtureRuntimeOwner:
         if self.quote_fault == "after_persist":
             self.quote_fault = None
             return QuoteAdmission("rejected", digest, self._admit_generation, quote_ref, "quote persist fault before book apply")
-        self.last_frame = FixtureFrame(
-            request=frame.request,
-            contract=frame.contract,
-            option_book=option,
-            underlying_book=underlying,
-            observed_iv=frame.observed_iv,
-            synthetic=True,
-        )
+        self.last_frame = self._clone_frame(frame, option_book=option, underlying_book=underlying)
         loop.last_book = option
         self._latest_quote_key = key
         self._admit_generation = generation
@@ -932,7 +1044,13 @@ class FixtureRuntimeOwner:
         ):
             self.entry_invalid = False
         health = self.health_for_sample(clock, entry=True)
-        tick = LoopTick(clock=clock, health=health, book=option, synthetic=True, underlying_book=underlying)
+        tick = LoopTick(
+            clock=clock,
+            health=health,
+            book=option,
+            synthetic=self._loop_synthetic(),
+            underlying_book=underlying,
+        )
         source = "same_utc_book" if self._last_clock_utc == clock.utc_ns else "quote"
         self._apply_owner_clock(tick, source=source)
         self._last_clock_utc = clock.utc_ns
@@ -1104,7 +1222,7 @@ class FixtureRuntimeOwner:
         frame = item.frame
         loop = self._require_loop()
         started = time.monotonic_ns()
-        require_synthetic_frame(frame)
+        self._require_admitted_frame(frame)
         if self._replay:
             replay = self._clock
             assert isinstance(replay, ReplayClock)
@@ -1113,13 +1231,11 @@ class FixtureRuntimeOwner:
         clock = self.sample_clock()
         now_ns = max(clock.utc_ns, frame.request.cutoff_ns)
         now_mono_ns = clock.mono_ns
-        admitted = FixtureFrame(
-            request=frame.request.model_copy(update={"mono_ns": now_mono_ns}),
-            contract=frame.contract,
+        admitted = self._clone_frame(
+            frame,
             option_book=frame.option_book,
             underlying_book=frame.underlying_book,
-            observed_iv=frame.observed_iv,
-            synthetic=True,
+            request=frame.request.model_copy(update={"mono_ns": now_mono_ns}),
         )
         self.context_bars = len(admitted.request.candles)
         pipeline_start = self._clock.monotonic_ns()
@@ -1144,7 +1260,7 @@ class FixtureRuntimeOwner:
         current = self.sample_clock()
         score_now = max(current.utc_ns, admitted.request.cutoff_ns)
         score_mono = current.mono_ns
-        result = score_computed_pipeline(
+        result = self._score_pipeline(
             computed,
             forecasting=self._forecasting,
             pricing=self._pricing,
@@ -1207,27 +1323,13 @@ class FixtureRuntimeOwner:
             self.last_pipeline = result
             self.publication_generation = generation
             self.publication_digest = item.digest
+        self._after_score(result, clock=self.sample_clock(), superseded=superseded)
         if not superseded and (
             self.last_frame is None
-            or self._quote_key(self.last_frame) <= self._quote_key(
-                FixtureFrame(
-                    request=frame.request,
-                    contract=frame.contract,
-                    option_book=option,
-                    underlying_book=underlying,
-                    observed_iv=frame.observed_iv,
-                    synthetic=True,
-                )
-            )
+            or self._quote_key(self.last_frame)
+            <= self._quote_key(self._clone_frame(frame, option_book=option, underlying_book=underlying))
         ):
-            self.last_frame = FixtureFrame(
-                request=frame.request,
-                contract=frame.contract,
-                option_book=option,
-                underlying_book=underlying,
-                observed_iv=frame.observed_iv,
-                synthetic=True,
-            )
+            self.last_frame = self._clone_frame(frame, option_book=option, underlying_book=underlying)
             loop.last_book = option
         admit_clock = self.sample_clock()
         admit_now = max(admit_clock.utc_ns, admitted.request.cutoff_ns)
@@ -1244,7 +1346,7 @@ class FixtureRuntimeOwner:
             admit_sample,
             market_health,
             current_option,
-            synthetic=True,
+            synthetic=self._loop_synthetic(),
             contract=result.contract,
             gates=None,
             underlying_book=current_underlying,
@@ -1257,7 +1359,7 @@ class FixtureRuntimeOwner:
                 health=entry_health,
                 book=current_option,
                 contract=result.contract,
-                synthetic=True,
+                synthetic=self._loop_synthetic(),
             ),
             decision=result.decision,
         )
@@ -1266,7 +1368,7 @@ class FixtureRuntimeOwner:
             health=entry_health,
             book=current_option,
             contract=result.contract,
-            synthetic=True,
+            synthetic=self._loop_synthetic(),
             underlying_book=current_underlying,
             order_id=f"entry-{admit_sample.utc_ns}",
         )
@@ -1407,7 +1509,7 @@ class FixtureRuntimeOwner:
                 mono_ns=clock.mono_ns,
                 clock_domain_id=clock.clock_domain_id,
                 ready=False,
-                reasons=("admitted fixture frame is unavailable",),
+                reasons=(self._frame_unavailable_reason(),),
             )
             underlying_book = None
         self._apply_owner_clock(
@@ -1415,7 +1517,7 @@ class FixtureRuntimeOwner:
                 clock=clock,
                 health=health,
                 book=loop.last_book,
-                synthetic=True,
+                synthetic=self._loop_synthetic(),
                 underlying_book=underlying_book,
             ),
             source="tick",
@@ -1438,7 +1540,7 @@ class FixtureRuntimeOwner:
                     clock=clock,
                     health=health,
                     book=loop.last_book,
-                    synthetic=True,
+                    synthetic=self._loop_synthetic(),
                     underlying_book=underlying_book,
                 ),
                 source="fault",
@@ -1479,7 +1581,9 @@ class FixtureRuntimeOwner:
         loop.health_coverage = {
             **self.resource_stats(),
             "context_last_ns": None if self.last_frame is None else self.last_frame.request.cutoff_ns,
-            "observed_iv": None if self.last_frame is None else format(self.last_frame.observed_iv, "f"),
+            "observed_iv": None
+            if self.last_frame is None or self.last_frame.observed_iv is None
+            else format(self.last_frame.observed_iv, "f"),
             "observed_iv_ns": None if self.last_frame is None else self.last_frame.request.cutoff_ns,
             "forecast_publications": self.forecast_count,
             "pricing_publications": self.pricing_count,
@@ -1494,7 +1598,7 @@ class FixtureRuntimeOwner:
                 clock=clock,
                 health=current,
                 book=loop.last_book,
-                synthetic=True,
+                synthetic=self._loop_synthetic(),
                 contract=loop.last_contract,
                 gates=None,
                 underlying_book=None if self.last_frame is None else self.last_frame.underlying_book,
@@ -1565,14 +1669,14 @@ class FixtureRuntimeOwner:
             operational_journal_material(
                 kind=kind,
                 payload_json=payload_json,
-                provenance=Provenance.TRUSTED_SYNTHETIC,
+                provenance=self._journal_provenance(),
             ),
         )
         store.durable_append(
             event_key=event_key,
             kind=kind,
             payload_json=payload_json,
-            provenance=Provenance.TRUSTED_SYNTHETIC,
+            provenance=self._journal_provenance(),
             trust_token=token,
         )
 
@@ -1891,17 +1995,31 @@ class FixtureRuntimeOwner:
     def _write_frame_sidecar(self, frame: FixtureFrame) -> tuple[int, str, str]:
         self.capture_seq += 1
         self.capture_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "seq": self.capture_seq,
-            "request": frame.request.model_dump(mode="json"),
-            "contract": frame.contract.model_dump(mode="json"),
-            "option_book": frame.option_book.model_dump(mode="json"),
-            "underlying_book": frame.underlying_book.model_dump(mode="json"),
-            "observed_iv": format(frame.observed_iv, "f"),
-            "synthetic": True,
-            "fee_version": self.fees.version,
-            "policy_id": "research_paper_v1",
-        }
+        if self._persist_market_sidecars():
+            payload = {
+                "seq": self.capture_seq,
+                "request": frame.request.model_dump(mode="json"),
+                "contract": frame.contract.model_dump(mode="json"),
+                "option_book": frame.option_book.model_dump(mode="json"),
+                "underlying_book": frame.underlying_book.model_dump(mode="json"),
+                "observed_iv": format(frame.observed_iv, "f"),
+                "synthetic": True,
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
+            }
+        else:
+            payload = {
+                "seq": self.capture_seq,
+                "request_id": frame.request.request_id,
+                "cutoff_ns": frame.request.cutoff_ns,
+                "generation": frame.request.generation,
+                "instrument_id": frame.contract.instrument_id,
+                "available_ns": frame.option_book.available_ns,
+                "content_digest": self.frame_digest(frame),
+                "retention_mode": "no_market_data_retention",
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
+            }
         digest = frame_content_digest(payload)
         payload["digest"] = digest
         name = f"{self.capture_seq:06d}-{digest}.json"
@@ -1914,17 +2032,14 @@ class FixtureRuntimeOwner:
         self._journal(
             event_key=event_key,
             kind="phase8_frame_ref",
-            payload={
-                "seq": seq,
-                "digest": sidecar_digest,
-                "content_digest": digest or self.frame_digest(frame),
-                "file": name,
-                "request_id": frame.request.request_id,
-                "cutoff_ns": frame.request.cutoff_ns,
-                "generation": generation,
-                "fee_version": self.fees.version,
-                "policy_id": "research_paper_v1",
-            },
+            payload=self._frame_ref_payload(
+                frame,
+                seq=seq,
+                sidecar_digest=sidecar_digest,
+                name=name,
+                generation=generation,
+                digest=digest or self.frame_digest(frame),
+            ),
         )
         self.admit_refs.append(event_key)
         return event_key
@@ -1935,20 +2050,15 @@ class FixtureRuntimeOwner:
         self._journal(
             event_key=event_key,
             kind="phase8_quote",
-            payload={
-                "request_id": frame.request.request_id,
-                "available_ns": frame.option_book.available_ns,
-                "bid": format(frame.option_book.bid, "f"),
-                "ask": format(frame.option_book.ask, "f"),
-                "utc_ns": clock.utc_ns,
-                "generation": generation,
-                "seq": seq,
-                "digest": sidecar_digest,
-                "content_digest": digest,
-                "file": name,
-                "fee_version": self.fees.version,
-                "policy_id": "research_paper_v1",
-            },
+            payload=self._quote_journal_payload(
+                frame,
+                clock,
+                generation=generation,
+                digest=digest,
+                seq=seq,
+                sidecar_digest=sidecar_digest,
+                name=name,
+            ),
         )
         return event_key
 

@@ -1,4 +1,4 @@
-"""One readiness packet. First paper session stays NO-GO until later gates pass."""
+"""Dynamic readiness from exact SHA, scope, config, session, evidence, and preflight."""
 
 from __future__ import annotations
 
@@ -13,29 +13,27 @@ from optionsbeta.activation.authorization import (
     authorization_path_from_env,
     parse_session_authorization,
 )
+from optionsbeta.activation.discovery import next_dated_monthly_procedure
 from optionsbeta.activation.inputs import InputsRejected, inputs_path_from_env, load_verified_inputs
-from optionsbeta.activation.scope import ScopeRejected, dated_scope_valid, load_frozen_shortlist, require_dated_scope
-from optionsbeta.config import load_config
-from optionsbeta.storage.evidence import REQUIRED_FIELDS
-from optionsbeta.storage.rights import RightsDenied
-
-
-G1_MISSING_FIELDS = (
-    "owner-supplied outside-git evidence file path",
-    "scope",
-    "products",
-    "feeds",
-    "source",
-    "retention",
-    "derived_use",
-    "sinks",
-    "effective_utc",
-    "expires_utc or until_revoked",
-    "review_by_utc",
-    "revocation",
-    "source_docs",
-    "fail_closed",
+from optionsbeta.activation.retention import (
+    RETENTION_NO_MARKET_DATA,
+    RETENTION_PERSISTENT,
+    RetentionRejected,
+    evaluate_permissions,
+    genuine_execution_permitted,
+    retention_mode_from_env,
 )
+from optionsbeta.activation.review import (
+    ReviewRejected,
+    current_git_head,
+    parse_activation_review,
+    parse_preflight_report,
+    preflight_path_from_env,
+    review_path_from_env,
+)
+from optionsbeta.activation.scope import DATED_SCOPE_ID, ScopeRejected, dated_scope_valid, load_frozen_shortlist, require_dated_scope
+from optionsbeta.config import load_config
+from optionsbeta.storage.rights import RightsDenied
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,33 +41,39 @@ class ReadinessPacket:
     go: bool
     status: str
     blockers: tuple[str, ...]
-    missing_g1_fields: tuple[str, ...]
+    engineering: dict[str, object]
+    verified: dict[str, object]
+    prohibited: tuple[str, ...]
     commands: dict[str, str]
     financial_limits: dict[str, object]
     scope: dict[str, object]
+    retention: dict[str, object]
 
     def dump(self) -> dict[str, object]:
         return {
             "go": self.go,
             "status": self.status,
             "blockers": list(self.blockers),
-            "missing_g1_fields": list(self.missing_g1_fields),
+            "engineering": self.engineering,
+            "verified": self.verified,
+            "prohibited": list(self.prohibited),
             "commands": self.commands,
             "financial_limits": self.financial_limits,
             "scope": self.scope,
+            "retention": self.retention,
         }
 
 
-def _g1_status(evidence_path: str) -> tuple[bool, tuple[str, ...], str | None]:
+def _g1_ok(evidence_path: str) -> tuple[bool, str | None]:
     if not evidence_path:
-        return False, G1_MISSING_FIELDS, "G1 evidence path is unconfigured"
+        return False, None
     try:
         from optionsbeta.storage.evidence import parse_rights_evidence
 
         parse_rights_evidence(evidence_path, expected_scope="local_research_opra_nondisplay_no_redistrib")
     except RightsDenied as exc:
-        return False, G1_MISSING_FIELDS, str(exc)
-    return True, (), None
+        return False, str(exc)
+    return True, None
 
 
 def build_readiness_packet(
@@ -80,29 +84,59 @@ def build_readiness_packet(
 ) -> ReadinessPacket:
     config = load_config(config_path)
     now = now_ns if now_ns is not None else int(datetime.now(timezone.utc).timestamp() * 1_000_000_000)
+    head = git_head if git_head is not None else current_git_head()
     blockers: list[str] = []
+    verified: dict[str, object] = {"git_head": head}
     if not dated_scope_valid(now_ns=now):
         blockers.append("dated AAPL monthly scope is expired or changed; G5 review required")
+    else:
+        verified["dated_scope"] = DATED_SCOPE_ID
+    try:
+        retention_mode = retention_mode_from_env()
+    except RetentionRejected as exc:
+        retention_mode = RETENTION_NO_MARKET_DATA
+        blockers.append(str(exc))
     g1_path = config.storage.rights_evidence_path or os.environ.get("OPTIONSBETA_G1_EVIDENCE_PATH", "").strip()
-    g1_ok, missing_g1, g1_reason = _g1_status(g1_path)
-    if not g1_ok:
-        blockers.append(g1_reason or "G1 evidence is unrecorded")
+    g1_ok, g1_reason = _g1_ok(g1_path)
+    if retention_mode == RETENTION_PERSISTENT:
+        if not g1_ok:
+            blockers.append(g1_reason or "persistent collection requires independently accepted G1 evidence")
+        else:
+            verified["g1_persistence"] = True
+    permissions = evaluate_permissions(retention_mode=retention_mode, g1_ok=g1_ok)
+    if permissions.attestation is not None:
+        verified["owner_attestation"] = {
+            "recorded_as": permissions.attestation.recorded_as,
+            "path_present": True,
+        }
+    if not genuine_execution_permitted(permissions):
+        blockers.append(permissions.limitation)
     shortlist_path = os.environ.get("OPTIONSBETA_SHORTLIST_PATH", "").strip()
     shortlist = load_frozen_shortlist(shortlist_path)
+    scope = None
     try:
         scope = require_dated_scope(now_ns=now, shortlist=shortlist)
         if not scope.frozen:
             blockers.append("dated AAPL five-contract shortlist is not frozen")
+        else:
+            verified["shortlist_frozen"] = True
     except ScopeRejected as exc:
         blockers.append(str(exc))
-        scope = None
     try:
-        load_verified_inputs(inputs_path_from_env() or None)
+        inputs = load_verified_inputs(inputs_path_from_env() or None)
+        verified["fee_version"] = inputs.fees.version
+        verified["rate_assumption_version"] = inputs.pricing.rate_assumption_version
+        verified["dividend_assumption_version"] = inputs.pricing.dividend_assumption_version
     except InputsRejected as exc:
         blockers.append(str(exc))
-    auth_path = authorization_path_from_env()
+        inputs = None
+    paper_auth = None
     try:
-        parse_session_authorization(auth_path or None)
+        paper_auth = parse_session_authorization(authorization_path_from_env() or None)
+        if paper_auth.mode != "paper_session":
+            blockers.append("session authorization mode does not match the requested paper session")
+        else:
+            verified["paper_session_authorization"] = paper_auth.session_id
     except AuthorizationRejected as exc:
         blockers.append(str(exc))
     if config.execution.order_submission_enabled or config.execution.live_trading_enabled:
@@ -111,16 +145,29 @@ def build_readiness_packet(
         blockers.append("R2 must remain disabled")
     if config.storage.allow_real_market_persistence:
         blockers.append("committed real persistence must remain off until evidence unlock")
-    blockers.append("independent activation review is not complete")
-    blockers.append("explicit dated owner authorization for the first paper session is missing")
-    blockers.append("authenticated read-only preflight has not been authorized or executed")
+    try:
+        review = parse_activation_review(review_path_from_env() or None, git_head=head)
+        verified["activation_review"] = {"status": review.status, "reviewer": review.reviewer, "git_head": review.git_head}
+    except ReviewRejected as exc:
+        blockers.append(str(exc))
+    try:
+        preflight = parse_preflight_report(
+            preflight_path_from_env() or None,
+            git_head=head,
+            scope=DATED_SCOPE_ID,
+        )
+        verified["preflight"] = {"session_id": preflight.session_id, "load_ok": True, "health_ok": True}
+    except ReviewRejected as exc:
+        blockers.append(str(exc))
     unique = tuple(dict.fromkeys(blockers))
+    go = not unique
     commands = {
         "readiness": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness",
         "dashboard": "uv run --locked --extra dashboard python -m optionsbeta.operator dashboard",
-        "warmup": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup",
+        "warmup": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup --authorize-read-only",
         "preflight": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator preflight --authorize-read-only",
         "paper": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper",
+        "gated_paper": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper --gated",
         "stop": "uv run --locked --extra dashboard python -m optionsbeta.operator stop",
         "emergency": "uv run --locked --extra dashboard python -m optionsbeta.operator emergency",
         "recover": "uv run --locked --extra storage python -m optionsbeta.operator recover",
@@ -128,10 +175,24 @@ def build_readiness_packet(
         "fixture_dashboard": "uv run --locked --extra dashboard python -m optionsbeta.dashboard",
     }
     return ReadinessPacket(
-        go=False,
-        status="NO-GO",
+        go=go,
+        status="GO" if go else "NO-GO",
         blockers=unique,
-        missing_g1_fields=() if g1_ok else missing_g1,
+        engineering={
+            "functional_runtime": True,
+            "fixture_owner_reuse": True,
+            "webull_read_only_path": True,
+            "offline_adapter_transport_double": True,
+            "authenticated_validation_requested": False,
+        },
+        verified=verified,
+        prohibited=(
+            "live broker orders",
+            "R2 or paid cloud",
+            "real market-data persistence without accepted G1",
+            "authenticated Webull access without later per-session authorization",
+            "automatic dated-scope expansion",
+        ),
         commands=commands,
         financial_limits={
             "allocated_capital": format(config.session.allocated_capital, "f"),
@@ -146,12 +207,21 @@ def build_readiness_packet(
             "live_trading_enabled": config.execution.live_trading_enabled,
         },
         scope={
-            "scope_id": "dated_aapl_monthly_20261218",
+            "scope_id": DATED_SCOPE_ID,
             "expiry": "2026-12-18",
             "shortlist_frozen": bool(scope and scope.frozen),
             "shortlist_count": 0 if scope is None else len(scope.shortlist),
-            "git_head": git_head,
-            "g1_required_fields": list(REQUIRED_FIELDS),
+            "git_head": head,
+            "inputs_bound": inputs is not None,
+            "next_scope_procedure": next_dated_monthly_procedure(),
+        },
+        retention={
+            "mode": permissions.retention_mode,
+            "g1_gates_real_persistence": True,
+            "attestation_is_g1": False,
+            "transient_processing_established": permissions.transient_processing_established,
+            "operational_records_established": permissions.operational_records_established,
+            "limitation": permissions.limitation,
         },
     )
 

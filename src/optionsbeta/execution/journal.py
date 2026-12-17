@@ -13,9 +13,20 @@ from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 
+_JOURNAL_PROVENANCE = frozenset({Provenance.TRUSTED_SYNTHETIC, Provenance.OPERATIONAL})
+
+
 class PaperJournal:
-    def __init__(self, store: SqliteOperationalStore) -> None:
+    def __init__(
+        self,
+        store: SqliteOperationalStore,
+        *,
+        provenance: Provenance = Provenance.TRUSTED_SYNTHETIC,
+    ) -> None:
+        if provenance not in _JOURNAL_PROVENANCE:
+            raise ValueError("paper journal provenance must be trusted_synthetic or operational")
         self._store = store
+        self.provenance = provenance
         self.append_count = 0
         self.fault_after_append = False
 
@@ -26,14 +37,14 @@ class PaperJournal:
             operational_journal_material(
                 kind=kind,
                 payload_json=payload_json,
-                provenance=Provenance.TRUSTED_SYNTHETIC,
+                provenance=self.provenance,
             ),
         )
         self._store.durable_append(
             event_key=event_key,
             kind=kind,
             payload_json=payload_json,
-            provenance=Provenance.TRUSTED_SYNTHETIC,
+            provenance=self.provenance,
             trust_token=token,
         )
         self.append_count += 1
