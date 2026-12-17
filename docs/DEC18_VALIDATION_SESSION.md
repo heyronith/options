@@ -1,6 +1,6 @@
 # December 18, 2026 — authorized real-data validation session (prep)
 
-Prepared with the audit 7820974049 correction. **Not an authorization.** Do not authenticate, run preflight, or paper-trade until the owner issues a dated session authorization for the exact reviewed SHA and an independent review ACCEPT is on file.
+Prepared with the audit 7820974049 correction at SHA `60757ca021020ae05cbd015bf770cc090bc59067`. **Not an authorization.** Do not authenticate, run preflight, or paper-trade until the owner issues a dated session authorization for the exact reviewed SHA and an independent review ACCEPT is on file.
 
 ## Objective
 
