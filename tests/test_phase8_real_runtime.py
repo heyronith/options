@@ -204,7 +204,10 @@ def test_real_owner_reuses_fixture_admission_order(tmp_path: Path) -> None:
         owner.close()
 
 
-def test_genuine_owner_uses_operational_provenance_and_stays_closed(tmp_path: Path) -> None:
+def test_genuine_owner_uses_operational_provenance_and_stays_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", "/nonexistent/owner_attestation.txt")
     owner = RealRuntimeOwner(
         tmp_path / "genuine.sqlite",
         fees=_fees(),
@@ -427,7 +430,10 @@ def test_no_retention_does_not_persist_market_material(tmp_path: Path) -> None:
         gated.close()
 
 
-def test_genuine_no_retention_path_stays_closed_without_permissions(tmp_path: Path) -> None:
+def test_genuine_no_retention_path_stays_closed_without_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", "/nonexistent/owner_attestation.txt")
     evaluation = evaluate_permissions(retention_mode="no_market_data_retention", attestation_path="")
     assert evaluation.transient_processing_established is False
     assert evaluation.operational_records_established is False
@@ -884,43 +890,172 @@ def test_score_real_pipeline_routes_nonprimary_winner(monkeypatch: pytest.Monkey
     assert result.decision_request.contract_id == secondary_contract.instrument_id
 
 
-def test_full_load_preflight_offline_digest_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from optionsbeta.activation.full_preflight import run_full_load_preflight
+def test_full_load_preflight_rejects_missing_models_and_single_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from optionsbeta.activation.full_preflight import file_content_digest, run_full_load_preflight
     from optionsbeta.activation.review import current_git_head
 
     attestation = _write_owner_attestation(tmp_path / "attestation.txt")
+    inputs = tmp_path / "inputs.txt"
+    inputs.write_text(
+        "\n".join(
+            [
+                "fee_version: webull-paper-fee-v1",
+                "fee_per_contract_open: 0.55",
+                "fee_per_contract_close: 0.55",
+                "rate_assumption_version: verified-rate-v1",
+                "risk_free_rate: 0.05",
+                "dividend_assumption_version: verified-dividend-v1",
+                "dividend_schedule_kind: continuous_yield",
+                "dividend_yield: 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", str(attestation))
     frame = gated_real_frame()
-    # Expand candles to configured context by repeating last bar identity is rejected;
-    # use existing gated count and require load_ok only when enough bars exist.
     config = load_config("config/system.yaml")
     forecasting = config.forecasting.model_copy(update={"enabled": True, "context_bars": len(frame.request.candles)})
-    result = run_full_load_preflight(
+    shortlist = (
+        "AAPL261218C00100000",
+        "AAPL261218C00105000",
+        "AAPL261218P00100000",
+        "AAPL261218P00095000",
+        "AAPL261218C00110000",
+    )
+    missing_models = run_full_load_preflight(
         frame,
         forecasting=forecasting,
         pricing=_pricing(),
         fees=_fees(),
         clock=ReplayClock(frame.request.cutoff_ns),
         config=config,
-        shortlist=(
-            "AAPL261218C00100000",
-            "AAPL261218C00105000",
-            "AAPL261218P00100000",
-            "AAPL261218P00095000",
-            "AAPL261218C00110000",
-        ),
+        shortlist=shortlist,
         models_root=Path(__file__).resolve().parents[1],
         load_models=False,
         attestation_path=str(attestation),
+        inputs_path=str(inputs),
         git_head=current_git_head(),
     )
-    assert result.routing_disabled is True
-    assert result.live_routing is False
-    assert result.pipeline_ok is True
-    assert result.load_ok is True
-    assert result.digests["attestation_digest"]
-    assert result.authorization_basis is not None
-    assert result.policy_amendment == "7818703537"
+    assert missing_models.routing_disabled is True
+    assert missing_models.live_routing is False
+    assert missing_models.health_ok is False
+    assert missing_models.pipeline_ok is False
+    assert missing_models.success is False
+    assert missing_models.abstention_class == "missing_evidence"
+    assert missing_models.completed_contracts < 5
+    assert file_content_digest(attestation) == missing_models.digests["attestation_digest"]
+    assert file_content_digest(inputs) == missing_models.digests["inputs_digest"]
+
+    # One primary contract alone cannot claim five-contract readiness even with a shortlist label.
+    assert len({frame.contract.instrument_id, *(c.contract.instrument_id for c in frame.cycle_candidates)}) == 1
+
+
+def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from optionsbeta.activation.full_preflight import file_content_digest
+    from optionsbeta.activation.review import content_digest, write_preflight_report
+    from optionsbeta.activation.scope import DATED_SCOPE_ID
+
+    head = current_git_head()
+    attestation = _write_owner_attestation(tmp_path / "attestation.txt")
+    inputs = tmp_path / "inputs.txt"
+    inputs.write_text(
+        "\n".join(
+            [
+                "fee_version: webull-paper-fee-v1",
+                "fee_per_contract_open: 0.55",
+                "fee_per_contract_close: 0.55",
+                "rate_assumption_version: verified-rate-v1",
+                "risk_free_rate: 0.05",
+                "dividend_assumption_version: verified-dividend-v1",
+                "dividend_schedule_kind: continuous_yield",
+                "dividend_yield: 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    shortlist = tmp_path / "shortlist.txt"
+    shortlist.write_text(
+        "\n".join(
+            [
+                "AAPL261218C00100000",
+                "AAPL261218C00105000",
+                "AAPL261218P00100000",
+                "AAPL261218P00095000",
+                "AAPL261218C00110000",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    review = tmp_path / "review.txt"
+    review.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_ACTIVATION_REVIEW",
+                f"git_head: {head}",
+                "status: ACCEPT",
+                "reviewer: independent-reviewer",
+                "reviewed_utc: 2026-12-17T16:00:00Z",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    auth = tmp_path / "auth.txt"
+    auth.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_SESSION_AUTHORIZATION",
+                "session_id: paper-1",
+                "mode: paper_session",
+                "scope: dated_aapl_monthly_20261218",
+                "expires_utc: 2026-12-18T20:00:00Z",
+                "owner_statement: paper session authorized for readiness digest check",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    preflight = tmp_path / "preflight.txt"
+    write_preflight_report(
+        preflight,
+        {
+            "git_head": head,
+            "scope": DATED_SCOPE_ID,
+            "session_id": "preflight-1",
+            "load_ok": True,
+            "health_ok": True,
+            "executed_utc": "2026-12-17T18:00:00Z",
+            "shortlist_digest": content_digest(
+                {
+                    "shortlist": [
+                        "AAPL261218C00100000",
+                        "AAPL261218C00105000",
+                        "AAPL261218P00100000",
+                        "AAPL261218P00095000",
+                        "AAPL261218C00110000",
+                    ]
+                }
+            ),
+            "inputs_digest": file_content_digest(inputs),
+            "attestation_digest": "stale-attestation-digest",
+            "tree_clean": True,
+            "config_digest": content_digest(load_config("config/system.yaml").model_dump(mode="json")),
+        },
+    )
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", str(attestation))
+    monkeypatch.setenv("OPTIONSBETA_VERIFIED_INPUTS_PATH", str(inputs))
+    monkeypatch.setenv("OPTIONSBETA_SHORTLIST_PATH", str(shortlist))
+    monkeypatch.setenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", str(review))
+    monkeypatch.setenv("OPTIONSBETA_SESSION_AUTHORIZATION_PATH", str(auth))
+    monkeypatch.setenv("OPTIONSBETA_PREFLIGHT_REPORT_PATH", str(preflight))
+    packet = build_readiness_packet(git_head=head, now_ns=gated_real_frame().request.cutoff_ns)
+    assert packet.go is False
+    assert any("attestation digest" in item for item in packet.blockers)
 
 
 def test_provenance_mismatch_and_shortlist_rejection(tmp_path: Path) -> None:

@@ -98,43 +98,47 @@ def cmd_warmup(args: argparse.Namespace) -> None:
     print(json.dumps({"status": "connected", "authenticated": source.authenticated, "live_routing": False}, sort_keys=True))
 
 
-def cmd_preflight(args: argparse.Namespace) -> None:
+def cmd_discover(args: argparse.Namespace) -> None:
+    """Bounded read-only discovery. Freezes shortlist aggregates only. Not GO."""
     if not args.authorize_read_only:
-        _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
-    from optionsbeta.activation.full_preflight import run_full_load_preflight, write_full_preflight_json
-    from optionsbeta.activation.inputs import inputs_path_from_env, load_verified_inputs
-    from optionsbeta.activation.retention import (
-        attestation_path_from_env,
-        evaluate_permissions,
-        genuine_execution_permitted,
-    )
-    from optionsbeta.activation.review import (
-        content_digest,
-        git_tree_clean,
-        preflight_path_from_env,
-        write_preflight_report,
-    )
-    from optionsbeta.activation.scope import DATED_SCOPE_ID
-    from datetime import datetime, timezone
+        _refuse("discovery requires --authorize-read-only and mode=read_only_discovery session auth")
+    from optionsbeta.activation.discovery import discover_shortlist, freeze_shortlist
+    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+    from optionsbeta.activation.scope import SHORTLIST_SIZE
 
     try:
-        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
-        _discovery_or_scope(require_frozen=False)
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_discovery")
+        require_dated_scope(now_ns=_now_ns(), shortlist=())
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
             _refuse(permissions.limitation)
-        inputs = load_verified_inputs(inputs_path_from_env() or None)
-    except (AuthorizationRejected, ScopeRejected, ReviewRejected, Exception) as exc:
+    except (AuthorizationRejected, ScopeRejected, ReviewRejected) as exc:
         _refuse(str(exc))
+    shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+    existing = load_frozen_shortlist(shortlist_path)
+    if len(existing) == SHORTLIST_SIZE:
+        print(
+            json.dumps(
+                {
+                    "status": "preserved",
+                    "shortlist_count": len(existing),
+                    "shortlist_path": str(shortlist_path),
+                    "session_id": auth.session_id,
+                    "go": False,
+                    "live_routing": False,
+                    "note": "existing frozen shortlist identity preserved; discovery did not overwrite",
+                },
+                sort_keys=True,
+            )
+        )
+        return
     source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256)
     try:
-        source.connect(mode="read_only_preflight")
-        from optionsbeta.activation.discovery import discover_shortlist, freeze_shortlist
-
+        source.connect(mode="read_only_discovery")
         runtime = source._runtime
         if runtime is None:
-            _refuse("preflight runtime is unavailable")
+            _refuse("discovery runtime is unavailable")
         discovery = None
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -144,40 +148,167 @@ def cmd_preflight(args: argparse.Namespace) -> None:
             time.sleep(0.5)
         if discovery is None:
             _refuse("discovery did not produce a contract universe")
-        path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
-        frozen = freeze_shortlist(path, discovery)
-        source.shortlist = frozen.shortlist
+        frozen = freeze_shortlist(shortlist_path, discovery)
+        print(
+            json.dumps(
+                {
+                    "status": "discovered",
+                    "shortlist_frozen": frozen.frozen,
+                    "shortlist_count": len(frozen.shortlist),
+                    "shortlist_path": str(shortlist_path),
+                    "session_id": auth.session_id,
+                    "go": False,
+                    "live_routing": False,
+                    "note": "discovery aggregates only; not readiness GO and not full-load preflight",
+                },
+                sort_keys=True,
+            )
+        )
+    except Exception as exc:
+        _refuse(str(exc))
+    finally:
+        source.disconnect()
+
+
+def cmd_preflight(args: argparse.Namespace) -> None:
+    if not args.authorize_read_only:
+        _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
+    from optionsbeta.activation.full_preflight import (
+        run_full_load_preflight,
+        warm_models,
+        write_full_preflight_json,
+    )
+    from optionsbeta.activation.retention import (
+        attestation_path_from_env,
+        evaluate_permissions,
+        genuine_execution_permitted,
+    )
+    from optionsbeta.activation.review import (
+        git_tree_clean,
+        preflight_path_from_env,
+        write_preflight_report,
+    )
+    from optionsbeta.activation.scope import DATED_SCOPE_ID, SHORTLIST_SIZE
+    from datetime import datetime, timezone
+
+    report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
+    detail_path = report_path.with_suffix(".full.json")
+    failed_path = report_path.with_suffix(".failed.json")
+
+    def _fail(message: str, *, detail: dict[str, object] | None = None) -> None:
+        payload = {"status": "NO-GO", "reason": message, "live_routing": False, "go": False}
+        if detail:
+            payload["detail"] = detail
+        failed_path.parent.mkdir(parents=True, exist_ok=True)
+        failed_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Never leave a success report from a failed attempt.
+        if report_path.is_file():
+            report_path.unlink()
+        if detail_path.is_file():
+            detail_path.unlink()
+        print(json.dumps(payload, sort_keys=True))
+        raise SystemExit(2)
+
+    try:
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+        parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+        permissions = evaluate_permissions()
+        if not genuine_execution_permitted(permissions):
+            _fail(permissions.limitation)
+        inputs = load_verified_inputs(inputs_path_from_env() or None)
+        shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+        shortlist = load_frozen_shortlist(shortlist_path)
+        require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
+        if len(shortlist) != SHORTLIST_SIZE:
+            _fail(
+                "full-load preflight requires a preexisting frozen five-contract shortlist; "
+                "run operator discover --authorize-read-only under mode=read_only_discovery first"
+            )
+        if not git_tree_clean():
+            _fail("preflight requires a clean git tree for digest-bound SHA binding")
+    except SystemExit:
+        raise
+    except (AuthorizationRejected, ScopeRejected, ReviewRejected, InputsRejected, Exception) as exc:
+        _fail(str(exc))
+
+    config = load_config("config/system.yaml")
+    forecasting = config.forecasting.model_copy(update={"enabled": True})
+    kronos, chronos, model_reasons = warm_models(forecasting, models_root=Path.cwd(), load_models=True)
+    if model_reasons or kronos is None or chronos is None:
+        _fail("both Kronos and Chronos must load before sampling current frames", detail={"reasons": list(model_reasons)})
+
+    source = WebullReadOnlySource(
+        clock_domain_id="real-operator",
+        context_bars=256,
+        shortlist=shortlist,
+    )
+    try:
+        source.connect(mode="read_only_preflight")
+        runtime = source._runtime
+        if runtime is None:
+            _fail("preflight runtime is unavailable")
+        # Preserve frozen shortlist identity — never overwrite during full-load preflight.
+        source.shortlist = shortlist
         sample = None
-        sample_deadline = time.monotonic() + 30
+        sample_deadline = time.monotonic() + 45
         while time.monotonic() < sample_deadline:
             source.require_authorized_session()
             coverage = runtime.measure()
             candles = runtime.candles("AAPL")
-            if coverage.clock_ok and len(coverage.observational) >= 1 and len(candles) >= 256:
+            observational = list(getattr(coverage, "observational", ()) or ())
+            if (
+                coverage.clock_ok
+                and len(observational) >= SHORTLIST_SIZE
+                and len(candles) >= 256
+            ):
                 sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
                 if sample is not None and len(sample.request.candles) >= 256:
-                    break
+                    observed = {sample.contract.instrument_id, *(c.contract.instrument_id for c in sample.cycle_candidates)}
+                    if observed == set(shortlist):
+                        break
+                    sample = None
             time.sleep(0.5)
         if sample is None:
-            _refuse("preflight did not obtain a 256-context five-contract observation sample")
-        config = load_config("config/system.yaml")
-        forecasting = config.forecasting.model_copy(update={"enabled": True})
+            _fail("preflight did not obtain a 256-context observation covering the frozen five-contract shortlist")
+        clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
         full = run_full_load_preflight(
             sample,
             forecasting=forecasting,
             pricing=inputs.pricing,
             fees=inputs.fees,
-            clock=runtime.clock if hasattr(runtime, "clock") else __import__("optionsbeta.core.clock", fromlist=["SystemClock"]).SystemClock(),
+            clock=clock,
             config=config,
-            shortlist=frozen.shortlist,
+            shortlist=shortlist,
             models_root=Path.cwd(),
             load_models=True,
             attestation_path=attestation_path_from_env() or None,
+            inputs_path=inputs.source_path,
             git_head=current_git_head(),
+            kronos=kronos,
+            chronos=chronos,
+            models_already_warm=True,
         )
-        if not full.load_ok or not full.health_ok or not full.pipeline_ok or not full.routing_disabled:
-            _refuse("full-load model/price/score preflight did not pass with routing disabled")
-        report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
+        if not full.success:
+            write_full_preflight_json(failed_path, full)
+            if report_path.is_file():
+                report_path.unlink()
+            if detail_path.is_file():
+                detail_path.unlink()
+            _fail(
+                "strict full-load preflight did not pass",
+                detail={
+                    "load_ok": full.load_ok,
+                    "health_ok": full.health_ok,
+                    "pipeline_ok": full.pipeline_ok,
+                    "completed_contracts": full.completed_contracts,
+                    "abstention_class": full.abstention_class,
+                    "decision_kind": full.decision_kind,
+                    "reasons": list(full.reasons),
+                    "measurements": full.measurements,
+                },
+            )
+        from datetime import datetime, timezone
+
         report = write_preflight_report(
             report_path,
             {
@@ -188,26 +319,31 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                 "health_ok": True,
                 "executed_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "shortlist_digest": full.digests["shortlist_digest"],
-                "inputs_digest": content_digest({"path": inputs.source_path, "fee_version": inputs.fees.version}),
+                "inputs_digest": full.digests["inputs_digest"],
                 "attestation_digest": full.digests["attestation_digest"],
-                "tree_clean": git_tree_clean(),
+                "tree_clean": True,
                 "config_digest": full.digests["config_digest"],
             },
         )
-        detail_path = report_path.with_suffix(".full.json")
         write_full_preflight_json(detail_path, full)
+        if failed_path.is_file():
+            failed_path.unlink()
         print(
             json.dumps(
                 {
                     "status": "preflighted",
-                    "shortlist_frozen": frozen.frozen,
-                    "shortlist_count": len(frozen.shortlist),
+                    "success": True,
+                    "shortlist_frozen": True,
+                    "shortlist_count": len(shortlist),
+                    "completed_contracts": full.completed_contracts,
                     "load_ok": report.load_ok,
                     "health_ok": report.health_ok,
                     "pipeline_ok": full.pipeline_ok,
                     "routing_disabled": True,
                     "context_bars": full.context_bars,
                     "decision_kind": full.decision_kind,
+                    "abstention_class": full.abstention_class,
+                    "measurements": full.measurements,
                     "report_path": report.path,
                     "full_report_path": str(detail_path),
                     "authorization_basis": full.authorization_basis,
@@ -218,8 +354,10 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                 sort_keys=True,
             )
         )
+    except SystemExit:
+        raise
     except Exception as exc:
-        _refuse(str(exc))
+        _fail(str(exc))
     finally:
         source.disconnect()
 
@@ -388,6 +526,8 @@ def build_parser() -> argparse.ArgumentParser:
     entitlement.add_argument("--authorize-metadata-only", action="store_true")
     warmup = sub.add_parser("warmup")
     warmup.add_argument("--authorize-read-only", action="store_true")
+    discover = sub.add_parser("discover")
+    discover.add_argument("--authorize-read-only", action="store_true")
     preflight = sub.add_parser("preflight")
     preflight.add_argument("--authorize-read-only", action="store_true")
     paper = sub.add_parser("paper")
@@ -408,6 +548,7 @@ def main(argv: list[str] | None = None) -> None:
         "dashboard": cmd_dashboard,
         "entitlement": cmd_entitlement,
         "warmup": cmd_warmup,
+        "discover": cmd_discover,
         "preflight": cmd_preflight,
         "paper": cmd_paper,
         "stop": cmd_stop,

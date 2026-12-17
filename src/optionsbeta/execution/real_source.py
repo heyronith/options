@@ -618,12 +618,14 @@ class WebullReadOnlySource:
             self.authenticated = True
             self.connect_mode = mode
             return
-        if mode not in {"read_only_preflight", "paper_session"}:
+        if mode not in {"read_only_discovery", "read_only_preflight", "paper_session"}:
             raise SourceRejected("unknown Webull source connect mode")
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
             raise SourceRejected(permissions.limitation)
-        self._connect_authenticated(require_frozen_shortlist=True)
+        # Discovery may run without a preexisting frozen shortlist. Preflight/paper require it.
+        require_frozen = mode in {"read_only_preflight", "paper_session"}
+        self._connect_authenticated(require_frozen_shortlist=require_frozen)
         self._connected = True
         self.authenticated = True
         self.connect_mode = mode
@@ -665,7 +667,10 @@ class WebullReadOnlySource:
         if require_frozen_shortlist:
             require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=shortlist)
             if len(shortlist) != SHORTLIST_SIZE:
-                raise SourceRejected("paper session requires a frozen five-contract shortlist")
+                raise SourceRejected("preflight/paper require a frozen five-contract shortlist")
+        else:
+            # Discovery-only: dated scope must still be valid; shortlist may be empty until freeze.
+            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=())
         self.shortlist = shortlist
         budgets = Budgets(SystemClock(), environment=self.environment)
         http, stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)

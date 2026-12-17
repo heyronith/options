@@ -15,17 +15,21 @@ from optionsbeta.activation.authorization import (
 )
 from optionsbeta.activation.discovery import next_dated_monthly_procedure
 from optionsbeta.activation.inputs import InputsRejected, inputs_path_from_env, load_verified_inputs
+from optionsbeta.activation.full_preflight import file_content_digest
 from optionsbeta.activation.retention import (
     RETENTION_NO_MARKET_DATA,
     RETENTION_PERSISTENT,
     RetentionRejected,
+    attestation_path_from_env,
     evaluate_permissions,
     genuine_execution_permitted,
     retention_mode_from_env,
 )
 from optionsbeta.activation.review import (
     ReviewRejected,
+    content_digest,
     current_git_head,
+    git_tree_clean,
     parse_activation_review,
     parse_preflight_report,
     preflight_path_from_env,
@@ -160,7 +164,35 @@ def build_readiness_packet(
             git_head=head,
             scope=DATED_SCOPE_ID,
         )
-        verified["preflight"] = {"session_id": preflight.session_id, "load_ok": True, "health_ok": True}
+        current_shortlist_digest = content_digest({"shortlist": list(shortlist)})
+        current_inputs_digest = file_content_digest(inputs_path_from_env() or None)
+        current_attestation_digest = file_content_digest(attestation_path_from_env() or None)
+        current_config_digest = content_digest(config.model_dump(mode="json"))
+        tree_clean_now = git_tree_clean()
+        if preflight.shortlist_digest != current_shortlist_digest:
+            blockers.append("preflight shortlist digest does not match the current frozen shortlist")
+        if preflight.inputs_digest != current_inputs_digest:
+            blockers.append("preflight inputs digest does not match current verified inputs content")
+        if preflight.attestation_digest != current_attestation_digest:
+            blockers.append("preflight attestation digest does not match current owner attestation content")
+        if preflight.config_digest != current_config_digest:
+            blockers.append("preflight config digest does not match current system config")
+        if not tree_clean_now:
+            blockers.append("git tree is not clean; digest-bound readiness requires a clean SHA")
+        if not preflight.load_ok or not preflight.health_ok:
+            blockers.append("preflight load/health flags are not success")
+        verified["preflight"] = {
+            "session_id": preflight.session_id,
+            "load_ok": preflight.load_ok,
+            "health_ok": preflight.health_ok,
+            "digests_match_current": (
+                preflight.shortlist_digest == current_shortlist_digest
+                and preflight.inputs_digest == current_inputs_digest
+                and preflight.attestation_digest == current_attestation_digest
+                and preflight.config_digest == current_config_digest
+            ),
+            "tree_clean_now": tree_clean_now,
+        }
     except ReviewRejected as exc:
         blockers.append(str(exc))
     unique = tuple(dict.fromkeys(blockers))
@@ -168,6 +200,7 @@ def build_readiness_packet(
     commands = {
         "readiness": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness",
         "dashboard": "uv run --locked --extra dashboard python -m optionsbeta.operator dashboard",
+        "discover": "uv run --locked --extra storage python -m optionsbeta.operator discover --authorize-read-only",
         "warmup": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator warmup --authorize-read-only",
         "preflight": "uv run --locked --extra storage --extra forecast --extra pricing python -m optionsbeta.operator preflight --authorize-read-only",
         "paper": "uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator paper",
@@ -192,9 +225,11 @@ def build_readiness_packet(
             "licensing_entitlement_probe_stopped": True,
             "five_contract_decision_cycle": True,
             "per_contract_forecast_pricing": True,
-            "full_load_preflight": True,
+            "full_load_preflight_strict": True,
+            "discovery_without_preexisting_shortlist": True,
             "authenticated_validation_requested": False,
             "policy_amendment": "7818703537",
+            "review_hold": "7819275429",
         },
         verified=verified,
         prohibited=(

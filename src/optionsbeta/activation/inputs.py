@@ -23,7 +23,11 @@ class VerifiedActivationInputs:
 
 
 def inputs_path_from_env() -> str:
-    return os.environ.get("OPTIONSBETA_VERIFIED_INPUTS_PATH", "").strip()
+    value = os.environ.get("OPTIONSBETA_VERIFIED_INPUTS_PATH", "").strip()
+    if value:
+        return value
+    default = Path(".local/verified_inputs.txt")
+    return str(default) if default.is_file() else ""
 
 
 def load_verified_inputs(path: str | Path | None) -> VerifiedActivationInputs:

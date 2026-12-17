@@ -1,13 +1,16 @@
-"""Full-load digest-bound preflight: model/price/score/risk/paper with routing disabled.
+"""Strict full-load preflight: both models, five complete contracts, measured clocks.
 
-Does not authorize live orders. Owner attestation under 7818703537 is the
-internal permission basis for no-retention preflight — not independent
-verification of Webull terms and not G1 evidence.
+Success requires healthy Kronos and Chronos, actual complete per-contract
+forecast/pricing for the frozen five-contract shortlist, scoring at a paired
+end clock with routing disabled, and digests of actual file content. ABSTAIN
+from missing evidence is not readiness success. Legitimate NO_TRADE after
+complete marks is allowed. Does not authorize live orders.
 """
 
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -19,11 +22,35 @@ from optionsbeta.activation.retention import (
     genuine_execution_permitted,
 )
 from optionsbeta.activation.review import content_digest
+from optionsbeta.activation.scope import SHORTLIST_SIZE
 from optionsbeta.config import AppConfig, ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
 from optionsbeta.execution.fixture_pipeline import load_fixture_models, make_workers
-from optionsbeta.execution.real_pipeline import RealFrame, run_real_pipeline
+from optionsbeta.execution.real_pipeline import (
+    ContractCompute,
+    RealFrame,
+    compute_real_forecast_pricing,
+    score_real_pipeline,
+)
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
+from optionsbeta.strategy.types import DecisionKind
+
+MISSING_EVIDENCE_MARKERS = (
+    "missing",
+    "stale",
+    "incomplete",
+    "unavailable",
+    "required",
+    "iv is missing",
+    "fee schedule cannot enter",
+    "fixture fee",
+    "no contract computes",
+    "consumable crr",
+    "complete operational forecast",
+    "owner health",
+    "not observationally fresh",
+    "skew exceeds",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,13 +61,80 @@ class FullPreflightResult:
     routing_disabled: bool
     context_bars: int
     shortlist_count: int
+    completed_contracts: int
     decision_kind: str
     contract_id: str | None
     reasons: tuple[str, ...]
     digests: dict[str, str]
     authorization_basis: str | None
     policy_amendment: str
+    measurements: dict[str, object]
+    abstention_class: str
     live_routing: bool = False
+
+    @property
+    def success(self) -> bool:
+        return (
+            self.load_ok
+            and self.health_ok
+            and self.pipeline_ok
+            and self.routing_disabled
+            and not self.live_routing
+            and self.completed_contracts == SHORTLIST_SIZE
+            and self.abstention_class in {"legitimate_no_trade", "paper_candidate"}
+        )
+
+
+def file_content_digest(path: str | Path | None) -> str:
+    if path is None or str(path).strip() == "":
+        return ""
+    file_path = Path(path)
+    if not file_path.is_file():
+        return ""
+    return content_digest(file_path.read_text(encoding="utf-8"))
+
+
+def _missing_evidence(reasons: tuple[str, ...]) -> bool:
+    lowered = " | ".join(reasons).lower()
+    return any(marker in lowered for marker in MISSING_EVIDENCE_MARKERS)
+
+
+def _contract_complete(item: ContractCompute, *, now_ns: int, now_mono_ns: int, fees: VerifiedFeeSchedule) -> bool:
+    if item.pricing_batch is None or not item.forecasts:
+        return False
+    if item.forecast_published_utc_ns is None or item.pricing_published_utc_ns is None:
+        return False
+    if item.abstain_reasons:
+        return False
+    if not item.clock_ok:
+        return False
+    if fees.synthetic:
+        return False
+    if now_ns - item.request.cutoff_ns > 2_000_000_000:
+        return False
+    if now_mono_ns - item.request.mono_ns > 2_000_000_000:
+        return False
+    batch = item.pricing_batch
+    if not batch.valid or not batch.comparisons:
+        return False
+    return True
+
+
+def warm_models(
+    forecasting: ForecastingConfig,
+    *,
+    models_root: Path,
+    load_models: bool = True,
+) -> tuple[object | None, object | None, tuple[str, ...]]:
+    if not load_models:
+        return None, None, ("models were not requested for this preflight",)
+    kronos, chronos = load_fixture_models(forecasting, models_root=models_root)
+    reasons: list[str] = []
+    if kronos is None:
+        reasons.append("Kronos model failed to load")
+    if chronos is None:
+        reasons.append("Chronos model failed to load")
+    return kronos, chronos, tuple(reasons)
 
 
 def run_full_load_preflight(
@@ -56,9 +150,19 @@ def run_full_load_preflight(
     load_models: bool = True,
     cash: Decimal = Decimal("100.00"),
     attestation_path: str | None = None,
+    inputs_path: str | None = None,
     git_head: str,
+    kronos: object | None = None,
+    chronos: object | None = None,
+    models_already_warm: bool = False,
 ) -> FullPreflightResult:
+    wall_start = time.perf_counter_ns()
     permissions = evaluate_permissions(attestation_path=attestation_path)
+    empty_measurements: dict[str, object] = {
+        "models_warmed_before_sample": models_already_warm,
+        "routing_disabled": True,
+        "live_routing": False,
+    }
     if not genuine_execution_permitted(permissions):
         return FullPreflightResult(
             load_ok=False,
@@ -67,39 +171,85 @@ def run_full_load_preflight(
             routing_disabled=True,
             context_bars=len(frame.request.candles),
             shortlist_count=len(shortlist),
+            completed_contracts=0,
             decision_kind="ABSTAIN",
             contract_id=None,
             reasons=(permissions.limitation,),
             digests={},
             authorization_basis=permissions.authorization_basis,
             policy_amendment=POLICY_AMENDMENT_ID,
+            measurements=empty_measurements,
+            abstention_class="missing_evidence",
         )
     if fees.synthetic:
         raise ValueError("fixture fee schedule cannot enter real preflight")
     if config.execution.order_submission_enabled or config.execution.live_trading_enabled:
         raise ValueError("live or broker order submission must remain disabled for preflight")
+    if len(shortlist) != SHORTLIST_SIZE or len(set(shortlist)) != SHORTLIST_SIZE:
+        return FullPreflightResult(
+            load_ok=False,
+            health_ok=False,
+            pipeline_ok=False,
+            routing_disabled=True,
+            context_bars=len(frame.request.candles),
+            shortlist_count=len(shortlist),
+            completed_contracts=0,
+            decision_kind="ABSTAIN",
+            contract_id=None,
+            reasons=("frozen five-contract shortlist identity is required for full-load preflight",),
+            digests={},
+            authorization_basis=permissions.authorization_basis,
+            policy_amendment=POLICY_AMENDMENT_ID,
+            measurements=empty_measurements,
+            abstention_class="missing_evidence",
+        )
+
     context_bars = len(frame.request.candles)
     load_ok = context_bars >= forecasting.context_bars
     root = models_root if models_root is not None else Path.cwd()
-    kronos = chronos = None
-    if load_models:
-        kronos, chronos = load_fixture_models(forecasting, models_root=root)
+    model_reasons: tuple[str, ...] = ()
+    if kronos is None and chronos is None:
+        kronos, chronos, model_reasons = warm_models(forecasting, models_root=root, load_models=load_models)
+    else:
+        if kronos is None:
+            model_reasons = (*model_reasons, "Kronos model failed to load")
+        if chronos is None:
+            model_reasons = (*model_reasons, "Chronos model failed to load")
+    health_ok = load_ok and kronos is not None and chronos is not None and not model_reasons
     fence, registry, worker, pricing_worker, published = make_workers(
         forecasting=forecasting,
         pricing=pricing,
         clock=clock,
-        kronos=kronos,
-        chronos=chronos,
+        kronos=kronos,  # type: ignore[arg-type]
+        chronos=chronos,  # type: ignore[arg-type]
     )
-    now_ns = max(clock.utc_now_ns(), frame.request.cutoff_ns)
-    now_mono_ns = clock.monotonic_ns()
-    result = run_real_pipeline(
+
+    sample_utc_ns = max(clock.utc_now_ns(), frame.request.cutoff_ns)
+    sample_mono_ns = clock.monotonic_ns()
+    compute_started = time.perf_counter_ns()
+    computed = compute_real_forecast_pricing(
         frame,
         forecasting=forecasting,
         pricing=pricing,
         worker=worker,
         registry=registry,
         pricing_worker=pricing_worker,
+        fence=fence,
+        clock=clock,
+        now_ns=sample_utc_ns,
+        now_mono_ns=sample_mono_ns,
+        clock_domain_id=frame.request.clock_domain,
+    )
+    compute_ended = time.perf_counter_ns()
+    # Paired end clock after compute, before score — observational freshness at decision time.
+    end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
+    end_mono_ns = clock.monotonic_ns()
+    score_started = time.perf_counter_ns()
+    result = score_real_pipeline(
+        computed,
+        forecasting=forecasting,
+        pricing=pricing,
+        registry=registry,
         published=published,
         fence=fence,
         clock=clock,
@@ -108,45 +258,94 @@ def run_full_load_preflight(
         settled_cash=cash,
         daily_loss=Decimal("0"),
         open_positions=0,
-        now_ns=now_ns,
-        now_mono_ns=now_mono_ns,
+        now_ns=end_utc_ns,
+        now_mono_ns=end_mono_ns,
     )
-    health_ok = load_ok and (bool(kronos or chronos) or not load_models)
-    pipeline_ok = result.decision.kind.value in {"ABSTAIN", "NO_TRADE", "RESEARCH_PAPER_CANDIDATE"}
+    score_ended = time.perf_counter_ns()
+
+    observed_ids = tuple(
+        item.contract.instrument_id for item in (computed.frame, *computed.frame.cycle_candidates)
+    )
+    # Prefer contract_computes identities when present.
+    if computed.contract_computes:
+        observed_ids = tuple(item.contract.instrument_id for item in computed.contract_computes)
+    shortlist_set = set(shortlist)
+    observed_set = set(observed_ids)
+    complete_items = [
+        item
+        for item in (computed.contract_computes or ())
+        if item.contract.instrument_id in shortlist_set
+        and _contract_complete(item, now_ns=end_utc_ns, now_mono_ns=end_mono_ns, fees=fees)
+    ]
+    completed_contracts = len({item.contract.instrument_id for item in complete_items})
+    coverage_ok = shortlist_set == observed_set and len(observed_set) == SHORTLIST_SIZE
+    five_complete = completed_contracts == SHORTLIST_SIZE and coverage_ok
+
+    decision_kind = result.decision.kind.value
+    reasons = tuple(result.decision.reasons) + model_reasons
+    if not coverage_ok:
+        reasons = reasons + ("observed contracts do not match the frozen five-contract shortlist",)
+    if completed_contracts != SHORTLIST_SIZE:
+        reasons = reasons + (
+            f"complete healthy per-contract forecast/pricing required for all {SHORTLIST_SIZE} contracts;"
+            f" completed={completed_contracts}",
+        )
+
+    if not five_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
+        abstention_class = "missing_evidence"
+        pipeline_ok = False
+    elif decision_kind == DecisionKind.RESEARCH_PAPER_CANDIDATE.value:
+        abstention_class = "paper_candidate"
+        pipeline_ok = True
+    elif decision_kind == DecisionKind.NO_TRADE.value:
+        abstention_class = "legitimate_no_trade"
+        pipeline_ok = True
+    else:
+        abstention_class = "missing_evidence"
+        pipeline_ok = False
+
+    attestation_file = permissions.attestation.path if permissions.attestation else (attestation_path or "")
     digests = {
         "git_head": git_head,
         "shortlist_digest": content_digest({"shortlist": list(shortlist)}),
-        "inputs_digest": content_digest(
-            {
-                "fee_version": fees.version,
-                "rate_assumption_version": pricing.rate_assumption_version,
-                "dividend_assumption_version": pricing.dividend_assumption_version,
-            }
-        ),
-        "attestation_digest": content_digest(
-            {
-                "path": permissions.attestation.path if permissions.attestation else "",
-                "policy_amendment": POLICY_AMENDMENT_ID,
-                "authorization_basis": AUTHORIZATION_BASIS,
-                "recorded_as": permissions.attestation.recorded_as if permissions.attestation else "",
-            }
-        ),
+        "inputs_digest": file_content_digest(inputs_path),
+        "attestation_digest": file_content_digest(attestation_file),
         "config_digest": content_digest(config.model_dump(mode="json")),
         "frame_digest": content_digest(
             {
                 "request_id": frame.request.request_id,
-                "contract_id": frame.contract.instrument_id,
+                "contract_ids": list(observed_ids),
                 "context_bars": context_bars,
-                "candidates": [item.contract.instrument_id for item in frame.cycle_candidates],
+                "source_kind": frame.source_kind,
             }
         ),
         "decision_digest": content_digest(
             {
-                "kind": result.decision.kind.value,
+                "kind": decision_kind,
                 "instrument_id": result.contract.instrument_id,
-                "reasons": list(result.decision.reasons[:8]),
+                "completed_contracts": completed_contracts,
+                "abstention_class": abstention_class,
+                "reasons": list(reasons[:12]),
             }
         ),
+    }
+    measurements: dict[str, object] = {
+        "models_warmed_before_sample": models_already_warm,
+        "kronos_loaded": kronos is not None,
+        "chronos_loaded": chronos is not None,
+        "sample_utc_ns": sample_utc_ns,
+        "end_utc_ns": end_utc_ns,
+        "end_mono_ns": end_mono_ns,
+        "compute_latency_ns": compute_ended - compute_started,
+        "score_latency_ns": score_ended - score_started,
+        "wall_latency_ns": time.perf_counter_ns() - wall_start,
+        "stages_ns": {key: list(value) for key, value in result.stages_ns.items()},
+        "observed_contract_ids": list(observed_ids),
+        "completed_contract_ids": [item.contract.instrument_id for item in complete_items],
+        "routing_disabled": True,
+        "live_routing": False,
+        "risk_independent": True,
+        "open_positions": 0,
     }
     return FullPreflightResult(
         load_ok=load_ok,
@@ -155,32 +354,39 @@ def run_full_load_preflight(
         routing_disabled=True,
         context_bars=context_bars,
         shortlist_count=len(shortlist),
-        decision_kind=result.decision.kind.value,
+        completed_contracts=completed_contracts,
+        decision_kind=decision_kind,
         contract_id=result.contract.instrument_id,
-        reasons=tuple(result.decision.reasons),
+        reasons=tuple(dict.fromkeys(reasons)),
         digests=digests,
         authorization_basis=permissions.authorization_basis,
         policy_amendment=POLICY_AMENDMENT_ID,
+        measurements=measurements,
+        abstention_class=abstention_class,
         live_routing=False,
     )
 
 
 def dump_full_preflight(result: FullPreflightResult) -> dict[str, object]:
     return {
+        "success": result.success,
         "load_ok": result.load_ok,
         "health_ok": result.health_ok,
         "pipeline_ok": result.pipeline_ok,
         "routing_disabled": result.routing_disabled,
         "context_bars": result.context_bars,
         "shortlist_count": result.shortlist_count,
+        "completed_contracts": result.completed_contracts,
         "decision_kind": result.decision_kind,
         "contract_id": result.contract_id,
         "reasons": list(result.reasons),
         "digests": result.digests,
         "authorization_basis": result.authorization_basis,
         "policy_amendment": result.policy_amendment,
+        "measurements": result.measurements,
+        "abstention_class": result.abstention_class,
         "live_routing": result.live_routing,
-        "recorded_as": "full_load_preflight_routing_disabled",
+        "recorded_as": "full_load_preflight_routing_disabled_strict",
     }
 
 

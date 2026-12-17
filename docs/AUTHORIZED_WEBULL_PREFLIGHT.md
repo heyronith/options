@@ -4,30 +4,51 @@ Policy basis: [POLICY_AMENDMENT_7818703537.md](POLICY_AMENDMENT_7818703537.md). 
 
 Licensing entitlement probes that cannot prove rights are stopped. Do not request licensing documents. Do not invent provider grants.
 
-## Prerequisites (offline, before any authenticated Webull call)
+Review hold corrected under comment 7819275429: preflight success requires both models, five complete per-contract forecast/pricing outputs, paired end-clock scoring, content digests, and no success artifact on failure.
+
+## Local artifacts already prepared outside git
+
+Created from the owner’s prior confirmation (do not re-request paperwork):
+
+| Path | Purpose |
+|------|---------|
+| `.local/owner_attestation.txt` | Owner attestation under amendment 7818703537 |
+| `.local/verified_inputs.txt` | Verified fee/rate/dividend inputs for paper simulation |
+
+Optional env overrides: `OPTIONSBETA_OWNER_ATTESTATION_PATH`, `OPTIONSBETA_VERIFIED_INPUTS_PATH`. Defaults resolve to the `.local` files when present.
+
+## Prerequisites (offline, before authenticated Webull)
 
 1. Exact git SHA under independent activation review ACCEPT (`OPTIONSBETA_ACTIVATION_REVIEW_PATH`).
-2. Dated scope `dated_aapl_monthly_20261218` (AAPL monthly 2026-12-18).
-3. Frozen five-contract shortlist (`OPTIONSBETA_SHORTLIST_PATH`).
-4. Verified fee/rate/dividend inputs (`OPTIONSBETA_VERIFIED_INPUTS_PATH`).
-5. Owner attestation file (`OPTIONSBETA_OWNER_ATTESTATION_PATH`) with:
+2. Dated scope `dated_aapl_monthly_20261218` (AAPL monthly 2026-12-18). If that expiry is past regular close, **stop** — obtain independent G5 review for the next dated monthly. No silent roll.
+3. Frozen five-contract shortlist (`OPTIONSBETA_SHORTLIST_PATH`, default `.local/shortlist.txt`) — discover first if absent.
+4. Verified inputs (see above).
+5. Owner attestation (see above).
+6. Clean git tree for digest-bound preflight/readiness.
+7. Financial limits unchanged: simulated $100, 5%/5%, one pending/open, settled cash, long single-leg only, no overnight, live orders disabled.
+
+## Step 0 — Bounded discovery only (optional; not GO)
+
+If no frozen shortlist exists, authorize:
 
 ```text
-OPTIONSBETA_OWNER_ATTESTATION
-owner_statement: owner confirms applicable Webull licensing/processing/retention permissions for personal no-market-data-retention paper trading; declines document upload
-policy_amendment: 7818703537
-mode: no_market_data_retention
+OPTIONSBETA_SESSION_AUTHORIZATION
+session_id: <unique>
+mode: read_only_discovery
 scope: dated_aapl_monthly_20261218
-authorization_basis: owner_confirmed_webull_licensing_processing_retention
 expires_utc: <UTC expiry before 2026-12-18 regular close>
+owner_statement: read-only discovery aggregates only; no OMS; no market persistence; not readiness GO
 ```
 
-6. Clean git tree for digest-bound preflight.
-7. Financial limits unchanged: simulated $100, 5%/5%, one pending/open, settled cash, long single-leg only, no overnight, live orders disabled.
+```bash
+uv run --locked --extra storage python -m optionsbeta.operator discover --authorize-read-only
+```
+
+Preserves an existing frozen shortlist identity. Discovery output is **not** readiness GO and is **not** full-load preflight success.
 
 ## Step 1 — Authenticated read-only full-load preflight
 
-Authorize one session:
+Requires a preexisting frozen five-contract shortlist. Authorize:
 
 ```text
 OPTIONSBETA_SESSION_AUTHORIZATION
@@ -38,31 +59,25 @@ expires_utc: <UTC expiry before 2026-12-18 regular close>
 owner_statement: authenticated read-only Webull full-load preflight; routing disabled; no orders; no market persistence
 ```
 
-Command:
-
 ```bash
 uv run --locked --extra storage --extra forecast --extra pricing \
   python -m optionsbeta.operator preflight --authorize-read-only
 ```
 
-This authenticates, freezes/uses the five-contract shortlist, requires 256-context candles, runs contract-specific forecast/price/score with routing disabled, and writes:
+Strict success criteria:
 
-- `OPTIONSBETA_PREFLIGHT_REPORT` (digest-bound: SHA, scope, session, shortlist/inputs/attestation/config digests, tree_clean)
-- sibling `.full.json` detail (decision kind, context bars, routing_disabled)
-
-No broker orders. No quote/bar/forecast-series persistence. No R2.
+- Warm Kronos **and** Chronos before sampling current frames
+- 256-context candles and observational coverage of all five frozen contracts
+- Complete healthy per-contract forecast/pricing for all five (not one-contract readiness)
+- Score at a paired end clock after compute; routing disabled; independent risk (flat book)
+- Legitimate `NO_TRADE` or `RESEARCH_PAPER_CANDIDATE` after complete marks; `ABSTAIN` / missing evidence is failure
+- Digests hash **actual file content** (attestation, inputs, shortlist, config) plus clean SHA
+- Success report written only on success; failures write `.failed.json` and remove success artifacts
+- Measured compute/score/wall latency recorded in `.full.json`
 
 ## Step 2 — First paper session (only if readiness is GO)
 
-Separate authorization with `mode: paper_session` for the same dated scope. Internal paper simulation only. Live broker orders remain unreachable. Session mode/session-id are rechecked while connected.
-
-```bash
-uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
-  python -m optionsbeta.operator readiness
-# GO required before:
-uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
-  python -m optionsbeta.operator paper
-```
+Separate `mode: paper_session` authorization. Readiness re-compares current digests, clean tree, attestation, and preflight flags before GO.
 
 ## Explicitly out of scope
 
@@ -70,5 +85,5 @@ uv run --locked --extra storage --extra forecast --extra pricing --extra dashboa
 - G1 real market-data persistence unlock
 - automatic dated-scope roll past 2026-12-18
 - licensing-document requests or entitlement probes as rights proof
+- treating discovery or failed preflight as GO
 - merge of PR #23 or PR #24 without separate owner authorization
-- Phase 9 empirical evaluation

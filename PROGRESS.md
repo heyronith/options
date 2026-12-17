@@ -1,5 +1,51 @@
 # Project progress
 
+## December 17, 2026 — HOLD 7819275429 strict preflight predicate and local attestation
+
+**Owner instruction:** Implement focused corrections in comment 7819275429. Create the local owner attestation using authorization already provided (no further licensing/document requests). Correct preflight success criteria and configuration validation. Prioritize actual Webull connectivity/discovery/full-load validation under a separately authorized read-only session. Avoid unnecessary features or repetitive synthetic testing. Next deliverable must be measured real-market-data readiness evidence.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7819275429](https://github.com/heyronith/options/pull/24#issuecomment-7819275429) on prior head `46dbf4b69a4b467f7ca576433d718b82871dfb84`. PR #23 remains OPEN/unmerged at accepted `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN. Merge of either PR is unauthorized. Not live-money authorization. No authenticated Webull access in this author pass.
+
+### Local artifacts (outside git)
+
+Created from the owner’s prior confirmation under amendment 7818703537 — not a new paperwork request:
+
+- `.local/owner_attestation.txt` — internal authorization basis for no-retention paper/preflight
+- `.local/verified_inputs.txt` — verified fee/rate/dividend inputs for paper simulation
+
+Defaults resolve to these paths when env vars are unset. G1 remains locked.
+
+### Preflight false-positive fixed
+
+- Warm Kronos **and** Chronos before sampling current frames.
+- `health_ok` requires both models + 256-context load.
+- `pipeline_ok` / `success` require all five frozen contracts with complete healthy forecast/pricing, paired end-clock score, routing disabled.
+- Missing-evidence `ABSTAIN` is failure; legitimate `NO_TRADE` or `RESEARCH_PAPER_CANDIDATE` after complete marks may pass.
+- Digests hash actual attestation/inputs/shortlist/config content; readiness re-compares current digests + clean tree.
+- Success report written only on success; failures write `.failed.json` and delete success artifacts.
+- Frozen shortlist identity preserved on full-load preflight; `read_only_discovery` + `operator discover` allow discovery without a preexisting shortlist (not GO).
+
+### Author validation
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 564 passed, 14 skipped, 1 warning
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Attestation/inputs established from .local; remaining blockers are
+# missing frozen shortlist, session authorization, independent review ACCEPT
+# for exact SHA, and digest-bound authenticated preflight.
+# Next: separately authorize read_only_discovery and/or read_only_preflight
+# on the reviewed revision (docs/AUTHORIZED_WEBULL_PREFLIGHT.md).
+# No licensing probes. No orders. No synthetic readiness claim.
+```
+
 ## December 17, 2026 — HOLD 7818703537 owner attestation policy amendment and per-contract readiness
 
 **Owner instruction:** Implement the owner-authorized policy amendment and remaining technical corrections in review comment 7818703537. Remove the internal independent licensing-evidence requirement for personal no-market-data-retention paper trading; accept owner confirmation as the internal authorization basis; stop unnecessary licensing investigations; complete contract-specific forecasting/selection/pricing/execution and operational readiness validation; prioritize actual Webull market-data validation over repetitive synthetic testing; preserve accepted components, financial risk limits, and execution safety. Immediate deliverable: functional system ready for its first authorized real-data paper-trading session.

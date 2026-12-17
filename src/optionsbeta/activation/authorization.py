@@ -10,7 +10,14 @@ from pathlib import Path
 from optionsbeta.activation.scope import DATED_SCOPE_ID
 
 AUTHORIZATION_MARKER = "OPTIONSBETA_SESSION_AUTHORIZATION"
-ALLOWED_MODES = frozenset({"entitlement_metadata", "read_only_preflight", "paper_session"})
+ALLOWED_MODES = frozenset(
+    {
+        "entitlement_metadata",
+        "read_only_discovery",
+        "read_only_preflight",
+        "paper_session",
+    }
+)
 
 
 class AuthorizationRejected(ValueError):

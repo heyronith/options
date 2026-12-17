@@ -332,7 +332,16 @@ def test_operator_commands_fail_closed_without_session_files(capsys: pytest.Capt
     assert "NO-GO" in captured
 
 
-def test_readiness_packet_is_no_go_without_fabricating_permissions() -> None:
+def test_readiness_packet_is_no_go_without_fabricating_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Force missing attestation even if a local .local/owner_attestation.txt exists.
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", "/nonexistent/owner_attestation.txt")
+    monkeypatch.setenv("OPTIONSBETA_VERIFIED_INPUTS_PATH", "/nonexistent/verified_inputs.txt")
+    monkeypatch.delenv("OPTIONSBETA_SHORTLIST_PATH", raising=False)
+    monkeypatch.delenv("OPTIONSBETA_SESSION_AUTHORIZATION_PATH", raising=False)
+    monkeypatch.delenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", raising=False)
+    monkeypatch.delenv("OPTIONSBETA_PREFLIGHT_REPORT_PATH", raising=False)
     packet = build_readiness_packet()
     assert packet.go is False
     assert packet.status == "NO-GO"

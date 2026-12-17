@@ -60,7 +60,11 @@ def retention_mode_from_env() -> str:
 
 
 def attestation_path_from_env() -> str:
-    return os.environ.get("OPTIONSBETA_OWNER_ATTESTATION_PATH", "").strip()
+    value = os.environ.get("OPTIONSBETA_OWNER_ATTESTATION_PATH", "").strip()
+    if value:
+        return value
+    default = Path(".local/owner_attestation.txt")
+    return str(default) if default.is_file() else ""
 
 
 def _parse_utc(value: str) -> datetime:
