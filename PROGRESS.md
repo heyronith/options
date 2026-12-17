@@ -1,5 +1,35 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7799831830 correction submitted for re-review
+
+**Owner instruction:** Resolve the three residual HOLD defects documented in review comment 7799831830. Preserve the existing architecture and accepted implementations. Focus on deterministic event ordering, generation-bound forecasts, exact command recovery and crash-safe replay. Regression tests must demonstrate the identified failure scenarios, not merely successful normal execution. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7799831830 corrections
+
+Independent targeted engineering HOLD on exact head `d678f7d934cc6d6b49e8e7e145ae5e79e1bd0a04` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7799831830](https://github.com/heyronith/options/pull/23#issuecomment-7799831830). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Compute backlog items keep the generation assigned at admission. A later admitted frame cannot make an older backlog frame look current. Stale backlog is discarded before compute or before decision. Per-pump quote and frame drains are bounded, with emergency stop and clock ticks first. Overflow invalidates entry until a newer admitted generation.
+- Command execution samples health from the same current paired clock. A plan-only crash does not replay a stale plan timestamp. Recovery returns applied only when this command's durable effect binding names the exact Phase 7 event key and committed payload. Unproven start/stop/config effects fail closed. Profit-target-only differences are compared.
+- Quote and frame sidecars are content-hashed, atomically written with fsync, and bounded by storage budgets. The durable quote ref is persisted before book/OMS effects. Reopen verifies the full-frame hash and fee/policy identity. Replay holds publication until the recorded admit event so intervening quote/clock/emergency events keep recorded order. The weighted delayed path must exercise a candidate, liquidate while inference is busy, and match replay fills, orders, decisions, and balances.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 491 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 502 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
 ## December 17, 2026 — Phase 8 HOLD 7798024478 correction submitted for re-review
 
 **Owner instruction:** Resolve the three targeted HOLD findings in independent review comment 7798024478. Ensure newer market observations cannot be overwritten by older inference results, queue saturation cannot block safety operations, and recovered commands are tied to their exact durable effects. Demonstrate independent replay from recorded events and successful liquidation of an existing position while inference remains busy. Preserve all accepted components. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.

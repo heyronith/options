@@ -18,7 +18,6 @@ from decimal import Decimal
 from hashlib import sha256
 
 from optionsbeta.risk.session_config import SessionConfigError, SessionTradingConfig
-from optionsbeta.risk.types import ClockSample, HealthSample
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 FRESH_NS = 2_000_000_000
@@ -119,6 +118,10 @@ class CommandQueue:
                 self._intents[command_id] = digest
             if getattr(owner, "command_fault", None) == "after_intent":
                 raise CommandFault("fault after command identity persist")
+            if getattr(owner, "command_fault", None) == "after_plan":
+                clock = owner.sample_clock()
+                owner.persist_command_plan(command_id, digest, clock, kind)
+                raise CommandFault("fault after command plan persist")
             reconciled = owner.reconcile_command(kind, payload) if existed else None
             if reconciled is not None:
                 result = reconciled
@@ -163,24 +166,10 @@ class CommandQueue:
         loop = owner.loop
         if loop is None:
             raise CommandRejected("owner runtime is unavailable")
-        plan = owner.load_command_plan(command_id)
-        if plan is None:
-            clock = owner.sample_clock()
+        clock = owner.sample_clock()
+        health = owner.health_for_sample(clock)
+        if owner.load_command_plan(command_id) is None:
             owner.persist_command_plan(command_id, digest, clock, kind)
-        else:
-            clock = ClockSample(
-                utc_ns=int(plan["utc_ns"]),
-                mono_ns=int(plan["mono_ns"]),
-                clock_domain_id=str(plan["clock_domain_id"]),
-            )
-        health = owner.health_for_sample(owner.sample_clock())
-        health = HealthSample(
-            utc_ns=clock.utc_ns,
-            mono_ns=clock.mono_ns,
-            clock_domain_id=clock.clock_domain_id,
-            ready=health.ready,
-            reasons=health.reasons,
-        )
         expected = payload.get("expected_config_version")
         if kind == "session_config":
             if expected is None:
@@ -192,10 +181,20 @@ class CommandQueue:
                 raise CommandRejected("config revision mismatch")
         if kind == "emergency_stop":
             state = loop.emergency_stop(clock, reason=str(payload.get("reason") or "operator emergency"))
-            return CommandResult(command_id, "applied", "emergency stop latched", {"supervisor": state.value})
+            return CommandResult(
+                command_id,
+                "applied",
+                "emergency stop latched",
+                {"supervisor": state.value, "event_key": f"phase7-emergency-{clock.utc_ns}", "utc_ns": clock.utc_ns},
+            )
         if kind == "graceful_stop":
             state = loop.graceful_stop(clock, reason=str(payload.get("reason") or "operator graceful stop"))
-            return CommandResult(command_id, "applied", "graceful stop latched", {"supervisor": state.value})
+            return CommandResult(
+                command_id,
+                "applied",
+                "graceful stop latched",
+                {"supervisor": state.value, "event_key": f"phase7-graceful-{clock.utc_ns}", "utc_ns": clock.utc_ns},
+            )
         if kind == "trading_start":
             if clock.utc_ns <= 0 or health.utc_ns != clock.utc_ns or health.mono_ns != clock.mono_ns:
                 return CommandResult(command_id, "rejected", "paired current clock and health required")
@@ -224,7 +223,12 @@ class CommandQueue:
                 command_id,
                 "applied",
                 "trading start requested",
-                {"supervisor": state.value, "started": True},
+                {
+                    "supervisor": state.value,
+                    "started": True,
+                    "event_key": f"phase7-start-{clock.utc_ns}",
+                    "utc_ns": clock.utc_ns,
+                },
             )
         if kind == "session_config":
             proposed = _session_from_payload(loop, payload)
@@ -233,22 +237,23 @@ class CommandQueue:
                 command_id,
                 "applied",
                 "session config applied",
-                {"version": applied.version, "allocated_capital": format(applied.allocated_capital, "f")},
+                {
+                    "version": applied.version,
+                    "allocated_capital": format(applied.allocated_capital, "f"),
+                    "event_key": f"phase7-config-{applied.version}",
+                    "utc_ns": clock.utc_ns,
+                },
             )
         raise CommandRejected("unknown command")
 
 
 def _effect_key(kind: str, payload: dict[str, object], result: CommandResult) -> str:
+    _ = (kind, payload)
     applied = result.applied or {}
-    if kind == "session_config":
-        return f"phase7-config-{applied.get('version')}"
-    if kind == "trading_start":
-        return "phase7-start"
-    if kind == "emergency_stop":
-        return "phase7-emergency"
-    if kind == "graceful_stop":
-        return "phase7-graceful"
-    return kind
+    event_key = applied.get("event_key")
+    if not isinstance(event_key, str) or not event_key:
+        raise CommandRejected("command effect is missing an authoritative Phase 7 event key")
+    return event_key
 
 
 def _session_from_payload(loop, payload: dict[str, object]) -> SessionTradingConfig:

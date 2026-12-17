@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import resource
+import tempfile
 import threading
 import time
 from collections import deque
@@ -44,7 +46,7 @@ from optionsbeta.execution.paper_loop import LoopTick, PaperLoop
 from optionsbeta.execution.paper_runtime import PaperRuntime
 from optionsbeta.monitoring.latency_monitor import LatencyMonitor
 from optionsbeta.risk.types import ClockSample, HealthSample, SupervisorState
-from optionsbeta.storage.budgets import StorageBudgets
+from optionsbeta.storage.budgets import StorageBudgets, directory_byte_size
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.operational_seal import (
     operational_journal_material,
@@ -62,6 +64,8 @@ COMMAND_QUEUE_MAX = 32
 EMERGENCY_QUEUE_MAX = 8
 FRAME_QUEUE_MAX = 8
 QUOTE_QUEUE_MAX = 8
+DRAIN_QUOTE_LIMIT = 1
+DRAIN_FRAME_LIMIT = 1
 
 
 @dataclass(slots=True)
@@ -69,6 +73,20 @@ class _QueuedCommand:
     payload: dict[str, object]
     future: Future[CommandResult]
     emergency: bool
+
+
+@dataclass(slots=True)
+class _ComputeItem:
+    frame: FixtureFrame
+    future: Future[PipelineResult]
+    generation: int
+    frame_ref: str
+
+
+def frame_content_digest(payload: dict[str, object]) -> str:
+    body = {key: value for key, value in payload.items() if key != "digest"}
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def production_storage_budgets(config: AppConfig) -> StorageBudgets:
@@ -103,6 +121,7 @@ class FixtureRuntimeOwner:
         clock_domain_id: str = FIXTURE_CLOCK_DOMAIN,
         storage_budgets: StorageBudgets | None = None,
         fixture_mode: bool = True,
+        hold_publication: bool = False,
     ) -> None:
         self.sqlite_path = Path(sqlite_path)
         self.fees = fees
@@ -126,12 +145,17 @@ class FixtureRuntimeOwner:
         self._emergency: Queue[_QueuedCommand | None] = Queue(maxsize=EMERGENCY_QUEUE_MAX)
         self._frames: Queue[tuple[FixtureFrame, Future[PipelineResult]]] = Queue(maxsize=FRAME_QUEUE_MAX)
         self._quotes: Queue[FixtureFrame] = Queue(maxsize=QUOTE_QUEUE_MAX)
-        self._compute_backlog: deque[tuple[FixtureFrame, Future[PipelineResult]]] = deque()
+        self._compute_backlog: deque[_ComputeItem] = deque()
         self._applied_quotes: set[tuple[str, int, int]] = set()
         self._admit_generation = 0
         self._latest_quote_key: tuple[int, int, int] | None = None
         self.frame_gaps = 0
         self.quote_gaps = 0
+        self.entry_invalid = False
+        self._overflow_generation: int | None = None
+        self.hold_publication = hold_publication
+        self._publication_release = threading.Event()
+        self.quote_fault: str | None = None
         self._command_lock = threading.Lock()
         self.capture_dir = self.sqlite_path.with_suffix(".frames")
         self.capture_seq = 0
@@ -190,9 +214,9 @@ class FixtureRuntimeOwner:
             if not future.done():
                 future.set_exception(RuntimeError("owner closed"))
         while self._compute_backlog:
-            _frame, future = self._compute_backlog.popleft()
-            if not future.done():
-                future.set_exception(RuntimeError("owner closed"))
+            item = self._compute_backlog.popleft()
+            if not item.future.done():
+                item.future.set_exception(RuntimeError("owner closed"))
         if self._thread is not None:
             self._closed.wait(timeout=5)
             self._thread.join(timeout=5)
@@ -237,6 +261,9 @@ class FixtureRuntimeOwner:
             if loop.last_health is not None and clock.utc_ns - loop.last_health.utc_ns > FRESH_NS:
                 ready = False
                 reasons.append("paired health sample is stale")
+        if entry and self.entry_invalid:
+            ready = False
+            reasons.append("quote or compute overflow invalidated entry")
         if entry:
             if self.last_pipeline is None:
                 ready = False
@@ -266,15 +293,19 @@ class FixtureRuntimeOwner:
     def current_health(self) -> HealthSample:
         return self.health_for_sample(self.sample_clock())
 
-    def enqueue_frame(self, frame: FixtureFrame, *, timeout_s: float = 30.0) -> PipelineResult:
+    def submit_frame(self, frame: FixtureFrame) -> Future[PipelineResult]:
         require_synthetic_frame(frame)
         future: Future[PipelineResult] = Future()
         try:
             self._frames.put_nowait((frame, future))
         except Full as exc:
+            self._mark_overflow()
             self.frame_gaps += 1
             raise CommandRejected("compute queue is full") from exc
-        return future.result(timeout=timeout_s)
+        return future
+
+    def enqueue_frame(self, frame: FixtureFrame, *, timeout_s: float = 30.0) -> PipelineResult:
+        return self.submit_frame(frame).result(timeout=timeout_s)
 
     def admit_quote(self, frame: FixtureFrame) -> bool:
         require_synthetic_frame(frame)
@@ -283,7 +314,15 @@ class FixtureRuntimeOwner:
             return True
         except Full:
             self.quote_gaps += 1
+            self._mark_overflow()
             return False
+
+    def release_publication(self) -> None:
+        self._publication_release.set()
+
+    def _mark_overflow(self) -> None:
+        self.entry_invalid = True
+        self._overflow_generation = self._admit_generation
 
     def ingest_default_frame(self, **changes: object) -> PipelineResult:
         frame = default_fixture_frame(**changes)  # type: ignore[arg-type]
@@ -359,6 +398,8 @@ class FixtureRuntimeOwner:
             "compute_backlog": len(self._compute_backlog),
             "frame_gaps": self.frame_gaps,
             "quote_gaps": self.quote_gaps,
+            "entry_invalid": self.entry_invalid,
+            "admit_generation": self._admit_generation,
             "hub_dropped": self.hub_dropped,
             "pipeline_runs": self.pipeline_runs,
             "forecast_publications": self.forecast_count,
@@ -437,12 +478,12 @@ class FixtureRuntimeOwner:
         while not self._stop.is_set():
             self._drain_emergency()
             now = time.monotonic()
-            self._drain_replay()
             if now - last_clock_mono >= CLOCK_INTERVAL_S:
                 self._tick_clock()
                 last_clock_mono = now
-            self._drain_quotes()
-            self._drain_producer_frames()
+            self._drain_replay()
+            self._drain_quotes(limit=DRAIN_QUOTE_LIMIT)
+            self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
             self._drain_commands(limit=4)
             self._drain_frames(limit=1)
             stamp = self.sample_clock().utc_ns
@@ -509,26 +550,29 @@ class FixtureRuntimeOwner:
 
     def _pump_while_waiting(self) -> None:
         self._drain_emergency()
-        self._drain_replay()
-        self._drain_quotes()
-        self._drain_producer_frames()
         self._tick_clock()
+        self._drain_replay()
+        self._drain_quotes(limit=DRAIN_QUOTE_LIMIT)
+        self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
         self._drain_commands(limit=2)
 
     def _quote_key(self, frame: FixtureFrame) -> tuple[int, int, int]:
         request_ns = frame.option_book.request_ns if frame.option_book.request_ns is not None else frame.option_book.receipt_ns
         return (frame.option_book.available_ns, request_ns, frame.request.cutoff_ns)
 
-    def _drain_quotes(self) -> None:
-        while True:
+    def _drain_quotes(self, *, limit: int) -> None:
+        processed = 0
+        while processed < limit:
             try:
                 frame = self._quotes.get_nowait()
             except Empty:
                 return
             self._apply_quote_once(frame)
+            processed += 1
 
-    def _drain_producer_frames(self) -> None:
-        while True:
+    def _drain_producer_frames(self, *, limit: int) -> None:
+        processed = 0
+        while processed < limit:
             try:
                 frame, future = self._frames.get_nowait()
             except Empty:
@@ -536,9 +580,20 @@ class FixtureRuntimeOwner:
             self._apply_quote_once(frame)
             if len(self._compute_backlog) >= FRAME_QUEUE_MAX:
                 self.frame_gaps += 1
+                self._mark_overflow()
                 future.set_exception(CommandRejected("compute backlog overflow"))
+                processed += 1
                 continue
-            self._compute_backlog.append((frame, future))
+            frame_ref = self._persist_frame_capture(frame, generation=self._admit_generation)
+            self._compute_backlog.append(
+                _ComputeItem(
+                    frame=frame,
+                    future=future,
+                    generation=self._admit_generation,
+                    frame_ref=frame_ref,
+                )
+            )
+            processed += 1
 
     def _apply_quote_once(self, frame: FixtureFrame) -> bool:
         loop = self.loop
@@ -560,6 +615,11 @@ class FixtureRuntimeOwner:
                 self._persist_clock(frame.request.cutoff_ns)
         clock = self.sample_clock()
         option, underlying = recompute_books(frame.option_book, frame.underlying_book, now_ns=clock.utc_ns)
+        generation = self._admit_generation + 1
+        self._persist_quote(frame, clock, generation=generation)
+        if self.quote_fault == "after_persist":
+            self.quote_fault = None
+            return False
         self.last_frame = FixtureFrame(
             request=frame.request,
             contract=frame.contract,
@@ -571,27 +631,78 @@ class FixtureRuntimeOwner:
         loop.last_book = option
         self._latest_quote_key = key
         self._applied_quotes.add(ident)
-        self._admit_generation += 1
+        self._admit_generation = generation
+        if self.entry_invalid and (
+            self._overflow_generation is None or self._admit_generation > self._overflow_generation
+        ):
+            self.entry_invalid = False
         health = self.health_for_sample(clock, entry=True)
-        loop.on_clock(LoopTick(clock=clock, health=health, book=option, synthetic=True, underlying_book=underlying))
-        self._persist_quote(frame, clock)
+        tick = LoopTick(clock=clock, health=health, book=option, synthetic=True, underlying_book=underlying)
+        if self._replay and self._last_clock_utc == clock.utc_ns:
+            self._apply_same_utc_book(tick)
+        else:
+            loop.on_clock(tick)
+            self._last_clock_utc = clock.utc_ns
         self._tick_clock()
         return True
+
+    def _apply_same_utc_book(self, tick: LoopTick) -> None:
+        loop = self._require_loop()
+        loop._observe_tick(tick)
+        for order_id, order in list(loop.runtime.orders.orders.items()):
+            if order.machine.working and not order.machine.terminal:
+                loop.on_book(order_id, tick)
+        for instrument_id, position in list(loop.runtime.positions.positions.items()):
+            if position.quantity > 0:
+                loop.runtime.manage_exits(
+                    instrument_id=instrument_id,
+                    book=tick.book,
+                    clock=tick.clock,
+                    emergency=loop.runtime.emergency_latched,
+                    risk_breached=False,
+                )
 
     def _drain_frames(self, *, limit: int) -> None:
         processed = 0
         while processed < limit:
             if not self._compute_backlog:
                 return
-            frame, future = self._compute_backlog.popleft()
+            item = self._compute_backlog.popleft()
             try:
-                result = self._process_frame(frame)
-                future.set_result(result)
+                if item.generation != self._admit_generation:
+                    result = self._discard_superseded(item)
+                else:
+                    result = self._process_frame(item)
+                item.future.set_result(result)
             except Exception as exc:
-                future.set_exception(exc)
+                item.future.set_exception(exc)
             processed += 1
 
-    def _process_frame(self, frame: FixtureFrame) -> PipelineResult:
+    def _discard_superseded(self, item: _ComputeItem) -> PipelineResult:
+        loop = self._require_loop()
+        clock = self.sample_clock()
+        decision = ResearchDecision(
+            kind="ABSTAIN",
+            reasons=("superseded by a newer admitted generation",),
+            clock_domain_id=clock.clock_domain_id,
+        )
+        contract = loop.last_contract
+        if contract is None:
+            raise RuntimeError("superseded frame has no admitted contract")
+        result = PipelineResult(
+            forecasts=(),
+            pricing_batch=None,
+            decision=decision,
+            contract=contract,
+            kronos=False,
+            chronos=False,
+            stages_ns={},
+        )
+        self._persist_admit(item.frame, result, clock, superseded=True, generation=item.generation)
+        return result
+
+    def _process_frame(self, item: _ComputeItem) -> PipelineResult:
+        frame = item.frame
         loop = self._require_loop()
         started = time.monotonic_ns()
         require_synthetic_frame(frame)
@@ -613,8 +724,7 @@ class FixtureRuntimeOwner:
         )
         self.context_bars = len(admitted.request.candles)
         pipeline_start = self._clock.monotonic_ns()
-        generation = self._admit_generation
-        self._persist_frame_capture(admitted)
+        generation = item.generation
         self._inference_inflight = True
         compute_future = self._executor.submit(
             self._compute_off_owner,
@@ -627,6 +737,10 @@ class FixtureRuntimeOwner:
             time.sleep(0.005)
         computed = compute_future.result()
         self._inference_inflight = False
+        if self.hold_publication:
+            while not self._publication_release.wait(0.005) and not self._stop.is_set():
+                self._pump_while_waiting()
+            self._publication_release.clear()
         current = self.sample_clock()
         score_now = max(current.utc_ns, admitted.request.cutoff_ns)
         score_mono = current.mono_ns
@@ -728,11 +842,11 @@ class FixtureRuntimeOwner:
             order_id=f"entry-{admit_sample.utc_ns}",
         )
         stale = any("stale" in reason or "freshness" in reason for reason in result.decision.reasons)
-        if superseded:
+        if superseded or self.entry_invalid:
             stale = True
         if not stale:
             self._auto_submit(tick, result.decision)
-        self._persist_admit(frame, result, admit_sample, superseded=superseded)
+        self._persist_admit(frame, result, admit_sample, superseded=superseded, generation=generation)
         self._tick_clock()
         self.pipeline_runs += 1
         self.latency.record("pipeline_total", start_ns=started, end_ns=time.monotonic_ns())
@@ -762,6 +876,8 @@ class FixtureRuntimeOwner:
     def _auto_submit(self, tick: LoopTick, decision: ResearchDecision) -> None:
         loop = self._require_loop()
         if decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE:
+            return
+        if self.entry_invalid:
             return
         if not loop.runtime.started:
             return
@@ -1020,80 +1136,77 @@ class FixtureRuntimeOwner:
         )
 
     def reconcile_command(self, kind: str, payload: dict[str, object]) -> CommandResult | None:
-        loop = self.loop
         store = self._store
-        if loop is None or store is None:
+        if store is None:
             return None
         command_id = str(payload.get("command_id") or "")
         digest = payload_digest(payload)
         effect = self.load_command_effect(command_id)
-        if effect is not None:
-            if str(effect.get("digest") or "") != digest:
-                raise CommandRejected("command_id reused with a conflicting payload")
-            return CommandResult(
-                command_id,
-                "applied",
-                "command effect reconciled from durable command binding",
-                effect.get("applied") if isinstance(effect.get("applied"), dict) else None,
-            )
-        plan = self.load_command_plan(command_id)
-        if plan is None or str(plan.get("digest") or "") != digest:
+        if effect is None:
             return None
-        utc_ns = int(plan.get("utc_ns") or 0)
-        effect_key = ""
-        applied: dict[str, object] | None = None
-        if kind == "trading_start":
-            effect_key = f"phase7-start-{utc_ns}"
-            event = store.get_event(effect_key)
-            if event is None or str(event.get("status")) != "COMMITTED":
-                return None
-            applied = {"supervisor": loop.runtime.supervisor.state.value, "started": True}
-        elif kind == "emergency_stop":
-            effect_key = f"phase7-emergency-{utc_ns}"
-            event = store.get_event(effect_key)
-            if event is None:
-                return None
-            applied = {"supervisor": loop.runtime.supervisor.state.value}
-        elif kind == "graceful_stop":
-            effect_key = f"phase7-graceful-{utc_ns}"
-            event = store.get_event(effect_key)
-            if event is None:
-                return None
-            applied = {"supervisor": loop.runtime.supervisor.state.value}
-        elif kind == "session_config":
-            expected = payload.get("expected_config_version")
-            if expected is None:
-                return None
-            effect_key = f"phase7-config-{int(expected) + 1}"
-            event = store.get_event(effect_key)
-            if event is None:
-                return None
+        if str(effect.get("digest") or "") != digest:
+            raise CommandRejected("command_id reused with a conflicting payload")
+        if str(effect.get("kind") or "") != kind:
+            return None
+        effect_key = str(effect.get("effect_key") or "")
+        if not effect_key or effect_key in {"phase7-start", "phase7-emergency", "phase7-graceful"}:
+            return None
+        event = store.get_event(effect_key)
+        if event is None or str(event.get("status")) != "committed":
+            return None
+        applied = effect.get("applied") if isinstance(effect.get("applied"), dict) else None
+        if kind == "session_config":
             body = json.loads(str(event["payload_json"]))
             config = body.get("config") if isinstance(body, dict) else None
             proposed = payload.get("config")
             if not isinstance(config, dict) or not isinstance(proposed, dict):
                 return None
-            for field in ("max_daily_loss", "max_risk_per_trade", "allocated_capital"):
+            for field in (
+                "allocated_capital",
+                "max_risk_per_trade",
+                "max_daily_loss",
+                "daily_net_realized_profit_target",
+            ):
                 if field in proposed and str(config.get(field)) != str(proposed.get(field)):
                     return None
-            applied = {
-                "version": int(config.get("version") or int(expected) + 1),
-                "allocated_capital": str(config.get("allocated_capital")),
-            }
-        else:
-            return None
-        self.persist_command_effect(command_id, digest, kind=kind, effect_key=effect_key, applied=applied)
-        return CommandResult(command_id, "applied", "command effect reconciled from durable Phase 7 event", applied)
+        return CommandResult(
+            command_id,
+            "applied",
+            "command effect reconciled from durable command binding",
+            applied,
+        )
+
+    def _atomic_write_sidecar(self, path: Path, payload: dict[str, object]) -> None:
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        max_bytes = self.storage_budgets.batch_max_bytes
+        if len(data) > max_bytes:
+            raise ValueError("captured frame exceeds the byte budget")
+        used = directory_byte_size(self.capture_dir)
+        if used + len(data) > self.storage_budgets.staging_max_bytes:
+            raise ValueError("captured frame storage exceeds the staging budget")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".frame.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if tmp_path.exists() and tmp_path != path:
+                tmp_path.unlink(missing_ok=True)
 
     def _write_frame_sidecar(self, frame: FixtureFrame) -> tuple[int, str, str]:
         self.capture_seq += 1
         self.capture_dir.mkdir(parents=True, exist_ok=True)
-        digest = frame.request.input_digest()
-        name = f"{self.capture_seq:06d}-{digest}.json"
-        path = self.capture_dir / name
         payload = {
             "seq": self.capture_seq,
-            "digest": digest,
             "request": frame.request.model_dump(mode="json"),
             "contract": frame.contract.model_dump(mode="json"),
             "option_book": frame.option_book.model_dump(mode="json"),
@@ -1103,13 +1216,17 @@ class FixtureRuntimeOwner:
             "fee_version": self.fees.version,
             "policy_id": "research_paper_v1",
         }
-        path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        digest = frame_content_digest(payload)
+        payload["digest"] = digest
+        name = f"{self.capture_seq:06d}-{digest}.json"
+        self._atomic_write_sidecar(self.capture_dir / name, payload)
         return self.capture_seq, digest, name
 
-    def _persist_frame_capture(self, frame: FixtureFrame) -> None:
+    def _persist_frame_capture(self, frame: FixtureFrame, *, generation: int) -> str:
         seq, digest, name = self._write_frame_sidecar(frame)
+        event_key = f"phase8-frame-{seq:06d}"
         self._journal(
-            event_key=f"phase8-frame-{seq:06d}",
+            event_key=event_key,
             kind="phase8_frame_ref",
             payload={
                 "seq": seq,
@@ -1117,13 +1234,15 @@ class FixtureRuntimeOwner:
                 "file": name,
                 "request_id": frame.request.request_id,
                 "cutoff_ns": frame.request.cutoff_ns,
+                "generation": generation,
                 "fee_version": self.fees.version,
                 "policy_id": "research_paper_v1",
             },
         )
-        self.admit_refs.append(f"phase8-frame-{seq:06d}")
+        self.admit_refs.append(event_key)
+        return event_key
 
-    def _persist_quote(self, frame: FixtureFrame, clock: ClockSample) -> None:
+    def _persist_quote(self, frame: FixtureFrame, clock: ClockSample, *, generation: int) -> None:
         seq, digest, name = self._write_frame_sidecar(frame)
         self._journal(
             event_key=f"phase8-quote-{frame.request.request_id}-{frame.option_book.available_ns}-{clock.utc_ns}",
@@ -1134,7 +1253,7 @@ class FixtureRuntimeOwner:
                 "bid": format(frame.option_book.bid, "f"),
                 "ask": format(frame.option_book.ask, "f"),
                 "utc_ns": clock.utc_ns,
-                "generation": self._admit_generation,
+                "generation": generation,
                 "seq": seq,
                 "digest": digest,
                 "file": name,
@@ -1160,6 +1279,7 @@ class FixtureRuntimeOwner:
         clock: ClockSample,
         *,
         superseded: bool,
+        generation: int,
     ) -> None:
         event_key = f"phase8-admit-{self.capture_seq:06d}-{frame.request.request_id}-{clock.utc_ns}"
         self._journal(
@@ -1175,8 +1295,11 @@ class FixtureRuntimeOwner:
                 "instrument_id": result.decision.instrument_id,
                 "quantity": result.decision.quantity,
                 "utc_ns": clock.utc_ns,
+                "generation": generation,
                 "superseded": superseded,
                 "frame_ref": None if not self.admit_refs else self.admit_refs[-1],
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
             },
         )
 

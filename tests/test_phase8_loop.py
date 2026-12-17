@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -18,7 +19,7 @@ from optionsbeta.execution.fixture_pipeline import (
     synthetic_book,
     synthetic_aapl_contract,
 )
-from optionsbeta.execution.fixture_replay import replay_recorded_session
+from optionsbeta.execution.fixture_replay import load_recorded_events, reconstruct_frame, replay_recorded_session
 from optionsbeta.execution.owner import FixtureRuntimeOwner, production_storage_budgets
 from optionsbeta.dashboard.commands import CommandRejected
 from optionsbeta.storage.budgets import StorageBudgets
@@ -86,7 +87,31 @@ def _owner(
     return owner
 
 
-def _later_frame(*, cutoff_ns: int, ask: str, bid: str, request_id: str) -> FixtureFrame:
+def _fill_trace(runtime) -> list[dict[str, object]]:
+    fills = []
+    for order in runtime.orders.orders.values():
+        for fill in order.fills:
+            fills.append(
+                {
+                    "fill_id": fill.fill_id,
+                    "order_id": fill.order_id,
+                    "quantity": fill.quantity,
+                    "price": format(fill.price, "f"),
+                }
+            )
+    return sorted(fills, key=lambda item: str(item["fill_id"]))
+
+
+def _later_frame(
+    *,
+    cutoff_ns: int,
+    ask: str,
+    bid: str,
+    request_id: str,
+    underlying_bid: str = "100.00",
+    underlying_ask: str = "100.05",
+    observed_iv: str = "0.05",
+) -> FixtureFrame:
     request = synthetic_aapl_request(cutoff_ns=cutoff_ns, request_id=request_id)
     return FixtureFrame(
         request=request,
@@ -100,10 +125,10 @@ def _later_frame(*, cutoff_ns: int, ask: str, bid: str, request_id: str) -> Fixt
         underlying_book=synthetic_book(
             instrument_id="AAPL",
             available_ns=cutoff_ns,
-            bid="100.00",
-            ask="100.05",
+            bid=underlying_bid,
+            ask=underlying_ask,
         ),
-        observed_iv=__import__("decimal").Decimal("0.05"),
+        observed_iv=__import__("decimal").Decimal(observed_iv),
         synthetic=True,
     )
 
@@ -466,26 +491,32 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
         paper=True,
         shadow=False,
         load_models=True,
-        clock=AlignedWallClock(frame.request.cutoff_ns),
+        clock=ReplayClock(frame.request.cutoff_ns),
     )
-    first = owner.ingest_default_frame()
+    first = owner.enqueue_frame(
+        _later_frame(cutoff_ns=frame.request.cutoff_ns, ask="0.04", bid="0.01", request_id="weighted-delay-first")
+    )
     assert first.kronos is True and first.chronos is True
     start = owner.submit_command({"command_id": "start-weighted-delay", "kind": "trading_start"})
     assert start.status == "applied"
-    second = owner.ingest_default_frame()
-    if second.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE:
-        assert second.decision.reasons
-        owner.close()
-        return
-    fill_at = owner.sample_clock().utc_ns + LATENCY_V1_NS + 3
+    second = owner.enqueue_frame(
+        _later_frame(
+            cutoff_ns=frame.request.cutoff_ns + 1,
+            ask="0.04",
+            bid="0.01",
+            request_id="weighted-delay-second",
+        )
+    )
+    assert second.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE
+    fill_at = frame.request.cutoff_ns + LATENCY_V1_NS + 3
     owner.enqueue_frame(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-delay-1"))
-    time.sleep((LATENCY_V1_NS + 20_000_000) / 1_000_000_000)
+    owner.advance_replay(fill_at + 1)
     assert owner.loop is not None
     assert owner.loop.runtime.positions.open_quantity() == 1
-    owner.inference_delay_s = 0.6
+    owner.inference_delay_s = 1.2
     worker = threading.Thread(
         target=owner.enqueue_frame,
-        args=(_later_frame(cutoff_ns=owner.sample_clock().utc_ns, ask="0.05", bid="0.03", request_id="slow-exit"),),
+        args=(_later_frame(cutoff_ns=fill_at + 2, ask="0.05", bid="0.03", request_id="slow-exit"),),
     )
     worker.start()
     time.sleep(0.15)
@@ -494,15 +525,15 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
     def _saturate(index: int) -> None:
         nonlocal overflow
         try:
-            owner.enqueue_frame(
-                _later_frame(
-                    cutoff_ns=owner.sample_clock().utc_ns + index + 1,
-                    ask="0.05",
-                    bid="0.03",
-                    request_id=f"sat-delay-{index}",
-                ),
-                timeout_s=20.0,
-            )
+                owner.enqueue_frame(
+                    _later_frame(
+                        cutoff_ns=fill_at + 10 + index,
+                        ask="0.05",
+                        bid="0.03",
+                        request_id=f"sat-delay-{index}",
+                    ),
+                    timeout_s=20.0,
+                )
         except Exception:
             overflow += 1
 
@@ -512,20 +543,38 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
     time.sleep(0.05)
     ticks_before = owner.resource_stats()["clock_ticks"]
     newer = _later_frame(
-        cutoff_ns=owner.sample_clock().utc_ns,
+        cutoff_ns=fill_at + 40,
         ask="0.09",
         bid="0.08",
         request_id="newer-delay-quote",
     )
     assert owner.admit_quote(newer) is True
+    newer_deadline = time.monotonic() + 1.0
+    while time.monotonic() < newer_deadline:
+        if owner.last_frame is not None and owner.last_frame.request.request_id == "newer-delay-quote":
+            break
+        time.sleep(0.01)
+    assert owner.last_frame is not None
+    assert owner.last_frame.request.request_id == "newer-delay-quote"
     started = time.monotonic()
     emergency = owner.submit_command({"command_id": "em-weighted-delay", "kind": "emergency_stop"})
     assert emergency.status == "applied"
     assert time.monotonic() - started < 2.0
-    liq_at = owner.sample_clock().utc_ns
-    owner.admit_quote(_later_frame(cutoff_ns=liq_at, ask="0.05", bid="0.03", request_id="liq-delay-1"))
-    time.sleep((LATENCY_V1_NS + 40_000_000) / 1_000_000_000)
+    owner.advance_replay(fill_at + 40 + LATENCY_V1_NS + 3)
+    liq_at = fill_at + 40 + LATENCY_V1_NS + 4
+    assert owner.admit_quote(
+        _later_frame(cutoff_ns=liq_at, ask="0.09", bid="0.08", request_id="liq-delay-1")
+    ) is True
+    owner.advance_replay(liq_at + 1)
+    deadline = time.monotonic() + 0.6
+    while time.monotonic() < deadline:
+        applied = owner.last_frame is not None and owner.last_frame.request.request_id == "liq-delay-1"
+        if applied and owner.loop.runtime.positions.open_quantity() == 0:
+            break
+        time.sleep(0.01)
     assert owner.resource_stats()["inference_inflight"] is True or worker.is_alive()
+    assert owner.last_frame is not None
+    assert owner.last_frame.request.request_id == "liq-delay-1"
     assert owner.loop.runtime.positions.open_quantity() == 0
     worker.join(timeout=15)
     for thread in saturators:
@@ -533,7 +582,18 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
     assert overflow >= 1
     assert owner.resource_stats()["clock_ticks"] > ticks_before
     sqlite_path = owner.sqlite_path
-    cash = format(owner.loop.runtime.ledger.cash, "f")
+    source = {
+        "cash": format(owner.loop.runtime.ledger.cash, "f"),
+        "settled_cash": format(owner.loop.runtime.ledger.settled_cash, "f"),
+        "open_qty": owner.loop.runtime.positions.open_quantity(),
+        "orders": sorted(owner.loop.runtime.orders.orders),
+        "fills": _fill_trace(owner.loop.runtime),
+        "decisions": [
+            json.loads(str(item["payload_json"]))
+            for item in load_recorded_events(sqlite_path)
+            if item["kind"] == "phase8_admit"
+        ],
+    }
     owner.close()
     replayed = replay_recorded_session(
         sqlite_path,
@@ -544,9 +604,15 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
     )
     assert replayed["used_sidecar_frames"] is True
     assert replayed["quote_count"] >= 1
-    assert replayed["cash"] == cash
-    assert replayed["open_qty"] == 0
-    assert replayed["fills"]
+    assert replayed["cash"] == source["cash"]
+    assert replayed["settled_cash"] == source["settled_cash"]
+    assert replayed["open_qty"] == source["open_qty"] == 0
+    assert replayed["orders"] == source["orders"]
+    assert replayed["fills"] == source["fills"]
+    assert [item["kind"] for item in replayed["decisions"]] == [
+        str(item["decision_kind"]) for item in source["decisions"]
+    ]
+    assert source["fills"]
 
 
 def test_exclusive_runtime_ownership_and_forecast_reversal_unavailable(tmp_path: Path) -> None:
@@ -685,6 +751,211 @@ def test_exact_fixture_replay_identity(tmp_path: Path) -> None:
     assert replayed["orders"] == source["orders"]
     assert replayed["fee_version"] == source["fee_version"]
     assert source["admit_refs"]
+    assert replayed["fills"] == []
+
+
+def test_backlog_frame_keeps_admission_generation_when_ask_unchanged(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    owner.submit_command({"command_id": "start-gen", "kind": "trading_start"})
+    owner.inference_delay_s = 0.45
+    blocker = threading.Thread(
+        target=owner.enqueue_frame,
+        args=(_later_frame(cutoff_ns=owner.sample_clock().utc_ns, ask="0.04", bid="0.01", request_id="block-a"),),
+    )
+    blocker.start()
+    time.sleep(0.1)
+    stale = {}
+
+    def _enqueue_old() -> None:
+        stale["result"] = owner.enqueue_frame(
+            _later_frame(
+                cutoff_ns=owner.sample_clock().utc_ns,
+                ask="0.04",
+                bid="0.01",
+                request_id="old-a",
+                underlying_bid="100.00",
+                observed_iv="0.05",
+            ),
+            timeout_s=15.0,
+        )
+
+    old = threading.Thread(target=_enqueue_old)
+    old.start()
+    time.sleep(0.05)
+    newer = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns,
+        ask="0.04",
+        bid="0.01",
+        request_id="new-b",
+        underlying_bid="101.00",
+        underlying_ask="101.05",
+        observed_iv="0.20",
+    )
+    assert owner.admit_quote(newer) is True
+    old.join(timeout=15)
+    blocker.join(timeout=15)
+    result = stale["result"]
+    assert result.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    assert any("superseded" in reason for reason in result.decision.reasons)
+    assert owner.last_frame is not None
+    assert owner.last_frame.request.request_id == "new-b"
+    assert format(owner.last_frame.underlying_book.bid, "f") == "101.00"
+    assert format(owner.last_frame.observed_iv, "f") == "0.20"
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders == {}
+    owner.close()
+
+
+def test_overflow_invalidates_entry_until_fresh_generation(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    overflowed = 0
+
+    def _flood(index: int) -> None:
+        nonlocal overflowed
+        if not owner.admit_quote(
+            _later_frame(
+                cutoff_ns=owner.sample_clock().utc_ns + index + 1,
+                ask="0.04",
+                bid="0.01",
+                request_id=f"flood-{index}",
+            )
+        ):
+            overflowed += 1
+
+    threads = [threading.Thread(target=_flood, args=(index,)) for index in range(32)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert overflowed >= 1
+    assert owner.entry_invalid is True
+    deadline = time.monotonic() + 2.0
+    while owner.resource_stats()["quote_queue"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    recovered = owner.admit_quote(
+        _later_frame(
+            cutoff_ns=owner.sample_clock().utc_ns + 100,
+            ask="0.04",
+            bid="0.01",
+            request_id="fresh-gen",
+        )
+    )
+    assert recovered is True
+    deadline = time.monotonic() + 2.0
+    while owner.entry_invalid and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert owner.entry_invalid is False
+    owner.close()
+
+
+def test_continuous_quote_producers_do_not_block_deadline_or_stop(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    stop = threading.Event()
+
+    def _produce() -> None:
+        index = 0
+        while not stop.is_set():
+            owner.admit_quote(
+                _later_frame(
+                    cutoff_ns=owner.sample_clock().utc_ns + index + 1,
+                    ask="0.04",
+                    bid="0.01",
+                    request_id=f"cont-{index}",
+                )
+            )
+            index += 1
+            time.sleep(0.001)
+
+    producer = threading.Thread(target=_produce)
+    producer.start()
+    time.sleep(0.1)
+    ticks_before = owner.resource_stats()["clock_ticks"]
+    started = time.monotonic()
+    emergency = owner.submit_command({"command_id": "em-cont", "kind": "emergency_stop"})
+    elapsed = time.monotonic() - started
+    stop.set()
+    producer.join(timeout=5)
+    assert emergency.status == "applied"
+    assert elapsed < 2.0
+    assert owner.resource_stats()["clock_ticks"] > ticks_before
+    owner.close()
+
+
+def test_plan_only_crash_does_not_reuse_stale_clock_or_claim_other_effect(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    owner.command_fault = "after_plan"
+    first = {
+        "command_id": "cfg-plan-a",
+        "kind": "session_config",
+        "expected_config_version": 1,
+        "config": {"daily_net_realized_profit_target": "1.00"},
+    }
+    with pytest.raises(Exception, match="fault after command plan"):
+        owner.submit_command(first)
+    owner.command_fault = None
+    second = owner.submit_command(
+        {
+            "command_id": "cfg-plan-b",
+            "kind": "session_config",
+            "expected_config_version": 1,
+            "config": {"daily_net_realized_profit_target": "2.00"},
+        }
+    )
+    assert second.status == "applied"
+    retry = owner.submit_command(first)
+    assert retry.status != "applied"
+    assert owner.loop is not None
+    assert format(owner.loop.runtime.config.daily_net_realized_profit_target, "f") == "2.00"
+    owner.close()
+
+
+def test_quote_persist_precedes_book_effect(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    before = owner.last_frame.request.request_id if owner.last_frame is not None else None
+    owner.quote_fault = "after_persist"
+    newer = _later_frame(
+        cutoff_ns=default_fixture_frame().request.cutoff_ns + 5,
+        ask="0.09",
+        bid="0.08",
+        request_id="quote-fault-1",
+    )
+    assert owner.admit_quote(newer) is True
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        events = load_recorded_events(owner.sqlite_path)
+        if any(item["kind"] == "phase8_quote" and "quote-fault-1" in str(item["payload_json"]) for item in events):
+            break
+        time.sleep(0.01)
+    events = load_recorded_events(owner.sqlite_path)
+    assert any(
+        item["kind"] == "phase8_quote" and "quote-fault-1" in str(item["payload_json"]) for item in events
+    )
+    assert owner.last_frame is not None
+    assert owner.last_frame.request.request_id == before
+    owner.close()
+
+
+def test_tampered_sidecar_content_hash_fails_closed(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, name="tamper.sqlite")
+    owner.ingest_default_frame()
+    sqlite_path = owner.sqlite_path
+    owner.close()
+    events = load_recorded_events(sqlite_path)
+    ref = next(json.loads(str(item["payload_json"])) for item in events if item["kind"] == "phase8_frame_ref")
+    path = sqlite_path.with_suffix(".frames") / str(ref["file"])
+    body = json.loads(path.read_text(encoding="utf-8"))
+    body["observed_iv"] = "0.99"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(ValueError, match="content hash"):
+        reconstruct_frame(sqlite_path.with_suffix(".frames"), ref)
 
 
 def test_measured_monotonic_pipeline_and_queue_stats(tmp_path: Path) -> None:
