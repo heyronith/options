@@ -21,12 +21,23 @@ from optionsbeta.storage.capture import ProductionCapture
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.producer import TrustedSyntheticProducer
 from optionsbeta.storage.replay_loader import load_committed
-from optionsbeta.storage.records import FrameKind, StoredDecisionFrame, StoredOptionQuote, StoredUnderlyingQuote
+from optionsbeta.storage.records import (
+    FrameKind,
+    StoredCandle,
+    StoredDecisionFrame,
+    StoredOptionQuote,
+    StoredUnderlyingQuote,
+)
 from optionsbeta.storage.rights import Provenance, feed_for_record
 from optionsbeta.storage.writer_authority import hold_writer
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 from optionsbeta.strategy.entry import entry_intent
-from optionsbeta.strategy.exit import exit_intent, forecast_exit_reasons, independent_exit_reasons
+from optionsbeta.strategy.exit import (
+    exit_intent,
+    forecast_exit_reasons,
+    independent_exit_reasons,
+    last_eligible_exit_submit_ns,
+)
 from optionsbeta.strategy.fills import LiquidityLedger, simulate_limit_fill
 from optionsbeta.strategy.journal import ResearchOutcomeJournal
 from optionsbeta.strategy.ownership import require_writer_ownership
@@ -73,8 +84,12 @@ class ResearchCycleResult:
     forecast_error: Decimal | None = None
     no_change_mark_error: Decimal | None = None
     current_iv_mark_error: Decimal | None = None
+    current_iv_static_mark_error: Decimal | None = None
     drift_mark_error: Decimal | None = None
     structural_mark_error: Decimal | None = None
+    entry_consideration: Decimal | None = None
+    exit_consideration: Decimal | None = None
+    forecast_exit_evidence: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,12 +275,41 @@ def _frame_from_stored(item: StoredDecisionFrame) -> ReplayFrame:
     )
 
 
+def _vwap(consideration: Decimal, quantity: int) -> Decimal | None:
+    if quantity <= 0:
+        return None
+    return consideration / Decimal(quantity)
+
+
+def _aggregate_fill(
+    *,
+    filled_qty: int,
+    remaining_qty: int,
+    consideration: Decimal,
+    last: FillResult | None,
+    complete: bool,
+) -> FillResult | None:
+    if filled_qty <= 0:
+        return last
+    status = FillStatus.FILLED if complete and remaining_qty == 0 else FillStatus.PARTIAL
+    return FillResult(
+        status=status,
+        filled_qty=filled_qty,
+        remaining_qty=remaining_qty,
+        fill_price=_vwap(consideration, filled_qty),
+        liquidity_identity=None if last is None else last.liquidity_identity,
+        reason="cumulative causal fills",
+    )
+
+
 def _net_cost(
     *,
     entry: FillResult | None,
     exit_fill: FillResult | None,
     fees: VerifiedFeeSchedule,
     multiplier: int,
+    entry_consideration: Decimal | None = None,
+    exit_consideration: Decimal | None = None,
 ) -> Decimal | None:
     if entry is None or exit_fill is None:
         return None
@@ -275,11 +319,19 @@ def _net_cost(
         return None
     if exit_fill.filled_qty != entry.filled_qty:
         return None
-    if entry.fill_price is None or exit_fill.fill_price is None:
-        return None
     qty = Decimal(entry.filled_qty)
-    entry_cost = Decimal(entry.fill_price) * Decimal(multiplier) * qty + fees.per_contract_open * qty
-    exit_proceeds = Decimal(exit_fill.fill_price) * Decimal(multiplier) * qty - fees.per_contract_close * qty
+    entry_notional = entry_consideration
+    exit_notional = exit_consideration
+    if entry_notional is None:
+        if entry.fill_price is None:
+            return None
+        entry_notional = Decimal(entry.fill_price) * qty
+    if exit_notional is None:
+        if exit_fill.fill_price is None:
+            return None
+        exit_notional = Decimal(exit_fill.fill_price) * qty
+    entry_cost = entry_notional * Decimal(multiplier) + fees.per_contract_open * qty
+    exit_proceeds = exit_notional * Decimal(multiplier) - fees.per_contract_close * qty
     return exit_proceeds - entry_cost
 
 
@@ -699,6 +751,22 @@ def _load_pairs(
     return tuple(pairs)
 
 
+def _load_candles(
+    publisher: LocalParquetPublisher,
+    *,
+    run_id: str,
+    clock_domain_id: str,
+) -> tuple[StoredCandle, ...]:
+    loaded = load_committed(publisher.root, fence=publisher._fence)
+    return tuple(
+        item.record
+        for item in loaded
+        if isinstance(item.record, StoredCandle)
+        and item.record.run_id == run_id
+        and item.record.clock_domain_id == clock_domain_id
+    )
+
+
 def _forecast_point(
     forecasts: tuple[Forecast, ...],
     *,
@@ -737,21 +805,114 @@ def _aligned_pair(pairs: tuple[_QuotePair, ...], *, target_ns: int, instrument_i
 def _risk_breached(
     *,
     book: ResearchBook,
-    fill: FillResult,
+    filled_qty: int,
+    consideration: Decimal,
     fees: VerifiedFeeSchedule,
     multiplier: int,
     daily_loss: Decimal,
 ) -> bool:
-    if fill.fill_price is None or fill.filled_qty <= 0:
+    if filled_qty <= 0:
         return False
-    qty = Decimal(fill.filled_qty)
+    qty = Decimal(filled_qty)
     proceeds = Decimal(book.bid) * Decimal(multiplier) * qty - fees.per_contract_close * qty
-    cost = Decimal(fill.fill_price) * Decimal(multiplier) * qty + fees.per_contract_open * qty
+    cost = consideration * Decimal(multiplier) + fees.per_contract_open * qty
     loss = cost - proceeds
     if loss < 0:
         loss = Decimal("0")
     daily_cap = (_STARTING_EQUITY * Decimal("5")) / Decimal("100")
     return daily_loss + loss >= daily_cap or loss >= daily_cap
+
+
+def _book_fresh_at(book: ResearchBook, *, now_ns: int) -> bool:
+    from optionsbeta.strategy.exit import _book_fresh
+
+    return _book_fresh(book, now_ns=now_ns)
+
+
+def _complete_pair(pair: _QuotePair) -> bool:
+    return pair.under_book is not None and pair.book.observational_skew_ok
+
+
+def _forecast_still_clears(
+    *,
+    later_request: ForecastRequest | None,
+    later_forecasts: tuple[Forecast, ...] | None,
+    later_pricing_batch: PricingBatch | None,
+    later_health: ForecastHealth | ForecastHealthFence | None,
+    later_registry: ForecastRegistry | None,
+    research_contract: ResearchContract,
+    pair: _QuotePair,
+    fees: VerifiedFeeSchedule,
+    cash: Decimal,
+    settled_cash: Decimal,
+    daily_loss: Decimal,
+    now_mono_ns: int,
+    forecasting: ForecastingConfig | None,
+    pricing: PricingConfig | None,
+    held_horizon: int,
+) -> bool | None:
+    if (
+        later_request is None
+        or later_forecasts is None
+        or later_pricing_batch is None
+        or later_health is None
+        or pair.under_book is None
+    ):
+        return None
+    if pair.book.available_ns < later_request.cutoff_ns:
+        return None
+    decision = score_bound_research(
+        cutoff_ns=later_request.cutoff_ns,
+        now_ns=pair.book.available_ns,
+        now_mono_ns=later_request.mono_ns,
+        request=later_request,
+        forecasts=later_forecasts,
+        pricing_batches=(later_pricing_batch,),
+        contracts=(research_contract,),
+        books=(pair.book,),
+        fees=fees,
+        cash=cash,
+        settled_cash=settled_cash,
+        daily_loss=daily_loss,
+        open_positions=0,
+        research_mode="fixture",
+        forecasting=forecasting,
+        pricing=pricing,
+        health=later_health,
+        registry=later_registry,
+        underlying_books=(pair.under_book,),
+    )
+    if decision.kind.value != "RESEARCH_PAPER_CANDIDATE":
+        if "complete" in " ".join(decision.reasons).lower() or decision.kind.value == "ABSTAIN":
+            return None
+        return False
+    return (
+        decision.instrument_id == research_contract.instrument_id
+        and decision.horizon_seconds == held_horizon
+    )
+
+
+def _matching_candle_close(
+    candles: tuple[StoredCandle, ...],
+    *,
+    symbol: str,
+    target_ns: int,
+    run_id: str,
+    clock_domain_id: str,
+) -> Decimal | None:
+    matches = [
+        item
+        for item in candles
+        if item.run_id == run_id
+        and item.clock_domain_id == clock_domain_id
+        and item.symbol == symbol
+        and item.end_ns == target_ns
+        and item.availability_ns >= item.end_ns
+    ]
+    if not matches:
+        return None
+    chosen = max(matches, key=lambda item: item.revision)
+    return Decimal(chosen.close)
 
 
 def _open_fill_from_ledger(
@@ -796,8 +957,14 @@ def _event_loop(
     registry: ForecastRegistry | None,
     emergency: bool = False,
     replayed: bool = False,
+    candles: tuple[StoredCandle, ...] = (),
+    later_request: ForecastRequest | None = None,
+    later_forecasts: tuple[Forecast, ...] | None = None,
+    later_pricing_batch: PricingBatch | None = None,
+    later_health: ForecastHealth | ForecastHealthFence | None = None,
+    later_registry: ForecastRegistry | None = None,
 ) -> ResearchCycleResult:
-    decision_pair = pairs[0]
+    decision_pair = min(pairs, key=lambda item: item.sequence)
     decision = _score(
         request=request,
         forecasts=forecasts,
@@ -817,9 +984,36 @@ def _event_loop(
         health=health,
         registry=registry,
     )
+    quotes = tuple(
+        sorted(
+            (item for item in pairs if item.sequence != decision_pair.sequence),
+            key=lambda item: (item.book.available_ns, item.sequence),
+        )
+    )
     entry: LimitIntent | None = None
     fill: FillResult | None = None
-    fill_available_ns: int | None = None
+    exit_reasons: tuple[ExitReason, ...] = ()
+    exit_order: LimitIntent | None = None
+    exit_fill: FillResult | None = None
+    unresolved = False
+    first_fill_ns: int | None = None
+    entry_qty = 0
+    entry_notional = Decimal("0")
+    exit_qty = 0
+    exit_notional = Decimal("0")
+    entry_open = False
+    exiting = False
+    timeout_done = False
+    last_complete: _QuotePair | None = None
+    forecast_exit_evidence = "missing_later_complete_batch"
+    horizon = int(decision.horizon_seconds or 0)
+    last_submit = last_eligible_exit_submit_ns(
+        session_or_contract_end_ns=research_contract.session_decision_end_ns,
+        latency_ns=LATENCY_V1_NS,
+        timeout_ns_span=TIMEOUT_V1_NS,
+    )
+    entry_ledger = LiquidityLedger()
+    exit_ledger = LiquidityLedger()
     if decision.kind.value == "RESEARCH_PAPER_CANDIDATE":
         entry = entry_intent(
             decision,
@@ -829,162 +1023,262 @@ def _event_loop(
             timeout_ns=now_ns + TIMEOUT_V1_NS,
             decision_end_ns=research_contract.session_decision_end_ns,
         )
-        ledger = LiquidityLedger()
-        last_price: Decimal | None = None
-        for pair in pairs[1:]:
-            if pair.book.available_ns >= entry.timeout_ns:
+        entry_open = True
+
+    def _try_exit(at_ns: int, pair: _QuotePair | None) -> None:
+        nonlocal exit_reasons, exit_order, unresolved, exiting, entry, entry_open, forecast_exit_evidence
+        if entry_qty <= 0 or first_fill_ns is None or exiting or unresolved:
+            return
+        if at_ns <= first_fill_ns:
+            return
+        complete = pair is not None and _complete_pair(pair) and _book_fresh_at(pair.book, now_ns=at_ns)
+        book_pair = pair if complete else last_complete
+        book_ok = (
+            book_pair is not None
+            and _complete_pair(book_pair)
+            and _book_fresh_at(book_pair.book, now_ns=at_ns)
+        )
+        still_clears = None
+        if book_ok and book_pair is not None:
+            still_clears = _forecast_still_clears(
+                later_request=later_request,
+                later_forecasts=later_forecasts,
+                later_pricing_batch=later_pricing_batch,
+                later_health=later_health,
+                later_registry=later_registry,
+                research_contract=research_contract,
+                pair=book_pair,
+                fees=fees,
+                cash=cash,
+                settled_cash=settled_cash,
+                daily_loss=daily_loss,
+                now_mono_ns=now_mono_ns,
+                forecasting=forecasting,
+                pricing=pricing,
+                held_horizon=horizon,
+            )
+            if still_clears is not None:
+                forecast_exit_evidence = "evaluated_later_complete_batch"
+        independent = independent_exit_reasons(
+            now_ns=at_ns,
+            entry_ns=first_fill_ns,
+            horizon_seconds=horizon,
+            session_decision_end_ns=research_contract.session_decision_end_ns,
+            risk_breached=False
+            if not book_ok or book_pair is None
+            else _risk_breached(
+                book=book_pair.book,
+                filled_qty=entry_qty,
+                consideration=entry_notional,
+                fees=fees,
+                multiplier=research_contract.multiplier,
+                daily_loss=daily_loss,
+            ),
+            emergency=emergency,
+            latency_ns=LATENCY_V1_NS,
+            timeout_ns_span=TIMEOUT_V1_NS,
+        )
+        exit_reasons = independent + forecast_exit_reasons(still_clears=still_clears)
+        if not exit_reasons:
+            return
+        if not book_ok or book_pair is None:
+            unresolved = True
+            return
+        if entry is not None and entry_open:
+            entry = entry.model_copy(update={"cancelled": True})
+            simulate_limit_fill(
+                entry,
+                None,
+                entry_ledger,
+                now_ns=at_ns,
+                session_or_contract_eligible=True,
+            )
+            entry_open = False
+        try:
+            exited = exit_intent(
+                intent_id="cycle-exit",
+                instrument_id=research_contract.instrument_id,
+                quantity=entry_qty,
+                book=book_pair.book,
+                submit_ns=at_ns,
+                latency_ns=LATENCY_V1_NS,
+                timeout_ns=at_ns + TIMEOUT_V1_NS,
+                decision_end_ns=research_contract.session_decision_end_ns,
+                now_ns=at_ns,
+            )
+        except ValueError:
+            unresolved = True
+            return
+        if isinstance(exited, UnresolvedExit):
+            unresolved = True
+            return
+        exit_order = exited
+        exiting = True
+
+    qi = 0
+    safety = 0
+    while safety < 10_000:
+        safety += 1
+        next_quote_ns = quotes[qi].book.available_ns if qi < len(quotes) else None
+        deadlines: list[tuple[str, int]] = []
+        if entry is not None and entry_open and not timeout_done:
+            deadlines.append(("timeout", entry.timeout_ns))
+        if entry_qty > 0 and first_fill_ns is not None and not exiting and not unresolved:
+            deadlines.append(("time", first_fill_ns + min(horizon, 900) * 1_000_000_000))
+            deadlines.append(("session", last_submit))
+        if exiting and exit_order is not None and exit_qty < entry_qty:
+            deadlines.append(("exit_timeout", exit_order.timeout_ns))
+        next_deadline = min(deadlines, key=lambda item: item[1]) if deadlines else None
+        if next_quote_ns is None and next_deadline is None:
+            break
+        use_deadline = next_deadline is not None and (
+            next_quote_ns is None or next_deadline[1] < next_quote_ns
+        )
+        if use_deadline and next_deadline is not None:
+            kind, at_ns = next_deadline
+            if kind == "timeout" and entry is not None:
+                timeout_done = True
                 timed = simulate_limit_fill(
                     entry,
                     None,
-                    ledger,
+                    entry_ledger,
                     now_ns=entry.timeout_ns,
                     session_or_contract_eligible=True,
                 )
-                fill = _open_fill_from_ledger(
-                    entry=entry,
-                    ledger=ledger,
+                fill = _aggregate_fill(
+                    filled_qty=entry_qty,
+                    remaining_qty=entry.quantity - entry_qty,
+                    consideration=entry_notional,
                     last=fill or timed,
-                    fill_price=last_price,
+                    complete=entry.quantity == entry_qty,
                 )
-                break
-            if pair.under_book is None or not pair.book.observational_skew_ok:
+                entry_open = False
                 continue
+            if kind == "exit_timeout" and exit_order is not None:
+                simulate_limit_fill(
+                    exit_order,
+                    None,
+                    exit_ledger,
+                    now_ns=exit_order.timeout_ns,
+                    session_or_contract_eligible=True,
+                )
+                if exit_qty < entry_qty:
+                    unresolved = True
+                    exit_fill = _aggregate_fill(
+                        filled_qty=exit_qty,
+                        remaining_qty=entry_qty - exit_qty,
+                        consideration=exit_notional,
+                        last=exit_fill,
+                        complete=False,
+                    )
+                break
+            _try_exit(at_ns, None)
+            if unresolved or exiting:
+                if unresolved:
+                    break
+                continue
+            continue
+        pair = quotes[qi]
+        qi += 1
+        now = pair.book.available_ns
+        if _complete_pair(pair):
+            last_complete = pair
+        if entry is not None and entry_open and now < entry.timeout_ns and _complete_pair(pair):
             result = simulate_limit_fill(
                 entry,
                 pair.book,
-                ledger,
-                now_ns=pair.book.available_ns,
+                entry_ledger,
+                now_ns=now,
                 session_or_contract_eligible=True,
             )
             if result.status in {FillStatus.FILLED, FillStatus.PARTIAL} and result.filled_qty > 0:
-                if fill_available_ns is None:
-                    fill_available_ns = pair.book.available_ns
-                last_price = result.fill_price
-                fill = _open_fill_from_ledger(
-                    entry=entry,
-                    ledger=ledger,
+                if first_fill_ns is None:
+                    first_fill_ns = now
+                if result.fill_price is None:
+                    raise RuntimeError("causal fill is missing a fill price")
+                entry_qty += result.filled_qty
+                entry_notional += Decimal(result.fill_price) * Decimal(result.filled_qty)
+                remaining = entry.quantity - entry_qty
+                fill = _aggregate_fill(
+                    filled_qty=entry_qty,
+                    remaining_qty=remaining,
+                    consideration=entry_notional,
                     last=result,
-                    fill_price=last_price,
+                    complete=remaining == 0,
                 )
-                if fill.status is FillStatus.FILLED:
-                    break
+                if remaining == 0:
+                    entry_open = False
             elif fill is None:
                 fill = result
-        if fill is None or (
-            fill.status is not FillStatus.FILLED and fill.filled_qty <= 0
-        ):
-            timed = simulate_limit_fill(
-                entry,
-                None,
-                ledger,
-                now_ns=entry.timeout_ns,
-                session_or_contract_eligible=True,
-            )
-            fill = _open_fill_from_ledger(
-                entry=entry,
-                ledger=ledger,
-                last=fill or timed,
-                fill_price=last_price,
-            )
-    exit_reasons: tuple[ExitReason, ...] = ()
-    exit_order: LimitIntent | None = None
-    exit_fill: FillResult | None = None
-    unresolved = False
-    open_qty = 0 if fill is None else int(fill.filled_qty)
-    if fill is not None and open_qty > 0 and fill_available_ns is not None:
-        entry_ns = fill_available_ns
-        horizon = int(decision.horizon_seconds or 0)
-        for index, pair in enumerate(pairs):
-            if pair.book.available_ns <= entry_ns:
-                continue
-            if pair.under_book is None or not pair.book.observational_skew_ok:
-                continue
-            independent = independent_exit_reasons(
-                now_ns=pair.book.available_ns,
-                entry_ns=entry_ns,
-                horizon_seconds=horizon,
-                session_decision_end_ns=research_contract.session_decision_end_ns,
-                risk_breached=_risk_breached(
-                    book=pair.book,
-                    fill=fill,
-                    fees=fees,
-                    multiplier=research_contract.multiplier,
-                    daily_loss=daily_loss,
-                ),
-                emergency=emergency,
-                latency_ns=LATENCY_V1_NS,
-                timeout_ns_span=TIMEOUT_V1_NS,
-            )
-            exit_reasons = independent + forecast_exit_reasons(still_clears=None)
-            if not exit_reasons:
-                continue
-            try:
-                exited = exit_intent(
-                    intent_id="cycle-exit",
-                    instrument_id=research_contract.instrument_id,
-                    quantity=open_qty,
-                    book=pair.book,
-                    submit_ns=pair.book.available_ns,
-                    latency_ns=LATENCY_V1_NS,
-                    timeout_ns=pair.book.available_ns + TIMEOUT_V1_NS,
-                    decision_end_ns=research_contract.session_decision_end_ns,
-                    now_ns=pair.book.available_ns,
-                )
-            except ValueError:
-                unresolved = True
-                break
-            if isinstance(exited, UnresolvedExit):
-                unresolved = True
-                break
-            exit_order = exited
-            exit_ledger = LiquidityLedger()
-            for later in pairs[index + 1 :]:
-                if later.book.request_ns is not None and later.book.request_ns < exit_order.arrival_ns:
-                    continue
-                if later.under_book is None or not later.book.observational_skew_ok:
-                    continue
-                exit_fill = simulate_limit_fill(
+        if exiting and exit_order is not None and _complete_pair(pair):
+            if pair.book.request_ns is None or pair.book.request_ns >= exit_order.arrival_ns:
+                result = simulate_limit_fill(
                     exit_order,
-                    later.book,
+                    pair.book,
                     exit_ledger,
-                    now_ns=later.book.available_ns,
+                    now_ns=now,
                     session_or_contract_eligible=True,
                 )
-                if exit_fill.status is FillStatus.FILLED:
-                    break
-            if exit_fill is None or exit_fill.status is not FillStatus.FILLED:
-                unresolved = True
-            break
-        if exit_order is None:
-            unresolved = True
+                if result.status in {FillStatus.FILLED, FillStatus.PARTIAL} and result.filled_qty > 0:
+                    if result.fill_price is None:
+                        raise RuntimeError("causal exit fill is missing a fill price")
+                    exit_qty += result.filled_qty
+                    exit_notional += Decimal(result.fill_price) * Decimal(result.filled_qty)
+                    remaining = entry_qty - exit_qty
+                    exit_fill = _aggregate_fill(
+                        filled_qty=exit_qty,
+                        remaining_qty=remaining,
+                        consideration=exit_notional,
+                        last=result,
+                        complete=remaining == 0,
+                    )
+                    if remaining == 0:
+                        break
+        if next_deadline is not None and next_deadline[1] == now and next_deadline[0] in {"time", "session"}:
+            _try_exit(now, pair)
+            if unresolved:
+                break
+        elif entry_qty > 0 and not exiting and not unresolved and _complete_pair(pair):
+            _try_exit(now, pair)
+            if unresolved:
+                break
+    if entry is not None and entry_open and not timeout_done:
+        timed = simulate_limit_fill(
+            entry,
+            None,
+            entry_ledger,
+            now_ns=entry.timeout_ns,
+            session_or_contract_eligible=True,
+        )
+        fill = _aggregate_fill(
+            filled_qty=entry_qty,
+            remaining_qty=entry.quantity - entry_qty,
+            consideration=entry_notional,
+            last=fill or timed,
+            complete=entry.quantity == entry_qty,
+        )
+        entry_open = False
+        timeout_done = True
+    if entry_qty > 0 and exit_qty < entry_qty:
+        unresolved = True
     net = _net_cost(
         entry=fill,
         exit_fill=exit_fill,
         fees=fees,
         multiplier=research_contract.multiplier,
+        entry_consideration=None if entry_qty <= 0 else entry_notional,
+        exit_consideration=None if exit_qty <= 0 else exit_notional,
     )
     forecast_error = None
     no_change_mark_error = None
-    current_iv_mark_error = None
+    current_iv_static_mark_error = None
     drift_mark_error = None
     structural_mark_error = None
     if fill is not None and fill.filled_qty > 0:
-        horizon = int(decision.horizon_seconds or 0)
-        marks = next(
-            (
-                item
-                for item in pricing_batch.comparisons
-                if item.horizon_seconds == horizon
-            ),
-            None,
-        )
+        marks = next((item for item in pricing_batch.comparisons if item.horizon_seconds == horizon), None)
         if marks is not None and marks.target_timestamp_ns is not None:
             target_ns = int(marks.target_timestamp_ns)
-            aligned = _aligned_pair(
-                pairs,
-                target_ns=target_ns,
-                instrument_id=research_contract.instrument_id,
-            )
+            aligned = _aligned_pair(pairs, target_ns=target_ns, instrument_id=research_contract.instrument_id)
             if aligned is not None:
                 later_mid = (aligned.book.bid + aligned.book.ask) / Decimal(2)
                 chronos_model = "chronos-2" if forecasting is None else forecasting.chronos_model
@@ -1010,20 +1304,39 @@ def _event_loop(
                     no_change_mark_error = later_mid - no_change_point
                 current_iv = pricing_batch.base.theoretical_price
                 if current_iv is not None:
-                    current_iv_mark_error = later_mid - Decimal(current_iv)
+                    current_iv_static_mark_error = later_mid - Decimal(current_iv)
                 if marks.structural_theoretical is not None:
                     structural_mark_error = later_mid - Decimal(marks.structural_theoretical)
-                drift_point = _forecast_point(
-                    forecasts,
-                    model_name="baseline-drift",
-                    target=TargetKind.UNDERLYING_CLOSE,
-                    horizon=horizon,
-                    instrument=request.symbol,
-                    target_timestamp_ns=target_ns,
+            drift_forecast = next(
+                (
+                    item
+                    for item in forecasts
+                    if item.model_name == "baseline-drift"
+                    and item.target_variable is TargetKind.UNDERLYING_CLOSE
+                    and item.horizon_seconds == horizon
+                    and item.instrument_id == request.symbol
+                ),
+                None,
+            )
+            if drift_forecast is not None:
+                close = _matching_candle_close(
+                    candles,
+                    symbol=request.symbol,
+                    target_ns=int(drift_forecast.target_timestamp_ns),
+                    run_id=request.run_id,
+                    clock_domain_id=request.clock_domain,
                 )
-                if aligned.under_book is not None and drift_point is not None:
-                    under_mid = (aligned.under_book.bid + aligned.under_book.ask) / Decimal(2)
-                    drift_mark_error = under_mid - drift_point
+                point = (
+                    Decimal(drift_forecast.predicted_point)
+                    if drift_forecast.predicted_point is not None
+                    else (
+                        None
+                        if drift_forecast.predicted_median is None
+                        else Decimal(drift_forecast.predicted_median)
+                    )
+                )
+                if close is not None and point is not None:
+                    drift_mark_error = close - point
     return ResearchCycleResult(
         decision=decision,
         fill=fill,
@@ -1043,9 +1356,13 @@ def _event_loop(
         baseline_drift_net=None,
         forecast_error=forecast_error,
         no_change_mark_error=no_change_mark_error,
-        current_iv_mark_error=current_iv_mark_error,
+        current_iv_mark_error=None,
+        current_iv_static_mark_error=current_iv_static_mark_error,
         drift_mark_error=drift_mark_error,
         structural_mark_error=structural_mark_error,
+        entry_consideration=None if entry_qty <= 0 else entry_notional,
+        exit_consideration=None if exit_qty <= 0 else exit_notional,
+        forecast_exit_evidence=forecast_exit_evidence,
     )
 
 
@@ -1169,6 +1486,14 @@ def run_research_cycle(
     extra_entry_underlying: ResearchBook | None = None,
     extra_label_book: ResearchBook | None = None,
     extra_label_underlying: ResearchBook | None = None,
+    extra_exit_book: ResearchBook | None = None,
+    extra_exit_underlying: ResearchBook | None = None,
+    publish_label_candle: bool = False,
+    later_request: ForecastRequest | None = None,
+    later_forecasts: tuple[Forecast, ...] | None = None,
+    later_pricing_batch: PricingBatch | None = None,
+    later_health: ForecastHealth | ForecastHealthFence | None = None,
+    later_registry: ForecastRegistry | None = None,
     emergency: bool = False,
     replay_only: bool = False,
 ) -> ResearchCycleResult:
@@ -1221,6 +1546,8 @@ def run_research_cycle(
             pairs_in.append((exit_decision_book, exit_decision_underlying))
         if exit_book is not None:
             pairs_in.append((exit_book, exit_underlying))
+        if extra_exit_book is not None:
+            pairs_in.append((extra_exit_book, extra_exit_underlying))
         if extra_label_book is not None:
             pairs_in.append((extra_label_book, extra_label_underlying))
         _capture_pairs(
@@ -1231,6 +1558,19 @@ def run_research_cycle(
             now_mono_ns=now_mono_ns,
             pairs=pairs_in,
         )
+        if publish_label_candle:
+            target_ns = int(pricing_batch.comparisons[0].target_timestamp_ns)
+            producer = TrustedSyntheticProducer(publisher._fence)
+            candle = producer.candle(
+                sequence=1,
+                available_ns=target_ns,
+                start_ns=target_ns - 60_000_000_000,
+                end_ns=target_ns,
+                run_id=request.run_id,
+                clock_domain_id=request.clock_domain,
+                symbol=request.symbol,
+            )
+            publisher.publish([candle])
     assert request is not None
     assert forecasts is not None
     assert pricing_batch is not None
@@ -1282,6 +1622,25 @@ def run_research_cycle(
         dumped["synthetic"] = provenance is not Provenance.REAL
         if dumped["synthetic"] is True and provenance is Provenance.REAL:
             raise RuntimeError("REAL session data cannot be serialized as synthetic")
+        if later_request is not None and later_forecasts is not None and later_pricing_batch is not None:
+            later_snapshot = _health_snapshot(later_health)
+            dumped["later_request"] = later_request.model_dump(mode="json")
+            dumped["later_forecasts"] = [item.model_dump(mode="json") for item in later_forecasts]
+            dumped["later_pricing_batch"] = later_pricing_batch.model_dump(mode="json")
+            dumped["later_health"] = {
+                "epoch": later_snapshot.epoch,
+                "generation": later_snapshot.generation,
+                "stream_generation": later_snapshot.stream_generation,
+                "revision": later_snapshot.revision,
+                "clock_ok": later_snapshot.clock_ok,
+                "clock_domain": later_snapshot.clock_domain,
+                "run_id": later_snapshot.run_id,
+                "utc_ns": later_snapshot.utc_ns,
+                "mono_ns": later_snapshot.mono_ns,
+                "shutdown": later_snapshot.shutdown,
+            }
+            dumped["later_now_ns"] = later_request.cutoff_ns
+            dumped["later_now_mono_ns"] = later_request.mono_ns
         with hold_writer(publisher.root):
             require_writer_ownership(publisher)
             _atomic_write_json(
@@ -1289,6 +1648,28 @@ def run_research_cycle(
                 dumped,
                 max_bytes=budgets.staging_max_bytes,
             )
+    if replay_only and payload is not None and payload.get("later_request") is not None:
+        later_request = ForecastRequest.model_validate(payload["later_request"])
+        later_forecasts = tuple(Forecast.model_validate(item) for item in payload.get("later_forecasts") or ())
+        later_pricing_batch = PricingBatch.model_validate(payload["later_pricing_batch"])
+        later_health = ForecastHealth(**payload["later_health"])  # type: ignore[arg-type]
+        later_fence = ForecastHealthFence()
+        later_fence.publish(later_health)
+        later_health = later_fence
+        later_registry = ForecastRegistry(health=later_fence)
+        later_registry.publish_batch(
+            later_forecasts,
+            health=later_health.snapshot(),
+            now_ns=int(payload.get("later_now_ns") or later_request.cutoff_ns),
+            now_mono_ns=int(payload.get("later_now_mono_ns") or later_request.mono_ns),
+            expected_digest=later_request.input_digest(),
+            request=later_request,
+        )
+    candles = _load_candles(
+        publisher,
+        run_id=request.run_id,
+        clock_domain_id=request.clock_domain,
+    )
     result = _event_loop(
         pairs=pairs,
         request=request,
@@ -1308,6 +1689,12 @@ def run_research_cycle(
         registry=registry,
         emergency=emergency,
         replayed=replay_only,
+        candles=candles,
+        later_request=later_request,
+        later_forecasts=later_forecasts,
+        later_pricing_batch=later_pricing_batch,
+        later_health=later_health,
+        later_registry=later_registry,
     )
     if not replay_only:
         provenance = pairs[0].option.provenance.value

@@ -559,6 +559,16 @@ def test_walkforward_ignores_unfilled_and_reports_uncertainty() -> None:
     baseline, strategy = fixture_cost_aware_metrics((filled, unfilled))
     assert strategy == Decimal("0.48")
     assert baseline == Decimal("0.98")
+    unavailable = FixtureMetricRow(
+        session_date="2026-12-15",
+        baseline_pnl=None,
+        strategy_pnl=Decimal("0.50"),
+        fees=Decimal("0.02"),
+        filled=True,
+    )
+    missing_base, missing_strat = fixture_cost_aware_metrics((unavailable,))
+    assert missing_base is None
+    assert missing_strat == Decimal("0.48")
     report = insufficient_real_data_report(
         prospective_session_count=2,
         fixture_rows=(filled, unfilled),
@@ -615,10 +625,10 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
         bid="0.05",
         ask="0.06",
         request_ns=hold,
-        receipt_ns=hold + 1,
-        available_ns=hold + 2,
-        source_ns=hold - 1,
-        quote_time_ns=hold - 1,
+        receipt_ns=hold,
+        available_ns=hold,
+        source_ns=hold,
+        quote_time_ns=hold,
         clock_domain_id=request.clock_domain,
     )
     exit_book = _book(
@@ -697,7 +707,7 @@ def test_complete_deterministic_fixture_cycle_replays_identically(tmp_path: Path
     assert row.filled is True
     assert row.strategy_pnl == cycle.net_cost
     assert cycle.baseline_no_change_net is None
-    assert row.baseline_pnl == Decimal("0")
+    assert row.baseline_pnl is None
     replayed_row = metric_row_from_cycle("2026-12-16", replayed)
     assert replayed.replayed is True
     assert replayed_row.strategy_pnl == cycle.net_cost

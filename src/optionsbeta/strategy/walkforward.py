@@ -44,8 +44,8 @@ class WalkForwardReport:
 @dataclass(frozen=True, slots=True)
 class FixtureMetricRow:
     session_date: str
-    baseline_pnl: Decimal
-    strategy_pnl: Decimal
+    baseline_pnl: Decimal | None
+    strategy_pnl: Decimal | None
     fees: Decimal
     filled: bool
 
@@ -85,14 +85,28 @@ def purge_overlapping_sessions(
     return tuple(kept)
 
 
-def fixture_cost_aware_metrics(rows: tuple[FixtureMetricRow, ...]) -> tuple[Decimal, Decimal]:
+def fixture_cost_aware_metrics(
+    rows: tuple[FixtureMetricRow, ...],
+) -> tuple[Decimal | None, Decimal | None]:
     filled = tuple(item for item in rows if item.filled)
-    baseline = sum((item.baseline_pnl - item.fees for item in filled), Decimal("0"))
-    strategy = sum((item.strategy_pnl - item.fees for item in filled), Decimal("0"))
+    if any(item.strategy_pnl is None for item in filled):
+        strategy: Decimal | None = None
+    else:
+        strategy = sum(
+            ((item.strategy_pnl or Decimal("0")) - item.fees for item in filled),
+            Decimal("0"),
+        )
+    if any(item.baseline_pnl is None for item in filled):
+        baseline: Decimal | None = None
+    else:
+        baseline = sum(
+            ((item.baseline_pnl or Decimal("0")) - item.fees for item in filled),
+            Decimal("0"),
+        )
     return baseline, strategy
 
 
-def replay_cost_aware_metrics(rows: tuple[FixtureMetricRow, ...]) -> tuple[Decimal, Decimal]:
+def replay_cost_aware_metrics(rows: tuple[FixtureMetricRow, ...]) -> tuple[Decimal | None, Decimal | None]:
     """Cost-aware metrics from labeled replay outcomes. Unfilled rows contribute nothing."""
     return fixture_cost_aware_metrics(rows)
 
@@ -105,26 +119,35 @@ def metric_row_from_cycle(session_date: str, cycle: object) -> FixtureMetricRow:
     exit_fill = getattr(cycle, "exit_fill", None)
     net = getattr(cycle, "net_cost", None)
     no_change = getattr(cycle, "baseline_no_change_net", None)
-    filled = (
-        fill is not None
-        and getattr(fill, "status", None) is FillStatus.FILLED
+    unresolved = bool(getattr(cycle, "unresolved", False))
+    filled_qty = 0 if fill is None else int(getattr(fill, "filled_qty", 0) or 0)
+    closed = (
+        not unresolved
+        and fill is not None
+        and filled_qty > 0
+        and getattr(fill, "status", None) in {FillStatus.FILLED, FillStatus.PARTIAL}
         and exit_fill is not None
         and getattr(exit_fill, "status", None) is FillStatus.FILLED
+        and int(getattr(exit_fill, "filled_qty", 0) or 0) == filled_qty
         and net is not None
     )
-    strategy = Decimal(net) if filled else Decimal("0")
-    baseline = Decimal(no_change) if filled and no_change is not None else Decimal("0")
+    strategy = Decimal(net) if closed else None
+    baseline = Decimal(no_change) if closed and no_change is not None else None
     return FixtureMetricRow(
         session_date=session_date,
         baseline_pnl=baseline,
         strategy_pnl=strategy,
         fees=Decimal("0"),
-        filled=filled,
+        filled=closed,
     )
 
 
 def sample_uncertainty(rows: tuple[FixtureMetricRow, ...]) -> str | None:
-    filled = tuple(item.strategy_pnl - item.fees for item in rows if item.filled)
+    filled = tuple(
+        item.strategy_pnl - item.fees
+        for item in rows
+        if item.filled and item.strategy_pnl is not None
+    )
     if len(filled) < 2:
         return "insufficient_sample"
     mean = sum(filled, Decimal("0")) / Decimal(len(filled))
@@ -142,8 +165,8 @@ def insufficient_real_data_report(
     filled_count = 0
     if fixture_rows:
         base, strat = replay_cost_aware_metrics(fixture_rows)
-        baseline = format(base, "f")
-        strategy = format(strat, "f")
+        baseline = None if base is None else format(base, "f")
+        strategy = None if strat is None else format(strat, "f")
         uncertainty = sample_uncertainty(fixture_rows)
         filled_count = sum(1 for item in fixture_rows if item.filled)
     min_sessions = int(EVAL_CONFIG["min_prospective_sessions"])

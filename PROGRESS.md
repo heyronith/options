@@ -1,5 +1,35 @@
 # Project progress
 
+## December 16, 2026 — remaining Phase 6 lifecycle HOLD 7793643306 submitted for re-review
+
+**Owner instruction:** Resolve the remaining Phase 6 blockers documented in independent review comment 7793643306. Prioritize chronological event processing, cumulative fill accounting, independent exit scheduling, and accurate performance reporting. Add deterministic numerical regression tests demonstrating correct accounting across multiple partial fills at different prices. Do not introduce new architecture, models, dependencies or strategy policies. No baseline strategy expansion is required if unavailable results are correctly reported. Submit the corrected exact head with completed CI evidence. Phase 7 remains gated.
+
+### Remaining HOLD 7793643306 corrections
+
+Independent targeted HOLD on exact head `4ccc338bb1b43f1c3c98886bc7c49cddf2c76e09` / base `bff776d77939f09f671a5c7d1e721b920d3b6978`: [PR #20 comment 7793643306](https://github.com/heyronith/options/pull/20#issuecomment-7793643306). CI for that submitted head later completed SUCCESS: push 49965132079/job 154009574392 and PR 49965138684/job 154009596028. This record is the author correction of the remaining lifecycle and metric findings. It is not independent review.
+
+Regression tests in `tests/test_hold_pr20_lifecycle.py` were written against the remaining blockers. Production corrections, limited to those findings:
+
+- `_event_loop` applies one chronological state transition per quote or independently scheduled deadline. Entry and exit keep cumulative quantity and consideration; VWAP uses actual notional, not the last fill price. Remaining entry is cancelled when an exit is triggered. Exit quantity is the acquired exposure at that event, and residual exit quantity remains tracked. Partial positions stay open even if the last recorded quote precedes order timeout.
+- Time, session, risk, and emergency deadlines are scheduled independently of later healthy books. A deadline without a valid contemporaneous complete book is unresolved; liquidation is not invented. Forecast exits evaluate a supplied later complete batch through the shared scoring path. If no later complete batch is supplied, `forecast_exit_evidence` is the typed missing-evidence value `missing_later_complete_batch`.
+- Walk-forward baseline PnL stays nullable through aggregation and reporting. Unavailable baseline is distinct from zero. Closed partial-entry trades use true fill accounting. Unresolved positions are not treated as zero return. Drift `UNDERLYING_CLOSE` is compared only to a matching completed candle close; missing exact labels stay unset. Current-IV is reported as static mark error unless an actual horizon reprice exists. Baseline strategy trades remain unsimulated, so baseline PnL stays unset.
+
+Deterministic numerical coverage includes two-price partial entry and exit VWAP/consideration/net, acquired-quantity chronology between partial fills, emergency cancel of remaining entry, independently scheduled TIME_LIMIT without waiting for a later healthy book, closed partial-entry metrics, nullable baseline aggregation, candle-close drift, and static IV labeling. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. No new model, dependency, or strategy policy was added. Phase 7 is not started. PR #20 is not merged.
+
+Author validation after HOLD 7793643306 correction on `phase-06-strategy`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 402 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 411 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — Workstream A merged; remaining Phase 6 engineering HOLD submitted for re-review
 
 **Owner instruction:** Workstream A engineering is independently ACCEPTED at exact head `7021bfa1c5433bd7e9ef001ca49c5b486a9a5671`. Merge PR #19 under the existing owner authorization. Preserve all documented activation conditions. Restack PR #20 on the merged main. Resolve the three remaining Phase 6 engineering blockers documented in the independent review. Do not reopen accepted components or expand architectural scope. Submit the corrected exact head for immediate review. Phase 7 remains gated on Phase 6 engineering ACCEPT. All real-data activation and live-order restrictions remain unchanged.

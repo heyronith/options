@@ -73,10 +73,10 @@ def _causal_books(fixture):
         bid="0.05",
         ask="0.06",
         request_ns=hold,
-        receipt_ns=hold + 1,
-        available_ns=hold + 2,
-        source_ns=hold - 1,
-        quote_time_ns=hold - 1,
+        receipt_ns=hold,
+        available_ns=hold,
+        source_ns=hold,
+        quote_time_ns=hold,
         clock_domain_id=clock,
     )
     exit_fill = _book(

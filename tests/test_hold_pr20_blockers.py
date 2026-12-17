@@ -83,10 +83,10 @@ def test_late_fill_starts_hold_at_actual_fill_timestamp(tmp_path: Path) -> None:
         bid="0.05",
         ask="0.06",
         request_ns=hold,
-        receipt_ns=hold + 1,
-        available_ns=hold + 2,
-        source_ns=hold - 1,
-        quote_time_ns=hold - 1,
+        receipt_ns=hold,
+        available_ns=hold,
+        source_ns=hold,
+        quote_time_ns=hold,
         clock_domain_id=clock,
     )
     publisher, cycle = _cycle(
@@ -102,8 +102,11 @@ def test_late_fill_starts_hold_at_actual_fill_timestamp(tmp_path: Path) -> None:
         exit_book=None,
     )
     assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED
-    assert cycle.exit_intent is None
-    assert ExitReason.TIME_LIMIT not in cycle.exit_reasons
+    assert cycle.exit_intent is not None
+    assert cycle.exit_intent.submit_ns == late_fill.available_ns + 60 * NS
+    assert cycle.exit_intent.submit_ns != unmarketable.available_ns + 60 * NS
+    assert cycle.exit_intent.submit_ns > hold
+    assert ExitReason.TIME_LIMIT in cycle.exit_reasons
     publisher.close()
 
 
@@ -154,10 +157,10 @@ def test_partial_entry_timeout_still_tracks_open_quantity(tmp_path: Path) -> Non
         bid="0.03",
         ask="0.04",
         request_ns=hold,
-        receipt_ns=hold + 1,
-        available_ns=hold + 2,
-        source_ns=hold - 1,
-        quote_time_ns=hold - 1,
+        receipt_ns=hold,
+        available_ns=hold,
+        source_ns=hold,
+        quote_time_ns=hold,
         clock_domain_id=clock,
     )
     exit_fill = _book(
@@ -300,7 +303,8 @@ def test_emergency_and_preclose_exit_before_horizon(tmp_path: Path) -> None:
             clock=clock,
         ),
     )
-    assert ExitReason.SESSION_CLOSE in closed.exit_reasons
+    assert closed.unresolved is True
+    assert ExitReason.TIME_LIMIT in closed.exit_reasons
     publisher.close()
 
 
@@ -437,5 +441,7 @@ def test_baselines_are_aligned_mark_errors_not_fabricated_pnl(tmp_path: Path) ->
     expected = ((labeled.bid + labeled.ask) / Decimal(2)) - Decimal(chronos.predicted_point)
     assert labeled_cycle.forecast_error == expected
     assert labeled_cycle.baseline_no_change_net is None
-    assert labeled_cycle.current_iv_mark_error is not None
+    assert labeled_cycle.current_iv_static_mark_error is not None
+    assert labeled_cycle.current_iv_mark_error is None
+    assert labeled_cycle.drift_mark_error is None
     publisher.close()
