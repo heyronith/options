@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -506,6 +507,10 @@ class OrderManager:
     ) -> None:
         if rejected and (fills or order.filled_qty > 0 or remaining_qty != order.intent.quantity):
             raise ValueError("rejected reconciliation cannot include fills or residual quantity")
+        if canceled and not self._has_cancel_evidence(order.order_id):
+            raise ValueError("canceled reconciliation requires authoritative cancellation evidence")
+        if fills and any(not self._committed_simulator_fill(order, fill) for fill in fills):
+            raise ValueError("reconciliation may apply only committed simulator fill evidence")
         seen: set[str] = set()
         last_ns = order.fills[-1].utc_ns if order.fills else order.intent.submit_ns
         global_ids = {existing.fill_id for item in self.orders.values() for existing in item.fills}
@@ -551,6 +556,40 @@ class OrderManager:
         quoted = Decimal(str(ask if order.intent.side is Side.BUY else bid))
         if displayed < fill.quantity or quoted != fill.price:
             raise ValueError("reconciliation liquidity identity does not match the fill")
+        consumed = self.liquidity.consumed_size(values, side=order.intent.side)
+        if displayed - consumed < fill.quantity:
+            raise ValueError("reconciliation cannot reconsume displayed liquidity")
+
+    def _committed_simulator_fill(self, order: PaperOrder, fill: FillIdentity) -> bool:
+        for item in self.journal.events():
+            if item["kind"] != "phase7_fill":
+                continue
+            payload = json.loads(str(item["payload_json"]))
+            committed = payload.get("fill")
+            if not isinstance(committed, dict):
+                continue
+            if str(committed.get("fill_id")) != fill.fill_id:
+                continue
+            return (
+                str(payload.get("order_id")) == order.order_id
+                and str(committed.get("order_id")) == fill.order_id
+                and str(committed.get("instrument_id")) == fill.instrument_id
+                and int(committed.get("quantity") or 0) == fill.quantity
+                and Decimal(str(committed.get("price"))) == fill.price
+                and Decimal(str(committed.get("consideration"))) == fill.consideration
+                and int(committed.get("utc_ns") or 0) == fill.utc_ns
+                and tuple(committed.get("liquidity_identity") or ()) == tuple(fill.liquidity_identity or ())
+            )
+        return False
+
+    def _has_cancel_evidence(self, order_id: str) -> bool:
+        for item in self.journal.events():
+            if item["kind"] not in {"phase7_timeout", "phase7_cancel_pending", "phase7_canceled"}:
+                continue
+            payload = json.loads(str(item["payload_json"]))
+            if str(payload.get("order_id")) == order_id:
+                return True
+        return False
 
     def restore_order(self, order_id: str, payload: dict[str, object]) -> None:
         intent = LimitIntent.model_validate(payload["intent"])

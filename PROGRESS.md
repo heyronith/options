@@ -1,5 +1,34 @@
 # Project progress
 
+## December 16, 2026 — Phase 7 remaining HOLD 7795590369 submitted for re-review
+
+**Owner instruction:** Resolve the two remaining targeted HOLD findings in independent review comment 7795590369. Enforce authoritative reconciliation evidence, prevent repeated liquidity consumption, and correct the sequence of mark-to-market calculations and independent risk exits. Preserve all accepted accounting corrections and regression coverage. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence.
+
+### Phase 7 HOLD 7795590369 corrections
+
+Independent targeted re-review HOLD on exact head `af18f49bf9351a084155b59dc242a6e1d225f5b8` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7795590369](https://github.com/heyronith/options/pull/21#issuecomment-7795590369). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD findings:
+
+- Unknown reconciliation may apply a new fill only when that fill identity matches a committed `phase7_fill` journal event for the same order, quantity, price, notional, timestamp, and liquidity identity. Well-formed caller tuples that were never committed are rejected and do not append. Remaining displayed size is checked against already-consumed size for that source identity and side, so a reused size-one fill identity cannot be consumed again. Residual cancel reconciliation requires durable timeout, cancel-pending, or canceled evidence. Without additional committed fill evidence, reconciliation keeps the known partial quantity. After one fill of a two-contract UNKNOWN buy, remaining-quantity reconcile leaves cash `$97.99`, premium `$2.00`, reserved `$2.03`, and quantity 1 in both live memory and restart recovery. Cancel of that residual, after durable cancel-pending evidence, leaves cash `$97.99`, reserved `$0.01`, and quantity 1 across restart.
+- `_on_clock` applies working-order fills, then a validated mark, then independent risk and exit evaluation. A `$0.02` buy marked near the entry bid keeps daily loss `$0.02`. After the daily cap is tightened to `$1.00` within settled-cash and incurred-loss constraints, the next clock mark at bid `$0.01` records unrealized `-$1.02` and daily loss `$1.02` and submits the risk exit on that same clock event. Deadline exits with crossed, wrong-domain, or zero-size quotes record unresolved exposure and halt without creating a sell order. Safety-exit quote eligibility uses causal clock, domain, freshness, size, and uncrossed book checks and does not wait on model or health readiness. Missing or invalid bids still record unresolved and never invent a liquidation order.
+
+Accepted cost-basis round trips, cumulative partial accounting, closed-lot generation, causal quote gates, and writer lifecycle guards were preserved. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7795590369 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 450 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 459 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7795328315 submitted for re-review
 
 **Owner instruction:** Address the remaining targeted HOLD findings in independent review comment 7795328315. Focus exclusively on reconciliation accounting, repeated-position lifecycle, authoritative quote validation and writer lifecycle safety. Demonstrate identical financial balances and position quantities during normal execution, reconciliation and restart recovery. Preserve the corrected cost-basis accounting and existing regression coverage. Do not introduce new architecture or reopen accepted components. Submit the corrected exact head with completed CI evidence. Phase 8 remains gated.

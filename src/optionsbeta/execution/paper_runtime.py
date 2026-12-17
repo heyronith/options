@@ -551,6 +551,7 @@ class PaperRuntime:
                             clock,
                             "residual sell timeout left unresolved exposure",
                         )
+        self._mark_from_book(book, clock=clock, health=health)
         for instrument_id, position in list(self.positions.positions.items()):
             if position.quantity <= 0:
                 continue
@@ -559,9 +560,8 @@ class PaperRuntime:
                 book=book,
                 clock=clock,
                 emergency=self.emergency_latched,
-                    risk_breached=self._risk_breached(),
-                )
-        self._mark_from_book(book, clock=clock, health=health)
+                risk_breached=self._risk_breached(),
+            )
         self.persist_snapshot(event_key=f"phase7-snap-clock-{clock.utc_ns}")
 
     def manage_exits(
@@ -619,6 +619,9 @@ class PaperRuntime:
         pending = self.orders.pending_sells(instrument_id)
         close_qty = acquired - pending
         if close_qty <= 0:
+            return None
+        if self._exit_quote_reason(book, clock=clock) is not None:
+            self._record_unresolved(instrument_id, clock, "exit quote is stale or invalid")
             return None
         try:
             intent_or_unresolved = exit_intent(
@@ -1211,6 +1214,11 @@ class PaperRuntime:
     ) -> str | None:
         if health is None or not health.ready or not self._health_matches(health, clock):
             return "paired current health is required"
+        return self._exit_quote_reason(book, clock=clock)
+
+    def _exit_quote_reason(self, book: ResearchBook | None, *, clock: ClockSample) -> str | None:
+        if book is None or book.bid is None:
+            return "no contemporaneous bid; liquidation not invented"
         if book.clock_domain_id != clock.clock_domain_id:
             return "clock domain mismatch"
         causal = _causal_book(book, now_ns=clock.utc_ns, clock_domain_id=clock.clock_domain_id)

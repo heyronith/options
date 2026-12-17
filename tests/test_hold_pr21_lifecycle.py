@@ -13,12 +13,14 @@ from optionsbeta.execution.paper_runtime import PaperRuntime, RuntimeInconsisten
 from optionsbeta.risk.session_config import default_session_config
 from optionsbeta.risk.settlement import settlement_open_ns
 from optionsbeta.risk.types import FillIdentity, SupervisorState
-from optionsbeta.strategy.engine import LATENCY_V1_NS
+from optionsbeta.strategy.engine import LATENCY_V1_NS, TIMEOUT_V1_NS
+from optionsbeta.strategy.exit import last_eligible_exit_submit_ns
 from optionsbeta.strategy.types import Side
 from phase7_support import (
     FEES,
     NEXT_OPEN,
     OPEN,
+    SESSION_END,
     balances,
     book,
     clock,
@@ -403,24 +405,18 @@ def test_unknown_partial_reconcile_matches_live_and_recovered_balances(tmp_path:
     first = book(available=fill_at, ask="0.02", bid="0.01", ask_size=1)
     runtime.on_book("unk-2", first, clock=clock(fill_at), health=health(clock(fill_at)))
     runtime.mark_unknown("unk-2", clock=clock(fill_at + 1))
-    second = book(available=fill_at + 2, ask="0.02", bid="0.01", ask_size=1)
-    fill = _proof_fill(fill_id="unk-2-recon-2", order_id="unk-2", observed=second, price="0.02", utc_ns=fill_at + 2)
-    runtime.reconcile_unknown(
-        "unk-2",
-        clock=clock(fill_at + 3),
-        fills=(fill,),
-        remaining_qty=0,
-    )
-    assert runtime.positions.open_quantity() == 2
-    assert runtime.ledger.cash == Decimal("95.98")
-    assert runtime.ledger.open_premium == Decimal("4.00")
-    assert runtime.ledger.reserved == Decimal("0.02")
+    runtime.reconcile_unknown("unk-2", clock=clock(fill_at + 2), remaining_qty=1)
+    assert runtime.orders.orders["unk-2"].machine.state is OrderState.PARTIALLY_FILLED
+    assert runtime.positions.open_quantity() == 1
+    assert runtime.ledger.cash == Decimal("97.99")
+    assert runtime.ledger.open_premium == Decimal("2.00")
+    assert runtime.ledger.reserved == Decimal("2.03")
     live = balances(runtime)
     runtime.close()
     opened.close()
     recovered_store, recovered = recover_runtime(tmp_path)
-    recovered.reconcile(clock(fill_at + 4), health=health(clock(fill_at + 4)))
-    assert recovered.positions.open_quantity() == 2
+    recovered.reconcile(clock(fill_at + 3), health=health(clock(fill_at + 3)))
+    assert recovered.positions.open_quantity() == 1
     assert balances(recovered)["cash"] == live["cash"]
     assert balances(recovered)["open_premium"] == live["open_premium"]
     assert balances(recovered)["reserved"] == live["reserved"]
@@ -430,8 +426,9 @@ def test_unknown_partial_reconcile_matches_live_and_recovered_balances(tmp_path:
     opened, runtime = ready_runtime(tmp_path / "cancel")
     enter(runtime, order_id="unk-3", submit=submit, ask="0.02", bid="0.01", quantity=2)
     runtime.on_book("unk-3", first, clock=clock(fill_at), health=health(clock(fill_at)))
-    runtime.mark_unknown("unk-3", clock=clock(fill_at + 1))
-    runtime.reconcile_unknown("unk-3", clock=clock(fill_at + 2), remaining_qty=1, canceled=True)
+    runtime.request_cancel("unk-3", clock=clock(fill_at + 1))
+    runtime.mark_unknown("unk-3", clock=clock(fill_at + 2))
+    runtime.reconcile_unknown("unk-3", clock=clock(fill_at + 3), remaining_qty=1, canceled=True)
     assert runtime.orders.orders["unk-3"].machine.state is OrderState.CANCELED
     assert runtime.orders.orders["unk-3"].remaining_qty == 0
     assert runtime.orders.orders["unk-3"].filled_qty == 1
@@ -442,7 +439,7 @@ def test_unknown_partial_reconcile_matches_live_and_recovered_balances(tmp_path:
     runtime.close()
     opened.close()
     recovered_store, recovered = recover_runtime(tmp_path / "cancel")
-    recovered.reconcile(clock(fill_at + 3), health=health(clock(fill_at + 3)))
+    recovered.reconcile(clock(fill_at + 4), health=health(clock(fill_at + 4)))
     assert recovered.positions.open_quantity() == 1
     assert balances(recovered)["cash"] == live["cash"]
     assert balances(recovered)["reserved"] == live["reserved"]
@@ -471,6 +468,44 @@ def test_invalid_reconcile_evidence_does_not_append(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         runtime.reconcile_unknown("unk-1", clock=clock(OPEN + 21), remaining_qty=0, rejected=True)
     assert len(runtime.journal.events()) == before
+    runtime.close()
+    opened.close()
+
+
+def test_fabricated_or_reused_liquidity_reconcile_is_rejected_without_append(tmp_path: Path) -> None:
+    opened, runtime = ready_runtime(tmp_path)
+    submit = OPEN + 10
+    enter(runtime, order_id="unk-4", submit=submit, ask="0.02", bid="0.01", quantity=2)
+    fill_at = submit + LATENCY_V1_NS + 3
+    first = book(available=fill_at, ask="0.02", bid="0.01", ask_size=1)
+    runtime.on_book("unk-4", first, clock=clock(fill_at), health=health(clock(fill_at)))
+    runtime.mark_unknown("unk-4", clock=clock(fill_at + 1))
+    before = len(runtime.journal.events())
+    fabricated_book = book(available=fill_at + 2, ask="0.02", bid="0.01", ask_size=1)
+    fabricated = _proof_fill(
+        fill_id="unk-4-fabricated",
+        order_id="unk-4",
+        observed=fabricated_book,
+        price="0.02",
+        utc_ns=fill_at + 2,
+    )
+    with pytest.raises(ValueError, match="committed simulator fill evidence"):
+        runtime.reconcile_unknown("unk-4", clock=clock(fill_at + 3), fills=(fabricated,), remaining_qty=0)
+    assert len(runtime.journal.events()) == before
+    reused = _proof_fill(
+        fill_id="unk-4-reused",
+        order_id="unk-4",
+        observed=first,
+        price="0.02",
+        utc_ns=fill_at + 2,
+    )
+    with pytest.raises(ValueError):
+        runtime.reconcile_unknown("unk-4", clock=clock(fill_at + 4), fills=(reused,), remaining_qty=0)
+    assert len(runtime.journal.events()) == before
+    with pytest.raises(ValueError, match="cancellation evidence"):
+        runtime.reconcile_unknown("unk-4", clock=clock(fill_at + 5), remaining_qty=1, canceled=True)
+    assert len(runtime.journal.events()) == before
+    assert runtime.orders.orders["unk-4"].machine.state is OrderState.UNKNOWN
     runtime.close()
     opened.close()
 
@@ -539,6 +574,125 @@ def test_stale_quote_cannot_fill_or_mark_and_clock_marks_after_fill(tmp_path: Pa
     )
     assert runtime.positions.open_quantity() == 1
     assert runtime.ledger.unrealized_pnl == Decimal("-1.02")
+    runtime.close()
+    opened.close()
+
+
+def test_on_clock_marks_loss_before_independent_risk_exit(tmp_path: Path) -> None:
+    opened, runtime = ready_runtime(tmp_path)
+    submit = OPEN + 10
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.02")
+    fill_at = submit + LATENCY_V1_NS + 3
+    runtime.on_book(
+        "entry-1",
+        book(available=fill_at, ask="0.02", bid="0.02"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at)),
+    )
+    assert runtime.ledger.daily_loss == Decimal("0.02")
+    runtime.apply_session_config(
+        default_session_config().model_copy(
+            update={
+                "version": 2,
+                "allocated_capital": runtime.ledger.settled_cash,
+                "max_risk_per_trade": Decimal("4.00"),
+                "max_daily_loss": Decimal("1.00"),
+            }
+        ),
+        clock=clock(fill_at + 1),
+    )
+    mark_at = fill_at + 2
+    runtime.on_clock(
+        clock(mark_at),
+        book=book(available=mark_at, ask="0.02", bid="0.01"),
+        health=health(clock(mark_at)),
+    )
+    assert runtime.ledger.unrealized_pnl == Decimal("-1.02")
+    assert runtime.ledger.daily_loss == Decimal("1.02")
+    sells = [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL]
+    assert sells, "same-clock marked loss must initiate the risk exit"
+    runtime.close()
+    opened.close()
+
+
+def test_deadline_invalid_quote_records_unresolved_without_order(tmp_path: Path) -> None:
+    opened, runtime = ready_runtime(tmp_path)
+    submit = OPEN + 10
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
+    fill_at = submit + LATENCY_V1_NS + 3
+    runtime.on_book(
+        "entry-1",
+        book(available=fill_at, ask="0.02", bid="0.01"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at)),
+    )
+    deadline = last_eligible_exit_submit_ns(
+        session_or_contract_end_ns=SESSION_END,
+        latency_ns=LATENCY_V1_NS,
+        timeout_ns_span=TIMEOUT_V1_NS,
+    )
+    crossed = book(available=deadline, ask="0.02", bid="0.03")
+    runtime.on_clock(clock(deadline), book=crossed, health=health(clock(deadline)))
+    assert runtime.positions.positions["AAPL-OPT"].unresolved is True
+    assert [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL] == []
+    runtime.close()
+    opened.close()
+
+    opened, runtime = ready_runtime(tmp_path / "domain")
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
+    runtime.on_book(
+        "entry-1",
+        book(available=fill_at, ask="0.02", bid="0.01"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at)),
+    )
+    wrong = book(available=deadline, ask="0.04", bid="0.03").model_copy(update={"clock_domain_id": "other-domain"})
+    runtime.on_clock(clock(deadline), book=wrong, health=health(clock(deadline)))
+    assert runtime.positions.positions["AAPL-OPT"].unresolved is True
+    assert [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL] == []
+    runtime.close()
+    opened.close()
+
+    opened, runtime = ready_runtime(tmp_path / "size")
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
+    runtime.on_book(
+        "entry-1",
+        book(available=fill_at, ask="0.02", bid="0.01"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at)),
+    )
+    invalid_size = book(available=deadline, ask="0.04", bid="0.03", bid_size=0)
+    runtime.on_clock(clock(deadline), book=invalid_size, health=health(clock(deadline)))
+    assert runtime.positions.positions["AAPL-OPT"].unresolved is True
+    assert [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL] == []
+    runtime.close()
+    opened.close()
+
+
+def test_safety_exit_submits_when_model_health_is_not_ready(tmp_path: Path) -> None:
+    opened, runtime = ready_runtime(tmp_path)
+    submit = OPEN + 10
+    enter(runtime, order_id="entry-1", submit=submit, ask="0.02", bid="0.01")
+    fill_at = submit + LATENCY_V1_NS + 3
+    runtime.on_book(
+        "entry-1",
+        book(available=fill_at, ask="0.02", bid="0.01"),
+        clock=clock(fill_at),
+        health=health(clock(fill_at)),
+    )
+    deadline = last_eligible_exit_submit_ns(
+        session_or_contract_end_ns=SESSION_END,
+        latency_ns=LATENCY_V1_NS,
+        timeout_ns_span=TIMEOUT_V1_NS,
+    )
+    sample = clock(deadline)
+    runtime.on_clock(
+        sample,
+        book=book(available=deadline, ask="0.04", bid="0.03"),
+        health=health(sample, ready=False),
+    )
+    sells = [order for order in runtime.orders.orders.values() if order.intent.side is Side.SELL]
+    assert sells, "safety liquidation must not wait on model or health readiness"
     runtime.close()
     opened.close()
 

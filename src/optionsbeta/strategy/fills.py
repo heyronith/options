@@ -26,6 +26,9 @@ class LiquidityLedger:
         used = self._consumed.get((*book.liquidity_identity(), side.value), 0)
         return max(0, displayed - used)
 
+    def consumed_size(self, identity: tuple[object, ...], *, side: Side) -> int:
+        return self._consumed.get((*tuple(identity), side.value), 0)
+
     def consume(self, book: ResearchBook, *, side: Side, quantity: int) -> None:
         key = (*book.liquidity_identity(), side.value)
         if key not in self._consumed and len(self._consumed) >= self._max_keys:
