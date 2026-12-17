@@ -10,8 +10,9 @@ import pyarrow.parquet as pq
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.manifest import ManifestStore
 from optionsbeta.storage.parquet_writer import _safe_join
-from optionsbeta.storage.rights import RightsFence
+from optionsbeta.storage.rights import Provenance, RightsFence, feed_for_record
 from optionsbeta.storage.schemas_arrow import expected_schema_for, schemas_types_equal
+from optionsbeta.storage.seal_material import seal_material
 
 
 class LocalCommittedReader:
@@ -38,7 +39,7 @@ class LocalCommittedReader:
         return self._fence
 
     def verified_paths(self, dataset: str | None = None) -> list[Path]:
-        """Return committed paths after checksum/schema/path validation."""
+        """Return committed paths after checksum/schema/rights validation."""
         if not self._root.exists():
             return []
         manifest = self._manifests.load()
@@ -58,5 +59,35 @@ class LocalCommittedReader:
             expected = expected_schema_for(entry.dataset, int(entry.schema_version))
             if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
                 raise ValueError(f"footer schema type mismatch for {entry.object_key}")
+            self._authorize_file(entry.dataset, path)
             out.append(path)
         return out
+
+    def _authorize_file(self, dataset: str, path: Path) -> None:
+        from optionsbeta.storage.replay_loader import (
+            _row_to_candle,
+            _row_to_decision_frame,
+            _row_to_option,
+            _row_to_underlying,
+        )
+
+        builders = {
+            "underlying_quotes": _row_to_underlying,
+            "option_quotes": _row_to_option,
+            "candles": _row_to_candle,
+            "decision_frames": _row_to_decision_frame,
+        }
+        builder = builders.get(dataset)
+        if builder is None:
+            return
+        for row in pq.ParquetFile(path).read().to_pylist():
+            record = builder(row)
+            provenance = Provenance(str(row["provenance"]))
+            self._fence.allow_read(
+                provenance,
+                trust_token=record.trust_token,
+                payload=seal_material(record),
+                session_date=record.session_date,
+                dataset=dataset,
+                feed=feed_for_record(record),
+            )

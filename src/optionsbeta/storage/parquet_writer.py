@@ -28,7 +28,7 @@ from optionsbeta.storage.records import (
     StoredUnderlyingQuote,
     decimal_to_str,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence, Sink
+from optionsbeta.storage.rights import Provenance, RightsFence, Sink, feed_for_record
 from optionsbeta.storage.root_lock import (
     OwnershipError,
     RootLock,
@@ -239,18 +239,34 @@ class LocalParquetPublisher:
         self._closed = False
         # Exclusive OS lock before dataset/manifest/identity mutation.
         self._ownership: RootLock = acquire_root_ownership(self._root)
-        self._manifests = ManifestStore(self._root)
-        # Manifests are authoritative; rebuild identity from committed parts on every open.
-        with hold_writer(self._root):
-            self._identity_index = self._rebuild_identity_index()
-            self._identity_dirty = False
+        try:
+            self._fence.catalog.bind_owner(self._root)
+            self._manifests = ManifestStore(self._root)
+            # Manifests are authoritative; rebuild identity from committed parts on every open.
+            with hold_writer(self._root):
+                self._identity_index = self._rebuild_identity_index()
+                self._identity_dirty = False
+                if self._fence.catalog.seal_count or self._fence.catalog._dirty:
+                    self._fence.catalog.flush()
+        except Exception:
+            try:
+                self._fence.catalog.unbind_owner()
+            finally:
+                release_root_ownership(self._ownership)
+            raise
 
     def close(self) -> None:
         """Release exclusive ownership. The lock file is not unlinked."""
-        if self._closed:
-            return
-        release_root_ownership(self._ownership)
-        self._closed = True
+        with hold_writer(self._root):
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._fence.catalog.flush()
+            except Exception:
+                pass
+            self._fence.catalog.unbind_owner()
+            release_root_ownership(self._ownership)
 
     def _require_open(self) -> None:
         if self._closed or not self._ownership.held:
@@ -298,6 +314,13 @@ class LocalParquetPublisher:
             for path in self._verified_paths_locked(dataset=dataset):
                 for row in pq.ParquetFile(path).read().to_pylist():
                     record = builder(row)
+                    self._fence.allow_read(
+                        record.provenance,
+                        trust_token=record.trust_token,
+                        payload=seal_material(record),
+                        session_date=record.session_date,
+                        dataset=record.dataset,
+                    )
                     index[self._identity_key(row_identity(record))] = row_content_digest(record)
         return index
 
@@ -333,8 +356,8 @@ class LocalParquetPublisher:
         return removed
 
     def publish(self, records: Sequence[StoredRecord]) -> ManifestEntry:
-        self._require_open()
         with hold_writer(self._root):
+            self._require_open()
             return self._publish_locked(records)
 
     def _publish_locked(self, records: Sequence[StoredRecord]) -> ManifestEntry:
@@ -364,12 +387,15 @@ class LocalParquetPublisher:
                 raise ValueError(f"conflicting sequence reuse in batch: {key}")
             seen_seq.add(key)
             material = seal_material(item)
+            feed = feed_for_record(item)
             self._fence.allow_persist(
                 item.provenance,
                 Sink.PARQUET,
                 trust_token=item.trust_token,
                 payload=material,
                 session_date=item.session_date,
+                dataset=item.dataset,
+                feed=feed,
             )
             identity = row_identity(item)
             digest = row_content_digest(item)
@@ -498,6 +524,8 @@ class LocalParquetPublisher:
             trust_token=records[0].trust_token,
             payload=seal_material(records[0]),
             session_date=records[0].session_date,
+            dataset=records[0].dataset,
+            feed=feed_for_record(records[0]),
         )
         if directory_byte_size(self._root) + catalog_bytes > self._budgets.staging_max_bytes:
             final_path.unlink(missing_ok=True)
@@ -562,5 +590,34 @@ class LocalParquetPublisher:
             expected = expected_schema_for(entry.dataset, int(entry.schema_version))
             if expected is not None and not schemas_types_equal(opened.schema_arrow, expected):
                 raise ValueError(f"footer schema type mismatch for {entry.object_key}")
+            self._authorize_committed_file(entry.dataset, path)
             out.append(path)
         return out
+
+    def _authorize_committed_file(self, dataset: str, path: Path) -> None:
+        from optionsbeta.storage.replay_loader import (
+            _row_to_candle,
+            _row_to_decision_frame,
+            _row_to_option,
+            _row_to_underlying,
+        )
+
+        builders = {
+            "underlying_quotes": _row_to_underlying,
+            "option_quotes": _row_to_option,
+            "candles": _row_to_candle,
+            "decision_frames": _row_to_decision_frame,
+        }
+        builder = builders.get(dataset)
+        if builder is None:
+            return
+        for row in pq.ParquetFile(path).read().to_pylist():
+            record = builder(row)
+            self._fence.allow_read(
+                record.provenance,
+                trust_token=record.trust_token,
+                payload=seal_material(record),
+                session_date=record.session_date,
+                dataset=record.dataset,
+                feed=feed_for_record(record),
+            )

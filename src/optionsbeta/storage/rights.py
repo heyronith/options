@@ -19,6 +19,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Mapping
 
+from optionsbeta.storage.root_lock import OwnershipError
+
 
 class Provenance(StrEnum):
     TRUSTED_SYNTHETIC = "trusted_synthetic"
@@ -78,7 +80,29 @@ class SyntheticCatalog:
         self._seal_view: frozenset[str] = frozenset()
         self._dirty = False
         self._persist_lock = threading.RLock()
+        self._owner_root: Path | None = None
         self._load()
+
+    def bind_owner(self, root: Path) -> None:
+        self._owner_root = Path(root).resolve()
+
+    def unbind_owner(self) -> None:
+        self._owner_root = None
+
+    def reload(self) -> None:
+        with self._persist_lock:
+            self._seals = set()
+            self._seal_view = frozenset()
+            self._dirty = False
+            self._load()
+
+    def _require_owner(self) -> None:
+        if self._owner_root is None:
+            raise OwnershipError("catalog writes require the storage-root owner")
+        from optionsbeta.storage.root_lock import owner_holds
+
+        if not owner_holds(self._owner_root):
+            raise OwnershipError("catalog writes require a live exclusive root lock")
 
     @property
     def path(self) -> Path:
@@ -114,6 +138,8 @@ class SyntheticCatalog:
         if not seal.startswith("seal:sha256:") or len(seal) != 12 + 64:
             raise ValueError("invalid content seal")
         with self._persist_lock:
+            if persist:
+                self._require_owner()
             if seal in self._seals:
                 return
             if len(self._seals) >= self._max_seals:
@@ -126,6 +152,7 @@ class SyntheticCatalog:
 
     def flush(self) -> None:
         with self._persist_lock:
+            self._require_owner()
             if not self._dirty and self._path.exists():
                 return
             self._persist_locked()
@@ -177,11 +204,24 @@ _REAL_SINKS = frozenset(
         Sink.DERIVED,
         Sink.DUCKDB_SPILL,
         Sink.STAGING,
-        Sink.TEMP,
-        Sink.LOG,
-        Sink.SQLITE,
     }
 )
+
+_DATASET_PRODUCT = {
+    "option_quotes": "OPRA Real-Time Non-Display",
+    "underlying_quotes": "Nasdaq Basic Non-Display",
+    "candles": "Nasdaq Basic Non-Display",
+    "decision_frames": "OPRA Real-Time Non-Display",
+}
+
+
+def feed_for_record(item: object) -> str:
+    dataset = str(getattr(item, "dataset", ""))
+    if dataset == "candles":
+        return "underlying M1 candles"
+    if getattr(item, "request_ns", None) is not None:
+        return "OpenAPI REST"
+    return "OpenAPI stream"
 
 
 class RightsFence:
@@ -220,6 +260,9 @@ class RightsFence:
         sink: Sink,
         *,
         session_date: str | None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
     ) -> None:
         from optionsbeta.storage.evidence import parse_rights_evidence
         from optionsbeta.storage.retention import enforce_retention
@@ -228,8 +271,10 @@ class RightsFence:
             raise RightsDenied(
                 f"real provenance denied for sink={sink.value}; persistence remains locked"
             )
+        if self._expected_scope is None or not str(self._expected_scope).strip():
+            raise RightsDenied("G1 expected scope is mandatory")
         if sink not in _REAL_SINKS:
-            raise RightsDenied(f"real provenance denied for unknown sink={sink.value}")
+            raise RightsDenied(f"real provenance denied for sink={sink.value}")
         evidence = parse_rights_evidence(
             self._evidence_path,
             now_utc=self._now_utc,
@@ -237,12 +282,21 @@ class RightsFence:
         )
         if "local_parquet" not in evidence.sinks:
             raise RightsDenied("G1 sinks do not authorize local_parquet")
-        if "r2" in evidence.sinks:
-            # Evidence may list unused sinks; 3F-real still never writes R2 objects.
-            pass
+        if dataset is None or not str(dataset).strip():
+            raise RightsDenied("real access requires dataset entitlement binding")
+        required_product = product or _DATASET_PRODUCT.get(dataset)
+        if required_product is None or required_product not in evidence.products:
+            raise RightsDenied("G1 products do not authorize this dataset")
+        required_feed = feed or "OpenAPI REST"
+        if required_feed not in evidence.feeds:
+            raise RightsDenied("G1 feeds do not authorize this observation")
         if sink in {Sink.DERIVED, Sink.DUCKDB_SPILL} and not evidence.derived_use_allowed:
             raise RightsDenied("G1 derived_use does not authorize derived real access")
-        enforce_retention(evidence, session_date=session_date, now_utc=self._now_utc)
+        window = enforce_retention(evidence, session_date=session_date, now_utc=self._now_utc)
+        if dataset in {"candles"} and window.kinds == "quotes":
+            raise RightsDenied("G1 retention kinds do not authorize bar persistence")
+        if dataset in {"option_quotes", "underlying_quotes", "decision_frames"} and window.kinds == "bars":
+            raise RightsDenied("G1 retention kinds do not authorize quote persistence")
 
     def allow_persist(
         self,
@@ -252,6 +306,9 @@ class RightsFence:
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
         session_date: str | None = None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
     ) -> None:
         if provenance is Provenance.TRUSTED_SYNTHETIC:
             if trust_token is None or not self._catalog.contains(trust_token):
@@ -269,7 +326,13 @@ class RightsFence:
                     )
             return
         if provenance is Provenance.REAL:
-            self._require_real(sink, session_date=session_date)
+            self._require_real(
+                sink,
+                session_date=session_date,
+                dataset=dataset,
+                product=product,
+                feed=feed,
+            )
             return
         raise RightsDenied(f"unknown provenance denied for sink={sink.value}")
 
@@ -280,6 +343,9 @@ class RightsFence:
         trust_token: str | None = None,
         payload: Mapping[str, object] | None = None,
         session_date: str | None = None,
+        dataset: str | None = None,
+        product: str | None = None,
+        feed: str | None = None,
     ) -> None:
         self.allow_persist(
             provenance,
@@ -287,4 +353,7 @@ class RightsFence:
             trust_token=trust_token,
             payload=payload,
             session_date=session_date,
+            dataset=dataset,
+            product=product,
+            feed=feed,
         )

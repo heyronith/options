@@ -33,18 +33,18 @@ NOW = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 def _write_evidence(path: Path, **overrides: str) -> Path:
     fields = {
         "scope": "local_research_opra_nondisplay_no_redistrib",
-        "products": "OPRA Real-Time Non-Display",
-        "feeds": "OpenAPI REST",
+        "products": "OPRA Real-Time Non-Display,Nasdaq Basic Non-Display",
+        "feeds": "OpenAPI REST,OpenAPI stream,underlying M1 candles",
         "source": "Webull OpenAPI non-display",
-        "retention": "quotes_and_bars max_days=30",
-        "derived_use": "yes private_research",
+        "retention": "kinds=quotes_and_bars;max_days=30",
+        "derived_use": "yes;bounds=private_research",
         "sinks": "local_parquet",
         "effective_utc": "2026-12-01T00:00:00Z",
         "expires_utc": "until_revoked",
         "review_by_utc": "2027-01-01T00:00:00Z",
-        "revocation": "owner notice; fence fail closed",
+        "revocation": "status=active;detect=owner_notice",
         "source_docs": "redacted exhibit titles only",
-        "fail_closed": "missing expired revoked mismatched-scope evidence denies real persistence",
+        "fail_closed": "missing_expired_revoked_mismatched_scope_denies_real_persistence",
     }
     fields.update(overrides)
     lines = ["G1_RIGHTS_EVIDENCE_RECORDED"]
@@ -59,6 +59,7 @@ def _unlocked_fence(tmp_path: Path, evidence: Path) -> RightsFence:
         allow_real_market_persistence=True,
         rights_evidence_path=evidence,
         now_utc=NOW,
+        expected_scope="local_research_opra_nondisplay_no_redistrib",
     )
 
 
@@ -103,9 +104,18 @@ def test_incomplete_evidence_cannot_unlock_real(tmp_path: Path) -> None:
 def test_complete_fixture_evidence_unlocks_real_in_process(tmp_path: Path) -> None:
     evidence = _write_evidence(tmp_path / "g1.txt")
     fence = _unlocked_fence(tmp_path, evidence)
-    parsed = parse_rights_evidence(evidence, now_utc=NOW)
+    parsed = parse_rights_evidence(
+        evidence, now_utc=NOW, expected_scope="local_research_opra_nondisplay_no_redistrib"
+    )
     assert parsed.scope.startswith("local_research")
-    fence.allow_persist(Provenance.REAL, Sink.PARQUET, session_date="2026-12-15")
+    fence.allow_persist(
+        Provenance.REAL,
+        Sink.PARQUET,
+        session_date="2026-12-15",
+        dataset="underlying_quotes",
+        product="Nasdaq Basic Non-Display",
+        feed="OpenAPI REST",
+    )
     publisher = LocalParquetPublisher(
         tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
     )
@@ -119,27 +129,47 @@ def test_complete_fixture_evidence_unlocks_real_in_process(tmp_path: Path) -> No
 def test_expired_revoked_overdue_and_unknown_retention_deny(tmp_path: Path) -> None:
     expired = _write_evidence(tmp_path / "expired.txt", expires_utc="2026-12-10T00:00:00Z")
     with pytest.raises(RightsDenied, match="expired"):
-        parse_rights_evidence(expired, now_utc=NOW)
+        parse_rights_evidence(
+            expired, now_utc=NOW, expected_scope="local_research_opra_nondisplay_no_redistrib"
+        )
     overdue = _write_evidence(tmp_path / "overdue.txt", review_by_utc="2026-12-01T00:00:00Z")
     with pytest.raises(RightsDenied, match="overdue"):
-        parse_rights_evidence(overdue, now_utc=NOW)
+        parse_rights_evidence(
+            overdue, now_utc=NOW, expected_scope="local_research_opra_nondisplay_no_redistrib"
+        )
     revoked = _write_evidence(tmp_path / "revoked.txt", revocation="status=revoked")
     with pytest.raises(RightsDenied, match="revoked"):
-        parse_rights_evidence(revoked, now_utc=NOW)
+        parse_rights_evidence(
+            revoked, now_utc=NOW, expected_scope="local_research_opra_nondisplay_no_redistrib"
+        )
     unknown = _write_evidence(tmp_path / "unknown.txt", retention="quotes only", expires_utc="2027-01-01T00:00:00Z")
-    evidence = parse_rights_evidence(unknown, now_utc=NOW)
+    evidence = parse_rights_evidence(
+        unknown, now_utc=NOW, expected_scope="local_research_opra_nondisplay_no_redistrib"
+    )
     with pytest.raises(RightsDenied, match="unknown retention"):
         parse_retention_window(evidence.retention, expires_until_revoked=False)
     fence = _unlocked_fence(tmp_path, unknown)
     with pytest.raises(RightsDenied):
-        fence.allow_read(Provenance.REAL, session_date="2026-12-15")
+        fence.allow_read(
+            Provenance.REAL,
+            session_date="2026-12-15",
+            dataset="underlying_quotes",
+            product="Nasdaq Basic Non-Display",
+            feed="OpenAPI REST",
+        )
 
 
 def test_expired_session_retention_denies_real_read(tmp_path: Path) -> None:
-    evidence = _write_evidence(tmp_path / "g1.txt", retention="max_days=0")
+    evidence = _write_evidence(tmp_path / "g1.txt", retention="kinds=quotes;max_days=0")
     fence = _unlocked_fence(tmp_path, evidence)
     with pytest.raises(RightsDenied, match="retention"):
-        fence.allow_read(Provenance.REAL, session_date="2026-12-14")
+        fence.allow_read(
+            Provenance.REAL,
+            session_date="2026-12-14",
+            dataset="underlying_quotes",
+            product="Nasdaq Basic Non-Display",
+            feed="OpenAPI REST",
+        )
 
 
 def test_synthetic_paths_independent_of_g1(tmp_path: Path) -> None:
@@ -275,7 +305,7 @@ def test_schema_v1_remains_replayable_and_v2_round_trips(tmp_path: Path) -> None
         delta="0.50",
     )
     seal = content_seal(seal_material(unsigned))
-    fence.catalog.register(seal)
+    fence.catalog.register(seal, persist=False)
     v2 = unsigned.model_copy(update={"trust_token": seal})
     publisher.publish([v2])
     loaded = load_committed(tmp_path / "data", fence=fence)

@@ -110,10 +110,15 @@ class R2DuckDBAnalytics:
         for row in rows:
             record = _row_to_record(dataset, row)
             token = row.get("trust_token")
+            from optionsbeta.storage.rights import feed_for_record
+
             self._fence.allow_read(
                 Provenance(str(row["provenance"])),
                 trust_token=None if token is None else str(token),
                 payload=seal_material(record),
+                session_date=record.session_date,
+                dataset=dataset,
+                feed=feed_for_record(record),
             )
         return len(rows)
 
@@ -191,10 +196,15 @@ def load_r2_committed(
         table = parquet.read()
         for row in table.to_pylist():
             record = _row_to_record(entry.dataset, row)
+            from optionsbeta.storage.rights import feed_for_record
+
             fence.allow_read(
                 record.provenance,
                 trust_token=record.trust_token,
                 payload=seal_material(record),
+                session_date=record.session_date,
+                dataset=entry.dataset,
+                feed=feed_for_record(record),
             )
             out.append(
                 ReplayObservation(

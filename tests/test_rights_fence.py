@@ -36,6 +36,16 @@ def test_content_bound_seal_and_fresh_process_restart(tmp_path: Path) -> None:
         trust_token=record.trust_token,
         payload=payload,
     )
+    from optionsbeta.storage.budgets import StorageBudgets
+    from optionsbeta.storage.factory import release_catalog
+    from optionsbeta.storage.parquet_writer import LocalParquetPublisher
+
+    publisher = LocalParquetPublisher(
+        tmp_path / "data", fence=fence, budgets=StorageBudgets(free_space_reserve_bytes=1)
+    )
+    publisher.publish([record])
+    publisher.close()
+    release_catalog(catalog_path)
 
     # Fresh process: new fence loads durable catalog.
     fence2 = make_fence(catalog_path)

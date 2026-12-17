@@ -15,7 +15,7 @@ from optionsbeta.storage.records import (
     StoredOptionQuote,
     StoredUnderlyingQuote,
 )
-from optionsbeta.storage.rights import Provenance, RightsFence
+from optionsbeta.storage.rights import Provenance, RightsFence, Sink, feed_for_record
 from optionsbeta.storage.seal_material import seal_material
 
 
@@ -81,6 +81,17 @@ class DuckDBAnalytics:
                     trust_token=None if token is None else str(token),
                     payload=seal_material(record),
                     session_date=record.session_date,
+                    dataset=dataset,
+                    feed=feed_for_record(record),
+                )
+                self._fence.allow_persist(
+                    provenance,
+                    Sink.DERIVED,
+                    trust_token=None if token is None else str(token),
+                    payload=seal_material(record),
+                    session_date=record.session_date,
+                    dataset=dataset,
+                    feed=feed_for_record(record),
                 )
         return total
 

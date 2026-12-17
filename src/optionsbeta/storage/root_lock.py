@@ -109,6 +109,13 @@ def release_root_ownership(lock: RootLock) -> None:
         _LIVE_LOCKS.pop(key, None)
 
 
+def owner_holds(root: Path) -> bool:
+    key = storage_root_key(root)
+    with _REGISTRY_LOCK:
+        live = _LIVE_LOCKS.get(key)
+        return live is not None and live.held
+
+
 def recover_dead_holder(root: Path) -> RootLock:
     """Explicit recovery after a dead holder. Verifies this process can take the lock.
 

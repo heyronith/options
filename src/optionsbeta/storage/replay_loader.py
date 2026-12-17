@@ -124,12 +124,16 @@ def load_committed(
         builder = builders[dataset]
         for row in _load_rows(path):
             record = builder(row)
+            from optionsbeta.storage.rights import feed_for_record
+
             fence.allow_persist(
                 record.provenance,
                 Sink.DERIVED,
                 trust_token=record.trust_token,
                 payload=seal_material(record),
                 session_date=record.session_date,
+                dataset=record.dataset,
+                feed=feed_for_record(record),
             )
             if isinstance(record, StoredCandle):
                 if record.availability_ns < record.end_ns:

@@ -3,14 +3,17 @@
 A collection session still requires later activation gates. This module
 records replay inputs: arrivals, frames, membership, missingness, and gaps.
 Successful quote rows alone are insufficient for exact replay.
+
+Fixture ingest drives the same ProductionCapture path used later for gated
+sessions. Collection remains disabled.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from optionsbeta.storage.capture import ProductionCapture
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
 from optionsbeta.storage.records import (
     StoredDecisionFrame,
@@ -60,6 +63,7 @@ class CollectionCapture:
     gaps: list[str] = field(default_factory=list)
     unsupported_replay: list[str] = field(default_factory=list)
     committed_rows: int = 0
+    frame_refs: list[tuple[int, int, str]] = field(default_factory=list)
 
 
 def _reject_future_stamp(*, source_ns: int, receipt_ns: int, now_ns: int | None) -> None:
@@ -98,6 +102,8 @@ class FixtureCollector:
 
     REAL rows still pass the rights fence. This class never authenticates
     to Webull and never invents missing quotes, IV, Greeks, or as-of stamps.
+    Ingest uses ProductionCapture: bounded AnalyticsTap enqueue, then worker
+    publish under exclusive ownership.
     """
 
     def __init__(
@@ -106,12 +112,32 @@ class FixtureCollector:
         *,
         collection_enabled: bool = False,
         session_max_seconds: int = 0,
+        capture: ProductionCapture | None = None,
     ) -> None:
         self._publisher = publisher
         self._enabled = collection_enabled
         self._session_max_seconds = session_max_seconds
         self.capture = CollectionCapture()
         self._last_by_instrument: dict[str, StoredUnderlyingQuote | StoredOptionQuote] = {}
+        self._production = capture or ProductionCapture(
+            fence=publisher._fence,
+            publisher=publisher,
+            collection_enabled=collection_enabled,
+            budgets=publisher.budgets,
+        )
+
+    @classmethod
+    def from_production(
+        cls,
+        capture: ProductionCapture,
+        *,
+        collection_enabled: bool = False,
+    ) -> "FixtureCollector":
+        return cls(
+            capture.publisher,
+            collection_enabled=collection_enabled,
+            capture=capture,
+        )
 
     def ingest(
         self,
@@ -174,25 +200,26 @@ class FixtureCollector:
                     self.capture.gaps.append(record.gap_id or f"missing:{','.join(missing)}")
                 if record.gap_id:
                     self.capture.gaps.append(record.gap_id)
-        partitions: dict[tuple[str, str, str, int, str], list[StoredRecord]] = defaultdict(list)
+        dropped = 0
         for record in records:
-            partitions[
-                (
-                    record.dataset,
-                    record.session_date,
-                    record.run_id,
-                    record.schema_version,
-                    record.producer_version,
-                )
-            ].append(record)
-        for group in partitions.values():
-            self._publisher.publish(group)
-        self.capture.committed_rows += len(records)
+            outcome = self._production.enqueue_fixture(record)
+            if outcome == "dropped_gap":
+                dropped += 1
+                self.capture.gaps.append(f"dropped:{record.symbol}:{record.sequence}")
+        self._production.drain_wait()
+        self.capture.committed_rows += len(records) - dropped
+        for ref in self._production.stats.frame_refs:
+            item = (ref.frame_sequence, ref.arrival_sequence, ref.instrument_id)
+            if item not in self.capture.frame_refs:
+                self.capture.frame_refs.append(item)
         if not self.capture.arrivals and not any(
             isinstance(item, StoredDecisionFrame) for item in records
         ):
             self.capture.unsupported_replay.append("quote rows without arrival/frame capture")
         return self.capture
+
+    def close(self) -> None:
+        self._production.close()
 
 
 def report_unsupported_replay(capture: CollectionCapture) -> tuple[str, ...]:

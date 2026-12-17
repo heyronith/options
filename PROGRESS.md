@@ -1,5 +1,59 @@
 # Project progress
 
+## December 16, 2026 — PR #19/#20 HOLD corrections submitted for re-review
+
+**Owner instruction:** independent engineering HOLD reviews are posted on PRs #19 and #20. Address all documented blockers in parallel. Implement actual production components, not disconnected helpers. Demonstrate cumulative integration from market observations through forecasting, pricing, opportunity scoring, causal fills and replay. Add regression tests reproducing each identified defect before correcting it. Do not reopen accepted Kronos, Chronos-2 or CRR algorithms. Avoid unnecessary scope expansion. Submit corrected exact heads for independent review. Phase 7 remains gated on Phase 6 engineering ACCEPT and ownership integration. Preserve all existing safety constraints and the December 17 engineering target.
+
+HOLD reviews:
+
+- PR #19 independent HOLD on exact head `f62df26ca42a4f5ee6cc34e6f8f7a79b11425719`
+- PR #20 independent HOLD on exact head `b4301453ab15ca9446bf5d1b47f2c958e58ac438`
+
+### Workstream A HOLD corrections
+
+Regression tests in `tests/test_hold_pr19.py` were written first and failed on the HOLD head. Production corrections:
+
+- Typed G1 clauses: allowlisted products/feeds/source/sinks, exact `fail_closed`, typed `derived_use` and `revocation`, mandatory expected scope
+- Retention independent of evidence `until_revoked`; unknown/negative/contradictory windows deny
+- REAL sinks limited to parquet/manifest/read/derived/spill/staging; LOG/SQLITE/TEMP deny REAL
+- Per-record dataset/product/feed binding; OPRA-only evidence cannot persist equity underlyings
+- Readers, identity rebuild, DuckDB aggregates, and replay authorize before exposure; DuckDB requires DERIVED
+- `cleanup_expired_real` deletes expired REAL partitions and rewrites the manifest
+- Catalog persist/flush requires live root ownership; factory catalog identity includes root lifetime and reload
+- `close`/`publish` serialize under `hold_writer`; constructor failure releases the lock
+- `ProductionCapture` is the fixture-driven AnalyticsTap path with bounded drop/gap logging; `FixtureCollector` drives that same path; collection remains disabled
+
+G1 remains unrecorded. Collection, real persistence, R2, orders, and live stay off.
+
+### Phase 6 HOLD corrections
+
+Regression tests in `tests/test_hold_pr20.py` were written first and failed on the HOLD head. Production corrections:
+
+- `score_bound_research` binds Phase 4/5 request, forecast batch, pricing batch, observed IV, clock, and book identity; fixture fees cannot enter `research_mode="real"`
+- Remaining daily-loss budget constrains `research_quantity`
+- Causal fills: no future `available_ns`, same clock domain, observational age, stream lag, side-specific liquidity, residual/idempotent intents, no fill after `valid_until`
+- Entry expires at `valid_until`; exits validate book identity/freshness; session exits use headroom
+- Exact replay uses recorded `arrival_refs` and reconstructs books; `run_research_cycle` scores/fills/replays the production path
+- `ResearchOutcomeJournal` durably records unresolved outcomes under writer ownership
+- Walk-forward uses frozen eval config, time-overlap purge, fixture cost-aware metrics, and treats one session as insufficient
+
+Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started.
+
+Author validation after HOLD correction:
+
+```text
+uv lock --check --python 3.12.13
+# Workstream A branch: 327 passed, 11 skipped
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Combined A+6 working tree before split: 355 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# Combined A+6 working tree: 364 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — PR #18 merged; Workstream A and Phase 6 engineering submitted
 
 **Owner instruction:** merge independently accepted PR #18 at exact head `9c4d56897dc384f2e518ec1e5cfc550126511c67`; close superseded PRs #14–#17 unmerged; adopt `research_paper_v1` as the initial unpromoted paper-trading policy; implement Workstream A and Phase 6 in parallel; Phase 7 only after Phase 6 engineering ACCEPT and ownership integration; Phase 8 only after Phase 7 engineering ACCEPT. Remaining engineering phases are authorized subject to independent acceptance. Preserve independent review, risk limits, resource constraints, and activation gates. December 17 remains the architecture target. No real orders, unauthorized expenditure, or real-data persistence before activation gates. Submit each completed engineering workstream for independent review.
@@ -61,7 +115,8 @@ Observed so far:
 uv lock --check --python 3.12.13
 # lock valid
 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 329 passed, 11 skipped (9 weighted + 2 live R2)
+# Workstream A: 314 passed, 11 skipped
+# Phase 6 working tree: 329 passed, 11 skipped (9 weighted + 2 live R2)
 uv run --locked python scripts/scan.py
 # index and reachable history scan passed
 defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off
@@ -69,7 +124,7 @@ defaults: offline/mock; forecasting/pricing/strategy/storage/collection/R2/order
 
 ```text
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
-# 338 passed, 2 skipped (live R2)
+# Combined A+6 working tree weighted: 338 passed, 2 skipped (live R2)
 ```
 
 ## December 16, 2026 — consolidated remaining-architecture plan revision submitted
