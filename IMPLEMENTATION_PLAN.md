@@ -92,6 +92,8 @@ Independent architectural ACCEPT of the Phase 7 plan: [PR #16 comment 7791191382
 
 Independent HOLD of the prior Phase 8 plan: [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930). The revised plan is [PHASE8_PLAN.md](PHASE8_PLAN.md). Engineering ACCEPT is fixture end-to-end. Real-quote activation is a later per-session gate. Phase 9 remains a subsequent evidence review.
 
+A 2026-12-16 owner instruction requests a dashboard plan amendment in [PHASE8_DASHBOARD_PLAN.md](PHASE8_DASHBOARD_PLAN.md). That amendment is submitted for independent review. Dashboard implementation waits for amendment ACCEPT, Phase 7 engineering ACCEPT, and later owner authorization.
+
 ## Consolidated plan review
 
 PRs #14–#17 duplicated overlapping documentation and must not be merged independently. The remaining-architecture documentation head is the single review vehicle. Merge requires independent ACCEPT and explicit owner authorization. See [docs/REMAINING_ARCHITECTURE_SEQUENCE.md](docs/REMAINING_ARCHITECTURE_SEQUENCE.md).
