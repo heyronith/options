@@ -18,6 +18,10 @@ def entry_intent(
         raise ValueError("entry intent requires a research candidate")
     if decision.buy_limit is None or decision.quantity < 1 or decision.instrument_id is None:
         raise ValueError("candidate is missing limit, quantity, or identity")
+    if decision.valid_until_ns is None:
+        raise ValueError("candidate valid_until is required")
+    if submit_ns >= decision.valid_until_ns:
+        raise ValueError("entry intent expired at valid_until")
     return LimitIntent(
         intent_id=intent_id,
         side=Side.BUY,
@@ -26,6 +30,8 @@ def entry_intent(
         limit_price=decision.buy_limit,
         submit_ns=submit_ns,
         latency_ns=latency_ns,
-        timeout_ns=timeout_ns,
+        timeout_ns=min(timeout_ns, decision.valid_until_ns),
         decision_end_ns=decision_end_ns,
+        clock_domain_id=decision.clock_domain_id,
+        valid_until_ns=decision.valid_until_ns,
     )

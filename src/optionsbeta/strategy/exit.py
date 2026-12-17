@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS
 from optionsbeta.strategy.types import ExitReason, LimitIntent, ResearchBook, Side, UnresolvedExit
 
 NS_PER_S = 1_000_000_000
@@ -26,13 +27,20 @@ def independent_exit_reasons(
     risk_breached: bool,
     emergency: bool,
     max_hold_seconds: int = 900,
+    latency_ns: int = 0,
+    timeout_ns_span: int = 0,
 ) -> tuple[ExitReason, ...]:
     """Time, session, risk, and emergency exits do not depend on model inference."""
     reasons: list[ExitReason] = []
     held_s = max(0, (now_ns - entry_ns) // NS_PER_S)
     if held_s >= min(horizon_seconds, max_hold_seconds):
         reasons.append(ExitReason.TIME_LIMIT)
-    if now_ns >= session_decision_end_ns:
+    last_submit = last_eligible_exit_submit_ns(
+        session_or_contract_end_ns=session_decision_end_ns,
+        latency_ns=latency_ns,
+        timeout_ns_span=timeout_ns_span,
+    )
+    if now_ns >= last_submit:
         reasons.append(ExitReason.SESSION_CLOSE)
     if risk_breached:
         reasons.append(ExitReason.RISK_LIMIT)
@@ -52,6 +60,18 @@ def forecast_exit_reasons(
     return ()
 
 
+def _book_fresh(book: ResearchBook, *, now_ns: int) -> bool:
+    if book.available_ns > now_ns:
+        return False
+    if book.source_ns > now_ns + CLOCK_LEAD_NS:
+        return False
+    if book.request_ns is not None:
+        age = now_ns - book.request_ns
+    else:
+        age = now_ns - book.receipt_ns
+    return 0 <= age <= FRESH_NS
+
+
 def exit_intent(
     *,
     intent_id: str,
@@ -68,6 +88,17 @@ def exit_intent(
             instrument_id=instrument_id,
             reason="no contemporaneous bid; liquidation not invented",
         )
+    if book.instrument_id != instrument_id:
+        raise ValueError("exit book identity mismatch")
+    if not _book_fresh(book, now_ns=submit_ns):
+        raise ValueError("exit book is stale or future")
+    last_submit = last_eligible_exit_submit_ns(
+        session_or_contract_end_ns=decision_end_ns,
+        latency_ns=latency_ns,
+        timeout_ns_span=max(0, timeout_ns - submit_ns),
+    )
+    if submit_ns > last_submit:
+        raise ValueError("exit submit is after headroom deadline")
     return LimitIntent(
         intent_id=intent_id,
         side=Side.SELL,
@@ -78,6 +109,8 @@ def exit_intent(
         latency_ns=latency_ns,
         timeout_ns=timeout_ns,
         decision_end_ns=decision_end_ns,
+        clock_domain_id=book.clock_domain_id,
+        valid_until_ns=min(timeout_ns, decision_end_ns),
     )
 
 

@@ -12,6 +12,7 @@ from optionsbeta.strategy.costs import (
     require_cost_version,
     require_reserve_capacity,
 )
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS
 from optionsbeta.strategy.score import research_tie_break_key
 from optionsbeta.strategy.types import (
     ComparisonMarks,
@@ -29,19 +30,34 @@ MAX_HOLD_SECONDS = 900
 VALID_UNTIL_MS = 2000
 FRESHNESS_MS = 2000
 SKEW_MS = 1000
+STANDARD_MULTIPLIER = 100
 
 
 def _abstain(*reasons: str) -> ResearchDecision:
     return ResearchDecision(kind=DecisionKind.ABSTAIN, reasons=reasons)
 
 
+def observational_fresh_at_cutoff(book: ResearchBook, *, cutoff_ns: int) -> bool:
+    if book.available_ns > cutoff_ns:
+        return False
+    if book.source_ns > cutoff_ns + CLOCK_LEAD_NS:
+        return False
+    if book.request_ns is not None:
+        age = cutoff_ns - book.request_ns
+    else:
+        age = cutoff_ns - book.receipt_ns
+    return 0 <= age <= FRESH_NS
+
+
 def _gate_reasons(
     *,
+    cutoff_ns: int,
     contract: ResearchContract,
     book: ResearchBook,
     gates: ResearchGates,
     marks: ComparisonMarks,
     horizon_seconds: int,
+    fees: VerifiedFeeSchedule,
 ) -> list[str]:
     reasons: list[str] = []
     if not gates.forecast_batch_complete or not gates.forecast_unexpired:
@@ -54,10 +70,14 @@ def _gate_reasons(
         reasons.append("dated AAPL monthly contract/session/terms invalid")
     if contract.underlying != "AAPL":
         reasons.append("reviewed scope is dated AAPL monthly")
-    if not book.observational_fresh:
+    if contract.right not in {"CALL", "PUT"}:
+        reasons.append("standard long call/put right required")
+    if contract.multiplier != STANDARD_MULTIPLIER:
+        reasons.append("standard 100 multiplier required")
+    if book.available_ns > cutoff_ns:
+        reasons.append("book availability is after the decision cutoff")
+    if not observational_fresh_at_cutoff(book, cutoff_ns=cutoff_ns):
         reasons.append("observational freshness exceeds 2 s")
-    if not book.observational_skew_ok:
-        reasons.append("observational skew exceeds 1 s")
     if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
         reasons.append("two-sided contemporaneous book and sizes required")
     if not gates.observed_iv_present:
@@ -68,6 +88,8 @@ def _gate_reasons(
         require_cost_version(gates.cost_assumption_version)
     except CostRejected:
         reasons.append("verified fee schedule and cost-assumption version required")
+    if gates.cost_assumption_version != fees.version:
+        reasons.append("fee version must match the frozen cost-assumption version")
     if gates.settled_cash <= 0:
         reasons.append("known simulated settled cash required")
     if gates.open_positions >= 1:
@@ -82,6 +104,12 @@ def _gate_reasons(
     return reasons
 
 
+def remaining_daily_budget(gates: ResearchGates) -> Decimal:
+    daily_cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
+    remaining = daily_cap - gates.daily_loss
+    return remaining if remaining > 0 else Decimal("0")
+
+
 def research_quantity(
     *,
     ask: Decimal,
@@ -89,8 +117,8 @@ def research_quantity(
     fees: VerifiedFeeSchedule,
     gates: ResearchGates,
 ) -> tuple[int, Decimal]:
-    cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
-    budget = min(gates.settled_cash, cap)
+    trade_cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
+    budget = min(gates.settled_cash, trade_cap, remaining_daily_budget(gates))
     unit = all_in_entry_reserve(ask=ask, quantity=1, multiplier=multiplier, fees=fees)
     if unit <= 0 or unit > budget:
         return 0, unit
@@ -103,6 +131,8 @@ def research_quantity(
         settled_cash=gates.settled_cash,
         equity=gates.starting_equity,
     )
+    if reserve > remaining_daily_budget(gates):
+        return 0, reserve
     return qty, reserve
 
 
@@ -123,17 +153,28 @@ def evaluate_research_paper_v1(
     for marks in marks_by_horizon:
         horizon = marks.horizon_seconds
         reasons = _gate_reasons(
-            contract=contract, book=book, gates=gates, marks=marks, horizon_seconds=horizon
+            cutoff_ns=cutoff_ns,
+            contract=contract,
+            book=book,
+            gates=gates,
+            marks=marks,
+            horizon_seconds=horizon,
+            fees=fees,
         )
         target_end = cutoff_ns + horizon * 1_000_000_000
+        if marks.target_timestamp_ns is not None and marks.target_timestamp_ns != target_end:
+            # Elapsed cutoff-to-target may differ from nominal horizon; reject only if
+            # the recorded target is not after the cutoff.
+            if marks.target_timestamp_ns <= cutoff_ns:
+                reasons.append("target timestamp is not after the decision cutoff")
         session_end = min(contract.decision_end_ns, contract.session_decision_end_ns)
         if target_end > session_end or horizon > MAX_HOLD_SECONDS:
             reasons.append("horizon extends past session close or max hold")
         if reasons:
-            rejection_log.extend(reasons)
+            rejection_log.extend(f"{marks.instrument_id}:{horizon}:{item}" for item in reasons)
             continue
         if disagreement_exceeds_spread(marks, book):
-            rejection_log.append("disagreement exceeds contemporaneous spread")
+            rejection_log.append(f"{marks.instrument_id}:{horizon}:disagreement exceeds contemporaneous spread")
             continue
         try:
             qty, reserve = research_quantity(
@@ -143,13 +184,15 @@ def evaluate_research_paper_v1(
                 quantity=max(qty, 1), multiplier=contract.multiplier
             )
         except CostRejected as exc:
-            rejection_log.append(str(exc))
+            rejection_log.append(f"{marks.instrument_id}:{horizon}:{exc}")
             continue
         if qty < 1:
-            rejection_log.append("all-in reserve cannot fund one contract")
+            rejection_log.append(f"{marks.instrument_id}:{horizon}:all-in reserve cannot fund one contract")
             continue
         if not both_clear_ask_plus_fees(marks, ask=book.ask, fee_per_share=fee_per_share):
-            rejection_log.append("both Chronos and CRR marks must clear ask plus verified fees")
+            rejection_log.append(
+                f"{marks.instrument_id}:{horizon}:both Chronos and CRR marks must clear ask plus verified fees"
+            )
             continue
         valid_until = min(cutoff_ns + VALID_UNTIL_MS * 1_000_000, session_end)
         decision = ResearchDecision(
@@ -161,12 +204,16 @@ def evaluate_research_paper_v1(
             quantity=qty,
             all_in_reserve=reserve,
             reasons=("frozen research candidate",),
+            candidate_log=tuple(rejection_log),
+            clock_domain_id=book.clock_domain_id,
         )
         eligible.append((research_tie_break_key(marks, book), decision))
     if not eligible:
         return ResearchDecision(
             kind=DecisionKind.NO_TRADE if rejection_log else DecisionKind.ABSTAIN,
             reasons=tuple(dict.fromkeys(rejection_log)) or ("no eligible candidate",),
+            candidate_log=tuple(rejection_log),
+            clock_domain_id=book.clock_domain_id,
         )
     eligible.sort(key=lambda item: item[0])
     return eligible[0][1]

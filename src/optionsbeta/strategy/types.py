@@ -114,6 +114,17 @@ class ComparisonMarks(ImmutableModel):
     direct_chronos_observed_mid: DecimalValue
     structural_crr_median_mark: DecimalValue
     averaged: bool = False
+    forecast_ids: tuple[str, ...] = ()
+    pricing_batch_id: str = ""
+    target_timestamp_ns: TimestampNs | None = None
+    request_id: str = ""
+    request_digest: str = ""
+    run_id: str = ""
+    clock_domain: str = ""
+    observed_iv: DecimalValue | None = None
+    baseline_no_change: DecimalValue | None = None
+    baseline_drift: DecimalValue | None = None
+    current_iv_mark: DecimalValue | None = None
 
 
 class ResearchDecision(ImmutableModel):
@@ -127,8 +138,10 @@ class ResearchDecision(ImmutableModel):
     ranking_score: None = None
     probability_of_profit: None = None
     reasons: tuple[str, ...] = ()
+    candidate_log: tuple[str, ...] = ()
     policy_id: str = "research_paper_v1"
     fill_model: str = "conservative_limit_v1"
+    clock_domain_id: str = "synth-domain"
 
 
 class LimitIntent(ImmutableModel):
@@ -143,6 +156,8 @@ class LimitIntent(ImmutableModel):
     decision_end_ns: TimestampNs
     cancelled: bool = False
     eligible: bool = True
+    clock_domain_id: str = Field(default="synth-domain", min_length=1)
+    valid_until_ns: TimestampNs | None = None
 
     @property
     def arrival_ns(self) -> int:
@@ -162,4 +177,4 @@ class UnresolvedExit(ImmutableModel):
     instrument_id: str = Field(min_length=1)
     reason: str = Field(min_length=1)
     halt_new_entries: bool = True
-    persisted: bool = True
+    persisted: bool = False

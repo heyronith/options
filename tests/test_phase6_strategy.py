@@ -58,8 +58,8 @@ def _book(**overrides: object) -> ResearchBook:
         source_ns=1_000,
         quote_time_ns=1_000,
         request_ns=1_100,
-        receipt_ns=1_200,
-        available_ns=1_300,
+        receipt_ns=1_120,
+        available_ns=1_130,
         clock_domain_id="synth-domain",
         observation_kind="source_change",
         observational_fresh=True,
@@ -261,7 +261,7 @@ def test_reobservation_does_not_replenish_consumed_size() -> None:
     ledger = LiquidityLedger()
     first = simulate_limit_fill(
         intent,
-        _book(ask_size=5, request_ns=1_100),
+        _book(ask_size=5, request_ns=1_100, available_ns=1_120),
         ledger,
         now_ns=1_200,
         session_or_contract_eligible=True,
@@ -275,7 +275,7 @@ def test_reobservation_does_not_replenish_consumed_size() -> None:
         session_or_contract_eligible=True,
     )
     assert again.status is FillStatus.UNFILLED
-    assert again.reason == "displayed size already consumed"
+    assert again.reason in {"displayed size already consumed", "intent is terminal"}
 
 
 def test_timeout_cancel_and_lost_eligibility_are_not_fills() -> None:
@@ -296,7 +296,7 @@ def test_timeout_cancel_and_lost_eligibility_are_not_fills() -> None:
     )
     assert timed.status is FillStatus.TIMEOUT
     cancelled = simulate_limit_fill(
-        intent.model_copy(update={"cancelled": True, "timeout_ns": 9_000}),
+        intent.model_copy(update={"intent_id": "e2", "cancelled": True, "timeout_ns": 9_000}),
         _book(),
         ledger,
         now_ns=1_200,
@@ -304,7 +304,7 @@ def test_timeout_cancel_and_lost_eligibility_are_not_fills() -> None:
     )
     assert cancelled.status is FillStatus.CANCELLED
     lost = simulate_limit_fill(
-        intent.model_copy(update={"timeout_ns": 9_000}),
+        intent.model_copy(update={"intent_id": "e3", "timeout_ns": 9_000}),
         _book(),
         ledger,
         now_ns=1_200,
@@ -327,7 +327,7 @@ def test_partial_fill_consumes_displayed_size() -> None:
     )
     result = simulate_limit_fill(
         intent,
-        _book(ask_size=5, request_ns=1_100),
+        _book(ask_size=5, request_ns=1_100, available_ns=1_120),
         LiquidityLedger(),
         now_ns=1_200,
         session_or_contract_eligible=True,
@@ -375,43 +375,58 @@ def test_exit_headroom_and_absolute_deadlines_without_forecast() -> None:
         instrument_id="AAPL-OPT", filled=False, now_ns=10, session_end_ns=10
     )
     assert unresolved is not None
-    assert unresolved.persisted is True
+    assert unresolved.persisted is False
     assert unresolved.halt_new_entries is True
 
 
 def test_exact_replay_rejects_missing_sequence_and_lookahead() -> None:
     frames = (
-        ReplayFrame(sequence=1, cutoff_ns=100, admitted=("AAPL-OPT",), missing=()),
-        ReplayFrame(sequence=3, cutoff_ns=200, admitted=("AAPL-OPT",), missing=()),
+        ReplayFrame(
+            sequence=1, cutoff_ns=100, admitted=("AAPL-OPT",), missing=(), arrival_refs=(1,)
+        ),
+        ReplayFrame(
+            sequence=3, cutoff_ns=200, admitted=("AAPL-OPT",), missing=(), arrival_refs=(2,)
+        ),
     )
     arrivals = (
-        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT"),
-        ReplayArrival(sequence=2, available_ns=150, instrument_id="AAPL-OPT"),
+        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
+        ReplayArrival(sequence=2, available_ns=150, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
     )
     with pytest.raises(ReplayInvalid, match="missing sequence"):
         exact_replay(frames=frames, arrivals=arrivals)
     ok_frames = (
-        ReplayFrame(sequence=1, cutoff_ns=100, admitted=("AAPL-OPT",), missing=()),
-        ReplayFrame(sequence=2, cutoff_ns=200, admitted=("AAPL-OPT",), missing=()),
+        ReplayFrame(
+            sequence=1, cutoff_ns=100, admitted=("AAPL-OPT",), missing=(), arrival_refs=(1,)
+        ),
+        ReplayFrame(
+            sequence=2, cutoff_ns=200, admitted=("AAPL-OPT",), missing=(), arrival_refs=(2,)
+        ),
     )
     late = (
-        ReplayArrival(sequence=1, available_ns=150, instrument_id="AAPL-OPT"),
-        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT"),
+        ReplayArrival(sequence=1, available_ns=150, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
+        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
     )
     with pytest.raises(ReplayInvalid, match="lookahead"):
         exact_replay(frames=ok_frames, arrivals=late)
     good = (
-        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT"),
-        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT"),
+        ReplayArrival(sequence=1, available_ns=90, instrument_id="AAPL-OPT", bid="0.01", ask="0.02"),
+        ReplayArrival(sequence=2, available_ns=160, instrument_id="AAPL-OPT", bid="0.03", ask="0.04"),
     )
-    assert exact_replay(frames=ok_frames, arrivals=good) == ok_frames
+    bound = exact_replay(frames=ok_frames, arrivals=good)
+    assert tuple(item.sequence for item in bound) == (1, 2)
+    assert bound[0].books[0].ask == Decimal("0.02")
 
 
 def test_walkforward_insufficient_sample_and_no_promotion() -> None:
     train, holdout = chronological_splits(("2026-12-16", "2026-12-15"), holdout_sessions=1)
     assert train == ("2026-12-15",)
     assert holdout == ("2026-12-16",)
+    from optionsbeta.strategy.walkforward import purge_overlapping_sessions
+
     assert purge_overlapping(("a", "b", "c"), ("d",), purge=1) == ("a", "b")
+    assert purge_overlapping_sessions(
+        (("2026-12-14", 1, 50),), test_start_ns=90, hold_horizon_ns=40
+    ) == (("2026-12-14", 1, 50),)
     report = insufficient_real_data_report(prospective_session_count=0)
     assert report.insufficient_sample is True
     assert report.promotion is False

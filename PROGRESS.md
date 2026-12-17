@@ -37,7 +37,7 @@ Regression tests in `tests/test_hold_pr20.py` were written first and failed on t
 - `ResearchOutcomeJournal` durably records unresolved outcomes under writer ownership
 - Walk-forward uses frozen eval config, time-overlap purge, fixture cost-aware metrics, and treats one session as insufficient
 
-Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started.
+Kronos, Chronos-2, and CRR algorithms were not reopened. Phase 7 is not started. Phase 6 is restacked on Workstream A HOLD head `e773b3ab4ea9b5c778b9ad20e7e590341bd6997d`.
 
 Author validation after HOLD correction:
 
