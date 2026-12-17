@@ -221,10 +221,13 @@ class ProductionCapture:
         self.stats.denied += 1
         return result.value
 
-    def drain_wait(self, *, timeout_s: float = 2.0) -> None:
+    def drain_wait(self, *, timeout_s: float | None = None) -> None:
+        if timeout_s is None:
+            timeout_s = max(2.0, self._budgets.shutdown_drain_timeout_ms / 1000.0)
         self._tap.start_worker()
         self._persist_pending_gaps()
         deadline = time.monotonic() + timeout_s
+        pending = 0
         while time.monotonic() < deadline:
             with self._tap._lock:
                 pending = len(self._tap._queue)
@@ -238,7 +241,11 @@ class ProductionCapture:
             if pending == 0 and self.stats.published >= self.stats.accepted:
                 return
             time.sleep(0.01)
-        raise TimeoutError("production capture drain timed out")
+        raise TimeoutError(
+            "production capture drain timed out"
+            f" (accepted={self.stats.accepted}, published={self.stats.published}, pending={pending},"
+            f" worker_failed={self._tap.stats.worker_failed}, timeout_s={timeout_s})"
+        )
 
     def publish_measure(self, coverage, *, runtime) -> None:
         before = self._tap.stats.accepted

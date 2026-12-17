@@ -168,8 +168,21 @@ class CommandQueue:
                         )
             if getattr(owner, "command_fault", None) == "after_effect":
                 raise CommandFault("fault after command effect before receipt")
-        except CommandFault:
-            raise
+        except CommandFault as exc:
+            effect = owner.load_command_effect(command_id)
+            prebind = owner.load_command_prebind(command_id)
+            if effect is not None:
+                owner.halt_new_entries("command receipt incomplete after proven effect")
+                raise
+            if prebind is not None or mutated:
+                owner.halt_new_entries("command mutation is unproven")
+                result = CommandResult(
+                    command_id,
+                    "indeterminate",
+                    f"command effect is indeterminate; no reapplication: {exc}",
+                )
+            else:
+                raise
         except (CommandRejected, SessionConfigError, ValueError, RuntimeError) as exc:
             if mutated:
                 owner.halt_new_entries("command durability failed after mutation")

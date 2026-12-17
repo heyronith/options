@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 from uuid import UUID
@@ -17,6 +18,7 @@ from optionsbeta.core.schemas import EventEnvelope, EventType, OptionQuote
 from optionsbeta.market_data.runtime import Status
 from optionsbeta.storage.analytics_tap import AnalyticsTap, TapResult
 from optionsbeta.storage.budgets import DurableCommitPressure, StorageBudgets
+from optionsbeta.storage.capture import ProductionCapture
 from optionsbeta.storage.factory import make_fence
 from optionsbeta.storage.fixtures import make_trusted_underlying
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
@@ -710,6 +712,40 @@ def test_storage_loss_keeps_live_pair_and_invalidates(tmp_path: Path) -> None:
     assert report.views[0].frame_kind is FrameKind.PAIRED
 
 
+def test_production_capture_drain_uses_shutdown_budget_for_slow_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from optionsbeta.storage import capture as capture_mod
+
+    fence = make_fence(tmp_path / "catalog.json")
+    publisher = LocalParquetPublisher(
+        tmp_path / "data",
+        fence=fence,
+        budgets=StorageBudgets(free_space_reserve_bytes=1),
+    )
+    capture = ProductionCapture(
+        fence=fence,
+        publisher=publisher,
+        collection_enabled=False,
+        budgets=StorageBudgets(free_space_reserve_bytes=1),
+    )
+    original = capture_mod.seal_and_publish_partitioned
+
+    def slow_publish(batch, **kwargs):
+        time.sleep(2.2)
+        return original(batch, **kwargs)
+
+    monkeypatch.setattr(capture_mod, "seal_and_publish_partitioned", slow_publish)
+    capture.enqueue_fixture(make_trusted_underlying(fence, sequence=1, available_ns=1000))
+    started = time.monotonic()
+    capture.drain_wait()
+    elapsed = time.monotonic() - started
+    assert elapsed >= 2.2
+    assert capture.stats.published >= capture.stats.accepted
+    capture.close()
+    publisher.close()
+
+
 def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
     """B3: deterministic overload/recovery with valid complete frames before/after pressure."""
     from optionsbeta.storage.decision_replay import reconstruct_all
@@ -737,7 +773,15 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
             failed += 1
             raise
 
+    hold_worker = threading.Event()
+    worker_blocked = threading.Event()
+    release_worker = threading.Event()
+
     def slow_on_batch(batch) -> None:
+        if hold_worker.is_set():
+            worker_blocked.set()
+            if not release_worker.wait(timeout=10):
+                raise TimeoutError("analytics worker hold timed out")
         time.sleep(0.02)
         on_batch(batch)
 
@@ -779,13 +823,24 @@ def test_b3_sustained_synthetic_publish_under_budgets(tmp_path: Path) -> None:
         frames_before = bridge.stats.frames_enqueued
         assert frames_before >= 1
 
-        for _ in range(24):
+        hold_worker.set()
+        try:
             bridge.publish_measure(engine.measure(), runtime=engine)
             feed.push()
-            await asyncio.sleep(0)
+            blocked_deadline = time.monotonic() + 2.0
+            while time.monotonic() < blocked_deadline and not worker_blocked.is_set():
+                await asyncio.sleep(0.01)
+            assert worker_blocked.is_set(), "analytics worker did not enter the pressure hold"
+            for _ in range(24):
+                bridge.publish_measure(engine.measure(), runtime=engine)
+                feed.push()
+                await asyncio.sleep(0)
 
-        assert bridge.stats.dropped > 0
-        assert bridge.stats.frames_enqueued > frames_before
+            assert bridge.stats.dropped > 0
+            assert bridge.stats.frames_enqueued > frames_before
+        finally:
+            release_worker.set()
+            hold_worker.clear()
 
         for _ in range(200):
             await asyncio.sleep(0.02)

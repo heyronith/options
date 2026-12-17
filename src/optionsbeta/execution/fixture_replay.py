@@ -84,6 +84,10 @@ def replay_recorded_session(
     quotes: dict[str, FixtureFrame] = {}
     applied_quotes: dict[str, dict[str, object]] = {}
     admitted_refs: set[str] = set()
+    admit_effects: dict[str, dict[str, object]] = {}
+    applied_clocks: set[int] = set()
+    recorded_clocks: set[int] = set()
+    command_status: dict[str, str] = {}
     for item in events:
         kind = str(item["kind"])
         body = json.loads(str(item["payload_json"]))
@@ -110,6 +114,20 @@ def replay_recorded_session(
             if not frame_ref:
                 raise ValueError("recorded admission is missing a frame ref")
             admitted_refs.add(frame_ref)
+        elif kind == "phase8_admit_effect":
+            frame_ref = str(body.get("frame_ref") or "")
+            if not frame_ref:
+                raise ValueError("recorded admission effect is missing a frame ref")
+            admit_effects[frame_ref] = body
+        elif kind == "phase8_clock" and body.get("event_seq") is not None:
+            recorded_clocks.add(int(body["event_seq"]))
+        elif kind == "phase8_clock_applied" and body.get("event_seq") is not None:
+            applied_clocks.add(int(body["event_seq"]))
+        elif kind == "phase8_command":
+            command_id = str(body.get("command_id") or "")
+            result = body.get("result")
+            if command_id and isinstance(result, dict):
+                command_status[command_id] = str(result.get("status") or "")
     if not frames:
         raise ValueError("recorded session has no durable admitted frames")
     missing_quotes = [key for key in quotes if key not in applied_quotes]
@@ -118,6 +136,12 @@ def replay_recorded_session(
     missing_admits = [key for key in frames if key not in admitted_refs]
     if missing_admits:
         raise ValueError("recorded session has captured frames without durable admission")
+    missing_effects = [key for key in admitted_refs if key not in admit_effects]
+    if missing_effects:
+        raise ValueError("recorded session has admission intent without a completed execution acknowledgement")
+    missing_clocks = [seq for seq in recorded_clocks if seq not in applied_clocks]
+    if missing_clocks:
+        raise ValueError("recorded session has clock intent without a committed acknowledgement")
     if captured_fee and fees.version != captured_fee:
         raise ValueError("supplied fee version does not match captured fee version")
     if captured_policy and captured_policy != "research_paper_v1":
@@ -164,9 +188,25 @@ def replay_recorded_session(
                 pending[frame_ref] = owner.submit_frame(frames[frame_ref])
             elif kind == "phase8_command":
                 payload = body.get("payload")
+                recorded = body.get("result")
+                status = ""
+                if isinstance(recorded, dict):
+                    status = str(recorded.get("status") or "")
+                command_id = str(body.get("command_id") or "")
+                if not status and command_id:
+                    status = command_status.get(command_id, "")
+                if status == "indeterminate":
+                    raise ValueError("recorded command is indeterminate and cannot be replayed")
                 if isinstance(payload, dict):
-                    owner.submit_command(payload)
+                    replayed = owner.submit_command(payload)
+                    if status == "applied" and replayed.status != "applied":
+                        raise RuntimeError("replay did not reproduce the recorded applied command")
+                    if status == "rejected" and replayed.status == "applied":
+                        raise RuntimeError("replay applied a command recorded as rejected")
             elif kind == "phase8_clock":
+                event_seq = body.get("event_seq")
+                if event_seq is not None and int(event_seq) not in applied_clocks:
+                    raise ValueError("recorded clock is missing a committed acknowledgement")
                 owner.advance_replay(int(body["utc_ns"]))
             elif kind == "phase8_overflow":
                 owner.call_on_owner(owner._mark_overflow)
@@ -188,6 +228,18 @@ def replay_recorded_session(
                 recorded_kind = str(body.get("decision_kind") or "")
                 if result.decision.kind.value != recorded_kind:
                     raise RuntimeError("replay decision does not match recorded admission")
+                effect = admit_effects.get(frame_ref)
+                if effect is None:
+                    raise ValueError("recorded admission is missing a completed execution acknowledgement")
+                if str(effect.get("decision_kind") or "") != recorded_kind:
+                    raise RuntimeError("replay admission effect does not match recorded decision")
+                recorded_submitted = bool(effect.get("submitted"))
+                recorded_order = effect.get("order_id")
+                recorded_approved = bool(effect.get("approved"))
+                if recorded_submitted and recorded_approved:
+                    assert owner.loop is not None
+                    if not isinstance(recorded_order, str) or recorded_order not in owner.loop.runtime.orders.orders:
+                        raise RuntimeError("replay did not reproduce the recorded submitted order")
                 decisions.append(
                     {
                         "kind": result.decision.kind.value,
@@ -198,6 +250,10 @@ def replay_recorded_session(
                         "superseded": bool(body.get("superseded")),
                         "frame_ref": frame_ref,
                         "utc_ns": recorded_utc,
+                        "submitted": recorded_submitted,
+                        "order_id": recorded_order,
+                        "approved": recorded_approved,
+                        "order_state": effect.get("order_state"),
                     }
                 )
         if pending:
@@ -228,6 +284,7 @@ def replay_recorded_session(
             "frame_count": len(frames),
             "quote_count": applied_quote_count,
             "used_sidecar_frames": True,
+            "reserved": format(runtime.ledger.reserved, "f"),
         }
     finally:
         owner.release_publication()

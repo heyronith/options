@@ -55,6 +55,7 @@ from optionsbeta.storage.operational_seal import (
 from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
+from optionsbeta.strategy.engine import _research_contract
 from optionsbeta.strategy.types import DecisionKind, ResearchDecision
 
 CLOCK_INTERVAL_S = 0.05
@@ -639,8 +640,9 @@ class FixtureRuntimeOwner:
                 replay = self._clock
                 assert isinstance(replay, ReplayClock)
                 replay.advance_to(utc_ns)
-                self._persist_clock(utc_ns)
+                event_seq = self._persist_clock(utc_ns)
                 self._tick_clock()
+                self._persist_clock_applied(self.sample_clock(), event_seq=event_seq, source="replay_advance")
                 self._publish_snapshot(heartbeat=True)
                 future.set_result(None)
             except Exception as exc:
@@ -674,6 +676,12 @@ class FixtureRuntimeOwner:
         try:
             result = self.commands.apply_on_owner(self, item.payload)
             item.future.set_result(result)
+        except CommandFault as exc:
+            command_id = str(item.payload.get("command_id") or "")
+            if self.load_command_prebind(command_id) is not None or self.load_command_effect(command_id) is not None:
+                self.halt_new_entries("command fault after durable mutation evidence")
+                self._continue_risk_after_fault()
+            item.future.set_exception(exc)
         except Exception as exc:
             item.future.set_exception(exc)
         try:
@@ -729,14 +737,22 @@ class FixtureRuntimeOwner:
                 continue
             if admission.status == "rejected":
                 if not future.done():
-                    future.set_result(self._rejected_admission_result(frame, admission.reason))
+                    try:
+                        future.set_result(self._rejected_admission_result(frame, admission.reason))
+                    except Exception as exc:
+                        future.set_exception(exc)
                 processed += 1
                 continue
             if admission.status == "identical_duplicate" and admission.generation != self._admit_generation:
                 if not future.done():
-                    future.set_result(
-                        self._rejected_admission_result(frame, "identical duplicate is not the current admitted generation")
-                    )
+                    try:
+                        future.set_result(
+                            self._rejected_admission_result(
+                                frame, "identical duplicate is not the current admitted generation"
+                            )
+                        )
+                    except Exception as exc:
+                        future.set_exception(exc)
                 processed += 1
                 continue
             if len(self._compute_backlog) >= FRAME_QUEUE_MAX:
@@ -773,7 +789,8 @@ class FixtureRuntimeOwner:
         clock = self.sample_clock()
         contract = loop.last_contract
         if contract is None:
-            raise RuntimeError("rejected frame has no admitted contract")
+            contract = _research_contract(frame.contract, cutoff_ns=frame.request.cutoff_ns)
+            loop.last_contract = contract
         return PipelineResult(
             forecasts=(),
             pricing_batch=None,
@@ -865,7 +882,12 @@ class FixtureRuntimeOwner:
             assert isinstance(replay, ReplayClock)
             if frame.request.cutoff_ns > replay.utc_now_ns():
                 replay.advance_to(frame.request.cutoff_ns)
-                self._persist_clock(frame.request.cutoff_ns)
+                event_seq = self._persist_clock(frame.request.cutoff_ns)
+                self._persist_clock_applied(
+                    self.sample_clock(),
+                    event_seq=event_seq,
+                    source="replay_advance",
+                )
         clock = self.sample_clock()
         option, underlying = recompute_books(frame.option_book, frame.underlying_book, now_ns=clock.utc_ns)
         generation = self._admit_generation + 1
@@ -904,9 +926,23 @@ class FixtureRuntimeOwner:
         self._remember_quote(ident, digest, generation, quote_ref, status="accepted")
         return QuoteAdmission("accepted", digest, generation, quote_ref, "accepted")
 
+    def _entry_veto_health(self, clock: ClockSample, reason: str) -> HealthSample:
+        market = self.health_for_sample(clock)
+        return HealthSample(
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            ready=False,
+            reasons=tuple(market.reasons) + (reason,),
+        )
+
     def _apply_owner_clock(self, tick: LoopTick, *, source: str) -> None:
         loop = self._require_loop()
         event_seq = self._next_event_seq()
+        try:
+            self._persist_clock_event(tick.clock, event_seq=event_seq, source=source)
+        except Exception:
+            self.halt_new_entries("clock persist failed")
         loop._observe_tick(tick)
         try:
             loop.runtime.on_clock(tick.clock, book=tick.book, health=tick.health, event_seq=event_seq)
@@ -915,9 +951,9 @@ class FixtureRuntimeOwner:
             self.recovery_required = True
             raise
         try:
-            self._persist_clock_event(tick.clock.utc_ns, event_seq=event_seq, source=source)
+            self._persist_clock_applied(tick.clock, event_seq=event_seq, source=source)
         except Exception:
-            self.halt_new_entries("clock persist failed")
+            self.halt_new_entries("clock acknowledgement persist failed")
 
     def _drain_frames(self, *, limit: int) -> None:
         processed = 0
@@ -967,6 +1003,20 @@ class FixtureRuntimeOwner:
             frame_ref=item.frame_ref,
             digest=item.digest,
             computed_kind="ABSTAIN",
+        )
+        self._persist_admit_effect(
+            frame_ref=item.frame_ref,
+            digest=item.digest,
+            generation=item.generation,
+            clock=clock,
+            decision_kind=result.decision.kind.value,
+            outcome={
+                "submitted": False,
+                "order_id": None,
+                "approved": False,
+                "reasons": list(result.decision.reasons),
+                "order_state": None,
+            },
         )
         return result
 
@@ -1158,8 +1208,23 @@ class FixtureRuntimeOwner:
         if self.admission_fault == "after_admit":
             self.admission_fault = None
             raise RuntimeError("fault after durable admission before execution")
+        outcome = {
+            "submitted": False,
+            "order_id": None,
+            "approved": False,
+            "reasons": list(result.decision.reasons),
+            "order_state": None,
+        }
         if not stale:
-            self._auto_submit(tick, result.decision)
+            outcome = self._auto_submit(tick, result.decision)
+        self._persist_admit_effect(
+            frame_ref=item.frame_ref,
+            digest=item.digest,
+            generation=generation,
+            clock=admit_sample,
+            decision_kind=result.decision.kind.value,
+            outcome=outcome,
+        )
         self._tick_clock()
         self.pipeline_runs += 1
         self.latency.record("pipeline_total", start_ns=started, end_ns=time.monotonic_ns())
@@ -1194,22 +1259,46 @@ class FixtureRuntimeOwner:
         self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
         self._drain_commands(limit=2)
 
-    def _auto_submit(self, tick: LoopTick, decision: ResearchDecision) -> None:
+    def _auto_submit(self, tick: LoopTick, decision: ResearchDecision) -> dict[str, object]:
         loop = self._require_loop()
+        skipped = {
+            "submitted": False,
+            "order_id": tick.order_id,
+            "approved": False,
+            "reasons": [],
+            "order_state": None,
+        }
         if self._stop.is_set():
-            return
+            skipped["reasons"] = ["owner is stopping"]
+            return skipped
         if decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE:
-            return
+            skipped["reasons"] = list(decision.reasons) or ["decision is not a paper candidate"]
+            return skipped
         if self.entry_invalid or self.recovery_required or self.command_unresolved:
-            return
+            skipped["reasons"] = ["entry is halted pending recovery"]
+            return skipped
         if self.publication_generation != self._admit_generation:
-            return
+            skipped["reasons"] = ["publication is not bound to the current admitted generation"]
+            return skipped
         if not loop.runtime.started:
-            return
+            skipped["reasons"] = ["trading is not started"]
+            return skipped
         if not tick.health.ready:
-            return
+            skipped["reasons"] = list(tick.health.reasons) or ["entry health is not ready"]
+            return skipped
         order_id = tick.order_id or f"entry-{tick.clock.utc_ns}"
-        loop.submit_candidate(tick, decision, order_id=order_id)
+        submitted = loop.submit_candidate(tick, decision, order_id=order_id)
+        decision_or_risk = submitted[0]
+        order = submitted[1]
+        approved = bool(getattr(decision_or_risk, "approved", False))
+        reasons = list(getattr(decision_or_risk, "reasons", ()) or ())
+        return {
+            "submitted": True,
+            "order_id": order_id,
+            "approved": approved,
+            "reasons": reasons,
+            "order_state": None if order is None else order.machine.state.value,
+        }
 
     def _health_for_books(self, clock: ClockSample, option, underlying) -> HealthSample:
         return self.health_for_sample(clock)
@@ -1256,12 +1345,17 @@ class FixtureRuntimeOwner:
             return
         try:
             clock = self.sample_clock()
-            health = self.health_for_sample(clock)
-            loop.runtime.on_clock(
-                clock,
-                book=loop.last_book,
-                health=health,
-                event_seq=self._next_event_seq(),
+            health = self._entry_veto_health(clock, "fault continuation vetoes BUY fills")
+            underlying_book = None if self.last_frame is None else self.last_frame.underlying_book
+            self._apply_owner_clock(
+                LoopTick(
+                    clock=clock,
+                    health=health,
+                    book=loop.last_book,
+                    synthetic=True,
+                    underlying_book=underlying_book,
+                ),
+                source="fault",
             )
         except Exception:
             self.recovery_required = True
@@ -1788,16 +1882,36 @@ class FixtureRuntimeOwner:
             },
         )
 
-    def _persist_clock(self, utc_ns: int) -> None:
-        self._persist_clock_event(utc_ns, event_seq=self._next_event_seq(), source="replay_advance")
+    def _persist_clock(self, utc_ns: int) -> int:
+        event_seq = self._next_event_seq()
+        sampled = self.sample_clock()
+        clock = ClockSample(
+            utc_ns=utc_ns,
+            mono_ns=sampled.mono_ns,
+            clock_domain_id=sampled.clock_domain_id,
+        )
+        self._persist_clock_event(clock, event_seq=event_seq, source="replay_advance")
+        return event_seq
 
-    def _persist_clock_event(self, utc_ns: int, *, event_seq: int, source: str) -> None:
-        clock = self.sample_clock()
+    def _persist_clock_event(self, clock: ClockSample, *, event_seq: int, source: str) -> None:
         self._journal(
             event_key=f"phase8-clock-{event_seq:08d}",
             kind="phase8_clock",
             payload={
-                "utc_ns": utc_ns,
+                "utc_ns": clock.utc_ns,
+                "mono_ns": clock.mono_ns,
+                "event_seq": event_seq,
+                "source": source,
+                "clock_domain_id": clock.clock_domain_id,
+            },
+        )
+
+    def _persist_clock_applied(self, clock: ClockSample, *, event_seq: int, source: str) -> None:
+        self._journal(
+            event_key=f"phase8-clock-applied-{event_seq:08d}",
+            kind="phase8_clock_applied",
+            payload={
+                "utc_ns": clock.utc_ns,
                 "mono_ns": clock.mono_ns,
                 "event_seq": event_seq,
                 "source": source,
@@ -1848,6 +1962,36 @@ class FixtureRuntimeOwner:
                 "generation": generation,
                 "superseded": superseded,
                 "frame_ref": frame_ref,
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
+            },
+        )
+
+    def _persist_admit_effect(
+        self,
+        *,
+        frame_ref: str,
+        digest: str,
+        generation: int,
+        clock: ClockSample,
+        decision_kind: str,
+        outcome: dict[str, object],
+    ) -> None:
+        self._journal(
+            event_key=f"phase8-admit-effect-{frame_ref}",
+            kind="phase8_admit_effect",
+            payload={
+                "frame_ref": frame_ref,
+                "digest": digest,
+                "generation": generation,
+                "utc_ns": clock.utc_ns,
+                "mono_ns": clock.mono_ns,
+                "decision_kind": decision_kind,
+                "submitted": bool(outcome.get("submitted")),
+                "order_id": outcome.get("order_id"),
+                "approved": bool(outcome.get("approved")),
+                "reasons": list(outcome.get("reasons") or []),
+                "order_state": outcome.get("order_state"),
                 "fee_version": self.fees.version,
                 "policy_id": "research_paper_v1",
             },
@@ -1923,17 +2067,73 @@ class FixtureRuntimeOwner:
                 status="accepted",
             )
         self._latest_quote_key = latest_key
+        self._restore_incomplete_chains()
         if self.recovery_required:
             self.halt_new_entries("capture recovery verification failed")
+
+    def _restore_incomplete_chains(self) -> None:
+        store = self._store
+        if store is None:
+            return
+        quotes: set[str] = set()
+        applied_quotes: set[str] = set()
+        frames: set[str] = set()
+        admits: set[str] = set()
+        admit_effects: set[str] = set()
+        clocks: set[int] = set()
+        applied_clocks: set[int] = set()
+        halted = False
+        for item in store.list_events():
+            kind = str(item["kind"])
+            body = json.loads(str(item["payload_json"]))
+            if not isinstance(body, dict):
+                continue
+            if kind == "phase8_quote":
+                quotes.add(str(item["event_key"]))
+            elif kind == "phase8_quote_applied":
+                frame_ref = str(body.get("frame_ref") or "")
+                if frame_ref:
+                    applied_quotes.add(frame_ref)
+            elif kind == "phase8_frame_ref":
+                frames.add(str(item["event_key"]))
+            elif kind == "phase8_admit":
+                frame_ref = str(body.get("frame_ref") or "")
+                if frame_ref:
+                    admits.add(frame_ref)
+            elif kind == "phase8_admit_effect":
+                frame_ref = str(body.get("frame_ref") or "")
+                if frame_ref:
+                    admit_effects.add(frame_ref)
+            elif kind == "phase8_clock" and body.get("event_seq") is not None:
+                clocks.add(int(body["event_seq"]))
+            elif kind == "phase8_clock_applied" and body.get("event_seq") is not None:
+                applied_clocks.add(int(body["event_seq"]))
+            elif kind == "phase8_halt":
+                halted = True
+        incomplete = (
+            halted
+            or bool(quotes - applied_quotes)
+            or bool(frames - admits)
+            or bool(admits - admit_effects)
+            or bool(clocks - applied_clocks)
+        )
+        if incomplete:
+            self.recovery_required = True
+            self.entry_invalid = True
+            self.command_unresolved = True
 
     def _restore_incomplete_commands(self) -> None:
         store = self._store
         if store is None:
             return
         intents: set[str] = set()
-        receipts: set[str] = set()
+        receipts: dict[str, str] = {}
+        halted = False
         for item in store.list_events():
             kind = str(item["kind"])
+            if kind == "phase8_halt":
+                halted = True
+                continue
             if kind not in {"phase8_command_intent", "phase8_command"}:
                 continue
             body = json.loads(str(item["payload_json"]))
@@ -1943,8 +2143,13 @@ class FixtureRuntimeOwner:
             if kind == "phase8_command_intent":
                 intents.add(command_id)
             else:
-                receipts.add(command_id)
-        if intents - receipts:
+                result = body.get("result")
+                status = "rejected"
+                if isinstance(result, dict):
+                    status = str(result.get("status") or "rejected")
+                receipts[command_id] = status
+        unresolved = {command_id for command_id, status in receipts.items() if status == "indeterminate"}
+        if halted or intents - set(receipts) or unresolved:
             self.halt_new_entries("incomplete command recovery requires explicit reconciliation")
 
 

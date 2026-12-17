@@ -602,8 +602,10 @@ def _capture_pairs(
             capture.enqueue_fixture(under)
         capture.enqueue_fixture(quote)
         capture.enqueue_fixture(frame)
-    capture.drain_wait()
-    capture.close()
+    try:
+        capture.drain_wait()
+    finally:
+        capture.close()
 
 
 def _ref_key(ref: object) -> tuple[str, str, str, str, int]:
