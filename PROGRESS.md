@@ -1,5 +1,43 @@
 # Project progress
 
+## December 16, 2026 — consolidated remaining-architecture plan revision submitted
+
+**Owner instruction:** independent reviews are posted on PRs #14–#17. Workstream A and Phase 7 plans are accepted subject to binding requirements. Phases 6 and 8 require targeted revisions. Define an explicit versioned research strategy that can paper trade before profitability is established. Separate production engineering acceptance from empirical strategy validation. Correct conservative fill semantics. Eliminate circular dependencies among engineering acceptance, collection authorization, and forward testing. Consolidate overlapping plan PRs into one documentation head. Do not reopen accepted forecasting or pricing algorithms. Preserve the December 17 engineering target and all safeguards.
+
+Independent reviews:
+
+- Phase 6 HOLD: [PR #14 comment 7791190877](https://github.com/heyronith/options/pull/14#issuecomment-7791190877)
+- Workstream A ACCEPT with binding requirements: [PR #15 comment 7791190343](https://github.com/heyronith/options/pull/15#issuecomment-7791190343)
+- Phase 7 ACCEPT with binding conditions: [PR #16 comment 7791191382](https://github.com/heyronith/options/pull/16#issuecomment-7791191382)
+- Phase 8 HOLD: [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930)
+
+Revision artifacts:
+
+- [docs/RESEARCH_PAPER_POLICY_V1.md](docs/RESEARCH_PAPER_POLICY_V1.md) — frozen unpromoted `research_paper_v1` and causal `conservative_limit_v1`
+- [docs/REMAINING_ARCHITECTURE_SEQUENCE.md](docs/REMAINING_ARCHITECTURE_SEQUENCE.md) — engineering / activation / empirical layers with no circular gates
+- revised [PHASE3E_3F_REAL_PLAN.md](PHASE3E_3F_REAL_PLAN.md), [PHASE6_PLAN.md](PHASE6_PLAN.md), [PHASE7_PLAN.md](PHASE7_PLAN.md), [PHASE8_PLAN.md](PHASE8_PLAN.md)
+
+PRs #14–#17 remain superseded overlapping heads and must not be merged independently. This record is not independent review. No implementation, collection, real persistence, or orders.
+
+December 17 remains the owner engineering target. It does not waive review, evidence, or session gates.
+
+Plan-PR validation on this working tree before commit:
+
+```text
+uv lock --check --python 3.12.13
+# lock check exit 0; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 302 passed, 11 skipped (9 weighted + 2 live R2)
+uv run --locked python scripts/scan.py
+# pre-commit index/history scan passed; post-commit scan required before push
+PHASE5_PLAN.md unchanged versus main
+defaults unchanged: offline/mock, forecasting/pricing disabled, storage/R2/orders/live/real persistence off
+```
+
+## December 16, 2026 — Phase 5 merged; remaining-architecture planning base
+
+Phase 5 synthetic engineering was independently accepted at [PR #13 comment 7782814596](https://github.com/heyronith/options/pull/13#issuecomment-7782814596) on exact head `9e41c8b0bc58b52f13929f90416dcbfdd86e458c` and merged as `994f0218a626702e700186e490248a98d8e65a45` after owner approval of CRR, V1 cash-ex-date eligibility, exclusive single-process writer/catalog ownership, and explicit merge authorization. Accepted forecasting and pricing algorithms remain closed. Defaults remain offline/mock with forecasting, pricing, storage, R2, orders, live, and real persistence off.
+
 ## December 16, 2026 — Phase 5 cumulative runtime reliability HOLD corrections submitted
 
 **Owner authorization:** resolve the cumulative runtime reliability findings in independent review [PR #13 comment 7779786898](https://github.com/heyronith/options/pull/13#issuecomment-7779786898). Investigate the intermittent storage-worker failure and capture actionable exception diagnostics. Serialize catalog, manifest, and Parquet publication. Complete remaining forecast-value provenance checks. Document and enforce the proposed CRR production eligibility restrictions, subject to owner approval. Run cumulative offline and weighted validation. **No merge, G1 investigation, real-money execution, real-data persistence, or Phase 6.**
