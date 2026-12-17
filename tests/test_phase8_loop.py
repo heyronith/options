@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,7 +18,8 @@ from optionsbeta.execution.fixture_pipeline import (
     synthetic_book,
     synthetic_aapl_contract,
 )
-from optionsbeta.execution.owner import FixtureRuntimeOwner
+from optionsbeta.execution.owner import FixtureRuntimeOwner, production_storage_budgets
+from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.execution.paper_loop import LoopTick, PaperLoop
 from optionsbeta.execution.paper_runtime import PaperRuntime
 from optionsbeta.strategy.engine import LATENCY_V1_NS
@@ -26,16 +29,56 @@ from phase7_support import FEES, OPEN, clock, health, store
 WEIGHTS = os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") == "1"
 
 
-def _owner(tmp_path: Path, *, paper: bool = True, shadow: bool = False, load_models: bool = False) -> FixtureRuntimeOwner:
+class AdvancingSampleClock:
+    """Injectable clock that advances on every utc/monotonic sample."""
+
+    def __init__(self, start_utc_ns: int) -> None:
+        self._utc_ns = start_utc_ns
+        self._mono_ns = 1
+
+    def utc_now_ns(self) -> int:
+        self._utc_ns += 1
+        return self._utc_ns
+
+    def monotonic_ns(self) -> int:
+        self._mono_ns += 1
+        return self._mono_ns
+
+
+class AlignedWallClock:
+    """Wall-aligned clock starting at a fixture cutoff. Advances during compute."""
+
+    def __init__(self, start_utc_ns: int) -> None:
+        self._utc0 = start_utc_ns
+        self._mono0 = time.monotonic_ns()
+
+    def utc_now_ns(self) -> int:
+        return self._utc0 + (time.monotonic_ns() - self._mono0)
+
+    def monotonic_ns(self) -> int:
+        return time.monotonic_ns()
+
+
+def _owner(
+    tmp_path: Path,
+    *,
+    paper: bool = True,
+    shadow: bool = False,
+    load_models: bool = False,
+    clock=None,
+    name: str = "ops.sqlite",
+    storage_budgets: StorageBudgets | None = None,
+) -> FixtureRuntimeOwner:
     frame = default_fixture_frame()
     owner = FixtureRuntimeOwner(
-        tmp_path / "ops.sqlite",
+        tmp_path / name,
         fees=FEES,
         paper_submission_enabled=paper,
         shadow=shadow,
-        clock=ReplayClock(frame.request.cutoff_ns),
+        clock=clock if clock is not None else ReplayClock(frame.request.cutoff_ns),
         load_models=load_models,
         models_root=Path(__file__).resolve().parents[1],
+        storage_budgets=storage_budgets,
     )
     owner.start()
     return owner
@@ -273,6 +316,49 @@ def test_weighted_owner_can_auto_enter_exit_and_liquidate(tmp_path: Path) -> Non
     owner.close()
 
 
+@pytest.mark.skipif(not WEIGHTS, reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download")
+def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(
+        tmp_path,
+        paper=True,
+        shadow=False,
+        load_models=True,
+        clock=AlignedWallClock(frame.request.cutoff_ns),
+    )
+    first = owner.ingest_default_frame()
+    assert first.kronos is True and first.chronos is True
+    start = owner.submit_command({"command_id": "start-weighted-delay", "kind": "trading_start"})
+    assert start.status == "applied"
+    second = owner.ingest_default_frame()
+    if second.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE:
+        assert second.decision.reasons
+        owner.close()
+        return
+    fill_at = owner.sample_clock().utc_ns + LATENCY_V1_NS + 3
+    owner.enqueue_frame(_later_frame(cutoff_ns=fill_at, ask="0.04", bid="0.01", request_id="fill-delay-1"))
+    time.sleep((LATENCY_V1_NS + 20_000_000) / 1_000_000_000)
+    assert owner.loop is not None
+    assert owner.loop.runtime.positions.open_quantity() == 1
+    owner.inference_delay_s = 0.6
+    worker = threading.Thread(
+        target=owner.enqueue_frame,
+        args=(_later_frame(cutoff_ns=owner.sample_clock().utc_ns, ask="0.05", bid="0.03", request_id="slow-exit"),),
+    )
+    worker.start()
+    time.sleep(0.2)
+    ticks_before = owner.resource_stats()["clock_ticks"]
+    emergency = owner.submit_command({"command_id": "em-weighted-delay", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    liq_at = owner.sample_clock().utc_ns
+    owner.enqueue_frame(_later_frame(cutoff_ns=liq_at, ask="0.05", bid="0.03", request_id="liq-delay-1"))
+    time.sleep((LATENCY_V1_NS + 30_000_000) / 1_000_000_000)
+    worker.join(timeout=15)
+    assert owner.resource_stats()["clock_ticks"] > ticks_before
+    assert owner.loop.runtime.positions.open_quantity() == 0
+    owner.close()
+
+
 def test_exclusive_runtime_ownership_and_forecast_reversal_unavailable(tmp_path: Path) -> None:
     opened = store(tmp_path)
     runtime = PaperRuntime(opened, fees=FEES, paper_submission_enabled=True, committed_runtime=True)
@@ -286,3 +372,154 @@ def test_exclusive_runtime_ownership_and_forecast_reversal_unavailable(tmp_path:
     assert reversal.available is False
     loop.runtime.close()
     opened.close()
+
+
+def test_production_storage_reserve_is_one_gib(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    assert owner.storage_budgets.free_space_reserve_bytes == 1_073_741_824
+    assert production_storage_budgets(owner.config).free_space_reserve_bytes == 1_073_741_824
+    injected = _owner(
+        tmp_path,
+        name="isolated.sqlite",
+        storage_budgets=StorageBudgets(free_space_reserve_bytes=1),
+    )
+    assert injected.storage_budgets.free_space_reserve_bytes == 1
+    owner.close()
+    injected.close()
+
+
+def test_system_clock_start_uses_same_paired_sample(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AdvancingSampleClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    started = owner.submit_command({"command_id": "start-advancing", "kind": "trading_start"})
+    assert started.status == "applied"
+    assert started.applied is not None
+    assert started.applied["started"] is True
+    owner.close()
+
+
+def test_command_fault_after_effect_reconciles_without_false_applied(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    owner.command_fault = "after_effect"
+    payload = {"command_id": "start-fault", "kind": "trading_start"}
+    with pytest.raises(Exception, match="fault after command effect"):
+        owner.submit_command(payload)
+    assert owner.loop is not None
+    assert owner.loop.runtime.started is True
+    owner.close()
+    recovered = _owner(tmp_path)
+    retry = recovered.submit_command(payload)
+    assert retry.status == "applied"
+    assert recovered.loop is not None
+    assert recovered.loop.runtime.started is True
+    recovered.close()
+
+
+def test_command_fault_after_intent_does_not_apply(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    owner.command_fault = "after_intent"
+    payload = {"command_id": "start-intent", "kind": "trading_start"}
+    with pytest.raises(Exception, match="fault after command identity"):
+        owner.submit_command(payload)
+    assert owner.loop is not None
+    assert owner.loop.runtime.started is False
+    owner.command_fault = None
+    retry = owner.submit_command(payload)
+    assert retry.status == "applied"
+    owner.close()
+
+
+def test_delayed_worker_keeps_clock_and_rejects_stale_admission(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, paper=True, shadow=False, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-delay", "kind": "trading_start"})
+    assert start.status == "applied"
+    owner.inference_delay_s = 2.2
+    ticks_before = owner.resource_stats()["clock_ticks"]
+    started = time.monotonic()
+    worker = threading.Thread(target=owner.ingest_default_frame)
+    worker.start()
+    time.sleep(0.3)
+    emergency = owner.submit_command({"command_id": "em-delay", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    worker.join(timeout=10)
+    assert worker.is_alive() is False
+    assert time.monotonic() - started >= 2.0
+    assert owner.resource_stats()["clock_ticks"] > ticks_before
+    assert owner.last_pipeline is not None
+    assert owner.last_pipeline.decision.kind is not DecisionKind.RESEARCH_PAPER_CANDIDATE
+    assert owner.loop is not None
+    assert owner.loop.runtime.orders.orders == {}
+    owner.close()
+
+
+def test_exact_fixture_replay_identity(tmp_path: Path) -> None:
+    def _run(name: str) -> dict[str, object]:
+        owner = _owner(tmp_path, paper=True, shadow=False, name=name)
+        first = owner.ingest_default_frame()
+        owner.submit_command({"command_id": f"start-{name}", "kind": "trading_start"})
+        second = owner.ingest_default_frame()
+        assert owner.loop is not None
+        snapshot = owner.copy_snapshot()
+        identity = {
+            "first_kind": first.decision.kind.value,
+            "second_kind": second.decision.kind.value,
+            "instrument": second.decision.instrument_id,
+            "quantity": second.decision.quantity,
+            "cash": format(owner.loop.runtime.ledger.cash, "f"),
+            "open_qty": owner.loop.runtime.positions.open_quantity(),
+            "orders": sorted(owner.loop.runtime.orders.orders),
+            "admit_refs": list(owner.admit_refs),
+        }
+        owner.close()
+        identity["snapshot_ready"] = None if snapshot is None else snapshot.get("engine_readiness")
+        return identity
+
+    left = _run("replay-a.sqlite")
+    right = _run("replay-b.sqlite")
+    assert left["first_kind"] == right["first_kind"]
+    assert left["second_kind"] == right["second_kind"]
+    assert left["instrument"] == right["instrument"]
+    assert left["quantity"] == right["quantity"]
+    assert left["cash"] == right["cash"]
+    assert left["open_qty"] == right["open_qty"]
+    assert left["orders"] == right["orders"]
+    assert left["admit_refs"]
+    assert len(left["admit_refs"]) == len(right["admit_refs"])
+
+
+def test_measured_monotonic_pipeline_and_queue_stats(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AlignedWallClock(frame.request.cutoff_ns))
+    result = owner.ingest_default_frame()
+    assert result.forecasts
+    assert owner.latency.snapshot()["measured"] is True
+    assert "pipeline_total" in owner.latency.snapshot()["stages"]
+    stats = owner.resource_stats()
+    assert stats["pipeline_runs"] >= 1
+    assert stats["free_space_reserve_bytes"] == 1_073_741_824
+    assert "command_queue" in stats
+    assert "emergency_queue" in stats
+    assert "journal_appends" in stats
+    snapshot = owner.copy_snapshot()
+    assert snapshot is not None
+    admission = snapshot["admission"]
+    assert admission["forecast_published_utc_ns"] is None or isinstance(admission["forecast_published_utc_ns"], int)
+    if result.forecast_published_utc_ns is not None:
+        assert snapshot["admission"]["forecast_publications_age_ns"] is not None
+        assert snapshot["admission"]["forecast_publications_age_ns"] >= 0
+    owner.close()
+
+
+def test_model_health_blocks_buy_without_blocking_market_health(tmp_path: Path) -> None:
+    owner = _owner(tmp_path, load_models=False)
+    owner.ingest_default_frame()
+    market = owner.current_health()
+    entry = owner.health_for_sample(owner.sample_clock(), entry=True)
+    assert market.ready is True
+    assert entry.ready is False
+    owner.close()

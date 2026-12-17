@@ -73,6 +73,24 @@ class FixtureFrame:
 
 
 @dataclass(frozen=True, slots=True)
+class PipelineCompute:
+    """Immutable forecast/pricing result produced off the owner thread."""
+
+    frame: FixtureFrame
+    request: ForecastRequest
+    forecasts: tuple[Forecast, ...]
+    pricing_batch: PricingBatch | None
+    contract: ResearchContract
+    kronos: bool
+    chronos: bool
+    stages_ns: dict[str, tuple[int, int]]
+    abstain_reasons: tuple[str, ...]
+    forecast_published_utc_ns: int | None
+    pricing_published_utc_ns: int | None
+    clock_ok: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PipelineResult:
     forecasts: tuple[Forecast, ...]
     pricing_batch: PricingBatch | None
@@ -81,6 +99,8 @@ class PipelineResult:
     kronos: bool
     chronos: bool
     stages_ns: dict[str, tuple[int, int]]
+    forecast_published_utc_ns: int | None = None
+    pricing_published_utc_ns: int | None = None
 
 
 def fixture_forecasting(base: ForecastingConfig) -> ForecastingConfig:
@@ -329,19 +349,37 @@ def load_fixture_models(
     )
 
 
+def clock_is_ok(
+    request: ForecastRequest,
+    option: ResearchBook,
+    underlying: ResearchBook,
+    *,
+    now_ns: int,
+    clock_domain_id: str,
+) -> bool:
+    if request.clock_domain != clock_domain_id:
+        return False
+    if option.clock_domain_id != clock_domain_id or underlying.clock_domain_id != clock_domain_id:
+        return False
+    if option.source_ns > now_ns + CLOCK_LEAD_NS or underlying.source_ns > now_ns + CLOCK_LEAD_NS:
+        return False
+    return True
+
+
 def publish_health(
     fence: ForecastHealthFence,
     request: ForecastRequest,
     *,
     utc_ns: int,
     mono_ns: int,
+    clock_ok: bool,
 ) -> ForecastHealth:
     health = ForecastHealth(
         epoch=request.health_epoch,
         generation=request.generation,
         stream_generation=request.stream_generation,
         revision=request.revision,
-        clock_ok=True,
+        clock_ok=clock_ok,
         clock_domain=request.clock_domain,
         run_id=request.run_id,
         utc_ns=utc_ns,
@@ -352,7 +390,7 @@ def publish_health(
     return health
 
 
-def run_production_pipeline(
+def compute_forecast_pricing(
     frame: FixtureFrame,
     *,
     forecasting: ForecastingConfig,
@@ -360,17 +398,12 @@ def run_production_pipeline(
     worker: ForecastWorker,
     registry: ForecastRegistry,
     pricing_worker: PricingWorker,
-    published: PricingRegistry,
     fence: ForecastHealthFence,
     clock: Clock,
-    fees: VerifiedFeeSchedule,
-    cash: Decimal,
-    settled_cash: Decimal,
-    daily_loss: Decimal,
-    open_positions: int,
     now_ns: int,
     now_mono_ns: int,
-) -> PipelineResult:
+    clock_domain_id: str,
+) -> PipelineCompute:
     checked = require_synthetic_frame(frame)
     request = checked.request.model_copy(update={"mono_ns": now_mono_ns})
     option_book, underlying_book = recompute_books(
@@ -379,9 +412,25 @@ def run_production_pipeline(
         now_ns=now_ns,
     )
     stages: dict[str, tuple[int, int]] = {}
-    health = publish_health(fence, request, utc_ns=now_ns, mono_ns=now_mono_ns)
+    clock_ok = clock_is_ok(
+        request,
+        option_book,
+        underlying_book,
+        now_ns=now_ns,
+        clock_domain_id=clock_domain_id,
+    )
+    health = publish_health(fence, request, utc_ns=now_ns, mono_ns=now_mono_ns, clock_ok=clock_ok)
     kronos = worker._kronos is not None
     chronos = worker._chronos is not None
+    research = _research_contract(checked.contract, cutoff_ns=request.cutoff_ns)
+    admitted = FixtureFrame(
+        request=request,
+        contract=checked.contract,
+        option_book=option_book,
+        underlying_book=underlying_book,
+        observed_iv=checked.observed_iv,
+        synthetic=True,
+    )
     started = clock.monotonic_ns()
     try:
         forecasts = worker.process_request(request)
@@ -406,21 +455,28 @@ def run_production_pipeline(
     except (ForecastRejected, PricingRejected, ValueError) as exc:
         ended = clock.monotonic_ns()
         stages["forecast"] = (started, ended)
-        return PipelineResult(
+        return PipelineCompute(
+            frame=admitted,
+            request=request,
             forecasts=(),
             pricing_batch=None,
-            decision=ResearchDecision(
-                kind="ABSTAIN",
-                reasons=(str(exc) or "complete operational forecast batch required",),
-                clock_domain_id=request.clock_domain,
-            ),
-            contract=_research_contract(checked.contract, cutoff_ns=request.cutoff_ns),
+            contract=research,
             kronos=kronos,
             chronos=chronos,
             stages_ns=stages,
+            abstain_reasons=(str(exc) or "complete operational forecast batch required",),
+            forecast_published_utc_ns=None,
+            pricing_published_utc_ns=None,
+            clock_ok=clock_ok,
         )
     ended = clock.monotonic_ns()
     stages["forecast"] = (started, ended)
+    published_stamps = [
+        item.publication_timestamp_ns
+        for item in complete
+        if item.publication_timestamp_ns is not None
+    ]
+    forecast_published = min(published_stamps) if published_stamps else now_ns
     observed = ObservedPricingInputs(
         cutoff_ns=request.cutoff_ns,
         underlying_id=request.symbol,
@@ -445,31 +501,97 @@ def run_production_pipeline(
     except (PricingRejected, ForecastRejected, ValueError) as exc:
         ended = clock.monotonic_ns()
         stages["pricing"] = (started, ended)
-        return PipelineResult(
+        return PipelineCompute(
+            frame=admitted,
+            request=request,
             forecasts=complete,
             pricing_batch=None,
-            decision=ResearchDecision(
-                kind="ABSTAIN",
-                reasons=(str(exc) or "consumable CRR pricing batch required",),
-                clock_domain_id=request.clock_domain,
-            ),
-            contract=_research_contract(checked.contract, cutoff_ns=request.cutoff_ns),
+            contract=research,
             kronos=kronos,
             chronos=chronos,
             stages_ns=stages,
+            abstain_reasons=(str(exc) or "consumable CRR pricing batch required",),
+            forecast_published_utc_ns=forecast_published,
+            pricing_published_utc_ns=None,
+            clock_ok=clock_ok,
         )
     ended = clock.monotonic_ns()
     stages["pricing"] = (started, ended)
-    research = _research_contract(checked.contract, cutoff_ns=request.cutoff_ns)
-    started = clock.monotonic_ns()
-    decision = score_bound_research(
-        cutoff_ns=request.cutoff_ns,
-        now_ns=now_ns,
-        now_mono_ns=now_mono_ns,
+    pricing_published = batch.publication_timestamp_ns if batch.publication_timestamp_ns is not None else now_ns
+    return PipelineCompute(
+        frame=admitted,
         request=request,
         forecasts=complete,
-        pricing_batches=(batch,),
-        contracts=(research,),
+        pricing_batch=batch,
+        contract=research,
+        kronos=kronos,
+        chronos=chronos,
+        stages_ns=stages,
+        abstain_reasons=(),
+        forecast_published_utc_ns=forecast_published,
+        pricing_published_utc_ns=pricing_published,
+        clock_ok=clock_ok,
+    )
+
+
+def score_computed_pipeline(
+    computed: PipelineCompute,
+    *,
+    forecasting: ForecastingConfig,
+    pricing: PricingConfig,
+    registry: ForecastRegistry,
+    published: PricingRegistry,
+    fence: ForecastHealthFence,
+    clock: Clock,
+    fees: VerifiedFeeSchedule,
+    cash: Decimal,
+    settled_cash: Decimal,
+    daily_loss: Decimal,
+    open_positions: int,
+    now_ns: int,
+    now_mono_ns: int,
+) -> PipelineResult:
+    stages = dict(computed.stages_ns)
+    option_book, underlying_book = recompute_books(
+        computed.frame.option_book,
+        computed.frame.underlying_book,
+        now_ns=now_ns,
+    )
+    stale_reasons: list[str] = list(computed.abstain_reasons)
+    if computed.forecast_published_utc_ns is not None and now_ns - computed.forecast_published_utc_ns > FRESH_NS:
+        stale_reasons.append("stale forecast publications dropped")
+    if computed.pricing_published_utc_ns is not None and now_ns - computed.pricing_published_utc_ns > FRESH_NS:
+        stale_reasons.append("stale pricing publications dropped")
+    if now_ns - computed.request.cutoff_ns > FRESH_NS or now_mono_ns - computed.request.mono_ns > FRESH_NS:
+        stale_reasons.append("forecast request exceeded the 2 s freshness gate")
+    if not option_book.observational_fresh or not underlying_book.observational_fresh:
+        stale_reasons.append("current books are not observationally fresh")
+    if stale_reasons:
+        return PipelineResult(
+            forecasts=computed.forecasts,
+            pricing_batch=computed.pricing_batch,
+            decision=ResearchDecision(
+                kind="ABSTAIN",
+                reasons=tuple(stale_reasons),
+                clock_domain_id=computed.request.clock_domain,
+            ),
+            contract=computed.contract,
+            kronos=computed.kronos,
+            chronos=computed.chronos,
+            stages_ns=stages,
+            forecast_published_utc_ns=computed.forecast_published_utc_ns,
+            pricing_published_utc_ns=computed.pricing_published_utc_ns,
+        )
+    assert computed.pricing_batch is not None
+    started = clock.monotonic_ns()
+    decision = score_bound_research(
+        cutoff_ns=computed.request.cutoff_ns,
+        now_ns=now_ns,
+        now_mono_ns=now_mono_ns,
+        request=computed.request,
+        forecasts=computed.forecasts,
+        pricing_batches=(computed.pricing_batch,),
+        contracts=(computed.contract,),
         books=(option_book,),
         fees=fees,
         cash=cash,
@@ -488,13 +610,65 @@ def run_production_pipeline(
     stages["score"] = (started, ended)
     _ = published
     return PipelineResult(
-        forecasts=complete,
-        pricing_batch=batch,
+        forecasts=computed.forecasts,
+        pricing_batch=computed.pricing_batch,
         decision=decision,
-        contract=research,
-        kronos=kronos,
-        chronos=chronos,
+        contract=computed.contract,
+        kronos=computed.kronos,
+        chronos=computed.chronos,
         stages_ns=stages,
+        forecast_published_utc_ns=computed.forecast_published_utc_ns,
+        pricing_published_utc_ns=computed.pricing_published_utc_ns,
+    )
+
+
+def run_production_pipeline(
+    frame: FixtureFrame,
+    *,
+    forecasting: ForecastingConfig,
+    pricing: PricingConfig,
+    worker: ForecastWorker,
+    registry: ForecastRegistry,
+    pricing_worker: PricingWorker,
+    published: PricingRegistry,
+    fence: ForecastHealthFence,
+    clock: Clock,
+    fees: VerifiedFeeSchedule,
+    cash: Decimal,
+    settled_cash: Decimal,
+    daily_loss: Decimal,
+    open_positions: int,
+    now_ns: int,
+    now_mono_ns: int,
+) -> PipelineResult:
+    computed = compute_forecast_pricing(
+        frame,
+        forecasting=forecasting,
+        pricing=pricing,
+        worker=worker,
+        registry=registry,
+        pricing_worker=pricing_worker,
+        fence=fence,
+        clock=clock,
+        now_ns=now_ns,
+        now_mono_ns=now_mono_ns,
+        clock_domain_id=frame.request.clock_domain,
+    )
+    return score_computed_pipeline(
+        computed,
+        forecasting=forecasting,
+        pricing=pricing,
+        registry=registry,
+        published=published,
+        fence=fence,
+        clock=clock,
+        fees=fees,
+        cash=cash,
+        settled_cash=settled_cash,
+        daily_loss=daily_loss,
+        open_positions=open_positions,
+        now_ns=now_ns,
+        now_mono_ns=now_mono_ns,
     )
 
 

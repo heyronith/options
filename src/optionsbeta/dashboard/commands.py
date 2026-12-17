@@ -1,9 +1,18 @@
-"""Owner-serialized dashboard commands. Backend gates remain authoritative."""
+"""Owner-serialized dashboard commands. Backend gates remain authoritative.
+
+Timeout and retry:
+- HTTP/owner wait is bounded by COMMAND_TIMEOUT_S.
+- A timed-out wait does not invent an applied result.
+- Retry the same command_id with the identical payload; the owner returns the
+  in-flight or durable result. Conflicting payload reuse fail-closes.
+- Emergency stop uses a reserved bounded priority channel and is not blocked by
+  a full normal command queue or a stale config revision.
+"""
 
 from __future__ import annotations
 
 import json
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from decimal import Decimal
 from hashlib import sha256
@@ -12,10 +21,16 @@ from optionsbeta.risk.session_config import SessionConfigError, SessionTradingCo
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 FRESH_NS = 2_000_000_000
+COMMAND_TIMEOUT_S = 8.0
+MAX_RESULTS = 256
 
 
 class CommandRejected(ValueError):
     """Dashboard command failed closed."""
+
+
+class CommandFault(RuntimeError):
+    """Injected fault at the persist/effect boundary."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,20 +55,30 @@ def payload_digest(payload: dict[str, object]) -> str:
 
 
 class CommandQueue:
-    def __init__(self, *, max_pending: int = 32) -> None:
+    def __init__(self, *, max_pending: int = 32, max_results: int = MAX_RESULTS) -> None:
         self._max_pending = max_pending
+        self._max_results = max_results
         self._pending: deque[str] = deque()
-        self._results: dict[str, tuple[str, CommandResult]] = {}
+        self._results: OrderedDict[str, tuple[str, CommandResult]] = OrderedDict()
+        self._intents: dict[str, str] = {}
 
     def restore(self, store: SqliteOperationalStore) -> None:
         for item in store.list_events():
-            if item["kind"] != "phase8_command":
+            kind = str(item["kind"])
+            if kind not in {"phase8_command_intent", "phase8_command"}:
                 continue
             body = json.loads(str(item["payload_json"]))
             command_id = str(body.get("command_id") or "")
             payload = body.get("payload")
+            digest = str(body.get("digest") or "")
+            if not command_id or not isinstance(payload, dict):
+                continue
+            digest = digest or payload_digest(payload)
+            if kind == "phase8_command_intent":
+                self._intents[command_id] = digest
+                continue
             result_body = body.get("result")
-            if not command_id or not isinstance(payload, dict) or not isinstance(result_body, dict):
+            if not isinstance(result_body, dict):
                 continue
             result = CommandResult(
                 command_id=command_id,
@@ -61,7 +86,7 @@ class CommandQueue:
                 detail=str(result_body.get("detail") or ""),
                 applied=result_body.get("applied") if isinstance(result_body.get("applied"), dict) else None,
             )
-            self._results[command_id] = (payload_digest(payload), result)
+            self._remember(command_id, digest, result)
 
     def apply_on_owner(self, owner, payload: dict[str, object]) -> CommandResult:
         command_id = str(payload.get("command_id") or "")
@@ -74,20 +99,43 @@ class CommandQueue:
             if prior_digest != digest:
                 raise CommandRejected("command_id reused with a conflicting payload")
             return prior
+        prior_intent = self._intents.get(command_id)
+        if prior_intent is not None and prior_intent != digest:
+            raise CommandRejected("command_id reused with a conflicting payload")
         kind = str(payload.get("kind") or "")
         if kind != "emergency_stop" and len(self._pending) >= self._max_pending:
             return CommandResult(command_id, "rejected", "command queue is full")
         self._pending.append(command_id)
         try:
-            result = self._apply(owner, command_id, kind, payload)
+            existed = prior_intent is not None
+            if prior_intent is None:
+                owner.persist_command_intent(command_id, digest, payload)
+                self._intents[command_id] = digest
+            if getattr(owner, "command_fault", None) == "after_intent":
+                raise CommandFault("fault after command identity persist")
+            reconciled = owner.reconcile_command(kind, payload) if existed else None
+            if reconciled is not None:
+                result = reconciled
+            else:
+                result = self._apply(owner, command_id, kind, payload)
+            if getattr(owner, "command_fault", None) == "after_effect":
+                raise CommandFault("fault after command effect before receipt")
+        except CommandFault:
+            raise
         except (CommandRejected, SessionConfigError, ValueError, RuntimeError) as exc:
             result = CommandResult(command_id, "rejected", str(exc))
         finally:
             if command_id in self._pending:
                 self._pending.remove(command_id)
-        self._results[command_id] = (digest, result)
         owner.persist_command(result, payload)
+        self._remember(command_id, digest, result)
         return result
+
+    def _remember(self, command_id: str, digest: str, result: CommandResult) -> None:
+        self._results[command_id] = (digest, result)
+        self._results.move_to_end(command_id)
+        while len(self._results) > self._max_results:
+            self._results.popitem(last=False)
 
     def _apply(
         self,
@@ -100,7 +148,7 @@ class CommandQueue:
         if loop is None:
             raise CommandRejected("owner runtime is unavailable")
         clock = owner.sample_clock()
-        health = owner.current_health()
+        health = owner.health_for_sample(clock)
         expected = payload.get("expected_config_version")
         if kind == "session_config":
             if expected is None:
@@ -117,7 +165,7 @@ class CommandQueue:
             state = loop.graceful_stop(clock, reason=str(payload.get("reason") or "operator graceful stop"))
             return CommandResult(command_id, "applied", "graceful stop latched", {"supervisor": state.value})
         if kind == "trading_start":
-            if clock.utc_ns <= 0 or health.utc_ns != clock.utc_ns:
+            if clock.utc_ns <= 0 or health.utc_ns != clock.utc_ns or health.mono_ns != clock.mono_ns:
                 return CommandResult(command_id, "rejected", "paired current clock and health required")
             if loop.last_health is not None and clock.utc_ns - loop.last_health.utc_ns > FRESH_NS:
                 return CommandResult(

@@ -94,7 +94,7 @@ Independent HOLD of the prior Phase 8 plan: [PR #17 comment 7791191930](https://
 
 Independent plan ACCEPT of the dashboard amendment: [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) on exact head `6566372db32748026dde002b5f8cfa85144d325a`. Owner-authorized merge commit `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding dashboard implementation clarifications from that ACCEPT remain in force.
 
-Phase 7 engineering ACCEPT and the owner's proceed instruction now permit Phase 8 engineering, including the accepted dashboard amendment and binding Phase 8 obligations in [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976). Independent HOLD [PR #23 comment 7797062508](https://github.com/heyronith/options/pull/23#issuecomment-7797062508) is corrected and submitted for re-review. This is not Phase 8 engineering ACCEPT, collection authorization, real-quote paper/shadow activation, or live trading. Phase 9 remains gated.
+Phase 7 engineering ACCEPT and the owner's proceed instruction now permit Phase 8 engineering, including the accepted dashboard amendment and binding Phase 8 obligations in [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976). Independent HOLD [PR #23 comment 7797720572](https://github.com/heyronith/options/pull/23#issuecomment-7797720572) is corrected and submitted for re-review. This is not Phase 8 engineering ACCEPT, collection authorization, real-quote paper/shadow activation, or live trading. Phase 9 remains gated.
 
 ## Consolidated plan review
 

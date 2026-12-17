@@ -6,10 +6,19 @@ from decimal import Decimal
 
 from optionsbeta.config import AppConfig
 from optionsbeta.execution.paper_loop import PaperLoop
-from optionsbeta.risk.exposure_limits import remaining_trade_budget
+from optionsbeta.risk.exposure_limits import remaining_affordable_budget
 from optionsbeta.risk.types import SupervisorState
 
 FRESH_NS = 2_000_000_000
+FIXTURE_REQUIRED_FIELDS = (
+    "underlying.bbo",
+    "option.quote_size",
+    "option.observed_iv",
+    "clock.paired",
+    "forecast.workers",
+    "pricing.workers",
+    "storage.rights_fence",
+)
 
 
 def build_snapshot(
@@ -22,25 +31,53 @@ def build_snapshot(
     snapshot_version: int | None = None,
     heartbeat: bool = False,
     snapshot_age_ns: int | None = None,
+    current_health=None,
 ) -> dict[str, object]:
     runtime = loop.runtime
     snap = runtime.snapshot()
     ledger = runtime.ledger
     supervisor = runtime.supervisor.state
     reasons = list(runtime.supervisor.reasons)
+    if current_health is None and owner is not None:
+        current_health = owner.current_health()
+    health = current_health if current_health is not None else loop.last_health
+    entry_health = health
+    if owner is not None and loop.last_clock is not None:
+        entry_health = owner.health_for_sample(owner.sample_clock(), entry=True)
     health_fields = tuple(loop.health.matrix())
+    fixture_mode = owner is not None and bool(getattr(owner, "fixture_mode", True))
     required_missing = [
         field.field_id
         for field in health_fields
-        if field.required and not field.available
+        if field.required
+        and not field.available
+        and (not fixture_mode or field.field_id in FIXTURE_REQUIRED_FIELDS or field.kind != "vendor")
     ]
+    if fixture_mode:
+        vendor_missing = [
+            field.field_id
+            for field in health_fields
+            if field.required and not field.available and field.kind == "vendor"
+        ]
+        if vendor_missing:
+            reasons.append(
+                "real-source required fields unavailable while collection is off: "
+                + ",".join(vendor_missing[:8])
+            )
+    current_ready = health is not None and health.ready
+    if health is None:
+        reasons.append("current health is unknown")
+        current_ready = False
+    elif not health.ready:
+        reasons.extend(health.reasons or ("current health is not ready",))
     engine_ready_states = {SupervisorState.READY, SupervisorState.TRADING}
     if supervisor is SupervisorState.HALTED:
         engine_readiness = "HALTED"
     elif (
         runtime.reconciled
-        and runtime.health_ok
         and runtime.started
+        and current_ready
+        and not runtime.emergency_latched
         and supervisor in engine_ready_states
     ):
         engine_readiness = "READY"
@@ -48,27 +85,68 @@ def build_snapshot(
         engine_readiness = "NOT_READY"
         if not runtime.started:
             reasons.append("trading start latch is off")
-        if required_missing:
-            reasons.append("required health fields unavailable: " + ",".join(required_missing[:8]))
+        if runtime.graceful_latched:
+            reasons.append("graceful stop is latched")
+        if runtime.emergency_latched:
+            reasons.append("emergency stop is latched")
+        if not runtime.reconciled:
+            reasons.append("runtime is not reconciled")
     fixture_admitted = owner is not None and owner.last_frame is not None
-    fixture_readiness = "READY" if fixture_admitted and runtime.health_ok else "NOT_READY"
-    paper_readiness = "READY" if runtime.paper_submission_enabled and runtime.started else "NOT_READY"
+    fixture_current = fixture_admitted and current_ready
+    fixture_readiness = "READY" if fixture_current else "NOT_READY"
+    profit_blocked = (
+        runtime.config.daily_net_realized_profit_target is not None
+        and ledger.daily_realized() >= runtime.config.daily_net_realized_profit_target
+    )
+    risk_blocked = ledger.daily_loss >= min(runtime.config.max_daily_loss, runtime.config.allocated_capital)
+    unknown_blocked = bool(runtime.orders.unknown_orders()) or runtime.ledger.unknown_settlement
+    paper_ready = (
+        runtime.paper_submission_enabled
+        and runtime.started
+        and runtime.reconciled
+        and current_ready
+        and entry_health is not None
+        and entry_health.ready
+        and supervisor not in {SupervisorState.HALTED, SupervisorState.DEGRADED}
+        and not runtime.emergency_latched
+        and not runtime.graceful_latched
+        and not profit_blocked
+        and not risk_blocked
+        and not unknown_blocked
+    )
+    paper_readiness = "READY" if paper_ready else "NOT_READY"
     if not runtime.paper_submission_enabled:
         reasons.append("paper routing is disabled")
+    if entry_health is None or not entry_health.ready:
+        reasons.append("model or entry health is not ready")
+    if profit_blocked:
+        reasons.append("daily realized profit target blocks new entries")
+    if risk_blocked:
+        reasons.append("daily loss cap blocks new entries")
+    if unknown_blocked:
+        reasons.append("unknown order or settlement state blocks entries")
+    if required_missing:
+        reasons.append("required health fields unavailable: " + ",".join(required_missing[:8]))
     stale = snapshot_age_ns is not None and snapshot_age_ns > FRESH_NS
     if stale:
         reasons.append("dashboard snapshot is stale")
     if not dashboard_connected:
         readiness = "NOT_READY"
         reasons.append("dashboard snapshot may be stale or disconnected")
-    elif stale or paper_readiness != "READY" or engine_readiness != "READY":
+    elif (
+        stale
+        or paper_readiness != "READY"
+        or engine_readiness != "READY"
+        or required_missing
+        or not current_ready
+    ):
         readiness = "NOT_READY"
     else:
         readiness = "READY"
     allocated = runtime.config.allocated_capital
     trade_pct = _pct(runtime.config.max_risk_per_trade, allocated)
     daily_pct = _pct(runtime.config.max_daily_loss, allocated)
-    remaining = remaining_trade_budget(runtime.config, ledger)
+    remaining = remaining_affordable_budget(runtime.config, ledger)
     open_qty = runtime.positions.open_quantity()
     unrealized: str | None
     if open_qty > 0 and not runtime.mark_available:
@@ -111,10 +189,7 @@ def build_snapshot(
             "daily_net_realized_profit_target": None
             if runtime.config.daily_net_realized_profit_target is None
             else format(runtime.config.daily_net_realized_profit_target, "f"),
-            "profit_target_blocks_entries": (
-                runtime.config.daily_net_realized_profit_target is not None
-                and ledger.daily_realized() >= runtime.config.daily_net_realized_profit_target
-            ),
+            "profit_target_blocks_entries": profit_blocked,
             "started": runtime.started,
             "graceful_latched": runtime.graceful_latched,
             "emergency_latched": runtime.emergency_latched,
@@ -129,6 +204,7 @@ def build_snapshot(
             "daily_loss": format(ledger.daily_loss, "f"),
             "remaining_trade_budget": format(remaining, "f"),
             "remaining_trade_budget_pct": _pct(remaining, allocated),
+            "remaining_affordable_budget": format(remaining, "f"),
         },
         "pnl": {
             "realized_closed_subtotal": format(ledger.realized_pnl, "f"),

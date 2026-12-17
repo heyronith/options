@@ -602,16 +602,24 @@ def _publication_field(
     value: dict[str, object],
 ) -> HealthField:
     count = None if coverage is None else coverage.get(key)
-    available = isinstance(count, int) and count > 0
+    age = None if coverage is None else coverage.get(f"{key}_age_ns")
+    stamp = None if coverage is None else coverage.get(f"{key}_utc_ns")
+    available = isinstance(count, int) and count > 0 and isinstance(stamp, int)
     reason = "forecasting remains disabled" if committed_disabled and field_id.startswith("forecast") else None
     if committed_disabled and field_id.startswith("pricing"):
         reason = "pricing remains disabled"
+    if available and isinstance(age, int) and age > FRESH_LIMIT_NS:
+        available = False
+        reason = "model publication is stale"
+    if available and not isinstance(age, int):
+        available = False
+        reason = "model publication age is unknown"
     if not available:
         reason = reason or "model publication missing"
     payload = dict(value)
     payload["publication_count"] = count
-    if coverage is not None:
-        payload["publication_age_ns"] = coverage.get(f"{key}_age_ns")
+    payload["publication_age_ns"] = age
+    payload["publication_utc_ns"] = stamp
     return HealthField(
         field_id=field_id,
         required=True,
@@ -620,7 +628,7 @@ def _publication_field(
         available=available,
         value=payload,
         missing_reason=None if available else reason,
-        last_valid_utc_ns=None if coverage is None else coverage.get(f"{key}_utc_ns"),  # type: ignore[arg-type]
+        last_valid_utc_ns=None if not isinstance(stamp, int) else stamp,
     )
 
 

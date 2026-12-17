@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -280,3 +282,72 @@ def test_slow_or_disconnected_dashboard_does_not_block_owner(tmp_path: Path) -> 
     owner.advance_replay(default_fixture_frame().request.cutoff_ns + 1)
     assert owner.loop is not None
     owner.close()
+
+
+def test_halt_is_not_paper_ready_and_budget_is_affordable(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path, paper=True)
+    owner.ingest_default_frame()
+    start = owner.submit_command({"command_id": "start-halt", "kind": "trading_start"})
+    assert start.status == "applied"
+    emergency = owner.submit_command({"command_id": "em-halt", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    snapshot = build_snapshot(
+        owner.loop,
+        config=load_config("config/system.yaml"),
+        dashboard_connected=True,
+        owner=owner,
+    )
+    assert snapshot["paper_readiness"] == "NOT_READY"
+    assert snapshot["engine_readiness"] == "HALTED"
+    remaining = snapshot["ledger"]["remaining_trade_budget"]
+    assert remaining == "5.00"
+    owner.close()
+    _ = client
+
+
+def test_publication_age_is_not_reset_by_heartbeat(tmp_path: Path) -> None:
+    owner, _client_unused = _client(tmp_path)
+    owner.ingest_default_frame()
+    first = owner.copy_snapshot()
+    assert first is not None
+    published = first["admission"]["forecast_published_utc_ns"]
+    owner.advance_replay(default_fixture_frame().request.cutoff_ns + 3_000_000_000)
+    later = owner.copy_snapshot()
+    assert later is not None
+    assert later["admission"]["forecast_published_utc_ns"] == published
+    assert later["admission"]["forecast_publications_age_ns"] >= 3_000_000_000
+    fields = {item["field_id"]: item for item in later["health_matrix"]}
+    assert fields["forecast.workers"]["available"] is False
+    owner.close()
+
+
+def test_concurrent_dashboard_load_and_slow_client_isolation(tmp_path: Path) -> None:
+    owner, client = _client(tmp_path)
+    hub = client.app.state.hub
+    _id, queue = hub.subscribe()
+    stop = threading.Event()
+
+    def _load() -> None:
+        while not stop.is_set():
+            owner.copy_snapshot()
+            time.sleep(0.01)
+
+    threads = [threading.Thread(target=_load) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    before = owner.snapshot_version
+    owner.ingest_default_frame()
+    time.sleep(0.2)
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=2)
+    assert owner.snapshot_version > before
+    assert queue.qsize() <= hub._max_queue
+    stats = owner.resource_stats()
+    assert stats["pipeline_runs"] >= 1
+    assert "hub_dropped" in stats
+    assert owner.loop is not None
+    assert owner.loop.runtime.supervisor.state.value != "HALTED"
+    hub.unsubscribe(_id)
+    owner.close()
+    _ = client
