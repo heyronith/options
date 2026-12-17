@@ -57,6 +57,10 @@ Plan accepted (PR #3). **Synthetic foundation 3A–3D COMPLETE** — merged via 
 
 **Deferred by owner sequencing amendment (2026-12-15):** 3E (G1 evidence) and 3F-real (G1+G2 + per-session auth) until licensing is resolved. Further G1 investigation is stopped for now. Real market-data persistence remains default-deny. G1 is **not** satisfied. The original Phase 3 real-persistence acceptance bar is **not** closed.
 
+## Workstream A status (2026-12-16)
+
+The owner confirmed licensing resolution and authorized prospective forward testing with targeted real-market retention instead of purchasing historical options quotes. See [docs/OWNER_AUTHORIZATION_2026-12-16.md](docs/OWNER_AUTHORIZATION_2026-12-16.md). 3E and 3F-real are reopened for independent plan review in [PHASE3E_3F_REAL_PLAN.md](PHASE3E_3F_REAL_PLAN.md). Implementation, evidence unlock, authenticated collection, and real persistence are not authorized by that submission. G1 evidence-file fields remain unrecorded. The proposed 3F-real sink is local Parquet only. R2 real objects stay closed. Each collection session still requires explicit owner approval.
+
 ## Sequencing amendment (owner-authorized, 2026-12-15)
 
 The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthetic engineering validation**. This is a sequencing change only:
@@ -65,6 +69,8 @@ The owner authorized deferring 3E and 3F-real so Phase 4 may proceed on **synthe
 - Phase 4 integrates Kronos and Chronos candidates per the approved architecture and this plan’s Phase 4 acceptance row. Defaults remain Kronos-mini and Chronos-2 until selection review.
 - Real-data accuracy evaluation waits until permitted data exists.
 - Real-data persistence and live trading stay disabled.
+
+The 2026-12-16 owner authorization supersedes the pause on 3E / 3F-real. Phase 4–5 synthetic completion remains valid. Prospective permitted data is now the intended path; purchased historical quotes are not.
 
 ## Phase 4 status
 
@@ -76,7 +82,15 @@ Plan independently accepted at [PR #12 comment 7759190378](https://github.com/he
 
 ## Phase 6 status
 
-The Phase 6 plan is submitted in [PHASE6_PLAN.md](PHASE6_PLAN.md) for independent architectural review. Implementation is not authorized until that review accepts the plan and the owner authorizes implementation. G1, G3 historical BBO, real-data persistence, live orders, and Phase 7 remain deferred. If permitted data or edge evidence is missing, Phase 6 must report that and stop strategy promotion.
+The revised Phase 6 plan is submitted in [PHASE6_PLAN.md](PHASE6_PLAN.md) for independent architectural review. It uses accumulating prospective Webull observations as the validation dataset and does not fabricate historical quotes. Implementation is not authorized until that review accepts the plan and the owner authorizes implementation. Real-data walk-forward additionally waits for independently accepted 3E / 3F-real. G3 still bars historical fill claims from ticks/bars. Live orders remain forbidden. If permitted data or edge evidence is missing, Phase 6 must report that and stop strategy promotion.
+
+## Phase 7 status
+
+The Phase 7 plan is submitted in [PHASE7_PLAN.md](PHASE7_PLAN.md) for independent architectural review. Planning proceeded in parallel. Implementation waits for independent plan ACCEPT, Phase 6 implementation ACCEPT, and explicit owner authorization. Paper/mock only. Live orders remain forbidden.
+
+## Phase 8 status
+
+The Phase 8 plan is submitted in [PHASE8_PLAN.md](PHASE8_PLAN.md) for independent architectural review. Planning proceeded in parallel. Implementation waits for independent plan ACCEPT, Phase 7 implementation ACCEPT, required 3F-real ACCEPT for real-quote shadow, and explicit owner authorization. No real orders.
 
 ## Validation requirements
 - Baselines: no-change, simple historical drift, current-IV mathematical repricing; direct Chronos vs structural Kronos/Chronos repricing; Greek feature ablation.

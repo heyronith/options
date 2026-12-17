@@ -1,5 +1,36 @@
 # Project progress
 
+## December 16, 2026 — revised strategy; Workstream A/B and Phase 7/8 plans submitted
+
+**Owner authorization:** prospective forward testing and targeted real-market data retention instead of purchasing historical options quotes. Reopen deferred Phase 3E and 3F-real. Submit Workstream A and revised Phase 6 plans for independent review. Prepare Phase 7 and Phase 8 plans in parallel where dependencies permit. Complete remaining production architecture by 2026-12-17 subject to independent acceptance. **No real orders, unauthorized paid services, G1 invention, collection without later per-session approval, or bypass of independent acceptance gates.**
+
+The owner licensing confirmation is recorded in [docs/OWNER_AUTHORIZATION_2026-12-16.md](docs/OWNER_AUTHORIZATION_2026-12-16.md). It reopens 3E/3F-real planning. It is not a G1 evidence file. Applicable project conditions recorded now: personal single-user private research, Webull exclusive, no redistribution, proposed local Parquet sink, per-session collection approval, orders off. Retention window, entitled products, feeds, derived-use bounds, expiration, and redacted source-document titles remain unrecorded until the owner supplies the G1 evidence fields. Those fields were not invented.
+
+Plan submissions:
+
+- Workstream A: [PHASE3E_3F_REAL_PLAN.md](PHASE3E_3F_REAL_PLAN.md)
+- Workstream B / revised Phase 6: [PHASE6_PLAN.md](PHASE6_PLAN.md)
+- Phase 7: [PHASE7_PLAN.md](PHASE7_PLAN.md)
+- Phase 8: [PHASE8_PLAN.md](PHASE8_PLAN.md)
+
+PR #14 remains the Phase 6 plan vehicle and is revised in place because no independent ACCEPT was recorded. Implementation, authenticated collection, real persistence, R2, and orders stay disabled. Independent review is requested. The author cannot count this record as that review.
+
+December 17 is an owner target. It does not waive evidence, review, or session gates.
+
+Plan-PR validation on the revised working tree before commit:
+
+```text
+uv lock --check --python 3.12.13
+# lock check exit 0; 102 packages
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 302 passed, 11 skipped (9 weighted + 2 live R2)
+uv run --locked python scripts/scan.py
+# pre-commit index/history scan passed; post-commit scan required before push
+defaults unchanged: offline/mock, forecasting/pricing disabled, storage/R2/orders/live/real persistence off
+```
+
+No Webull collection, evidence unlock, or implementation was performed for this planning submission.
+
 ## December 16, 2026 — Phase 5 merged; Phase 6 plan submitted for review
 
 **Owner authorization:** approve CRR as the final American pricing engine, the V1 dividend-related contract eligibility restrictions, and single-process storage with exclusive writer and catalog ownership. Merge independently accepted PR #13 at exact head `9e41c8b0bc58b52f13929f90416dcbfdd86e458c`. Verify the merge and cumulative regression. Prepare the Phase 6 plan and submit it for independent architectural review before implementation. **No G1 investigation, real-data persistence, live orders, or Phase 6 implementation.**
