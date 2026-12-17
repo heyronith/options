@@ -1,5 +1,35 @@
 # Project progress
 
+## December 16, 2026 — remaining causal PR #19 HOLD corrections submitted for re-review
+
+**Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. The primary concern is production integration and causal correctness, not additional standalone test helpers. Implement the actual runtime collection adapter and a unified event-driven strategy/replay path. Demonstrate independent reconstruction from durable records after restart, causal entry and exit decisions, and genuine baseline comparisons. Do not manufacture underlying observations, future information, or missing evidence. Resolve the documented blockers without reopening accepted models, pricing algorithms, strategy policy or expanding architecture. Submit corrected heads for independent review. Phase 7 remains gated.
+
+Remaining HOLD review:
+
+- PR #19 targeted HOLD on exact head `ed9d85f3fe890fbce394a5233c359b2faf71da0f` ([comment 7793026985](https://github.com/heyronith/options/pull/19#issuecomment-7793026985))
+
+### Workstream A remaining causal HOLD corrections
+
+Regression tests in `tests/test_hold_pr19_causal.py` were written first and failed on `ed9d85f`. Production corrections:
+
+- Fixture-unlocked nonsynthetic runtime observations traverse the same `RuntimeAnalyticsBridge` → `PendingCapture.from_runtime_bridge` → schema-v2 adapter used by later gated collection. Collection stays off. Authorized REAL runtime origin persists `REAL`, not a synthetic relabel. Synthetic sessions remain `SYNTHETIC`.
+- Gap journals are run-scoped (`journal/capture_gaps.{run_id}.jsonl`), append-only, per-row REAL authorized, ownership-rechecked inside the writer lock, bounded, and preserved across restart. Watermarks stay non-market.
+- Retention selects expired REAL derived journals and staging independently of doomed parquet, including expired-not-only-revoked evidence. Tombstones use atomic replace and directory fsync. Object and side paths go through `_safe_join`. Recovery rechecks ownership inside the lock.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Phase 7 is not started. This record is not independent review.
+
+Author validation on the Workstream A branch after the causal HOLD correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q tests/test_hold_pr19.py tests/test_hold_pr19_remaining.py tests/test_hold_pr19_causal.py tests/test_workstream_a.py tests/test_storage_runtime_integration.py tests/test_decision_frame_replay.py tests/test_review_regressions.py tests/test_parquet_writer.py tests/test_replay_from_parquet.py tests/test_rights_fence.py
+# 81 passed
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off.
+
 ## December 16, 2026 — remaining PR #19 HOLD corrections submitted for re-review
 
 **Owner instruction:** address the remaining targeted HOLD findings on PRs #19 and #20. Prioritize actual production integration over additional standalone helpers. Do not reopen accepted models, pricing algorithms, strategy policy, or architectural decisions. Submit corrected heads for independent review. Phase 7 remains gated.

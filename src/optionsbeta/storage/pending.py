@@ -72,6 +72,8 @@ class PendingCapture:
                     "authorized REAL fixture capture requires real provenance "
                     f"(got {provenance!r})"
                 )
+        elif self.origin is ORIGIN_RUNTIME_BRIDGE and provenance == Provenance.REAL.value:
+            pass
         elif provenance != Provenance.TRUSTED_SYNTHETIC.value:
             raise RightsDenied(
                 "PendingCapture only accepts trusted_synthetic provenance "
@@ -103,16 +105,27 @@ class PendingCapture:
         material: Mapping[str, Any],
         synthetic_session: bool,
         observation_quality: DataQuality,
+        authorized_real: bool = False,
     ) -> PendingCapture:
-        """Runtime path: requires verified synthetic session + SYNTHETIC quote quality."""
-        if not synthetic_session:
-            raise RightsDenied("runtime_bridge capture requires synthetic session")
-        if observation_quality is not DataQuality.SYNTHETIC:
-            raise RightsDenied(
-                f"runtime_bridge capture requires SYNTHETIC observation quality "
-                f"(got {observation_quality!r})"
-            )
+        """Runtime path. Synthetic sessions stay SYNTHETIC. Authorized REAL uses COMPLETE_FIELDS."""
         payload = dict(material)
+        if authorized_real:
+            if synthetic_session:
+                raise RightsDenied("authorized REAL runtime capture cannot relabel a synthetic session")
+            if observation_quality is not DataQuality.COMPLETE_FIELDS:
+                raise RightsDenied(
+                    f"authorized REAL runtime capture requires COMPLETE_FIELDS observation quality "
+                    f"(got {observation_quality!r})"
+                )
+            payload["provenance"] = Provenance.REAL.value
+        else:
+            if not synthetic_session:
+                raise RightsDenied("runtime_bridge capture requires synthetic session")
+            if observation_quality is not DataQuality.SYNTHETIC:
+                raise RightsDenied(
+                    f"runtime_bridge capture requires SYNTHETIC observation quality "
+                    f"(got {observation_quality!r})"
+                )
         payload["source_authority"] = ORIGIN_RUNTIME_BRIDGE.name
         return cls(
             dataset=dataset,

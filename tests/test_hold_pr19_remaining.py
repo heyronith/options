@@ -85,7 +85,7 @@ def test_gap_journal_is_bounded_owned_and_persisted_off_caller(tmp_path: Path) -
         capture.enqueue_fixture(
             make_trusted_underlying(fence, sequence=sequence, available_ns=1000 + sequence)
         )
-    journal = Path(publisher.root) / "journal" / "capture_gaps.jsonl"
+    journal = Path(publisher.root) / "journal" / "capture_gaps.runtime-synth.jsonl"
     assert not journal.exists()
     capture.drain_wait()
     assert journal.is_file()

@@ -118,7 +118,9 @@ class ProductionCapture:
         self._budgets = budgets or StorageBudgets(free_space_reserve_bytes=1)
         self.stats = CaptureStats()
         self._closed = False
+        self._run_id = run_id
         self._pending_gaps: deque[dict[str, object]] = deque(maxlen=_CAPTURE_BOUND)
+        self._real_gap_binding: dict[str, str] | None = None
 
         def on_batch(batch) -> None:
             sealed = seal_and_publish_partitioned(
@@ -196,6 +198,7 @@ class ProductionCapture:
             else:
                 feed = "OpenAPI stream"
             payload = {
+                "run_id": self._run_id,
                 "symbol": symbol,
                 "sequence": sequence,
                 "reason": "dropped_gap",
@@ -204,6 +207,12 @@ class ProductionCapture:
                 "session_date": record.session_date,
                 "feed": feed,
             }
+            if str(provenance) == Provenance.REAL.value:
+                self._real_gap_binding = {
+                    "session_date": str(record.session_date),
+                    "dataset": str(record.dataset),
+                    "feed": feed,
+                }
             if len(self._pending_gaps) >= _CAPTURE_BOUND:
                 self.stats.gap_loss_watermark += 1
             else:
@@ -219,6 +228,13 @@ class ProductionCapture:
         while time.monotonic() < deadline:
             with self._tap._lock:
                 pending = len(self._tap._queue)
+            if self._tap.stats.worker_failed:
+                failure = self._tap.stats.last_worker_failure
+                raise RuntimeError(
+                    "production capture publish failed"
+                    if failure is None
+                    else f"production capture publish failed: {failure.message}"
+                )
             if pending == 0 and self.stats.published >= self.stats.accepted:
                 return
             time.sleep(0.01)
@@ -250,38 +266,62 @@ class ProductionCapture:
         self._persist_pending_gaps()
         self._tap.close(wait=True)
 
+    def _gap_journal_path(self) -> Path:
+        run_id = self._run_id
+        if not run_id or "/" in run_id or ".." in run_id or "\\" in run_id:
+            raise ValueError("unsafe capture run_id")
+        return Path(self._publisher.root) / "journal" / f"capture_gaps.{run_id}.jsonl"
+
+    def _authorize_gap_row(self, row: dict[str, object]) -> None:
+        if str(row.get("provenance")) != Provenance.REAL.value:
+            return
+        dataset = str(row.get("dataset") or "")
+        feed = str(row.get("feed") or "")
+        session_date = str(row.get("session_date") or "")
+        if not dataset or not feed or not session_date:
+            raise RightsDenied("REAL capture gap requires dataset, feed, and session binding")
+        self._fence.allow_persist(
+            Provenance.REAL,
+            Sink.DERIVED,
+            session_date=session_date,
+            dataset=dataset,
+            feed=feed,
+        )
+
     def _persist_pending_gaps(self) -> None:
         if not self._pending_gaps and self.stats.gap_loss_watermark == 0:
             return
         self._publisher._require_open()
-        path = Path(self._publisher.root) / "journal" / "capture_gaps.jsonl"
+        path = self._gap_journal_path()
         rows = list(self._pending_gaps)
         if self.stats.gap_loss_watermark:
             provenances = tuple(
                 sorted({str(row.get("provenance")) for row in rows if row.get("provenance")})
             )
-            rows.append(
-                {
-                    "reason": "gap_loss_watermark",
-                    "lost": self.stats.gap_loss_watermark,
-                    "provenance": provenances[0] if len(provenances) == 1 else Provenance.UNKNOWN.value,
-                }
-            )
+            watermark: dict[str, object] = {
+                "run_id": self._run_id,
+                "reason": "gap_loss_watermark",
+                "lost": self.stats.gap_loss_watermark,
+                "provenance": provenances[0] if len(provenances) == 1 else Provenance.UNKNOWN.value,
+            }
+            if self._real_gap_binding is not None:
+                watermark.update(self._real_gap_binding)
+                watermark["provenance"] = Provenance.REAL.value
+            rows.append(watermark)
         rows = rows[-_CAPTURE_BOUND:]
-        if any(str(row.get("provenance")) == Provenance.REAL.value for row in rows):
-            sample = next(row for row in rows if str(row.get("provenance")) == Provenance.REAL.value)
-            self._fence.allow_persist(
-                Provenance.REAL,
-                Sink.DERIVED,
-                session_date=str(sample.get("session_date") or ""),
-                dataset=str(sample.get("dataset") or "underlying_quotes"),
-                feed=str(sample.get("feed") or ""),
-            )
+        for row in rows:
+            self._authorize_gap_row(row)
         with hold_writer(self._publisher.root):
+            self._publisher._require_open()
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("w", encoding="utf-8") as handle:
+            with path.open("a", encoding="utf-8") as handle:
                 for row in rows:
                     handle.write(json.dumps(row, sort_keys=True) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         self._pending_gaps.clear()
