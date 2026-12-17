@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-15  
 **Scope:** Public official documentation only. No Webull support contact. No credentials. No authenticated API calls. No real market-data persistence.  
-**Status:** Investigation **stopped** by owner sequencing amendment (2026-12-15) — **G1 not satisfied.** Real persistence remains default-deny. 3E / 3F-real are deferred until licensing is resolved. Do not resume public or account-level licensing investigation unless the owner reopens it.
+**Status:** Public-doc investigation remains **insufficient**. Owner confirmation on 2026-12-16 reopened 3E evidence recording from owner-supplied documents. **G1 is not satisfied.** Real persistence remains default-deny. Do not invent exhibit language. Do not contact Webull. See [OWNER_AUTHORIZATION_2026-12-16.md](OWNER_AUTHORIZATION_2026-12-16.md).
 
 This note supports the Phase 3 plan gate G1. It does **not** contain the unlock marker `G1_RIGHTS_EVIDENCE_RECORDED` and must not be used as a rights-evidence path for the fence.
 
