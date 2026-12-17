@@ -7,6 +7,8 @@
 
 **Owner sequencing amendment (2026-12-15):** defer **3E** and **3F-real** until licensing is resolved. Further G1 investigation is **stopped** for now. G1 remains **unsatisfied**. Phase 4 planning may proceed on synthetic data; real persistence stays closed.
 
+**Owner authorization (2026-12-16):** licensing is owner-confirmed as resolved for reopening 3E and 3F-real planning. Prospective forward testing and targeted real-market retention replace purchased historical quotes. See [OWNER_AUTHORIZATION_2026-12-16.md](OWNER_AUTHORIZATION_2026-12-16.md) and [PHASE3E_3F_REAL_PLAN.md](../PHASE3E_3F_REAL_PLAN.md). This reopening is not G1 satisfaction, not real-write unlock, and not collection-session authorization.
+
 This document no longer tracks A–C residuals.
 
 ---
@@ -25,26 +27,29 @@ Acceptance is **not** real-data rights clearance, production capacity certificat
 
 ---
 
-## Deferred Phase 3 (owner sequencing amendment)
+## Reopened Phase 3 real-data work (2026-12-16)
 
 | Subphase | Status | Blocker |
 |---|---|---|
-| **3E** | **Deferred** until licensing is resolved | **G1** still unsatisfied. Investigation stopped. Do not invent dates/permissions. |
+| **3E** | **Reopened for plan review** | G1 evidence file still unrecorded. Owner confirmation is not the evidence contract. Do not invent dates/permissions. |
 | **3F-synth** | **Complete** (PR #8) | G2 synthetic path accepted; committed R2 defaults remain off |
-| **3F-real** | **Deferred** until licensing is resolved | **G1** (+ session auth). Real persistence local and/or R2 still closed |
+| **3F-real** | **Reopened for plan review** | 3E evidence ACCEPT, local sink, per-session auth. R2 real objects remain closed. Real writes still default-deny. |
 
-Owner packages (retained; investigation paused):
+Owner packages:
 
-- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md) — **G1 pending / investigation stopped**
+- [G1_OWNER_EVIDENCE_PACKAGE.md](G1_OWNER_EVIDENCE_PACKAGE.md) — **G1 pending; evidence file unrecorded**
+- [OWNER_AUTHORIZATION_2026-12-16.md](OWNER_AUTHORIZATION_2026-12-16.md) — owner licensing confirmation; not G1 evidence
 - [G2_R2_SETUP_PACKAGE.md](G2_R2_SETUP_PACKAGE.md)
 - [G2_CLOUDFLARE_SETUP_STEPS.md](G2_CLOUDFLARE_SETUP_STEPS.md)
 - [G1_RIGHTS_INVESTIGATION.md](G1_RIGHTS_INVESTIGATION.md)
 
 ---
 
-## Explicit non-goals until further owner authorization
+## Explicit non-goals until independent plan ACCEPT and later owner authorization
 
-- No real market-data persistence or authenticated Webull collection for storage
+- No real market-data persistence or authenticated Webull collection for storage in this planning submission
+- No invented G1 fields
+- No R2 real objects or new paid services
 - No orders or live trading
 - No enablement of committed storage/R2 defaults
-- Phase 4 implementation waits for independent ACCEPT of [PHASE4_PLAN.md](../PHASE4_PLAN.md) and explicit owner authorization to implement
+- No Phase 6/7/8 implementation until those plans are independently accepted
