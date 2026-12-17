@@ -11,6 +11,8 @@ from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from decimal import Decimal
+
 from optionsbeta.core.schemas import NonNegativeDecimal
 
 
@@ -276,13 +278,42 @@ class ExecutionConfig(StrictConfig):
     max_holding_seconds: int = Field(default=900, gt=0)
     order_timeout_seconds: int = Field(default=5, gt=0)
     entry_order_type: OrderType = OrderType.LIMIT
+    paper_submission_enabled: bool = False
     order_submission_enabled: bool = False
     live_trading_enabled: bool = False
 
     @model_validator(mode="after")
     def submission_must_remain_disabled(self) -> ExecutionConfig:
-        if self.order_submission_enabled or self.live_trading_enabled:
-            raise ValueError("order submission and live trading are disabled in Phase 1")
+        if self.order_submission_enabled or self.live_trading_enabled or self.paper_submission_enabled:
+            raise ValueError("order submission, paper submission, and live trading are disabled")
+        return self
+
+
+class SessionConfig(StrictConfig):
+    config_version: int = Field(default=1, ge=1)
+    allocated_capital: NonNegativeDecimal = "100.00"
+    max_risk_per_trade: NonNegativeDecimal = "5.00"
+    max_daily_loss: NonNegativeDecimal = "5.00"
+    daily_net_realized_profit_target: NonNegativeDecimal | None = None
+    trading_start_ns: int | None = Field(default=None, strict=True, gt=0)
+    graceful_stop: bool = False
+    emergency_stop: bool = False
+
+    @model_validator(mode="after")
+    def session_limits_cannot_weaken_hard_caps(self) -> SessionConfig:
+        if self.allocated_capital <= 0 or self.allocated_capital > Decimal("100.00"):
+            raise ValueError("allocated capital must be positive and at most simulated starting equity")
+        alloc_cap = (self.allocated_capital * Decimal("5")) / Decimal("100")
+        if self.max_risk_per_trade <= 0 or self.max_risk_per_trade > Decimal("5.00"):
+            raise ValueError("max risk per trade cannot exceed the binding 5 dollar / 5 percent cap")
+        if self.max_daily_loss <= 0 or self.max_daily_loss > Decimal("5.00"):
+            raise ValueError("max daily loss cannot exceed the binding 5 dollar / 5 percent cap")
+        if self.max_risk_per_trade > alloc_cap or self.max_daily_loss > alloc_cap:
+            raise ValueError("session risk cannot exceed 5 percent of allocated capital")
+        if self.max_risk_per_trade > self.allocated_capital or self.max_daily_loss > self.allocated_capital:
+            raise ValueError("session risk cannot exceed allocated capital")
+        if self.daily_net_realized_profit_target is not None and self.daily_net_realized_profit_target <= 0:
+            raise ValueError("profit target must be omitted or positive")
         return self
 
 
@@ -398,6 +429,7 @@ class AppConfig(StrictConfig):
     pricing: PricingConfig = PricingConfig()
     risk: RiskConfig = RiskConfig()
     execution: ExecutionConfig = ExecutionConfig()
+    session: SessionConfig = SessionConfig()
     storage: StorageConfig = StorageConfig()
     strategy: StrategyConfig = StrategyConfig()
 

@@ -82,17 +82,17 @@ Plan independently accepted at [PR #12 comment 7759190378](https://github.com/he
 
 ## Phase 6 status
 
-Independent HOLD of the prior Phase 6 plan: [PR #14 comment 7791190877](https://github.com/heyronith/options/pull/14#issuecomment-7791190877). The revised plan is [PHASE6_PLAN.md](PHASE6_PLAN.md). It freezes unpromoted `research_paper_v1`, corrects `conservative_limit_v1` fills, and separates engineering ACCEPT from empirical strategy validation. Implementation is not authorized until the consolidated head is independently accepted and the owner authorizes implementation.
+Independent scoped engineering ACCEPT: [PR #20 comment 7794203595](https://github.com/heyronith/options/pull/20#issuecomment-7794203595) on exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`. Owner-authorized merge commit `f98b5f428b13e513b2079fea4c93951b792094e9`. ACCEPT is unpromoted fixture research engineering, not real-quote readiness or empirical evidence. Binding Phase 7/8 carry-forward conditions from that ACCEPT remain in force.
 
 ## Phase 7 status
 
-Independent architectural ACCEPT of the Phase 7 plan: [PR #16 comment 7791191382](https://github.com/heyronith/options/pull/16#issuecomment-7791191382) on `b045b35`, subject to binding conditions now recorded in [PHASE7_PLAN.md](PHASE7_PLAN.md). Engineering waits for Phase 6 engineering ACCEPT, not demonstrated edge. Simulated `$100` paper ledger. Live orders remain forbidden.
+Independent architectural ACCEPT of the Phase 7 plan: [PR #16 comment 7791191382](https://github.com/heyronith/options/pull/16#issuecomment-7791191382) on `b045b35`, subject to binding conditions now recorded in [PHASE7_PLAN.md](PHASE7_PLAN.md). Phase 6 engineering ACCEPT and owner authorization now permit Phase 7 engineering. Simulated `$100` paper ledger. Live orders remain forbidden. Session-level allocated capital, trade risk, daily loss, optional realized profit target, and start/stop controls cannot weaken the hard 5%/5% caps. Independent engineering HOLD of Phase 7: [PR #21 comment 7794727064](https://github.com/heyronith/options/pull/21#issuecomment-7794727064). Remaining targeted HOLD: [PR #21 comment 7794984411](https://github.com/heyronith/options/pull/21#issuecomment-7794984411), [PR #21 comment 7795328315](https://github.com/heyronith/options/pull/21#issuecomment-7795328315), [PR #21 comment 7795590369](https://github.com/heyronith/options/pull/21#issuecomment-7795590369), and [PR #21 comment 7796138407](https://github.com/heyronith/options/pull/21#issuecomment-7796138407). The corrected engineering head is not merged. Phase 8 implementation remains gated on Phase 7 engineering ACCEPT.
 
 ## Phase 8 status
 
 Independent HOLD of the prior Phase 8 plan: [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930). The revised plan is [PHASE8_PLAN.md](PHASE8_PLAN.md). Engineering ACCEPT is fixture end-to-end. Real-quote activation is a later per-session gate. Phase 9 remains a subsequent evidence review.
 
-A 2026-12-16 owner instruction requests a dashboard plan amendment in [PHASE8_DASHBOARD_PLAN.md](PHASE8_DASHBOARD_PLAN.md). That amendment is submitted for independent review. Dashboard implementation waits for amendment ACCEPT, Phase 7 engineering ACCEPT, and later owner authorization.
+Independent plan ACCEPT of the dashboard amendment: [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) on exact head `6566372db32748026dde002b5f8cfa85144d325a`. Owner-authorized merge commit `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding dashboard implementation clarifications from that ACCEPT remain in force. Dashboard implementation still waits for Phase 7 engineering ACCEPT and later owner authorization.
 
 ## Consolidated plan review
 

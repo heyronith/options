@@ -1,5 +1,201 @@
 # Project progress
 
+## December 16, 2026 — Phase 7 remaining HOLD 7796138407
+
+**Owner instruction:** Resolve the single remaining HOLD in review comment 7796138407. Separate BUY and SELL fill eligibility. Safety exits and position risk marking must remain operational during forecasting model failures, provided market-data and clock validation pass. Extend the existing regression test to demonstrate completed liquidation and exact financial accounting while model health remains false. Preserve all other accepted corrections. No unrelated changes or architectural expansion.
+
+### Phase 7 HOLD 7796138407 corrections
+
+Independent targeted re-review HOLD on exact head `6697908e54ed6e0851f50d3090080f55a56f968f` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7796138407](https://github.com/heyronith/options/pull/21#issuecomment-7796138407). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD finding:
+
+- BUY fill eligibility still requires the full entry health gate, including paired current `HealthSample.ready`. SELL fill eligibility uses independently validated market and clock checks: actual valid book, matching identity, session, causality, freshness, skew, and eligible deadline. Model or health unreadiness cannot block a SELL fill when those market-data checks pass.
+- Position risk marking uses the same market and clock eligibility as safety exits. Forecasting model failure no longer suppresses executable-bid marking when the book and clock are valid.
+- `test_safety_exit_submits_when_model_health_is_not_ready` now proves a BUY cannot fill while model health is false, then that a later safety liquidation completes while model health remains false. After a `$0.02` buy and a deadline SELL at bid `$0.03`, an invalid post-arrival crossed quote leaves the sell unfilled. The subsequent eligible quote fills the close and leaves cash `$100.98`, settled cash `$97.99`, realized P&L `$0.98`, reserved `$0`, open premium `$0`, and quantity 0.
+
+Accepted reconciliation evidence, consumed-liquidity rejection, same-clock mark-before-exit, invalid-book unresolved handling, cost-basis round trips, and writer lifecycle guards were preserved. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7796138407 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 450 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 459 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
+## December 16, 2026 — Phase 7 remaining HOLD 7795590369 submitted for re-review
+
+**Owner instruction:** Resolve the two remaining targeted HOLD findings in independent review comment 7795590369. Enforce authoritative reconciliation evidence, prevent repeated liquidity consumption, and correct the sequence of mark-to-market calculations and independent risk exits. Preserve all accepted accounting corrections and regression coverage. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence.
+
+### Phase 7 HOLD 7795590369 corrections
+
+Independent targeted re-review HOLD on exact head `af18f49bf9351a084155b59dc242a6e1d225f5b8` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7795590369](https://github.com/heyronith/options/pull/21#issuecomment-7795590369). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD findings:
+
+- Unknown reconciliation may apply a new fill only when that fill identity matches a committed `phase7_fill` journal event for the same order, quantity, price, notional, timestamp, and liquidity identity. Well-formed caller tuples that were never committed are rejected and do not append. Remaining displayed size is checked against already-consumed size for that source identity and side, so a reused size-one fill identity cannot be consumed again. Residual cancel reconciliation requires durable timeout, cancel-pending, or canceled evidence. Without additional committed fill evidence, reconciliation keeps the known partial quantity. After one fill of a two-contract UNKNOWN buy, remaining-quantity reconcile leaves cash `$97.99`, premium `$2.00`, reserved `$2.03`, and quantity 1 in both live memory and restart recovery. Cancel of that residual, after durable cancel-pending evidence, leaves cash `$97.99`, reserved `$0.01`, and quantity 1 across restart.
+- `_on_clock` applies working-order fills, then a validated mark, then independent risk and exit evaluation. A `$0.02` buy marked near the entry bid keeps daily loss `$0.02`. After the daily cap is tightened to `$1.00` within settled-cash and incurred-loss constraints, the next clock mark at bid `$0.01` records unrealized `-$1.02` and daily loss `$1.02` and submits the risk exit on that same clock event. Deadline exits with crossed, wrong-domain, or zero-size quotes record unresolved exposure and halt without creating a sell order. Safety-exit quote eligibility uses causal clock, domain, freshness, size, and uncrossed book checks and does not wait on model or health readiness. Missing or invalid bids still record unresolved and never invent a liquidation order.
+
+Accepted cost-basis round trips, cumulative partial accounting, closed-lot generation, causal quote gates, and writer lifecycle guards were preserved. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7795590369 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 450 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 459 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
+## December 16, 2026 — Phase 7 remaining HOLD 7795328315 submitted for re-review
+
+**Owner instruction:** Address the remaining targeted HOLD findings in independent review comment 7795328315. Focus exclusively on reconciliation accounting, repeated-position lifecycle, authoritative quote validation and writer lifecycle safety. Demonstrate identical financial balances and position quantities during normal execution, reconciliation and restart recovery. Preserve the corrected cost-basis accounting and existing regression coverage. Do not introduce new architecture or reopen accepted components. Submit the corrected exact head with completed CI evidence. Phase 8 remains gated.
+
+### Phase 7 HOLD 7795328315 corrections
+
+Independent targeted re-review HOLD on exact head `8101155bb661cc4930bbcddc4d82a05a64b6281c` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7795328315](https://github.com/heyronith/options/pull/21#issuecomment-7795328315). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD findings:
+
+- Unknown reconciliation now validates existing plus new plus remaining quantity against the original order, globally unique fill IDs, original fill timestamps, deadline eligibility, and simulator liquidity-identity proof before any journal append. Invalid evidence does not append. Live reconciliation applies the same capital and position effects as replay, including BUY cash/position and SELL cash, basis, and realized P&L. Canceled partial residuals become terminal canceled with remaining quantity zero. A two-contract UNKNOWN after one fill that later reconciles a second proven fill leaves cash `$95.98`, premium `$4.00`, reserved `$0.02`, and quantity 2 in both live memory and restart recovery. Canceling the residual after one fill leaves cash `$97.99`, reserved `$0.01`, and quantity 1 in both live memory and restart recovery.
+- A closed same-contract position starts a new lot on the next buy. Independent exits use the first fill of the active lot. Entry metadata is journaled before submission. Duplicate order IDs retry only when the candidate identity matches; a conflicting candidate is rejected.
+- Marks, fills, and final entry quotes reuse the causal book validator plus paired current health, clock domain, freshness, skew, stream lag, and positive size. `_on_clock` applies fills before marking. Stale or ineligible quotes cannot fill. A `$0.02` buy marked at bid `$0.01` leaves unrealized P&L `-$1.02` on the same clock event.
+- `close()` marks the runtime closed and releases store ownership. Later mutations on the closed instance fail. Writer guards cover recover, reconcile, entry, book, clock, exits, and control commands. Any exception after a durable journal commit poisons the runtime.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, cost-basis close accounting, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7795328315 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 446 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 455 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
+## December 16, 2026 — Phase 7 remaining HOLD 7794984411 submitted for re-review
+
+**Owner instruction:** Resolve the remaining Phase 7 blockers documented in independent review comment 7794984411. Prioritize exact numerical capital accounting, profitable and unprofitable round-trip trades, partial-fill recovery, authoritative risk admission and multi-day settlement consistency. Demonstrate complete transaction lifecycle tests with identical financial balances before and after restart. Do not expand architectural scope or reopen accepted components. Submit the corrected exact head with completed CI evidence. Phase 8 remains gated on Phase 7 engineering ACCEPT.
+
+### Phase 7 HOLD 7794984411 corrections
+
+Independent targeted engineering HOLD on exact head `e651c0d130262951cbcd0d8c4e524c28341bb008` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`: [PR #21 comment 7794984411](https://github.com/heyronith/options/pull/21#issuecomment-7794984411). This record is the author correction. It is not independent review. PR #21 is not merged. Phase 8 implementation remains gated.
+
+Production corrections, limited to the remaining HOLD findings and accepted Phase 6 fill/exit components:
+
+- Close accounting releases the exact BUY cost basis, including partial closes. Opening fees remain in unrealized and daily risk. Reservations stay bound to the entry lot. Profit, loss, and flat round trips conserve exact cash, settled cash, reserved close-fee remainder, open premium, and realized P&L. Closed positions mark unrealized P&L to zero so restart replay cannot leave a residual mark.
+- Recovery restores `LiquidityLedger` consumed size and intent remaining/terminal identities. Fill quantity is rejected before the durable event if it exceeds remaining. Unknown reconciliation requires unique fill IDs, matching contract, quantity/remaining, notional, chronology after arrival, limit, and causal liquidity identity. `UNKNOWN` cannot fill. `CANCEL_PENDING` partial fills stay pending. Settlement application, initial day baseline, and mark state are journaled. Recovered open quantity without a current mark halts.
+- Entry admission requires a validated `research_paper_v1` candidate, dated contract, fee version, paired current health, session day, start latch, and contemporaneous uncrossed book. Future books, stale health, and candidate quantity above the sizer cap are rejected. Committed runtime still stays out of `TRADING` and admits after the start latch from `READY`. Noncommitted runtime admits only from `TRADING`. Marks apply only to the matching instrument. Independent exits use the candidate horizon and session decision end. Later forecast exits remain unavailable without a later complete publication. Stale or invalid exits and residual sell timeouts record unresolved exposure and halt.
+- One live paper runtime owns each operational store path. Runtime commands share the writer lock. A journal commit followed by an in-memory apply failure poisons the runtime. Out-of-day entry is rejected until reconciled rollover. Open, pending, or unresolved exposure cannot reset daily risk. Multi-day T+1 settled sale balances survive restart without injected realized P&L.
+
+Executable lifecycle coverage is in `tests/test_hold_pr21_lifecycle.py`. Synthetic fees are `synthetic-fee-v1` with `$0.01` open and `$0.01` close. Bound quantity 1 at `$0.02` reserves `$2.02`. After the buy fill, cash and settled cash are `$97.99`, reserved close-fee remainder `$0.01`, and open premium `$2.00`. A `$0.03` sale leaves cash `$100.98`, settled cash `$97.99` until T+1, realized `$0.98`, and the same balances after restart. T+1 settlement then sets settled cash to `$100.98` and survives a second restart. A `$0.03` buy and `$0.01` sale leave cash `$97.98` and realized `-$2.02`. A flat `$0.02` round trip leaves cash `$99.98` and realized `-$0.02`. A two-contract buy at `$0.02` and one-contract `$0.03` close leave cash `$98.97`, premium `$2.00`, reserved `$0.01`, realized `$0.98`, and quantity 1; restart cannot refill more than the residual sell quantity.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7794984411 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 440 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 449 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
+## December 16, 2026 — Phase 8 plan ACCEPT merged; Phase 7 HOLD 7794727064 submitted for re-review
+
+**Owner instruction:** Phase 8 dashboard plan is independently ACCEPTED at exact head `6566372db32748026dde002b5f8cfa85144d325a`. Merge PR #22 under existing authorization, preserving all binding review requirements. Phase 7 engineering remains on HOLD. Address all four production-critical blockers documented in PR #21 review comment 7794727064. Prioritize transactional capital and order accounting, crash recovery, actual position closing, emergency controls, authoritative risk validation and multi-day session accounting. Reuse accepted Phase 6 components. Do not expand architectural scope. Submit corrected Phase 7 engineering for independent review with completed CI evidence. Phase 8 implementation remains gated on Phase 7 engineering ACCEPT. All real-data activation and live-order restrictions remain binding.
+
+### Phase 8 plan merge
+
+- Independent plan ACCEPT: [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) on exact head `6566372db32748026dde002b5f8cfa85144d325a`.
+- Owner-authorized merge of [PR #22](https://github.com/heyronith/options/pull/22) with `--merge --match-head-commit 6566372db32748026dde002b5f8cfa85144d325a`. Merge commit `f86fd440608a1b282fc2f6f5511cef386f7a5988`.
+- Binding dashboard implementation clarifications from that ACCEPT remain in force and are preserved in the merged plan documents. Plan ACCEPT is not dashboard implementation authorization.
+- Phase 8 implementation remains gated on Phase 7 engineering ACCEPT and later owner authorization. No FastAPI/React dependencies were added.
+
+### Phase 7 HOLD 7794727064 corrections
+
+Independent engineering HOLD on exact head `64eb74582b36ec5fc10831bee34c234a3eb3a86b` / base `f98b5f428b13e513b2079fea4c93951b792094e9`: [PR #21 comment 7794727064](https://github.com/heyronith/options/pull/21#issuecomment-7794727064). This record is the author correction. It is not independent review. PR #21 is not merged.
+
+Production corrections, limited to the four HOLD findings and accepted Phase 6 fill/exit components:
+
+- Recovery replays durable Phase 7 events instead of the latest snapshot only. Reserve and submit events carry the full intent. Crash injection after journal-before-memory keeps reservations and fills. Restart reconstructs `LiquidityLedger` consumption and fill sequence, restores `RECONCILING` rather than `READY`, and requires current health plus reconciliation before new entries. Graceful and emergency stops persist across restart. Snapshot writes occur after halt. Paper runtime mutations share one in-process writer lock; the open operational store remains the process writer.
+- Exits reuse Phase 6 `exit_intent`, `independent_exit_reasons`, `LATENCY_V1_NS`, and `TIMEOUT_V1_NS`. Close quantity is acquired exposure minus pending sells. Missing or invalid contemporaneous bids record unresolved exposure and halt entries with no synthetic flatten. Emergency cancels residual BUY quantity without confirming cancel of `UNKNOWN`, then attempts liquidation or unresolved halt. Graceful stop latches and still permits risk management. Unrealized P&L uses the executable bid.
+- Authoritative admission runs at the final clock. Paper submission is checked before journal or reserve. Entries must be BUY against a validated contemporaneous book whose ask equals the candidate limit. Sizing reserves the max limit all-in cost. Committed runtime admits entries only from `READY`. Stops are latched. Timeout transitions into cancel rather than remaining `WORKING`. `CANCEL_PENDING` partial fills stay `CANCEL_PENDING`. Unknown reconciliation requires fill and remaining evidence.
+- Session trade and daily dollar limits cannot exceed 5 percent of frozen allocated capital or the hard `$5` / `$100` caps. Allocation cannot fall below invested plus reserved exposure. Config cannot erase incurred daily loss or latched stops. Session day identity and start-of-day baselines are recorded. Daily P&L resets only on a verified rollover after reconciliation. Cash and settled balances are not reset daily. T+1 requires an in-session trade timestamp on the supported 2026 calendar. Negative sell proceeds are recorded, not clamped to zero. The `$100` paper bankroll remains binding.
+
+Regression coverage is in `tests/test_hold_pr21.py` and the updated Phase 7 OMS tests. Kronos, Chronos-2, CRR, `research_paper_v1`, and architecture were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off. Committed `paper_submission_enabled` remains false.
+
+Author validation on `phase-07-paper-oms` after HOLD 7794727064 correction:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 427 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 436 passed, 2 skipped (live R2)
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence off. Scan and CI for the corrected head are recorded with the Phase 7 pull request after they complete.
+
+## December 16, 2026 — PR #20 merged; Phase 7 paper OMS submitted for review
+
+**Owner instruction:** Merge independently accepted PR #20 at exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`. Proceed with Phase 7 capital, risk, and execution, including validated session-level configuration for daily allocated trading capital, maximum risk per trade, maximum daily loss, optional daily net realized profit target, and trading start / graceful stop / emergency stop. Profit targets stop new entries and do not force trades. Existing hard risk limits remain binding. Configuration changes must be validated, versioned, and auditable. Prepare the Phase 8 dashboard plan amendment in parallel. Phase 8 engineering waits for Phase 7 engineering ACCEPT. No real orders or unauthorized data persistence.
+
+### Phase 6 merge
+
+- Independent scoped engineering ACCEPT: [PR #20 comment 7794203595](https://github.com/heyronith/options/pull/20#issuecomment-7794203595) on exact head `adb29c4f53437c5e41fb910e7281266d881b19c6`.
+- Owner-authorized merge of [PR #20](https://github.com/heyronith/options/pull/20) with `--merge --match-head-commit adb29c4f53437c5e41fb910e7281266d881b19c6`. Merge commit `f98b5f428b13e513b2079fea4c93951b792094e9`. Local and `origin/main` are at `f98b5f4`.
+- ACCEPT is unpromoted fixture research engineering, not real-quote readiness, full OMS, or empirical evidence.
+- Binding Phase 7/8 carry-forward from that ACCEPT remains in force: timestamped risk/emergency/session and paired UTC/monotonic clock events; preexisting emergency vetoes entry; emergency at or after the first partial fill cancels residual immediately; preserve individual fill identities, quantity, and notional; halt on unresolved with no synthetic flatten; later forecast exits require a genuinely later complete publication and current paired clock before real-quote research; stale/crossed/invalid books fail closed; metrics remain realized closed-trade subtotals with nullable unavailable baselines.
+
+### Phase 7 engineering
+
+Implementation is on `phase-07-paper-oms` from merged main `f98b5f4`. This record is not independent review.
+
+- Simulated `$100` paper ledger with T+1 settlement, unsettled proceeds not instantly reusable, and unknown settlement freezing entries.
+- Whole-contract sizing under settled cash, allocated capital, remaining trade risk, and remaining daily loss. Hard 5%/5% caps remain binding. Session `max_risk_per_trade` and `max_daily_loss` cannot exceed `$5.00`.
+- Versioned session configuration is validated and audited before apply. Profit targets stop new entries only. Graceful stop blocks new entries. Emergency stop cancels residual entry quantity immediately and does not flatten an open position.
+- Paper/mock order lifecycle persists reservation and intent before simulated side effects. Timeout is not a fill or cancel. Cancel/fill races keep a completed fill. UNKNOWN holds residual reservation until reconciliation. Live Webull submission is unreachable. Committed `paper_submission_enabled`, `order_submission_enabled`, and `live_trading_enabled` remain false. Committed runtime stays out of `TRADING`.
+- Restart reconstructs ledger, orders, positions, and daily risk from durable snapshots. Session end records unresolved exposure and halts new entries.
+
+Kronos, Chronos-2, CRR, `research_paper_v1`, and accepted Phase 6 fill semantics were not reopened. Collection, real persistence, R2, live orders, and Phase 8 engineering remain off.
+
+Author validation on `phase-07-paper-oms`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 413 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing pytest -q
+# 422 passed, 2 skipped (live R2)
+```
+
+Scan and CI are recorded with the Phase 7 pull request after they complete.
+
 ## December 16, 2026 — Phase 8 dashboard plan amendment submitted for review
 
 **Owner instruction:** Prepare a Phase 8 dashboard plan amendment for independent review covering a local React/TypeScript frontend, FastAPI backend, REST commands and WebSocket updates, capital/risk/session controls, positions/orders/P&L, persistent health, Webull connectivity monitoring, model/storage/hardware health, explicit readiness, and Phase 9 performance views. The dashboard must consume authoritative backend state and must not duplicate trading logic, bypass risk controls, or block the trading engine. Phase 8 engineering waits for Phase 7 engineering ACCEPT.

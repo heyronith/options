@@ -1,6 +1,6 @@
 # Phase 8 dashboard plan amendment — local operator interface
 
-**Status:** submitted for independent review. This is a plan amendment only. It is not implementation authorization, Phase 8 engineering ACCEPT, collection authorization, or permission to trade.
+**Status:** independently ACCEPTED at exact head `6566372db32748026dde002b5f8cfa85144d325a` ([PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792)) and merged as `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding implementation clarifications from that ACCEPT remain in force. This is a plan amendment only. It is not implementation authorization, Phase 8 engineering ACCEPT, collection authorization, or permission to trade. Dashboard implementation still waits for Phase 7 engineering ACCEPT and later owner authorization.
 **Dependencies:** Phase 7 engineering ACCEPT before any dashboard implementation; existing Phase 8 paper/shadow plan in [PHASE8_PLAN.md](PHASE8_PLAN.md); Workstream A ownership; `research_paper_v1` and `conservative_limit_v1`.
 **Owner instruction:** 2026-12-16 session authorization to prepare this amendment in parallel with Phase 7 engineering.
 **Defaults:** offline/mock. Paper/order/live submission disabled. Collection and real persistence disabled. Local hosting only.

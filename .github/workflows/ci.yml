@@ -42,8 +42,13 @@ jobs:
           config = load_config("config/system.yaml")
           assert config.system.mode is OperatingMode.OFFLINE_REPLAY
           assert config.broker.provider is BrokerProvider.MOCK
+          assert config.execution.paper_submission_enabled is False
           assert config.execution.order_submission_enabled is False
           assert config.execution.live_trading_enabled is False
+          assert config.session.allocated_capital == Decimal("100.00")
+          assert config.session.max_risk_per_trade <= Decimal("5.00")
+          assert config.session.max_daily_loss <= Decimal("5.00")
+          assert config.session.daily_net_realized_profit_target is None
           assert config.universe.allow_short_options is False
           assert config.universe.allow_overnight is False
           assert config.risk.allow_leverage is False

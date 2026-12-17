@@ -72,8 +72,19 @@ execution:
   max_holding_seconds: 900
   order_timeout_seconds: 5
   entry_order_type: LIMIT
+  paper_submission_enabled: false
   order_submission_enabled: false
   live_trading_enabled: false
+
+session:
+  config_version: 1
+  allocated_capital: "100.00"
+  max_risk_per_trade: "5.00"
+  max_daily_loss: "5.00"
+  daily_net_realized_profit_target: null
+  trading_start_ns: null
+  graceful_stop: false
+  emergency_stop: false
 
 strategy:
   enabled: false

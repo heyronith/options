@@ -26,6 +26,9 @@ class LiquidityLedger:
         used = self._consumed.get((*book.liquidity_identity(), side.value), 0)
         return max(0, displayed - used)
 
+    def consumed_size(self, identity: tuple[object, ...], *, side: Side) -> int:
+        return self._consumed.get((*tuple(identity), side.value), 0)
+
     def consume(self, book: ResearchBook, *, side: Side, quantity: int) -> None:
         key = (*book.liquidity_identity(), side.value)
         if key not in self._consumed and len(self._consumed) >= self._max_keys:
@@ -44,6 +47,55 @@ class LiquidityLedger:
             if intent.intent_id not in self._intent_terminal and len(self._intent_terminal) >= self._max_intents:
                 raise ValueError("intent ledger bound exceeded")
             self._intent_terminal[intent.intent_id] = terminal or "filled"
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "consumed": [
+                {"key": list(key), "used": used} for key, used in self._consumed.items()
+            ],
+            "intent_remaining": dict(self._intent_remaining),
+            "intent_terminal": dict(self._intent_terminal),
+        }
+
+    @classmethod
+    def from_snapshot(cls, payload: dict[str, object] | None) -> LiquidityLedger:
+        ledger = cls()
+        if not payload:
+            return ledger
+        consumed = payload.get("consumed") or []
+        if not isinstance(consumed, list):
+            raise ValueError("liquidity snapshot consumed is invalid")
+        for item in consumed:
+            if not isinstance(item, dict):
+                raise ValueError("liquidity snapshot item is invalid")
+            key = tuple(item["key"])
+            ledger._consumed[key] = int(item["used"])
+        remaining = payload.get("intent_remaining") or {}
+        terminal = payload.get("intent_terminal") or {}
+        if not isinstance(remaining, dict) or not isinstance(terminal, dict):
+            raise ValueError("liquidity snapshot intents are invalid")
+        ledger._intent_remaining = {str(key): int(value) for key, value in remaining.items()}
+        ledger._intent_terminal = {str(key): str(value) for key, value in terminal.items()}
+        return ledger
+
+    def restore_intent(self, intent_id: str, *, remaining: int, terminal: str | None) -> None:
+        self._intent_remaining[intent_id] = max(0, remaining)
+        if terminal is not None or remaining <= 0:
+            self._intent_terminal[intent_id] = terminal or "filled"
+
+    def restore_consume(
+        self,
+        *,
+        identity: tuple[object, ...] | None,
+        side: Side,
+        quantity: int,
+    ) -> None:
+        if identity is None or quantity <= 0:
+            return
+        key = (*tuple(identity), side.value)
+        if key not in self._consumed and len(self._consumed) >= self._max_keys:
+            raise ValueError("liquidity ledger bound exceeded")
+        self._consumed[key] = self._consumed.get(key, 0) + quantity
 
 
 def _http_admitted(book: ResearchBook, arrival_ns: int) -> bool:

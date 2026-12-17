@@ -23,8 +23,13 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
 
     assert config.system.mode is OperatingMode.OFFLINE_REPLAY
     assert config.broker.provider.value == "mock"
+    assert config.execution.paper_submission_enabled is False
     assert config.execution.order_submission_enabled is False
     assert config.execution.live_trading_enabled is False
+    assert config.session.allocated_capital == 100
+    assert config.session.max_risk_per_trade == 5
+    assert config.session.max_daily_loss == 5
+    assert config.session.daily_net_realized_profit_target is None
     assert config.risk.max_trade_risk_pct == 5
     assert config.forecasting.enabled is False
     assert config.forecasting.kronos_model == "Kronos-mini"
