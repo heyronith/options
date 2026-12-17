@@ -121,7 +121,12 @@ class FakeOptionTransport:
 
 
 def _later(cutoff_ns: int, request_id: str, *, bid: str = "0.01", ask: str = "0.04") -> object:
-    return gated_real_frame(bid=bid, ask=ask, request_id=request_id, cutoff_ns=cutoff_ns)
+    # The owner ReplayClock starts at the default gated cutoff with mono 0; the
+    # frame's sample mono must advance with it because the owner keeps it.
+    start = gated_real_frame().request.cutoff_ns
+    return gated_real_frame(
+        bid=bid, ask=ask, request_id=request_id, cutoff_ns=cutoff_ns, mono_ns=max(0, cutoff_ns - start)
+    )
 
 
 def _health_sample(clock) -> HealthSample:
@@ -611,18 +616,10 @@ def test_dynamic_readiness_drops_satisfied_local_gates(tmp_path: Path, monkeypat
     )
 
 
-def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None:
+def _discovery_contracts(*specs: tuple[OptionRight, str]):
     base = gated_aapl_contract()
     contracts = []
-    for index, (right, strike) in enumerate(
-        (
-            (OptionRight.CALL, "100"),
-            (OptionRight.CALL, "105"),
-            (OptionRight.PUT, "100"),
-            (OptionRight.PUT, "95"),
-            (OptionRight.CALL, "110"),
-        )
-    ):
+    for right, strike in specs:
         instrument = f"AAPL261218{'C' if right is OptionRight.CALL else 'P'}{int(Decimal(strike) * 1000):08d}"
         contracts.append(
             base.model_copy(
@@ -630,25 +627,94 @@ def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None
                     "instrument_id": instrument,
                     "option_symbol": instrument,
                     "right": right,
-                    "strike": strike,
+                    "strike": Decimal(strike),
                 }
             )
         )
-        _ = index
+    return tuple(contracts)
 
-    class _Universe:
-        def __init__(self) -> None:
-            self.contracts = tuple(contracts)
 
-    class _Runtime:
-        universe = _Universe()
+def _discovery_runtime(contracts, *, spot: str | None, position: str | None = None):
+    from types import SimpleNamespace
 
-    discovered = discover_shortlist(_Runtime(), now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
+    from optionsbeta.market_data.discovery import Universe
+    from optionsbeta.market_data.polling import DEFAULT_POLICY
+
+    calls: list[tuple[str, int, int, int | None]] = []
+
+    def _latest(key, now_ns, max_age, *, now_mono_ns=None):
+        calls.append((key, now_ns, max_age, now_mono_ns))
+        if spot is None:
+            return None
+        return SimpleNamespace(quote=SimpleNamespace(bid=Decimal(spot)))
+
+    runtime = SimpleNamespace(
+        universe=Universe(contracts=tuple(contracts), rejected=0, duplicates=0, pages=1, synthetic=False),
+        config=SimpleNamespace(tickers=("AAPL",)),
+        state=SimpleNamespace(latest=_latest, synthetic=False),
+        poller=SimpleNamespace(policy=DEFAULT_POLICY),
+        clock=SimpleNamespace(monotonic_ns=lambda: 7),
+        position=position,
+        _identities={"AAPL": "AAPL"},
+    )
+    return runtime, calls
+
+
+def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None:
+    contracts = _discovery_contracts(
+        (OptionRight.CALL, "100"),
+        (OptionRight.CALL, "105"),
+        (OptionRight.PUT, "100"),
+        (OptionRight.PUT, "95"),
+        (OptionRight.CALL, "110"),
+    )
+    runtime, calls = _discovery_runtime(contracts, spot="100.00")
+    now = gated_real_frame().request.cutoff_ns
+    discovered = discover_shortlist(runtime, now_ns=now)  # type: ignore[arg-type]
     assert discovered.frozen is False
     assert len(discovered.shortlist) == 5
+    assert calls == [("AAPL", now, 2_000_000_000, 7)]
     frozen = freeze_shortlist(tmp_path / "shortlist.txt", discovered)
     assert frozen.frozen is True
     assert (tmp_path / "shortlist.txt").read_text(encoding="utf-8").splitlines() == list(frozen.shortlist)
+
+
+def test_discovery_ranks_by_current_spot_not_universe_order() -> None:
+    contracts = _discovery_contracts(
+        (OptionRight.CALL, "150"),
+        (OptionRight.CALL, "140"),
+        (OptionRight.CALL, "100"),
+        (OptionRight.PUT, "100"),
+        (OptionRight.CALL, "105"),
+        (OptionRight.PUT, "95"),
+        (OptionRight.CALL, "110"),
+    )
+    runtime, _ = _discovery_runtime(contracts, spot="100.00")
+    discovered = discover_shortlist(runtime, now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
+    expected = runtime.universe.shortlist({"AAPL": Decimal("100.00")}, 5, None)
+    assert discovered.contracts == expected
+    assert "AAPL261218C00150000" not in discovered.shortlist
+    assert "AAPL261218C00140000" not in discovered.shortlist
+    assert discovered.shortlist != tuple(item.instrument_id for item in contracts[:5])
+
+
+def test_discovery_fails_closed_without_current_spot() -> None:
+    from optionsbeta.activation.scope import ScopeRejected
+
+    contracts = _discovery_contracts(
+        (OptionRight.CALL, "100"),
+        (OptionRight.CALL, "105"),
+        (OptionRight.PUT, "100"),
+        (OptionRight.PUT, "95"),
+        (OptionRight.CALL, "110"),
+    )
+    runtime, _ = _discovery_runtime(contracts, spot=None)
+    with pytest.raises(ScopeRejected, match="underlying observation"):
+        discover_shortlist(runtime, now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
+    unverified, _ = _discovery_runtime(contracts, spot="100.00")
+    unverified._identities = {"AAPL": "OTHER-ID"}
+    with pytest.raises(ScopeRejected, match="identity"):
+        discover_shortlist(unverified, now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
 
 
 def test_webull_connect_with_authorization_is_not_an_unconditional_placeholder(tmp_path: Path) -> None:
@@ -953,6 +1019,20 @@ def test_full_load_preflight_rejects_missing_models_and_single_contract(
     assert len({frame.contract.instrument_id, *(c.contract.instrument_id for c in frame.cycle_candidates)}) == 1
 
 
+_PASSING_PREFLIGHT_OUTCOME: dict[str, object] = {
+    "pipeline_ok": True,
+    "completed_contracts": 5,
+    "abstention_class": "legitimate_no_trade",
+    "decision_kind": "NO_TRADE",
+    "session_date": "2026-12-17",
+    "expiry": "2026-12-18",
+    "frame_digest": "frame-digest",
+    "decision_digest": "decision-digest",
+    "sustained_valid_batches": 5,
+    "risk_exercised": True,
+}
+
+
 def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from optionsbeta.activation.full_preflight import file_content_digest
     from optionsbeta.activation.review import content_digest, write_preflight_report
@@ -1045,6 +1125,7 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
             "attestation_digest": "stale-attestation-digest",
             "tree_clean": True,
             "config_digest": content_digest(load_config("config/system.yaml").model_dump(mode="json")),
+            **_PASSING_PREFLIGHT_OUTCOME,
         },
     )
     monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", str(attestation))
@@ -1247,6 +1328,7 @@ def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> Non
             "attestation_digest": "ghi",
             "tree_clean": True,
             "config_digest": "jkl",
+            **_PASSING_PREFLIGHT_OUTCOME,
         },
     )
     assert report.load_ok is True

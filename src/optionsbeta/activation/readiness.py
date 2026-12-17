@@ -37,7 +37,10 @@ from optionsbeta.activation.review import (
 )
 from optionsbeta.activation.scope import DATED_SCOPE_ID, ScopeRejected, dated_scope_valid, load_frozen_shortlist, require_dated_scope
 from optionsbeta.config import load_config
+from optionsbeta.market_data.sessions import market_date
+from optionsbeta.market_data.webull_contracts import EXPIRY
 from optionsbeta.storage.rights import RightsDenied
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +184,32 @@ def build_readiness_packet(
             blockers.append("git tree is not clean; digest-bound readiness requires a clean SHA")
         if not preflight.load_ok or not preflight.health_ok:
             blockers.append("preflight load/health flags are not success")
+        if not current_inputs_digest:
+            blockers.append("current verified inputs are unavailable for preflight digest binding")
+        executed_ns = int(preflight.executed_utc.timestamp() * 1_000_000_000)
+        today = market_date(now).isoformat()
+        if preflight.session_date != today:
+            blockers.append("preflight success artifact is from a different market session (stale)")
+        if executed_ns > now + CLOCK_LEAD_NS:
+            blockers.append("preflight execution time is ahead of the readiness clock")
+        if preflight.expiry != EXPIRY.isoformat():
+            blockers.append("preflight expiry does not match the reviewed dated scope expiry")
+        if paper_auth is not None:
+            if paper_auth.scope != preflight.scope:
+                blockers.append("paper session authorization scope does not match the preflight scope")
+            auth_expiry_ns = int(paper_auth.expires_utc.timestamp() * 1_000_000_000)
+            if market_date(auth_expiry_ns).isoformat() != preflight.session_date:
+                blockers.append("paper session authorization is not bound to the preflight market session")
         verified["preflight"] = {
             "session_id": preflight.session_id,
+            "session_date": preflight.session_date,
+            "expiry": preflight.expiry,
+            "pipeline_ok": preflight.pipeline_ok,
+            "completed_contracts": preflight.completed_contracts,
+            "abstention_class": preflight.abstention_class,
+            "decision_kind": preflight.decision_kind,
+            "sustained_valid_batches": preflight.sustained_valid_batches,
+            "risk_exercised": preflight.risk_exercised,
             "load_ok": preflight.load_ok,
             "health_ok": preflight.health_ok,
             "digests_match_current": (

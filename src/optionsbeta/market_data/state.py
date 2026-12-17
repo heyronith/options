@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 
 from optionsbeta.core.schemas import (
@@ -60,6 +61,79 @@ def standard(contract: OptionContract) -> bool:
     )
 
 
+IV_PRESENT = "present"
+IV_MISSING = "missing"
+IV_INVALID = "invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class OptionAuxiliary:
+    """Payload auxiliaries with independent or unknown clocks; never the BBO clock.
+
+    ``implied_volatility`` is retained only when ``iv_status`` is ``present``.
+    """
+
+    last: Decimal | None
+    volume: int | None
+    open_interest: int | None
+    implied_volatility: Decimal | None
+    delta: Decimal | None
+    gamma: Decimal | None
+    theta: Decimal | None
+    vega: Decimal | None
+    rho: Decimal | None
+    last_trade_timestamp_ns: int | None
+    iv_status: str
+
+    def __post_init__(self) -> None:
+        if self.iv_status not in (IV_PRESENT, IV_MISSING, IV_INVALID):
+            raise ValueError("invalid iv status")
+        if (self.iv_status == IV_PRESENT) != (self.implied_volatility is not None):
+            raise ValueError("iv status does not match implied volatility")
+
+
+def classify_iv(value: object) -> tuple[Decimal | None, str]:
+    if value is None:
+        return None, IV_MISSING
+    try:
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None, IV_INVALID
+    if not parsed.is_finite() or parsed <= 0:
+        return None, IV_INVALID
+    return parsed, IV_PRESENT
+
+
+def _extract_auxiliary(q: OptionQuote) -> OptionAuxiliary:
+    iv, status = classify_iv(q.implied_volatility)
+    return OptionAuxiliary(
+        last=q.last,
+        volume=q.volume,
+        open_interest=q.open_interest,
+        implied_volatility=iv,
+        delta=q.delta,
+        gamma=q.gamma,
+        theta=q.theta,
+        vega=q.vega,
+        rho=q.rho,
+        last_trade_timestamp_ns=q.last_trade_timestamp_ns,
+        iv_status=status,
+    )
+
+
+def _bbo_only(q: OptionQuote) -> OptionQuote:
+    return OptionQuote(
+        instrument_id=q.instrument_id,
+        symbol=q.symbol,
+        timestamp_ns=q.timestamp_ns,
+        bid=q.bid,
+        ask=q.ask,
+        bid_size=q.bid_size,
+        ask_size=q.ask_size,
+        data_quality=q.data_quality,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Observation:
     quote: OptionQuote | UnderlyingQuote
@@ -72,6 +146,7 @@ class Observation:
     provider_valid_as_of_ns: int | None = None
     requested_mono_ns: int | None = None
     received_mono_ns: int | None = None
+    auxiliary: OptionAuxiliary | None = None
 
     def __post_init__(self) -> None:
         if type(self.received_ns) is not int or self.received_ns <= 0 or not identity(self.source):
@@ -108,6 +183,8 @@ class Observation:
             raise ValueError("mqtt observations cannot carry request timestamps")
         if self.provider_id is not None and not identity(self.provider_id):
             raise ValueError("invalid provider id")
+        if self.auxiliary is not None and not isinstance(self.quote, OptionQuote):
+            raise ValueError("auxiliary observations are option-only")
 
     @property
     def retrieval_ns(self) -> int:
@@ -226,18 +303,17 @@ class MarketState:
             ):
                 return Update.FUTURE
             # Webull quote_time timestamps only the BBO. Auxiliary values have
-            # independent or unknown clocks and stay at the adapter boundary.
-            q = OptionQuote(
-                instrument_id=q.instrument_id,
-                symbol=q.symbol,
-                timestamp_ns=q.timestamp_ns,
-                bid=q.bid,
-                ask=q.ask,
-                bid_size=q.bid_size,
-                ask_size=q.ask_size,
-                data_quality=q.data_quality,
-            )
-            observation = replace(observation, quote=q)
+            # independent or unknown clocks: they ride with the observation but
+            # never participate in BBO equality, duplicate, or reobservation logic.
+            bbo = _bbo_only(q)
+            if observation.auxiliary is None:
+                auxiliary = _extract_auxiliary(q)
+            elif q == bbo:
+                auxiliary = observation.auxiliary
+            else:
+                raise ValueError("ambiguous option auxiliary provenance")
+            q = bbo
+            observation = replace(observation, quote=q, auxiliary=auxiliary)
             if received >= c.decision_end_ns:
                 return Update.STALE
             # Option snapshots have no provider-confirmed as-of.

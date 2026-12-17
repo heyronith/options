@@ -42,7 +42,7 @@ from optionsbeta.strategy.fills import LiquidityLedger, simulate_limit_fill
 from optionsbeta.strategy.journal import ResearchOutcomeJournal
 from optionsbeta.strategy.ownership import require_writer_ownership
 from optionsbeta.strategy.replay import ReplayArrival, ReplayFrame, ReplayInvalid, exact_replay
-from optionsbeta.strategy.score import score_bound_research
+from optionsbeta.strategy.score import _observational_fresh_at, score_bound_research
 from optionsbeta.strategy.types import (
     ExitReason,
     FillResult,
@@ -853,20 +853,45 @@ def _forecast_still_clears(
     pricing: PricingConfig | None,
     held_horizon: int,
     research_mode: str = "fixture",
+    score_now_ns: int | None = None,
 ) -> bool | None:
+    """Re-score the held contract at the held horizon only.
+
+    The score clock is ``score_now_ns`` when given, else the earliest causal
+    clock at which the later batch is published (never the book stamp).
+    Missing or unusable evidence returns None, not a forecast reversal.
+    """
     if (
         later_request is None
         or later_forecasts is None
         or later_pricing_batch is None
         or later_health is None
         or pair.under_book is None
+        or held_horizon <= 0
     ):
+        return None
+    if pair.book.instrument_id != research_contract.instrument_id:
         return None
     if pair.book.available_ns < later_request.cutoff_ns:
         return None
+    stamps = [later_request.cutoff_ns, later_pricing_batch.publication_timestamp_ns]
+    stamps.extend(item.publication_timestamp_ns for item in later_forecasts)
+    if any(stamp is None for stamp in stamps):
+        return None
+    published_by = max(int(stamp) for stamp in stamps if stamp is not None)
+    if score_now_ns is None:
+        score_now_ns = published_by
+    if score_now_ns < published_by:
+        return None
+    if not any(item.horizon_seconds == held_horizon for item in later_pricing_batch.comparisons):
+        return None
+    if not _observational_fresh_at(pair.book, now_ns=score_now_ns) or not _observational_fresh_at(
+        pair.under_book, now_ns=score_now_ns
+    ):
+        return None
     decision = score_bound_research(
         cutoff_ns=later_request.cutoff_ns,
-        now_ns=pair.book.available_ns,
+        now_ns=score_now_ns,
         now_mono_ns=now_mono_ns,
         request=later_request,
         forecasts=later_forecasts,
@@ -884,6 +909,7 @@ def _forecast_still_clears(
         health=later_health,
         registry=later_registry,
         underlying_books=(pair.under_book,),
+        horizons=(held_horizon,),
     )
     if decision.kind.value != "RESEARCH_PAPER_CANDIDATE":
         if "complete" in " ".join(decision.reasons).lower() or decision.kind.value == "ABSTAIN":
@@ -1059,6 +1085,7 @@ def _event_loop(
                 forecasting=forecasting,
                 pricing=pricing,
                 held_horizon=horizon,
+                score_now_ns=at_ns,
             )
             if still_clears is not None:
                 forecast_exit_evidence = "evaluated_later_complete_batch"

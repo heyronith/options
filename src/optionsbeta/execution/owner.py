@@ -56,7 +56,7 @@ from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
 from optionsbeta.strategy.engine import _research_contract
-from optionsbeta.strategy.types import DecisionKind, ResearchDecision
+from optionsbeta.strategy.types import DecisionKind, ResearchBook, ResearchDecision
 
 CLOCK_INTERVAL_S = 0.05
 HEARTBEAT_INTERVAL_NS = 250_000_000
@@ -65,6 +65,7 @@ COMMAND_QUEUE_MAX = 32
 EMERGENCY_QUEUE_MAX = 8
 FRAME_QUEUE_MAX = 8
 QUOTE_QUEUE_MAX = 8
+BOOK_UPDATE_QUEUE_MAX = 16
 OWNER_CALL_MAX = 32
 DRAIN_QUOTE_LIMIT = 1
 DRAIN_FRAME_LIMIT = 1
@@ -168,10 +169,15 @@ class FixtureRuntimeOwner:
         self._emergency: Queue[_QueuedCommand | None] = Queue(maxsize=EMERGENCY_QUEUE_MAX)
         self._frames: Queue[tuple[FixtureFrame, Future[PipelineResult]]] = Queue(maxsize=FRAME_QUEUE_MAX)
         self._quotes: Queue[FixtureFrame] = Queue(maxsize=QUOTE_QUEUE_MAX)
+        self._book_updates: Queue[tuple[object, ...]] = Queue(maxsize=BOOK_UPDATE_QUEUE_MAX)
+        # Latest valid book per instrument (option + paired underlying). Owner thread writes only.
+        self.books_by_instrument: dict[str, ResearchBook] = {}
+        self._underlying_by_instrument: dict[str, ResearchBook] = {}
+        self.book_update_gaps = 0
         self._compute_backlog: deque[_ComputeItem] = deque()
-        self._applied_quotes: OrderedDict[tuple[str, int, int], AppliedQuote] = OrderedDict()
+        self._applied_quotes: OrderedDict[tuple[str, str, int, int], AppliedQuote] = OrderedDict()
         self._admit_generation = 0
-        self._latest_quote_key: tuple[int, int, int] | None = None
+        self._latest_quote_key: tuple[str, int, int, int] | None = None
         self.frame_gaps = 0
         self.quote_gaps = 0
         self.entry_invalid = False
@@ -312,15 +318,25 @@ class FixtureRuntimeOwner:
         loop = self.loop
         reasons: list[str] = []
         ready = True
-        if loop is None or loop.last_book is None or self.last_frame is None:
+        focus = self._focus_instrument()
+        if focus is not None:
+            option_src = self.books_by_instrument.get(focus)
+            underlying_src = self._underlying_by_instrument.get(focus)
+        else:
+            option_src = None if loop is None else loop.last_book
+            underlying_src = None if self.last_frame is None else self.last_frame.underlying_book
+        if loop is None or self.last_frame is None:
             ready = False
             reasons.append(self._frame_unavailable_reason())
-        else:
-            option, underlying = recompute_books(
-                loop.last_book,
-                self.last_frame.underlying_book,
-                now_ns=clock.utc_ns,
+        elif option_src is None or underlying_src is None:
+            ready = False
+            reasons.append(
+                self._frame_unavailable_reason()
+                if focus is None
+                else "held or pending instrument book is unavailable"
             )
+        else:
+            option, underlying = recompute_books(option_src, underlying_src, now_ns=clock.utc_ns)
             if not clock_is_ok(
                 self.last_frame.request,
                 option,
@@ -377,6 +393,129 @@ class FixtureRuntimeOwner:
 
     def current_health(self) -> HealthSample:
         return self.health_for_sample(self.sample_clock())
+
+    def _focus_instrument(self) -> str | None:
+        """Held instrument, else the working order's instrument. None when flat with no orders."""
+        loop = self.loop
+        if loop is None:
+            return None
+        runtime = loop.runtime
+        for instrument_id, position in list(runtime.positions.positions.items()):
+            if position.quantity > 0:
+                return instrument_id
+        for order in list(runtime.orders.orders.values()):
+            if order.machine.working and not order.machine.terminal:
+                return order.intent.instrument_id
+        return None
+
+    def _safety_instruments(self) -> set[str]:
+        loop = self.loop
+        if loop is None:
+            return set()
+        runtime = loop.runtime
+        ids = {item for item, position in list(runtime.positions.positions.items()) if position.quantity > 0}
+        ids.update(
+            order.intent.instrument_id
+            for order in list(runtime.orders.orders.values())
+            if order.machine.working and not order.machine.terminal
+        )
+        return ids
+
+    def _current_books(self, clock: ClockSample) -> dict[str, ResearchBook]:
+        """Instrument-bound books for held/pending safety, recomputed at ``clock``."""
+        books: dict[str, ResearchBook] = {}
+        for instrument_id in self._safety_instruments():
+            option = self.books_by_instrument.get(instrument_id)
+            underlying = self._underlying_by_instrument.get(instrument_id)
+            if option is None or underlying is None:
+                continue
+            books[instrument_id] = recompute_books(option, underlying, now_ns=clock.utc_ns)[0]
+        return books
+
+    def _store_book(self, option: ResearchBook, underlying: ResearchBook) -> bool:
+        """Owner thread only. Keeps the newest book per instrument; returns True on change."""
+        instrument_id = option.instrument_id
+        prior = self.books_by_instrument.get(instrument_id)
+        if prior is not None:
+            if option.available_ns < prior.available_ns:
+                return False
+            prior_under = self._underlying_by_instrument.get(instrument_id)
+            if (
+                option.available_ns == prior.available_ns
+                and option.liquidity_identity() == prior.liquidity_identity()
+                and prior_under is not None
+                and underlying.available_ns == prior_under.available_ns
+                and underlying.liquidity_identity() == prior_under.liquidity_identity()
+            ):
+                return False
+        self.books_by_instrument[instrument_id] = option
+        self._underlying_by_instrument[instrument_id] = underlying
+        return True
+
+    def _store_frame_books(self, frame: FixtureFrame) -> None:
+        for item in (frame, *getattr(frame, "cycle_candidates", ())):
+            self._store_book(item.option_book, item.underlying_book)
+
+    def _validate_book_update(self, update: object) -> tuple[ResearchBook, ResearchBook] | None:
+        contract = getattr(update, "contract", None)
+        option = getattr(update, "option_book", None)
+        underlying = getattr(update, "underlying_book", None)
+        if contract is None or not isinstance(option, ResearchBook) or not isinstance(underlying, ResearchBook):
+            return None
+        if option.instrument_id != contract.instrument_id or underlying.instrument_id != contract.underlying:
+            return None
+        if option.clock_domain_id != underlying.clock_domain_id:
+            return None
+        return option, underlying
+
+    def observe_books(self, updates: tuple[object, ...]) -> bool:
+        """Thread-safe per-instrument book delivery. Never advances admission generation."""
+        if not updates:
+            return True
+        try:
+            self._book_updates.put_nowait(tuple(updates))
+            return True
+        except Full:
+            self.book_update_gaps += 1
+            return False
+
+    def _drain_book_updates(self, *, limit: int) -> None:
+        processed = 0
+        changed: set[str] = set()
+        while processed < limit:
+            try:
+                updates = self._book_updates.get_nowait()
+            except Empty:
+                break
+            for update in updates:
+                pair = self._validate_book_update(update)
+                if pair is not None and self._store_book(*pair):
+                    changed.add(pair[0].instrument_id)
+            processed += 1
+        if changed & self._safety_instruments():
+            self._apply_focus_tick(source="book")
+
+    def _apply_focus_tick(self, *, source: str) -> None:
+        loop = self.loop
+        focus = self._focus_instrument()
+        if loop is None or focus is None:
+            return
+        clock = self.sample_clock()
+        option = self.books_by_instrument.get(focus)
+        underlying = self._underlying_by_instrument.get(focus)
+        if option is not None and underlying is not None:
+            option, underlying = recompute_books(option, underlying, now_ns=clock.utc_ns)
+        self._apply_owner_clock(
+            LoopTick(
+                clock=clock,
+                health=self.health_for_sample(clock, entry=True),
+                book=option,
+                synthetic=self._loop_synthetic(),
+                underlying_book=underlying,
+            ),
+            source=source,
+        )
+        self._last_clock_utc = clock.utc_ns
 
     def _require_admitted_frame(self, frame: FixtureFrame) -> FixtureFrame:
         return require_synthetic_frame(frame)
@@ -460,6 +599,7 @@ class FixtureRuntimeOwner:
     ) -> dict[str, object]:
         return {
             "request_id": frame.request.request_id,
+            "instrument_id": frame.contract.instrument_id,
             "available_ns": frame.option_book.available_ns,
             "bid": format(frame.option_book.bid, "f"),
             "ask": format(frame.option_book.ask, "f"),
@@ -489,6 +629,10 @@ class FixtureRuntimeOwner:
 
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
         _ = (result, clock, superseded)
+        return None
+
+    def _after_submit(self, result: PipelineResult, outcome: dict[str, object]) -> None:
+        _ = (result, outcome)
         return None
 
     def submit_frame(self, frame: FixtureFrame) -> Future[PipelineResult]:
@@ -725,6 +869,7 @@ class FixtureRuntimeOwner:
                     except Exception:
                         self.halt_new_entries("overflow persist failed")
                 try:
+                    self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
                     self._drain_quotes(limit=DRAIN_QUOTE_LIMIT)
                     self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
                 except Exception:
@@ -830,6 +975,7 @@ class FixtureRuntimeOwner:
         self._drain_replay()
         self._drain_owner_calls()
         try:
+            self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
             self._drain_quotes(limit=DRAIN_QUOTE_LIMIT)
             self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
         except Exception:
@@ -837,9 +983,15 @@ class FixtureRuntimeOwner:
             self._continue_risk_after_fault()
         self._drain_commands(limit=2)
 
-    def _quote_key(self, frame: FixtureFrame) -> tuple[int, int, int]:
+    def _quote_key(self, frame: FixtureFrame) -> tuple[str, int, int, int]:
         request_ns = frame.option_book.request_ns if frame.option_book.request_ns is not None else frame.option_book.receipt_ns
-        return (frame.option_book.available_ns, request_ns, frame.request.cutoff_ns)
+        return (frame.contract.instrument_id, frame.option_book.available_ns, request_ns, frame.request.cutoff_ns)
+
+    @staticmethod
+    def _quote_order(key: tuple[str, int, int, int]) -> tuple[int, int, int]:
+        # Admission order is temporal across contracts; the identity prefix must not
+        # make a lexically later contract look newer.
+        return key[1:]
 
     def _drain_quotes(self, *, limit: int) -> None:
         processed = 0
@@ -940,8 +1092,13 @@ class FixtureRuntimeOwner:
             stages_ns={},
         )
 
-    def _obs_ident(self, frame: FixtureFrame) -> tuple[str, int, int]:
-        return (frame.request.request_id, frame.option_book.available_ns, frame.request.cutoff_ns)
+    def _obs_ident(self, frame: FixtureFrame) -> tuple[str, str, int, int]:
+        return (
+            frame.contract.instrument_id,
+            frame.request.request_id,
+            frame.option_book.available_ns,
+            frame.request.cutoff_ns,
+        )
 
     def frame_digest(self, frame: FixtureFrame) -> str:
         payload = {
@@ -958,7 +1115,7 @@ class FixtureRuntimeOwner:
 
     def _remember_quote(
         self,
-        ident: tuple[str, int, int],
+        ident: tuple[str, str, int, int],
         digest: str,
         generation: int,
         frame_ref: str | None,
@@ -1003,7 +1160,7 @@ class FixtureRuntimeOwner:
                 "conflicting payload for the same request, available, and cutoff",
             )
         key = self._quote_key(frame)
-        if self._latest_quote_key is not None and key < self._latest_quote_key:
+        if self._latest_quote_key is not None and self._quote_order(key) < self._quote_order(self._latest_quote_key):
             self._remember_quote(ident, digest, self._admit_generation, None, status="rejected")
             return QuoteAdmission(
                 "rejected",
@@ -1032,6 +1189,7 @@ class FixtureRuntimeOwner:
             return QuoteAdmission("rejected", digest, self._admit_generation, quote_ref, "quote persist fault before book apply")
         self.last_frame = self._clone_frame(frame, option_book=option, underlying_book=underlying)
         loop.last_book = option
+        self._store_frame_books(self.last_frame)
         self._latest_quote_key = key
         self._admit_generation = generation
         self.publication_generation = None
@@ -1103,7 +1261,13 @@ class FixtureRuntimeOwner:
             )
         loop._observe_tick(tick)
         try:
-            loop.runtime.on_clock(tick.clock, book=tick.book, health=health, event_seq=event_seq)
+            loop.runtime.on_clock(
+                tick.clock,
+                book=tick.book,
+                health=health,
+                event_seq=event_seq,
+                books=self._current_books(tick.clock),
+            )
         except Exception:
             self.halt_new_entries("oms clock transition failed")
             self.recovery_required = True
@@ -1231,11 +1395,11 @@ class FixtureRuntimeOwner:
         clock = self.sample_clock()
         now_ns = max(clock.utc_ns, frame.request.cutoff_ns)
         now_mono_ns = clock.mono_ns
+        # The freeze/sample mono stays on the request; queue wait counts against request age.
         admitted = self._clone_frame(
             frame,
             option_book=frame.option_book,
             underlying_book=frame.underlying_book,
-            request=frame.request.model_copy(update={"mono_ns": now_mono_ns}),
         )
         self.context_bars = len(admitted.request.candles)
         pipeline_start = self._clock.monotonic_ns()
@@ -1336,8 +1500,10 @@ class FixtureRuntimeOwner:
         self._after_score(result, clock=self.sample_clock(), superseded=superseded)
         if not superseded and (
             self.last_frame is None
-            or self._quote_key(self.last_frame)
-            <= self._quote_key(self._clone_frame(frame, option_book=option, underlying_book=underlying))
+            or self._quote_order(self._quote_key(self.last_frame))
+            <= self._quote_order(
+                self._quote_key(self._clone_frame(frame, option_book=option, underlying_book=underlying))
+            )
             or (
                 result.contract.instrument_id != frame.contract.instrument_id
                 and result.decision_option_book is not None
@@ -1429,6 +1595,7 @@ class FixtureRuntimeOwner:
         }
         if not stale:
             outcome = self._auto_submit(tick, result.decision)
+        self._after_submit(result, outcome)
         if self.admission_fault == "after_submit":
             self.admission_fault = None
             raise RuntimeError("fault after execution before admission acknowledgement")
@@ -1470,6 +1637,7 @@ class FixtureRuntimeOwner:
         self._drain_emergency()
         self._tick_clock()
         self._drain_replay()
+        self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
         self._drain_quotes(limit=DRAIN_QUOTE_LIMIT)
         self._drain_producer_frames(limit=DRAIN_FRAME_LIMIT)
         self._drain_commands(limit=2)
@@ -1527,9 +1695,15 @@ class FixtureRuntimeOwner:
             return
         self._last_clock_utc = clock.utc_ns
         self._clock_ticks += 1
-        book = loop.last_book
-        if self.last_frame is not None and book is not None:
-            option, underlying = recompute_books(book, self.last_frame.underlying_book, now_ns=clock.utc_ns)
+        focus = self._focus_instrument()
+        if focus is not None:
+            book = self.books_by_instrument.get(focus)
+            underlying_src = self._underlying_by_instrument.get(focus)
+        else:
+            book = loop.last_book
+            underlying_src = None if self.last_frame is None else self.last_frame.underlying_book
+        if self.last_frame is not None and book is not None and underlying_src is not None:
+            option, underlying = recompute_books(book, underlying_src, now_ns=clock.utc_ns)
             loop.last_book = option
             health = self.health_for_sample(clock, entry=True)
             underlying_book = underlying
@@ -2269,23 +2443,30 @@ class FixtureRuntimeOwner:
                 continue
             quote = json.loads(str(quote_event["payload_json"]))
             ident = (
+                str(quote.get("instrument_id") or ""),
                 str(quote.get("request_id") or ""),
                 int(quote.get("available_ns") or 0),
                 int(quote.get("utc_ns") or quote.get("available_ns") or 0),
             )
             # cutoff is not stored on quote payload; recover from sidecar when present
-            cutoff = ident[2]
             if quote.get("file"):
                 try:
                     sidecar = json.loads((self.capture_dir / str(quote["file"])).read_text(encoding="utf-8"))
                     cutoff = int(sidecar["request"]["cutoff_ns"])
-                    ident = (str(sidecar["request"]["request_id"]), int(sidecar["option_book"]["available_ns"]), cutoff)
+                    instrument_id = str(sidecar["contract"]["instrument_id"])
+                    ident = (
+                        instrument_id,
+                        str(sidecar["request"]["request_id"]),
+                        int(sidecar["option_book"]["available_ns"]),
+                        cutoff,
+                    )
                     key = (
+                        instrument_id,
                         int(sidecar["option_book"]["available_ns"]),
                         int(sidecar["option_book"].get("request_ns") or sidecar["option_book"]["receipt_ns"]),
                         cutoff,
                     )
-                    if latest_key is None or key > latest_key:
+                    if latest_key is None or self._quote_order(key) > self._quote_order(latest_key):
                         latest_key = key
                 except Exception:
                     self.recovery_required = True

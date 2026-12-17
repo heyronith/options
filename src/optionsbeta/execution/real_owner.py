@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 
 from optionsbeta.activation.retention import (
@@ -17,14 +18,19 @@ from optionsbeta.config import AppConfig, ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
 from optionsbeta.execution.fixture_pipeline import PipelineResult
 from optionsbeta.execution.owner import FixtureRuntimeOwner, frame_content_digest, production_storage_budgets
+from optionsbeta.execution.fixture_pipeline import recompute_books
 from optionsbeta.execution.real_pipeline import (
+    BookUpdate,
     RealFrame,
+    SampleCycle,
+    book_updates_from_frame,
     compute_real_forecast_pricing,
     real_forecasting,
     real_pricing,
     require_real_frame,
     score_real_pipeline,
 )
+from optionsbeta.market_data.state import standard
 from optionsbeta.execution.real_source import GATED_SOURCE, ObservationSource, REAL_SOURCE, SourceRejected
 from optionsbeta.risk.types import ClockSample
 from optionsbeta.storage.budgets import StorageBudgets
@@ -36,6 +42,7 @@ from optionsbeta.market_data.sessions import market_date
 from optionsbeta.storage.records import ObservationKind, StoredOptionQuote, StoredUnderlyingQuote
 
 SOURCE_PUMP_INTERVAL_S = 0.05
+AUTH_RECHECK_S = 1.0
 
 
 class RealRuntimeOwner(FixtureRuntimeOwner):
@@ -93,6 +100,15 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._pump_thread: threading.Thread | None = None
         self.replay_unavailable_reason: str | None = None
         self._entry_score: dict[str, object] | None = None
+        self._candidate_score: dict[str, object] | None = None
+        self._entry_position_seen = False
+        self._decision_future: Future | None = None
+        self._coalesced_frame: RealFrame | None = None
+        self._last_arrival: tuple[object, ...] | None = None
+        self.arrivals_deduped = 0
+        self.frames_coalesced = 0
+        self._auth_checked_mono: float | None = None
+        self._auth_reasons: tuple[str, ...] = ()
         self._last_scored_request = None
         self._last_scored_frame: RealFrame | None = None
         self._last_contract_computes: tuple = ()
@@ -255,6 +271,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             )
         return {
             "request_id": frame.request.request_id,
+            "instrument_id": frame.contract.instrument_id,
             "available_ns": frame.option_book.available_ns,
             "utc_ns": clock.utc_ns,
             "generation": generation,
@@ -268,6 +285,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
 
     def frame_digest(self, frame: RealFrame) -> str:
         payload = {
+            "contract_id": frame.contract.instrument_id,
             "request": frame.request.model_dump(mode="json"),
             "contract": frame.contract.model_dump(mode="json"),
             "option_book": frame.option_book.model_dump(mode="json"),
@@ -279,9 +297,14 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             "policy_id": "research_paper_v1",
             "cycle_candidates": [
                 {
-                    "instrument_id": item.contract.instrument_id,
+                    "contract_id": item.contract.instrument_id,
+                    "request": item.request.model_dump(mode="json"),
+                    "contract": item.contract.model_dump(mode="json"),
                     "option_book": item.option_book.model_dump(mode="json"),
+                    "underlying_book": item.underlying_book.model_dump(mode="json"),
                     "observed_iv": None if item.observed_iv is None else format(item.observed_iv, "f"),
+                    "source_kind": item.source_kind,
+                    "synthetic": item.synthetic,
                 }
                 for item in frame.cycle_candidates
             ],
@@ -354,19 +377,22 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             and scored_request is not None
             and scored_frame is not None
         )
-        if complete:
+        self._candidate_score = None
+        if complete and result.decision.kind.value == "RESEARCH_PAPER_CANDIDATE":
             publication = max(result.forecast_published_utc_ns, result.pricing_published_utc_ns)
-            if scored_request.cutoff_ns <= publication <= clock.utc_ns:
-                if result.decision.kind.value == "RESEARCH_PAPER_CANDIDATE" or runtime.positions.open_quantity() <= 0:
-                    self._entry_score = {
-                        "request": scored_request,
-                        "forecasts": result.forecasts,
-                        "pricing_batch": result.pricing_batch,
-                        "contract": result.contract,
-                        "forecast_published_utc_ns": result.forecast_published_utc_ns,
-                        "pricing_published_utc_ns": result.pricing_published_utc_ns,
-                        "horizon": int(result.decision.horizon_seconds or 0),
-                    }
+            if scored_request.cutoff_ns <= publication <= clock.utc_ns and result.decision.horizon_seconds:
+                # Retained as entry evidence only once _after_submit binds it to an approved entry.
+                self._candidate_score = {
+                    "request": scored_request,
+                    "forecasts": result.forecasts,
+                    "pricing_batch": result.pricing_batch,
+                    "contract": result.contract,
+                    "instrument_id": result.contract.instrument_id,
+                    "forecast_published_utc_ns": result.forecast_published_utc_ns,
+                    "pricing_published_utc_ns": result.pricing_published_utc_ns,
+                    "horizon": int(result.decision.horizon_seconds),
+                }
+        self._settle_entry_score()
         if runtime.positions.open_quantity() <= 0:
             runtime.forecast_exit_evidence = "missing_later_complete_batch"
             return
@@ -425,10 +451,23 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             if result.contract.instrument_id != held_id:
                 runtime.forecast_exit_evidence = "missing_later_complete_batch"
                 return
-        pair = _position_pair(held_frame)
         research_contract = entry["contract"]
-        if getattr(research_contract, "instrument_id", None) != held_id:
-            research_contract = result.contract if result.contract.instrument_id == held_id else research_contract
+        if entry.get("instrument_id") != held_id or getattr(research_contract, "instrument_id", None) != held_id:
+            runtime.forecast_exit_evidence = "missing_later_complete_batch"
+            return
+        if held_frame.contract.instrument_id != held_id:
+            runtime.forecast_exit_evidence = "missing_later_complete_batch"
+            return
+        latest = self.books_by_instrument.get(held_id)
+        latest_under = self._underlying_by_instrument.get(held_id)
+        if (
+            latest is not None
+            and latest_under is not None
+            and latest.available_ns >= held_frame.option_book.available_ns
+        ):
+            option_now, under_now = recompute_books(latest, latest_under, now_ns=clock.utc_ns)
+            held_frame = self._clone_frame(held_frame, option_book=option_now, underlying_book=under_now)
+        pair = _position_pair(held_frame)
         still_clears = _forecast_still_clears(
             later_request=later_request,
             later_forecasts=later_forecasts,
@@ -446,13 +485,14 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             pricing=self._pricing,
             held_horizon=int(entry["horizon"] or _held_horizon(runtime, result)),
             research_mode="real",
+            score_now_ns=clock.utc_ns,
         )
         if still_clears is None:
             runtime.forecast_exit_evidence = "missing_later_complete_batch"
             return
         runtime.forecast_exit_evidence = "evaluated_later_complete_batch"
         if forecast_exit_reasons(still_clears=still_clears):
-            book = held_frame.option_book if held_frame.contract.instrument_id == held_id else loop.last_book
+            book = self._current_books(clock).get(held_id)
             runtime.manage_exits(
                 instrument_id=held_id,
                 book=book,
@@ -461,6 +501,45 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 risk_breached=False,
                 forecast_still_clears=still_clears,
             )
+
+    def _after_submit(self, result: PipelineResult, outcome: dict[str, object]) -> None:
+        candidate = self._candidate_score
+        self._candidate_score = None
+        if candidate is None or not outcome.get("submitted") or not outcome.get("approved"):
+            return
+        if candidate.get("instrument_id") != result.contract.instrument_id:
+            return
+        self._entry_score = candidate
+        self._entry_position_seen = False
+
+    def _settle_entry_score(self) -> None:
+        """Clear retained entry evidence only on flat-after-exit for its own instrument."""
+        entry = self._entry_score
+        loop = self.loop
+        if entry is None or loop is None:
+            return
+        instrument_id = entry.get("instrument_id")
+        runtime = loop.runtime
+        position = runtime.positions.positions.get(str(instrument_id))
+        if position is not None and position.quantity > 0:
+            self._entry_position_seen = True
+            return
+        working = any(
+            order.intent.instrument_id == instrument_id and order.machine.working and not order.machine.terminal
+            for order in runtime.orders.orders.values()
+        )
+        if self._entry_position_seen and not working:
+            self._entry_score = None
+            self._entry_position_seen = False
+
+    def _validate_book_update(self, update: object):
+        if not isinstance(update, BookUpdate):
+            return None
+        if update.source_kind != self.provenance_mode:
+            return None
+        if update.contract.underlying != "AAPL" or not standard(update.contract):
+            return None
+        return super()._validate_book_update(update)
 
     def bind_source(self, source: ObservationSource) -> None:
         self.source = source
@@ -500,16 +579,94 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             reasons.append("model failure halted new entries")
         if self._pending_source_fault:
             reasons.append(self._pending_source_fault)
-        try:
-            from optionsbeta.activation.authorization import AuthorizationRejected, parse_session_authorization
-            from optionsbeta.activation.authorization import authorization_path_from_env
-
-            if self.provenance_mode == REAL_SOURCE:
-                parse_session_authorization(authorization_path_from_env() or None)
-        except AuthorizationRejected as exc:
-            reasons.append(str(exc))
+        reasons.extend(self._authorization_reasons())
         _ = entry
         return tuple(reasons)
+
+    def _authorization_reasons(self, *, force: bool = False) -> tuple[str, ...]:
+        """Re-parse session (with expiry) and attestation for genuine sources, throttled to 1 s."""
+        if self.provenance_mode != REAL_SOURCE:
+            return ()
+        now = time.monotonic()
+        if not force and self._auth_checked_mono is not None and now - self._auth_checked_mono < AUTH_RECHECK_S:
+            return self._auth_reasons
+        from optionsbeta.activation.authorization import (
+            AuthorizationRejected,
+            authorization_path_from_env,
+            parse_session_authorization,
+        )
+
+        reasons: list[str] = []
+        try:
+            parse_session_authorization(authorization_path_from_env() or None)
+            source = self.source
+            if source is not None and hasattr(source, "require_authorized_session"):
+                source.require_authorized_session()
+        except (AuthorizationRejected, SourceRejected) as exc:
+            reasons.append(str(exc) or "session authorization is no longer valid")
+        permissions = evaluate_permissions(retention_mode=self.retention_mode)
+        if not genuine_execution_permitted(permissions):
+            reasons.append(permissions.limitation)
+        self._auth_checked_mono = now
+        self._auth_reasons = tuple(reasons)
+        return self._auth_reasons
+
+    def _held_instrument(self) -> str | None:
+        loop = self.loop
+        if loop is None:
+            return None
+        for instrument_id, position in list(loop.runtime.positions.positions.items()):
+            if position.quantity > 0:
+                return instrument_id
+        return None
+
+    @staticmethod
+    def _arrival_identity(frame: RealFrame) -> tuple[object, ...]:
+        """True source-arrival identity: per-book liquidity identity plus availability."""
+        parts: list[object] = []
+        for item in (frame, *frame.cycle_candidates):
+            parts.append((item.option_book.liquidity_identity(), item.option_book.available_ns))
+            parts.append((item.underlying_book.liquidity_identity(), item.underlying_book.available_ns))
+        return tuple(parts)
+
+    def _sample_cycle(self, source: ObservationSource, clock) -> SampleCycle:
+        sample_cycle = getattr(source, "sample_cycle", None)
+        if sample_cycle is not None:
+            return sample_cycle(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
+        frame = source.sample(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
+        return SampleCycle(frame=frame, books=book_updates_from_frame(frame))
+
+    def _pump_once(self, source: ObservationSource) -> None:
+        """One pump step. Books always flow; at most one decision frame is outstanding."""
+        if hasattr(source, "held_instrument_id"):
+            source.held_instrument_id = self._held_instrument()
+        clock = self.sample_clock()
+        cycle = self._sample_cycle(source, clock)
+        if cycle.books:
+            self.source_disconnected = False
+            if not self.observe_books(cycle.books):
+                self._signal_source_fault("source pump book-update overflow")
+                return
+        frame = cycle.frame
+        if frame is not None:
+            self.source_disconnected = False
+            identity = self._arrival_identity(frame)
+            if identity == self._last_arrival:
+                self.arrivals_deduped += 1
+                frame = None
+            elif self._decision_future is not None and not self._decision_future.done():
+                self._coalesced_frame = frame
+                self.frames_coalesced += 1
+                return
+        if frame is None:
+            if self._decision_future is not None and not self._decision_future.done():
+                return
+            frame, self._coalesced_frame = self._coalesced_frame, None
+            if frame is None:
+                return
+        self._coalesced_frame = None
+        self._last_arrival = self._arrival_identity(frame)
+        self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:
         while not self._pump_stop.is_set() and not self._stop.is_set():
@@ -518,34 +675,14 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return
             try:
                 if self.provenance_mode == REAL_SOURCE:
-                    from optionsbeta.activation.authorization import AuthorizationRejected, parse_session_authorization
-                    from optionsbeta.activation.authorization import authorization_path_from_env
-
-                    parse_session_authorization(authorization_path_from_env() or None)
-                    if hasattr(source, "require_authorized_session"):
-                        source.require_authorized_session()
-                if hasattr(source, "held_instrument_id") and self.loop is not None:
-                    held = None
-                    for instrument_id, position in self.loop.runtime.positions.positions.items():
-                        if position.quantity > 0:
-                            held = instrument_id
-                            break
-                    source.held_instrument_id = held
+                    reasons = self._authorization_reasons()
+                    if reasons:
+                        self._signal_source_fault(reasons[0])
+                        return
                 if not source.connected():
                     self._signal_source_fault("market source is disconnected")
                     return
-                clock = self.sample_clock()
-                frame = source.sample(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
-                if frame is not None:
-                    self.source_disconnected = False
-                    # Admit held/cycle quotes first; submit the decision-cycle frame once.
-                    if frame.cycle_candidates:
-                        for candidate in frame.cycle_candidates:
-                            self.admit_quote(candidate)
-                    if not self.admit_quote(frame):
-                        self._signal_source_fault("source pump quote overflow")
-                    else:
-                        self.submit_frame(frame)
+                self._pump_once(source)
             except SourceRejected as exc:
                 self._signal_source_fault(str(exc) or "market source rejected a sample")
                 return

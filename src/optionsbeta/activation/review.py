@@ -43,6 +43,45 @@ class PreflightReport:
     entitlement_digest: str = ""  # legacy alias; prefer attestation_digest
     tree_clean: bool = False
     config_digest: str = ""
+    pipeline_ok: bool = False
+    completed_contracts: int = 0
+    abstention_class: str = ""
+    decision_kind: str = ""
+    session_date: str = ""
+    expiry: str = ""
+    frame_digest: str = ""
+    decision_digest: str = ""
+    sustained_valid_batches: int = 0
+    risk_exercised: bool = False
+
+
+PREFLIGHT_REQUIRED_FIELDS = (
+    "git_head",
+    "scope",
+    "session_id",
+    "load_ok",
+    "health_ok",
+    "executed_utc",
+    "shortlist_digest",
+    "inputs_digest",
+    "tree_clean",
+    "config_digest",
+    "pipeline_ok",
+    "completed_contracts",
+    "abstention_class",
+    "decision_kind",
+    "session_date",
+    "expiry",
+    "frame_digest",
+    "decision_digest",
+    "sustained_valid_batches",
+    "risk_exercised",
+)
+# Only legitimate outcomes after complete marks; ABSTAIN/missing evidence never passes.
+PREFLIGHT_ALLOWED_OUTCOMES = {
+    "legitimate_no_trade": "NO_TRADE",
+    "paper_candidate": "RESEARCH_PAPER_CANDIDATE",
+}
 
 
 def current_git_head() -> str:
@@ -145,18 +184,7 @@ def git_tree_clean() -> bool:
 
 
 def write_preflight_report(path: Path, fields: Mapping[str, object]) -> PreflightReport:
-    required = (
-        "git_head",
-        "scope",
-        "session_id",
-        "load_ok",
-        "health_ok",
-        "executed_utc",
-        "shortlist_digest",
-        "inputs_digest",
-        "tree_clean",
-        "config_digest",
-    )
+    required = PREFLIGHT_REQUIRED_FIELDS
     # attestation_digest is preferred; entitlement_digest remains a legacy write alias.
     if "attestation_digest" not in fields and "entitlement_digest" not in fields:
         raise ReviewRejected("preflight report fields are incomplete")
@@ -181,22 +209,13 @@ def write_preflight_report(path: Path, fields: Mapping[str, object]) -> Prefligh
 def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str) -> PreflightReport:
     if path is None or str(path).strip() == "":
         raise ReviewRejected("authenticated read-only preflight report path is missing")
+    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.market_data.sessions import market_date
+
     fields = _parse_fields(Path(path), PREFLIGHT_MARKER)
-    required = (
-        "git_head",
-        "scope",
-        "session_id",
-        "load_ok",
-        "health_ok",
-        "executed_utc",
-        "shortlist_digest",
-        "inputs_digest",
-        "tree_clean",
-        "config_digest",
-    )
-    missing = [name for name in required if name not in fields]
+    missing = [name for name in PREFLIGHT_REQUIRED_FIELDS if name not in fields]
     if missing:
-        raise ReviewRejected("preflight report is incomplete")
+        raise ReviewRejected("preflight report is incomplete: missing " + ", ".join(missing))
     attestation = fields.get("attestation_digest") or fields.get("entitlement_digest") or ""
     if fields["git_head"] != git_head:
         raise ReviewRejected("preflight report git head does not match the current SHA")
@@ -210,13 +229,35 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         raise ReviewRejected("preflight digests are incomplete")
     if not fields["config_digest"]:
         raise ReviewRejected("preflight config digest is missing")
+    if fields["pipeline_ok"].lower() != "true":
+        raise ReviewRejected("preflight pipeline did not pass")
+    try:
+        completed = int(fields["completed_contracts"])
+        sustained = int(fields["sustained_valid_batches"])
+    except ValueError:
+        raise ReviewRejected("preflight contract or batch counts are malformed") from None
+    if completed != SHORTLIST_SIZE:
+        raise ReviewRejected(f"preflight completed_contracts must equal {SHORTLIST_SIZE}")
+    if sustained != SHORTLIST_SIZE:
+        raise ReviewRejected(f"preflight requires {SHORTLIST_SIZE}/{SHORTLIST_SIZE} complete valid batches")
+    expected_kind = PREFLIGHT_ALLOWED_OUTCOMES.get(fields["abstention_class"])
+    if expected_kind is None or fields["decision_kind"] != expected_kind:
+        raise ReviewRejected("preflight decision/abstention class is not an allowed outcome")
+    if fields["risk_exercised"].lower() != "true":
+        raise ReviewRejected("preflight risk/OMS diagnostic was not exercised")
+    if not fields["frame_digest"] or not fields["decision_digest"]:
+        raise ReviewRejected("preflight frame/decision digests are missing")
+    executed = _parse_utc(fields["executed_utc"], label="executed_utc")
+    executed_ns = int(executed.timestamp() * 1_000_000_000)
+    if fields["session_date"] != market_date(executed_ns).isoformat():
+        raise ReviewRejected("preflight session_date does not match the execution market date")
     return PreflightReport(
         git_head=fields["git_head"],
         scope=fields["scope"],
         session_id=fields["session_id"],
         load_ok=True,
         health_ok=True,
-        executed_utc=_parse_utc(fields["executed_utc"], label="executed_utc"),
+        executed_utc=executed,
         path=str(path),
         shortlist_digest=fields["shortlist_digest"],
         inputs_digest=fields["inputs_digest"],
@@ -224,4 +265,14 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         entitlement_digest=attestation,
         tree_clean=True,
         config_digest=fields["config_digest"],
+        pipeline_ok=True,
+        completed_contracts=completed,
+        abstention_class=fields["abstention_class"],
+        decision_kind=fields["decision_kind"],
+        session_date=fields["session_date"],
+        expiry=fields["expiry"],
+        frame_digest=fields["frame_digest"],
+        decision_digest=fields["decision_digest"],
+        sustained_valid_batches=sustained,
+        risk_exercised=True,
     )

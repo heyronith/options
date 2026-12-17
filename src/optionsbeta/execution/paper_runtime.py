@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -45,6 +46,21 @@ from optionsbeta.strategy.types import (
 )
 from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
+
+def book_for_instrument(
+    instrument_id: str,
+    book: ResearchBook | None,
+    books: Mapping[str, ResearchBook] | None,
+) -> ResearchBook | None:
+    """Instrument-bound book only. A different contract's book is never a fallback."""
+    if books is not None:
+        candidate = books.get(instrument_id)
+        if candidate is not None and candidate.instrument_id == instrument_id:
+            return candidate
+    if book is not None and book.instrument_id == instrument_id:
+        return book
+    return None
+
 
 _WRITERS: dict[str, threading.RLock] = {}
 _OWNERS: dict[str, int] = {}
@@ -525,10 +541,11 @@ class PaperRuntime:
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
         event_seq: int | None = None,
+        books: Mapping[str, ResearchBook] | None = None,
     ) -> None:
         self._run(
             "clock apply failed after journal",
-            lambda: self._on_clock(clock, book=book, health=health, event_seq=event_seq),
+            lambda: self._on_clock(clock, book=book, health=health, event_seq=event_seq, books=books),
         )
 
     def _on_clock(
@@ -538,15 +555,17 @@ class PaperRuntime:
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
         event_seq: int | None = None,
+        books: Mapping[str, ResearchBook] | None = None,
     ) -> None:
         self._apply_due_settlements(clock.utc_ns)
         for order in list(self.orders.orders.values()):
             if order.machine.working and not order.machine.terminal:
                 self.orders.crash_after = self.crash_after
-                eligible = self._fill_eligible(order, book, clock=clock, health=health)
+                order_book = book_for_instrument(order.intent.instrument_id, book, books)
+                eligible = self._fill_eligible(order, order_book, clock=clock, health=health)
                 updated = self.orders.apply_book(
                     order.order_id,
-                    book,
+                    order_book,
                     now_ns=clock.utc_ns,
                     fill_eligible=eligible,
                 )
@@ -558,13 +577,15 @@ class PaperRuntime:
                             clock,
                             "residual sell timeout left unresolved exposure",
                         )
-        self._mark_from_book(book, clock=clock, health=health, event_seq=event_seq)
+        held = [item for item, position in self.positions.positions.items() if position.quantity > 0]
+        mark_book = book_for_instrument(held[0], book, books) if held else book
+        self._mark_from_book(mark_book, clock=clock, health=health, event_seq=event_seq)
         for instrument_id, position in list(self.positions.positions.items()):
             if position.quantity <= 0:
                 continue
             self.manage_exits(
                 instrument_id=instrument_id,
-                book=book,
+                book=book_for_instrument(instrument_id, book, books),
                 clock=clock,
                 emergency=self.emergency_latched,
                 risk_breached=self._risk_breached(),
@@ -616,6 +637,8 @@ class PaperRuntime:
         position = self.positions.positions.get(instrument_id)
         if position is None or position.quantity <= 0:
             return None
+        if book is not None and book.instrument_id != instrument_id:
+            book = None
         entry_ns = min((fill.utc_ns for fill in position.fills), default=clock.utc_ns)
         session_end = position.session_decision_end_ns or clock.utc_ns
         horizon = horizon_seconds if horizon_seconds is not None else position.horizon_seconds

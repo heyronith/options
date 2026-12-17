@@ -58,6 +58,7 @@ FIXTURE_CONTRACT_ID = "AAPL-OPT"
 FRESH_NS = 2_000_000_000
 SKEW_NS = 1_000_000_000
 CLOCK_LEAD_NS = 150_000_000
+PROVIDER_EVENT_LAG_NS = 2_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,10 +302,24 @@ def book_is_valid(book: ResearchBook | None) -> bool:
     return book.bid > 0 and book.ask > 0 and book.ask >= book.bid and book.bid_size > 0 and book.ask_size > 0
 
 
+def source_stamps_ok(book: ResearchBook, *, now_ns: int) -> bool:
+    """Source/quote-change stamps may not lead receipt or now beyond clock uncertainty.
+
+    Stream (source_change) books also fail when receipt lags the provider event
+    by more than the provider-event lag bound. No as-of is inferred.
+    """
+    lead = max(book.source_ns, book.quote_time_ns)
+    if lead > now_ns + CLOCK_LEAD_NS or lead > book.receipt_ns + CLOCK_LEAD_NS:
+        return False
+    if book.observation_kind == "source_change" and book.receipt_ns - book.source_ns > PROVIDER_EVENT_LAG_NS:
+        return False
+    return True
+
+
 def observational_age_ok(book: ResearchBook, *, now_ns: int) -> bool:
     if book.available_ns > now_ns:
         return False
-    if book.source_ns > now_ns + CLOCK_LEAD_NS:
+    if not source_stamps_ok(book, now_ns=now_ns):
         return False
     stamp = book.request_ns if book.request_ns is not None else book.receipt_ns
     age = now_ns - stamp

@@ -708,3 +708,71 @@ def test_default_scale_multiple_windows_mixed_liquidity_and_throttle(liquid_coun
         assert tuple(engine.poller.contracts) == ("99",)
 
     asyncio.run(run())
+
+
+def _frozen_engine(*contracts):
+    from optionsbeta.market_data.discovery import Universe
+
+    feed = Feed()
+    b = Budgets(feed.t, environment="production", sleep=feed.t.sleep)
+    engine = MarketRuntime(
+        UniverseConfig(tickers=("SIM",)),
+        {"SIM": "US_STOCK"},
+        b,
+        HTTP(feed),
+        feed,
+        feed,
+        synthetic=True,
+        shortlist=5,
+    )
+    engine.universe = Universe(contracts=contracts, rejected=0, duplicates=0, pages=1, synthetic=True)
+    engine._known = {c.instrument_id: c for c in contracts}
+    return engine
+
+
+def test_bind_frozen_shortlist_pins_exact_membership_and_select_never_widens():
+    from optionsbeta.market_data.discovery import Universe
+    from optionsbeta.market_data.sdk import ProviderError
+
+    near = contract("NEAR", "NEAR")
+    far = contract("FAR", "FAR", strike=200)
+    farther = contract("FARTHER", "FARTHER", strike=300)
+    engine = _frozen_engine(near, far, farther)
+    with pytest.raises(ValueError):
+        engine.bind_frozen_shortlist((contract("GHOST", "GHOST"),))
+    assert engine._frozen_bound is False
+    engine.bind_frozen_shortlist((far, farther))
+    assert engine._frozen_bound is True
+    assert set(engine.poller.contracts) == {"FAR", "FARTHER"}
+    assert set(engine.state._contracts) == {"FAR", "FARTHER"}
+    revision = engine.poller.revision
+    # Dynamic ATM selection would pick NEAR; frozen membership must not change.
+    engine._complete_books = lambda now: True
+    engine._select()
+    assert set(engine.poller.contracts) == {"FAR", "FARTHER"}
+    assert engine.poller.revision == revision
+    with pytest.raises(ValueError, match="frozen"):
+        engine.monitor("NEAR")
+    engine.monitor("FARTHER")
+    assert engine.poller.position == "FARTHER"
+    assert tuple(engine.poller.contracts) == ("FARTHER", "FAR")
+    with pytest.raises(ValueError, match="already bound"):
+        engine.bind_frozen_shortlist((near,))
+    # A refreshed universe missing a frozen ID fails closed rather than substituting.
+    engine.universe = Universe(contracts=(near, far), rejected=0, duplicates=0, pages=1, synthetic=True)
+    with pytest.raises(ProviderError):
+        engine._select()
+    assert set(engine.poller.contracts) == {"FAR", "FARTHER"}
+
+
+def test_bind_frozen_shortlist_rejects_changed_terms_and_duplicates():
+    near = contract("NEAR", "NEAR")
+    engine = _frozen_engine(near)
+    with pytest.raises(ValueError):
+        engine.bind_frozen_shortlist((near, near))
+    with pytest.raises(ValueError):
+        engine.bind_frozen_shortlist((near.model_copy(update={"strike": 101}),))
+    with pytest.raises(ValueError):
+        engine.bind_frozen_shortlist(())
+    engine.bind_frozen_shortlist((near,))
+    assert tuple(engine.poller.contracts) == ("NEAR",)

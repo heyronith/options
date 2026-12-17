@@ -16,11 +16,11 @@ from .candles import BarCoverage, CandleIngestor
 from .discovery import Discovery, Universe
 from .equity_stream import EquityStream, EquityTransport
 from .mqtt import MQTT, StreamingClient
-from .polling import DEFAULT_POLICY, Policy, Poller
+from .polling import DEFAULT_POLICY, Admission, Policy, Poller
 from .rate_limit import SECOND, Budgets, Endpoint
 from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
 from .sessions import MINUTE, in_session
-from .state import CandleObservation, MarketState, Observation, Update
+from .state import CandleObservation, MarketState, Observation, Update, standard
 from .stream_lifecycle import StreamStatus
 from .temporal import ClockSample, paired_elapsed_ok
 from .webull_contracts import ContractRequest
@@ -65,6 +65,58 @@ class DualCoverage:
     observational: tuple[Snapshot, ...]
     event_time: tuple[Snapshot, ...]
     clock_ok: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SampleView:
+    """Immutable monitor→measure→candles capture taken without yielding the runtime loop."""
+
+    coverage: DualCoverage
+    candle_tails: tuple[tuple[str, tuple[CandleObservation, ...]], ...]
+    state_generation: int
+    stream_generation: int
+    revision: int
+    stock_generation: int
+    synthetic: bool
+    position: str | None
+    monitor_error: str | None = None
+
+    def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
+        for name, rows in self.candle_tails:
+            if name == symbol:
+                return rows
+        return ()
+
+
+_UNSET = object()
+
+
+def capture_sample_view(runtime: object, held_id: str | None, *, symbols: Sequence[str] = ()) -> SampleView:
+    """Synchronous capture. Call only on the thread that owns ``runtime`` (its event loop)."""
+    monitor_error: str | None = None
+    current = getattr(runtime, "position", _UNSET)
+    if (held_id is not None and current != held_id) or (held_id is None and current not in (None, _UNSET)):
+        try:
+            runtime.monitor(held_id)  # type: ignore[attr-defined]
+        except (ValueError, ProviderError) as exc:
+            monitor_error = str(exc) or "held position cannot be monitored"
+    coverage = runtime.measure()  # type: ignore[attr-defined]
+    names = dict.fromkeys((*symbols, *(item.contract.underlying for item in coverage.observational)))
+    tails = tuple((name, tuple(runtime.candles(name))) for name in names)  # type: ignore[attr-defined]
+    state = getattr(runtime, "state", None)
+    stream = getattr(runtime, "stream", None)
+    poller = getattr(runtime, "poller", None)
+    return SampleView(
+        coverage=coverage,
+        candle_tails=tails,
+        state_generation=int(getattr(state, "generation", 0)),
+        stream_generation=int(getattr(stream, "generation", 0)),
+        revision=int(getattr(poller, "revision", 0)),
+        stock_generation=int(getattr(state, "stock_generation", 0)),
+        synthetic=bool(getattr(state, "synthetic", False)),
+        position=getattr(runtime, "position", None),
+        monitor_error=monitor_error,
+    )
 
 
 class MarketRuntime:
@@ -143,6 +195,8 @@ class MarketRuntime:
         self._bad: set[str] = set()
         self._known: dict[str, OptionContract] = {}
         self._by_symbol: dict[str, str] = {}
+        self._frozen_bound = False
+        self._frozen: tuple[OptionContract, ...] = ()
 
     @classmethod
     def webull(
@@ -464,6 +518,10 @@ class MarketRuntime:
             True,
         )
 
+    async def atomic_sample_view(self, held_id: str | None) -> SampleView:
+        """Coherent sample for other threads via ``run_coroutine_threadsafe``. No await inside."""
+        return capture_sample_view(self, held_id, symbols=self.config.tickers)
+
     def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
         """Candidate decision view: observational freshness/skew. Not provider-confirmed as-of."""
         return self._view(symbol, cutoff_ns, event_time_baseline=False)
@@ -502,13 +560,81 @@ class MarketRuntime:
             or not any(c.instrument_id == position for c in self.universe.contracts)
         ):
             raise ValueError("unknown position")
+        if (
+            position is not None
+            and self._frozen_bound
+            and not any(c.instrument_id == position for c in self._frozen)
+        ):
+            raise ValueError("position outside the frozen shortlist")
         self.position = position
         self._needs_selection = True
         self._select()
         self._poll.set()
 
+    def _frozen_membership(self) -> tuple[OptionContract, ...]:
+        """Exact frozen set re-verified against the current universe; held position first."""
+        if self.universe is None:
+            raise ProviderError(Failure.UNSUPPORTED)
+        current = {c.instrument_id: c for c in self.universe.contracts}
+        for c in self._frozen:
+            if current.get(c.instrument_id) != c or self._known.get(c.instrument_id) != c:
+                raise ProviderError(Failure.UNSUPPORTED)
+            if not standard(c) or c.underlying not in self.config.tickers:
+                raise ProviderError(Failure.MALFORMED)
+            if not self.state.synthetic and (
+                c.equity_terms is None
+                or c.equity_terms.underlying_id != self._identities.get(c.underlying)
+            ):
+                raise ProviderError(Failure.MALFORMED)
+        if self.position is not None and not any(
+            c.instrument_id == self.position for c in self._frozen
+        ):
+            raise ProviderError(Failure.UNSUPPORTED)
+        held = tuple(c for c in self._frozen if c.instrument_id == self.position)
+        return held + tuple(c for c in self._frozen if c.instrument_id != self.position)
+
+    def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> None:
+        generation = self.state.generation
+        self.state.replace(self.config.tickers, contracts)
+        self.poller.replace(contracts, self.position)
+        self._needs_selection = False
+        if generation != self.state.generation:
+            self._admitted_ns = now
+
+    def bind_frozen_shortlist(self, contracts: tuple[OptionContract, ...]) -> None:
+        """Pin polling/state membership to exactly the frozen contracts. Never widened."""
+        ids = tuple(c.instrument_id for c in contracts)
+        if not contracts or len(set(ids)) != len(ids) or len(contracts) > self.shortlist:
+            raise ValueError("invalid frozen shortlist")
+        if self._frozen_bound and ids != tuple(c.instrument_id for c in self._frozen):
+            raise ValueError("frozen shortlist is already bound to different contracts")
+        previous = (self._frozen_bound, self._frozen)
+        self._frozen_bound, self._frozen = True, tuple(contracts)
+        try:
+            ordered = self._frozen_membership()
+        except ProviderError:
+            self._frozen_bound, self._frozen = previous
+            raise ValueError("frozen shortlist is not admissible in the discovered universe") from None
+        now = self.clock.utc_now_ns()
+        self.admission = self._frozen_admission(len(ordered))
+        self.excluded_capacity = 0
+        self._apply_membership(ordered, now)
+        self.changed.set()
+        self._poll.set()
+
+    def _frozen_admission(self, count: int) -> Admission:
+        plan = self.poller.admission(self.shortlist, self.position is not None)
+        # A frozen set that cannot be polled in full is degraded, never truncated.
+        return plan if plan.limit >= count else replace(plan, sustainable=False)
+
     def _select(self) -> None:
         if not self.universe or not self._complete_books(self.clock.utc_now_ns()):
+            return
+        if self._frozen_bound:
+            contracts = self._frozen_membership()
+            self.admission = self._frozen_admission(len(contracts))
+            self.excluded_capacity = 0
+            self._apply_membership(contracts, self.clock.utc_now_ns())
             return
         now = self.clock.utc_now_ns()
         mono = self.clock.monotonic_ns()
@@ -608,7 +734,11 @@ class MarketRuntime:
                 continue
             report = await self.poller.step()
             if report:
-                plan = self.poller.admission(self.shortlist, self.position is not None)
+                plan = (
+                    self._frozen_admission(len(self._frozen))
+                    if self._frozen_bound
+                    else self.poller.admission(self.shortlist, self.position is not None)
+                )
                 if (
                     plan.limit != self.admission.limit
                     or plan.sustainable != self.admission.sustainable

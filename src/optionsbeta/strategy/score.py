@@ -19,7 +19,7 @@ from optionsbeta.pricing.publication import (
 )
 from optionsbeta.pricing.types import PricingBatch
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
-from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS, SKEW_NS
+from optionsbeta.strategy.fills import CLOCK_LEAD_NS, FRESH_NS, SKEW_NS, STREAM_LAG_NS
 from optionsbeta.strategy.types import (
     ComparisonMarks,
     ResearchBook,
@@ -129,7 +129,10 @@ def _dividend_eligible(batch: PricingBatch) -> bool:
 def _observational_fresh_at(book: ResearchBook, *, now_ns: int) -> bool:
     if book.available_ns > now_ns:
         return False
-    if book.source_ns > now_ns + CLOCK_LEAD_NS:
+    lead = max(book.source_ns, book.quote_time_ns)
+    if lead > now_ns + CLOCK_LEAD_NS or lead > book.receipt_ns + CLOCK_LEAD_NS:
+        return False
+    if book.observation_kind == "source_change" and book.receipt_ns - book.source_ns > STREAM_LAG_NS:
         return False
     if book.request_ns is not None:
         age = now_ns - book.request_ns
@@ -180,6 +183,7 @@ def score_bound_research(
     health: ForecastHealth | ForecastHealthFence | None = None,
     registry: ForecastRegistry | None = None,
     underlying_books: tuple[ResearchBook, ...] = (),
+    horizons: tuple[int, ...] | None = None,
 ) -> ResearchDecision:
     if research_mode == "real" and fees.synthetic:
         raise ValueError("fixture fee schedule cannot enter real research")
@@ -287,6 +291,8 @@ def score_bound_research(
         observed_iv = batch.observed.iv
         for comparison in batch.comparisons:
             horizon = comparison.horizon_seconds
+            if horizons is not None and horizon not in horizons:
+                continue
             chronos = _forecast_mark(
                 complete, model_name=chronos_model, horizon=horizon, instrument=batch.contract_id
             )

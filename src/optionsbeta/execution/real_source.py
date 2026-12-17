@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Mapping
+from bisect import bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -34,16 +35,25 @@ from optionsbeta.core.schemas import (
     SettlementType,
     UnderlyingQuote,
 )
+from optionsbeta.activation.warmup import WarmupDiagnostics, same_session_bar_count, warmup_diagnostics
 from optionsbeta.execution.fixture_pipeline import FRESH_NS, recompute_books
-from optionsbeta.execution.real_pipeline import RealFrame
+from optionsbeta.execution.real_pipeline import (
+    REAL_UNDERLYING,
+    BookUpdate,
+    RealFrame,
+    SampleCycle,
+    book_updates_from_frame,
+)
 from optionsbeta.intelligence.forecast_types import (
     ForecastRequest,
     FrozenCandle,
     SeriesProvenance,
     trusted_real_observation_series,
 )
-from optionsbeta.market_data.runtime import MarketRuntime
+from optionsbeta.market_data.runtime import MarketRuntime, SampleView, capture_sample_view
 from optionsbeta.market_data.sessions import MINUTE, instant
+from optionsbeta.market_data.field_presence import FieldPresenceAggregate
+from optionsbeta.market_data.state import IV_PRESENT, classify_iv
 from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION
 from optionsbeta.strategy.types import ResearchBook
 
@@ -58,6 +68,7 @@ GATED_SOURCE = "gated_test_double"
 REAL_SOURCE = "real_webull_observation"
 SERIES_MAX = 256
 GATED_CUTOFF_OFFSET_NS = 15_000_000_000
+SAMPLE_VIEW_TIMEOUT_S = 2.0
 
 
 class SourceRejected(RuntimeError):
@@ -231,8 +242,9 @@ def gated_real_frame(
     underlying_overrides: dict[str, object] | None = None,
     request_id: str = "gated-aapl-forecast-1",
     cutoff_ns: int | None = None,
+    mono_ns: int = 0,
 ) -> RealFrame:
-    request = gated_real_request(request_id=request_id, cutoff_ns=cutoff_ns)
+    request = gated_real_request(request_id=request_id, cutoff_ns=cutoff_ns, mono_ns=mono_ns)
     option = gated_book(
         instrument_id=GATED_CONTRACT_ID,
         available_ns=request.cutoff_ns,
@@ -383,6 +395,24 @@ class GatedTestMarketSource:
         return self.is_connected
 
 
+OBSERVATION_KIND_BY_SOURCE = {"webull.http": "http_request", "webull.mqtt": "source_change"}
+
+
+def _observation_kind(observation_kind: str | None, source: str | None) -> str:
+    mapped = None
+    if source is not None:
+        mapped = OBSERVATION_KIND_BY_SOURCE.get(source)
+        if mapped is None:
+            raise SourceRejected("unverified observation source")
+    if observation_kind is not None:
+        if observation_kind not in OBSERVATION_KIND_BY_SOURCE.values():
+            raise SourceRejected("unknown observation kind")
+        if mapped is not None and mapped != observation_kind:
+            raise SourceRejected("observation kind contradicts its source")
+        return observation_kind
+    return mapped or "http_request"
+
+
 def _quote_book(
     *,
     instrument_id: str,
@@ -391,9 +421,12 @@ def _quote_book(
     request_ns: int | None,
     receipt_ns: int,
     clock_domain_id: str,
+    observation_kind: str | None = None,
+    source: str | None = None,
 ) -> ResearchBook:
     if quote.bid is None or quote.ask is None or quote.bid_size is None or quote.ask_size is None:
         raise SourceRejected("current book is incomplete")
+    kind = _observation_kind(observation_kind, source)
     return ResearchBook(
         instrument_id=instrument_id,
         bid=format(quote.bid, "f"),
@@ -406,10 +439,85 @@ def _quote_book(
         receipt_ns=receipt_ns,
         available_ns=available_ns,
         clock_domain_id=clock_domain_id,
-        observation_kind="http_request",
+        observation_kind=kind,
         observational_fresh=True,
         observational_skew_ok=True,
     )
+
+
+RAW_MAX = 4096
+# (available_ns, receipt_ns, quote_time_ns, value). quote_time is the BBO-change
+# stamp and is provenance only; M1 bucketing uses processing availability.
+RawPoint = tuple[int, int, int, Decimal]
+
+
+def _bucket_end(available_ns: int) -> int:
+    return -(-available_ns // MINUTE) * MINUTE
+
+
+def _ingest_raw(
+    rows: list[RawPoint],
+    *,
+    available_ns: int,
+    receipt_ns: int,
+    quote_time_ns: int,
+    value: Decimal,
+) -> list[RawPoint]:
+    """Append one causal observation. Identical reobservations refresh within a bucket."""
+    if not value.is_finite():
+        raise SourceRejected("non-finite option series observation")
+    if rows:
+        last_available, last_receipt, last_quote_time, last_value = rows[-1]
+        if available_ns < last_available or receipt_ns < last_receipt:
+            raise SourceRejected("out-of-order option observation availability")
+        if quote_time_ns < last_quote_time:
+            raise SourceRejected("out-of-order quote-change history")
+        if available_ns == last_available:
+            if (quote_time_ns, value) != (last_quote_time, last_value) or receipt_ns != last_receipt:
+                raise SourceRejected("conflicting option observation at one availability")
+            return rows
+        if (quote_time_ns, value) == (last_quote_time, last_value) and _bucket_end(
+            available_ns
+        ) == _bucket_end(last_available):
+            rows[-1] = (available_ns, receipt_ns, quote_time_ns, value)
+            return rows
+    rows.append((available_ns, receipt_ns, quote_time_ns, value))
+    return rows[-RAW_MAX:]
+
+
+def _m1_series_from_raw(
+    raw: Sequence[RawPoint],
+    candles: Sequence[Candle],
+    *,
+    min_bars: int,
+) -> tuple[tuple[int, int, Decimal], ...]:
+    """Trailing contiguous M1 points ``(candle.end_ns, candle.end_ns, value)``.
+
+    Each bucket takes the latest raw observation with ``start < available <= end``.
+    Empty buckets end the tail: no carry-forward and no interpolation.
+    """
+    if min_bars < 1:
+        raise ValueError("min_bars must be positive")
+    if not candles:
+        return ()
+    stamps = [row[0] for row in raw]
+    if stamps != sorted(stamps):
+        raise SourceRejected("raw option observations are not chronological")
+    points: list[tuple[int, int, Decimal]] = []
+    expected_end: int | None = None
+    for candle in reversed(candles):
+        if candle.end_ns - candle.start_ns != MINUTE:
+            break
+        if expected_end is not None and candle.end_ns != expected_end:
+            break
+        index = bisect_right(stamps, candle.end_ns) - 1
+        if index < 0 or raw[index][0] <= candle.start_ns:
+            break
+        points.append((candle.end_ns, candle.end_ns, raw[index][3]))
+        expected_end = candle.start_ns
+    if len(points) < min_bars:
+        return ()
+    return tuple(reversed(points))
 
 
 @dataclass
@@ -581,11 +689,12 @@ class WebullReadOnlySource:
         self._thread: threading.Thread | None = None
         self._runtime_error: str | None = None
         self.source_kind = GATED_SOURCE if self.gated else REAL_SOURCE
-        self._iv: dict[str, list[tuple[int, int, Decimal]]] = {}
-        self._premium: dict[str, list[tuple[int, int, Decimal]]] = {}
-        self._last_quote_stamp: dict[str, int] = {}
+        self._iv: dict[str, list[RawPoint]] = {}
+        self._premium: dict[str, list[RawPoint]] = {}
         self._authorized_mode: str | None = None
         self._authorized_session_id: str | None = None
+        self.last_view: SampleView | None = None
+        self.field_presence = FieldPresenceAggregate()
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
         if self._adapter_source is not None:
@@ -687,6 +796,55 @@ class WebullReadOnlySource:
         )
         self._runtime = runtime
         self._start_runtime(runtime)
+        if len(shortlist) == SHORTLIST_SIZE:
+            try:
+                self._bind_frozen_shortlist(runtime, shortlist)
+            except SourceRejected:
+                self.disconnect()
+                raise
+
+    def _bind_frozen_shortlist(
+        self,
+        runtime: MarketRuntime,
+        shortlist: tuple[str, ...],
+        *,
+        timeout_s: float = 60.0,
+        poll_s: float = 0.25,
+    ) -> None:
+        """Resolve frozen IDs from discovered contracts and pin runtime membership on its loop."""
+        import concurrent.futures
+        import time
+
+        async def _resolve_and_bind() -> bool:
+            if runtime.universe is None:
+                return False
+            missing = [item for item in shortlist if item not in runtime._known]
+            if missing:
+                raise ValueError("frozen shortlist contracts are absent from the discovered universe")
+            runtime.bind_frozen_shortlist(tuple(runtime._known[item] for item in shortlist))
+            return True
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if self._runtime_error:
+                raise SourceRejected(self._runtime_error)
+            loop = self._loop
+            if loop is None or self._thread is None or not self._thread.is_alive():
+                raise SourceRejected("Webull runtime is unavailable for shortlist binding")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SourceRejected("frozen shortlist could not be resolved before the binding deadline")
+            future = asyncio.run_coroutine_threadsafe(_resolve_and_bind(), loop)
+            try:
+                bound = future.result(timeout=remaining)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                raise SourceRejected("frozen shortlist binding timed out") from None
+            except (ValueError, OverflowError) as exc:
+                raise SourceRejected(str(exc)) from exc
+            if bound:
+                return
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
 
     def _start_runtime(self, runtime: MarketRuntime) -> None:
         if self._thread is not None:
@@ -706,28 +864,19 @@ class WebullReadOnlySource:
         self._thread = threading.Thread(target=_run, name="webull-runtime", daemon=True)
         self._thread.start()
 
-    def _append_series(
+    def _series_for(
         self,
-        store: dict[str, list[tuple[int, int, Decimal]]],
-        *,
+        store: dict[str, list[RawPoint]],
         contract_id: str,
-        stamp: int,
-        available: int,
-        value: Decimal,
-    ) -> None:
-        rows = store.setdefault(contract_id, [])
-        if rows and stamp < rows[-1][0]:
-            raise SourceRejected(f"out-of-order quote-change history for {contract_id}")
-        if rows and stamp == rows[-1][0] and value == rows[-1][2]:
-            # Identical quote-change reobservation: preserve series, refresh availability only.
-            rows[-1] = (stamp, available, value)
-        elif not rows or stamp > rows[-1][0] or value != rows[-1][2]:
-            rows.append((stamp, available, value))
-        store[contract_id] = rows[-SERIES_MAX:]
-
-    def _series_for(self, store: dict[str, list[tuple[int, int, Decimal]]], contract_id: str):
-        rows = store.get(contract_id) or []
-        if len(rows) < 2:
+        candles: Sequence[Candle],
+        *,
+        cutoff_ns: int,
+        min_bars: int = 2,
+    ) -> tuple:
+        rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff_ns]
+        bars = tuple(item for item in candles if item.end_ns <= cutoff_ns)[-self.context_bars :]
+        points = _m1_series_from_raw(rows, bars, min_bars=min_bars)
+        if not points:
             return ()
         provenance = (
             SeriesProvenance.GATED_TEST_DOUBLE
@@ -737,46 +886,139 @@ class WebullReadOnlySource:
         return trusted_real_observation_series(
             run_id=REAL_RUN_ID,
             contract_id=contract_id,
-            timestamps_ns=[item[0] for item in rows],
-            available_ns=[item[1] for item in rows],
-            values=[item[2] for item in rows],
+            timestamps_ns=[item[0] for item in points],
+            available_ns=[item[1] for item in points],
+            values=[item[2] for item in points],
             provenance=provenance,
         )
 
-    def _frame_from_snapshot(self, snapshot, *, now_ns: int, now_mono_ns: int, coverage) -> RealFrame | None:
+    @staticmethod
+    def _observed_iv(observation) -> Decimal | None:
+        """Admitted auxiliary IV only. Quote-borne IV is a gated-double fallback."""
+        auxiliary = getattr(observation, "auxiliary", None)
+        if auxiliary is not None:
+            return auxiliary.implied_volatility if auxiliary.iv_status == IV_PRESENT else None
+        value, status = classify_iv(getattr(observation.quote, "implied_volatility", None))
+        return value if status == IV_PRESENT else None
+
+    def _capture_view(self) -> SampleView:
+        """monitor→measure→candles as one step on the runtime loop; never from this thread."""
+        import concurrent.futures
+
+        runtime = self._runtime
+        held = self.held_instrument_id
+        loop, thread = self._loop, self._thread
+        if loop is not None and thread is not None:
+            if not thread.is_alive():
+                raise SourceRejected(self._runtime_error or "Webull runtime thread is not running")
+            atomic = getattr(runtime, "atomic_sample_view", None)
+            if atomic is None:
+                raise SourceRejected("runtime does not expose an atomic loop sample")
+            future = asyncio.run_coroutine_threadsafe(atomic(held), loop)
+            try:
+                view = future.result(timeout=SAMPLE_VIEW_TIMEOUT_S)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                raise SourceRejected("atomic runtime sample timed out") from None
+            except SourceRejected:
+                raise
+            except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
+                raise SourceRejected(str(exc) or "atomic runtime sample failed") from exc
+        else:
+            # No runtime loop thread (offline injected runtime): this caller is the sole accessor.
+            tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
+            view = capture_sample_view(runtime, held, symbols=tickers)
+        if view.monitor_error:
+            raise SourceRejected(view.monitor_error)
+        self.last_view = view
+        return view
+
+    def _ingest_snapshot(self, snapshot) -> Decimal | None:
+        """Append causal raw IV/premium points for one contract. Returns admitted IV."""
+        contract_id = snapshot.contract.instrument_id
+        observation = snapshot.option
+        quote = observation.quote
+        self.field_presence.note_admitted_aux(getattr(observation, "auxiliary", None))
+        iv = self._observed_iv(observation)
+        bid = getattr(quote, "bid", None)
+        ask = getattr(quote, "ask", None)
+        premium = None if bid is None or ask is None else (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
+        quote_time = int(quote.timestamp_ns)
+        available = int(observation.available_ns or snapshot.cutoff_ns)
+        receipt_ns = int(observation.received_ns)
+        if iv is not None:
+            self._iv[contract_id] = _ingest_raw(
+                self._iv.setdefault(contract_id, []),
+                available_ns=available,
+                receipt_ns=receipt_ns,
+                quote_time_ns=quote_time,
+                value=iv,
+            )
+            self.field_presence.note_consumed(implied_volatility=True)
+        if premium is not None:
+            self._premium[contract_id] = _ingest_raw(
+                self._premium.setdefault(contract_id, []),
+                available_ns=available,
+                receipt_ns=receipt_ns,
+                quote_time_ns=quote_time,
+                value=premium,
+            )
+            self.field_presence.note_consumed(premium=True)
+        return iv
+
+    def _book_update(self, snapshot, *, now_ns: int) -> BookUpdate | None:
+        """Executable book pair for one contract, independent of forecast/IV readiness."""
+        observation = snapshot.option
+        quote = observation.quote
+        if any(getattr(quote, name, None) is None for name in ("bid", "ask", "bid_size", "ask_size")):
+            return None
+        option = _quote_book(
+            instrument_id=snapshot.contract.instrument_id,
+            quote=quote,  # type: ignore[arg-type]
+            available_ns=int(observation.available_ns or snapshot.cutoff_ns),
+            request_ns=observation.requested_ns,
+            receipt_ns=int(observation.received_ns),
+            clock_domain_id=self.clock_domain_id,
+            source=getattr(observation, "source", None),
+        )
+        stock_quote = snapshot.stock.quote
+        if any(getattr(stock_quote, name, None) is None for name in ("bid", "ask", "bid_size", "ask_size")):
+            return None
+        underlying = _quote_book(
+            instrument_id=snapshot.contract.underlying,
+            quote=stock_quote,  # type: ignore[arg-type]
+            available_ns=snapshot.stock.available_ns or snapshot.cutoff_ns,
+            request_ns=snapshot.stock.requested_ns,
+            receipt_ns=snapshot.stock.received_ns,
+            clock_domain_id=self.clock_domain_id,
+            source=getattr(snapshot.stock, "source", None),
+        )
+        option, underlying = recompute_books(option, underlying, now_ns=now_ns)
+        return BookUpdate(
+            contract=snapshot.contract,
+            option_book=option,
+            underlying_book=underlying,
+            source_kind=self.source_kind,
+        )
+
+    def _frame_from_snapshot(
+        self,
+        snapshot,
+        *,
+        view: SampleView,
+        books: BookUpdate | None,
+        iv: Decimal | None,
+    ) -> RealFrame | None:
         from optionsbeta.intelligence.freeze import freeze_real_runtime_request
 
         contract_id = snapshot.contract.instrument_id
-        if self.shortlist and contract_id not in self.shortlist:
+        if books is None or (self.shortlist and contract_id not in self.shortlist):
             return None
-        iv = snapshot.option.quote.implied_volatility if hasattr(snapshot.option.quote, "implied_volatility") else None
-        bid = getattr(snapshot.option.quote, "bid", None)
-        ask = getattr(snapshot.option.quote, "ask", None)
-        premium = None if bid is None or ask is None else (bid + ask) / Decimal("2")
-        stamp = int(getattr(snapshot.option.quote, "timestamp_ns", snapshot.cutoff_ns))
-        available = int(snapshot.option.available_ns or snapshot.cutoff_ns)
-        request_ns = snapshot.option.requested_ns
-        receipt_ns = snapshot.option.received_ns
-        if iv is not None:
-            self._append_series(
-                self._iv,
-                contract_id=contract_id,
-                stamp=stamp,
-                available=available,
-                value=iv if isinstance(iv, Decimal) else Decimal(str(iv)),
-            )
-        if premium is not None:
-            self._append_series(
-                self._premium,
-                contract_id=contract_id,
-                stamp=stamp,
-                available=available,
-                value=premium if isinstance(premium, Decimal) else Decimal(str(premium)),
-            )
-        self._last_quote_stamp[contract_id] = stamp
+        coverage = view.coverage
+        candles = tuple(item.candle for item in view.candles(snapshot.contract.underlying))
         try:
             request = freeze_real_runtime_request(
-                self._runtime,
+                view,
                 coverage,
                 run_id=REAL_RUN_ID,
                 clock_domain=self.clock_domain_id,
@@ -784,39 +1026,26 @@ class WebullReadOnlySource:
                 context_bars=self.context_bars,
                 health_epoch=1,
                 contract_id=contract_id,
-                iv_series=self._series_for(self._iv, contract_id),
-                premium_series=self._series_for(self._premium, contract_id),
+                iv_series=self._series_for(self._iv, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
+                premium_series=self._series_for(self._premium, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
             )
         except Exception:
             return None
-        option = _quote_book(
-            instrument_id=contract_id,
-            quote=snapshot.option.quote,  # type: ignore[arg-type]
-            available_ns=available,
-            request_ns=request_ns,
-            receipt_ns=receipt_ns,
-            clock_domain_id=self.clock_domain_id,
-        )
-        underlying = _quote_book(
-            instrument_id=snapshot.contract.underlying,
-            quote=snapshot.stock.quote,  # type: ignore[arg-type]
-            available_ns=snapshot.stock.available_ns or snapshot.cutoff_ns,
-            request_ns=snapshot.stock.requested_ns,
-            receipt_ns=snapshot.stock.received_ns,
-            clock_domain_id=self.clock_domain_id,
-        )
-        option, underlying = recompute_books(option, underlying, now_ns=now_ns)
+        if request.clock_domain != self.clock_domain_id or request.contract_id != contract_id:
+            return None
+        # coverage.mono_ns from the freeze stays authoritative; the sample clock is not restamped.
         return RealFrame(
-            request=request.model_copy(update={"mono_ns": now_mono_ns, "clock_domain": self.clock_domain_id}),
+            request=request,
             contract=snapshot.contract,
-            option_book=option,
-            underlying_book=underlying,
-            observed_iv=None if iv is None else (iv if isinstance(iv, Decimal) else Decimal(str(iv))),
+            option_book=books.option_book,
+            underlying_book=books.underlying_book,
+            observed_iv=iv,
             source_kind=self.source_kind,
             synthetic=False,
         )
 
-    def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
+    def sample_cycle(self, *, now_ns: int, now_mono_ns: int) -> SampleCycle:
+        """Decision frame (when freezable) plus every observed book, from one atomic view."""
         if self._runtime_error:
             self._connected = False
             raise SourceRejected(self._runtime_error)
@@ -825,14 +1054,14 @@ class WebullReadOnlySource:
         if self.connect_mode == "entitlement_metadata":
             raise SourceRejected("metadata-only entitlement probe cannot sample market observations")
         if self._adapter_source is not None:
-            return self._adapter_source.sample(now_ns=now_ns, now_mono_ns=now_mono_ns)
+            frame = self._adapter_source.sample(now_ns=now_ns, now_mono_ns=now_mono_ns)
+            return SampleCycle(frame=frame, books=book_updates_from_frame(frame))
         if self._runtime is None:
             raise SourceRejected("Webull runtime is unavailable")
-        if self.held_instrument_id:
-            self._runtime.monitor(self.held_instrument_id)
-        coverage = self._runtime.measure()
+        view = self._capture_view()
+        coverage = view.coverage
         if not coverage.observational:
-            return None
+            return SampleCycle(frame=None)
         by_id = {item.contract.instrument_id: item for item in coverage.observational}
         if self.shortlist:
             extras = set(by_id) - set(self.shortlist)
@@ -842,23 +1071,36 @@ class WebullReadOnlySource:
         else:
             ordered = list(coverage.observational)
         if not ordered:
-            return None
-        if self.held_instrument_id and self.held_instrument_id in by_id:
-            primary_snap = by_id[self.held_instrument_id]
-            others = [item for item in ordered if item.contract.instrument_id != self.held_instrument_id]
-        else:
-            primary_snap = ordered[0]
-            others = ordered[1:]
-        primary = self._frame_from_snapshot(primary_snap, now_ns=now_ns, now_mono_ns=now_mono_ns, coverage=coverage)
-        if primary is None:
-            return None
-        candidates: list[RealFrame] = []
-        for snap in others:
-            frame = self._frame_from_snapshot(snap, now_ns=now_ns, now_mono_ns=now_mono_ns, coverage=coverage)
-            if frame is not None:
-                # Keep contract-specific request/IV/premium histories; do not reuse primary series.
-                candidates.append(frame)
-        return RealFrame(
+            return SampleCycle(frame=None)
+        held = self.held_instrument_id
+        if held and held in by_id:
+            ordered = [by_id[held], *(item for item in ordered if item.contract.instrument_id != held)]
+        # Ingest every contract and build every book before any freeze can fail.
+        ivs = {snap.contract.instrument_id: self._ingest_snapshot(snap) for snap in ordered}
+        books = {
+            snap.contract.instrument_id: book
+            for snap in ordered
+            if (book := self._book_update(snap, now_ns=now_ns)) is not None
+        }
+        deliverable = tuple(books[snap.contract.instrument_id] for snap in ordered if snap.contract.instrument_id in books)
+        frames = [
+            frame
+            for snap in ordered
+            if (
+                frame := self._frame_from_snapshot(
+                    snap,
+                    view=view,
+                    books=books.get(snap.contract.instrument_id),
+                    iv=ivs[snap.contract.instrument_id],
+                )
+            )
+            is not None
+        ]
+        if not frames:
+            return SampleCycle(frame=None, books=deliverable)
+        primary, candidates = frames[0], frames[1:]
+        # Keep contract-specific request/IV/premium histories; do not reuse primary series.
+        frame = RealFrame(
             request=primary.request,
             contract=primary.contract,
             option_book=primary.option_book,
@@ -868,15 +1110,68 @@ class WebullReadOnlySource:
             synthetic=False,
             cycle_candidates=tuple(candidates),
         )
+        return SampleCycle(frame=frame, books=deliverable)
+
+    def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
+        return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
+
+    def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
+        """Counts from the last atomic view and causal raw series. Same session only."""
+        view = self.last_view
+        candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
+        cutoff = now_ns if view is None else view.coverage.cutoff_ns
+        bars = tuple(item for item in candles if item.end_ns <= cutoff and item.end_ns - item.start_ns == MINUTE)
+        underlying = same_session_bar_count([item.end_ns for item in bars], now_ns=cutoff)
+        session_bars = bars[-underlying:] if underlying else ()
+        points: dict[str, int] = {}
+        for contract_id in self.shortlist:
+            counts = []
+            for store in (self._iv, self._premium):
+                rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff]
+                counts.append(len(_m1_series_from_raw(rows, session_bars, min_bars=1)) if session_bars else 0)
+            points[contract_id] = min(counts)
+        return warmup_diagnostics(
+            now_ns=now_ns,
+            underlying_bars=underlying,
+            option_points=points,
+            shortlist=self.shortlist,
+            context_bars=self.context_bars,
+            min_option_points=min_option_points,
+        )
+
+    def field_presence_report(self) -> dict[str, object]:
+        report = self.field_presence.dump()
+        adapter = None
+        if self._runtime is not None:
+            poller = getattr(self._runtime, "poller", None)
+            adapter = getattr(poller, "broker", None) if poller is not None else None
+        if adapter is None and self._adapter_source is not None:
+            adapter = getattr(self._adapter_source, "adapter", None)
+        presence = getattr(adapter, "field_presence", None)
+        if presence is not None:
+            adapter_dump = presence.dump()
+            report = {
+                **report,
+                "provider_raw": adapter_dump.get("provider_raw", {}),
+                "normalized": adapter_dump.get("normalized", {}),
+                "adapter_samples": adapter_dump.get("samples", 0),
+            }
+        return report
 
     def require_authorized_session(self) -> None:
-        if self._authorized_mode is None or self._authorized_session_id is None:
-            return
-        from optionsbeta.activation.authorization import parse_session_authorization
+        """Re-parse the session file (including expiry) and bind it to the connected identity."""
+        from optionsbeta.activation.authorization import AuthorizationRejected, require_session_authorization
 
-        auth = parse_session_authorization(self.authorization_path or None)
-        if auth.mode != self._authorized_mode:
-            raise SourceRejected("session authorization mode no longer matches the connected source")
+        if self._authorized_mode is None or self._authorized_session_id is None:
+            if self.authenticated and not self.gated and self.connect_mode != "entitlement_metadata":
+                raise SourceRejected("authenticated source has no bound session authorization")
+            return
+        try:
+            auth = require_session_authorization(self.authorization_path or None, mode=self._authorized_mode)
+        except AuthorizationRejected as exc:
+            if "mode does not match" in str(exc):
+                raise SourceRejected("session authorization mode no longer matches the connected source") from exc
+            raise SourceRejected(str(exc)) from exc
         if auth.session_id != self._authorized_session_id:
             raise SourceRejected("session authorization identity no longer matches the connected source")
 

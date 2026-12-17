@@ -1,5 +1,94 @@
 # Project progress
 
+## December 17, 2026 — Audit 7820974049 consolidated real-data integration correction (PR #24)
+
+**Status:** Corrections for audit [7820974049](https://github.com/heyronith/options/pull/24#issuecomment-7820974049) findings A–G submitted on `phase-08-real-activation` (base `1b21a50`) for independent review on [PR #24](https://github.com/heyronith/options/pull/24). Full finding→correction→test map: [docs/AUDIT_7820974049.md](docs/AUDIT_7820974049.md). Operator runbook: [docs/AUTHORIZED_WEBULL_PREFLIGHT.md](docs/AUTHORIZED_WEBULL_PREFLIGHT.md). Dec 18 session prep: [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). This is an author pass, not an independent review ACCEPT. **Paper GO is still unauthorized.** After independent review ACCEPT of the exact committed SHA, a separately authorized real read-only preflight must reach same-session warmup `READY`, complete 5/5 valid batches with `pipeline_ok`, and leave a digest-bound marker that readiness accepts. No authenticated Webull access, orders, market-data persistence, licensing work, strategy features, merge, or financial-limit changes in this pass. No market data was fabricated; every test book is a labeled gated or synthetic double.
+
+**Exact SHA for independent review:** _(filled after commit)_
+
+### Finding → file map
+
+| Finding | Correction | Files |
+|---|---|---|
+| A | `OptionAuxiliary` on `Observation`; BBO-only quote identity; IV status present/missing/invalid; field-presence aggregates (raw/normalized/admitted/consumed); storage bridge reads aux | `market_data/state.py`, `market_data/field_presence.py`, `broker/webull_read_only.py`, `storage/runtime_bridge.py`, `execution/real_source.py` |
+| B | Causal M1 IV/premium grids; continuous ingest; warmup states + 256/32 same-session counters; no prior-session fill | `execution/real_source.py`, `activation/warmup.py`, `operator/__main__.py` |
+| C | `request_id` includes `contract_id`; `_obs_ident`/`_quote_key` bind instrument; ATM discovery; `bind_frozen_shortlist` | `intelligence/freeze.py`, `execution/owner.py`, `activation/discovery.py`, `market_data/runtime.py`, `execution/real_source.py` |
+| D1 | Immutable `SampleView` captured by `MarketRuntime.atomic_sample_view` on the runtime loop (monitor, then measure, then candles, without yielding). `WebullReadOnlySource` reaches it only through `run_coroutine_threadsafe`, with a 2 s timeout that fails closed. Freezing requires coverage from the same view. `cmd_preflight` waits through `source.sample` and warmup status, never raw `runtime.measure/candles` | `market_data/runtime.py`, `intelligence/freeze.py`, `execution/real_source.py`, `operator/__main__.py` |
+| D2 | Pump delivers per-instrument `BookUpdate`s through a bounded queue without bumping the admission generation. Identical arrivals (liquidity identity + availability) dedupe. At most one decision frame is in flight and only the newest waiting frame is kept. Held and pending books always update. The per-candidate `admit_quote` that starved the generation is removed | `execution/owner.py`, `execution/real_owner.py`, `execution/real_pipeline.py` |
+| D3 | `_process_frame` keeps the sample/freeze `request.mono_ns`; queue wait counts against request age | `execution/owner.py`; gated test helpers stamp mono to match the replay clock (`execution/real_source.py::gated_real_frame(mono_ns=)`, `tests/test_phase8_real_runtime.py::_later`) |
+| D4 | Source and quote-change stamps that lead receipt or now by more than 150 ms make a book not observationally fresh. `source_change` books with receipt − provider event over 2 s are not fresh. No as-of time is invented | `execution/fixture_pipeline.py` (`source_stamps_ok`), `strategy/score.py` |
+| D5 | No `now_ns` fallback when a publication stamp is missing (the contract abstains). Paired post-inference clocks. All contracts are forecast first (reusing the underlying Kronos result), then priced. Forecast and pricing stage times are measured and `underlying_reuses` is recorded | `execution/real_pipeline.py` |
+| E1/E2 | Per-instrument book map. Health, pending BUY, held SELL, marks, and `manage_exits` use only the instrument's own book (`book_for_instrument`). A book for another contract is never used as a fallback | `execution/owner.py`, `execution/paper_runtime.py`, `execution/real_owner.py` |
+| E3 | `_after_score` keeps a candidate score only. It becomes `_entry_score` only after an approved, submitted entry for the same instrument, and is cleared only when that instrument goes flat after an exit | `execution/real_owner.py` |
+| E4 | `_forecast_still_clears` scores at an explicit clock (or the causal publication time), only at `held_horizon`. Missing horizon, a clock before publication, or a stale book returns `None` (missing evidence), never a false reversal | `strategy/engine.py`, `strategy/score.py` (`horizons=`) |
+| E5 | `require_authorized_session` re-parses the authorization with expiry and mode and checks the session ID. Owner health and the pump re-check authorization, attestation, and permissions (throttled to 1 s) | `execution/real_source.py`, `execution/real_owner.py` |
+| E6 | Books for every contract, held first, are delivered even when no decision frame can be frozen (IV or model not ready) | `execution/real_source.py` (`sample_cycle`) |
+| F1 | Warmup states `COLD`, `INGESTING`, `CONTEXT_PARTIAL`, `READY`, `SESSION_INSUFFICIENT`, with same-session underlying M1 count vs 256 and per-contract contiguous option M1 points vs 32. Preflight waits until `READY` or the authorization's expiry. `SESSION_INSUFFICIENT` is a NO-GO that reports actual counts; it becomes final only after candles have arrived, at session end, or after a 60 s settle period, so slow initial candle loading cannot cause a false verdict. Prior-session bars are never used | `activation/warmup.py`, `execution/real_source.py` (`warmup_status`), `operator/__main__.py` |
+| F2 | Separate routing-disabled risk/OMS diagnostic on labeled gated double books in a throwaway store: one approved entry; stale-health, identity-mismatch, trade-cap, and second-position rejections, each checked for its intended reason. `risk_exercised` is recorded apart from paper authorization. `risk_independent` is renamed to `risk_scored_with_flat_book_assumption`. Sustained 5/5 batches with p50/p95/p99/max wall latency, sample size, backlog, and abstention, decision, and reason-category counts only | `activation/risk_diagnostic.py`, `activation/full_preflight.py`, `operator/__main__.py` |
+| F3 | The marker `.txt` requires `pipeline_ok`, `completed_contracts`, `abstention_class`, `decision_kind`, `session_date`, `expiry`, frame and decision digests, `sustained_valid_batches`, and `risk_exercised`. Parsing rejects anything short of `pipeline_ok=true`, 5 contracts, 5/5 batches, an allowed outcome consistent with its decision kind, risk exercised, and a `session_date` matching execution. Readiness also blocks on a stale-session artifact, an execution time ahead of the clock, an expiry mismatch, missing current inputs digest, scope or session-date mismatch with the paper authorization, and an unclean tree | `activation/review.py`, `activation/readiness.py`, `operator/__main__.py` |
+| F4 | Warmup window: 256 M1 bars from 09:30 ET means no `READY` before about 13:46 ET, and at least 32 minutes of live ingest per contract are also needed. The Dec 18 expiry means the next window must be planned before that day's regular close, otherwise G5 for the next monthly. No silent roll | `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` |
+| Tests | Regressions for all of the above | `tests/test_audit_7820974049.py` (new, 23 tests); updated `tests/test_phase8_real_runtime.py` |
+
+### Author validation (offline; no Webull)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py tests/test_m1_option_series.py \
+  tests/test_market_data_primitives.py tests/test_audit_7820974049.py -x --tb=short
+# 130 passed, 3 skipped (weight-gated)
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 605 passed, 14 skipped (weight-gated and R2-live), 1 warning
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --locked \
+  --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py tests/test_audit_7820974049.py -k "weighted or weight"
+# 3 passed (local pinned weights; gated test-double frames, not market data)
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --locked \
+  --extra storage --extra forecast --extra pricing pytest -q tests/test_forecast_benchmark_local.py \
+  tests/test_forecast_integration.py tests/test_forecast_replay.py tests/test_forecast_weights_local.py \
+  tests/test_pricing_integration.py
+# 10 passed
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed (nothing staged; working tree not committed)
+```
+
+### Remaining blockers (honest)
+
+- **No real validation of these corrections.** The new `cmd_preflight` path (warmup wait, risk diagnostic, 5/5 batches, new marker fields) has only static and unit coverage. It has not run end to end against Webull, and doing so needs a new per-attempt owner authorization.
+- **Latency budget unmeasured on real data.** Because `request.mono_ns` is now preserved, the 2 s request age covers queue wait plus five-contract inference. If real five-contract compute exceeds 2 s, every contract will honestly abstain and preflight will NO-GO. Real p50/p95/p99 are unknown until an authorized run.
+- **The risk/OMS diagnostic uses a double.** It drives the accepted `PaperRuntime`/`PaperAdapter` path on labeled gated books in a throwaway store. It shows the gates fire; it is not evidence about live quotes or broker behavior.
+- **Warmup timing.** Same-session `READY` is not possible before about 13:46 ET, plus at least 32 minutes of option ingest. The current scope expires 2026-12-18, so the only remaining window is that day before regular close; otherwise G5 for the next monthly. No silent roll.
+- **Preflight backlog metric is structurally zero** because batches run sequentially in preflight. Runtime coalescing and dedupe counters (`frames_coalesced`, `arrivals_deduped`, `book_update_gaps`) exist on the owner but are not yet exported to the preflight report.
+- Independent review ACCEPT of the exact submitted SHA is required before any authorized Dec 18 preflight. PRs #23/#24 remain unmerged; merge is unauthorized.
+- Dec 18 session prep (timing, auth templates, commands): [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). No authentication until owner authorizes that attempt.
+
+## December 17, 2026 — Authorized read-only Webull discovery + full-load preflight on `1b21a50`
+
+**Owner authorization:** One real Webull read-only discovery session and one full-load read-only preflight on commit `1b21a509a801dbb3fece38eb54d8eb3f9a97d7c9`, scope `dated_aapl_monthly_20261218`, before December 18 regular close. No real-money orders, no market-data persistence, no paid services.
+
+### Session outcomes (measured)
+
+| Session | ID | Auth | Result |
+|---|---|---|---|
+| Discovery | `webull-discovery-20261217-1` | `session_verified` | Shortlist frozen (5 Webull instrument IDs); `universe_n=240`; elapsed ~89.3 s. Discovery is not readiness GO. |
+| Preflight | `webull-preflight-20261217-1` | `session_verified` | **NO-GO** / `success=false`. All five frozen contracts observed; Kronos+Chronos warmed (`model_warm_s=2.514`); `health_ok=true`, `load_ok=true`, routing disabled, orders=false, market_persistence=false. Pipeline failed: `observed IV is missing`; `completed_contracts=0`; `decision_kind=ABSTAIN` / `missing_evidence`. `sample_wait_s=95.069`. |
+
+Frozen shortlist identities (numeric Webull IDs): `1044604142`, `1044605620`, `1044605958`, `1044606052`, `1044606927`. Digests recorded in `.local/preflight_result.json` / `.local/preflight_report.failed.json` (outside git). Shortlist digest `5a4dc94b7e028ba0a69e8af516f0d1467daba021337583b713222aea84cd0cdc`.
+
+### Operational notes
+
+- Tracked tree held at authorized SHA for the live runs. Outside-git runner `.local/run_authorized_webull_sessions.py` preserved the frozen shortlist across the preflight attempt and pinned sampling to those five IDs after an earlier preflight abort (`SourceRejected: observed contracts are outside the frozen five-contract shortlist`) when MarketRuntime selection differed from the freeze.
+- In-app `verify_session` approval required for both sessions.
+- Failures write `.failed.json` only; no success preflight artifact claimed.
+- This record is measured validation evidence, not independent ACCEPT and not paper-session or live-money authorization. Readiness remains **NO-GO** until a successful strict full-load preflight (complete healthy per-contract marks including observed IV) and remaining readiness gates.
+
+### Safety invariants observed
+
+`live_routing=false`, `orders=false`, `market_persistence=false`, `open_positions=0`, `routing_disabled=true`, `risk_independent=true`. No orders submitted. No market-data persistence. No paid services used.
+
 ## December 17, 2026 — HOLD 7819275429 strict preflight predicate and local attestation
 
 **Owner instruction:** Implement focused corrections in comment 7819275429. Create the local owner attestation using authorization already provided (no further licensing/document requests). Correct preflight success criteria and configuration validation. Prioritize actual Webull connectivity/discovery/full-load validation under a separately authorized read-only session. Avoid unnecessary features or repetitive synthetic testing. Next deliverable must be measured real-market-data readiness evidence.

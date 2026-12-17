@@ -174,10 +174,14 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     if not args.authorize_read_only:
         _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
     from optionsbeta.activation.full_preflight import (
+        SUSTAINED_BATCHES_REQUIRED,
+        SustainedPreflight,
         run_full_load_preflight,
         warm_models,
         write_full_preflight_json,
     )
+    from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
+    from optionsbeta.market_data.webull_contracts import EXPIRY
     from optionsbeta.activation.retention import (
         attestation_path_from_env,
         evaluate_permissions,
@@ -249,66 +253,121 @@ def cmd_preflight(args: argparse.Namespace) -> None:
             _fail("preflight runtime is unavailable")
         # Preserve frozen shortlist identity — never overwrite during full-load preflight.
         source.shortlist = shortlist
+        from optionsbeta.activation.warmup import WarmupState
+
+        WARMUP_SETTLE_S = 60.0
         sample = None
-        sample_deadline = time.monotonic() + 45
-        while time.monotonic() < sample_deadline:
+        warmup = None
+        # Ingest continuously until READY or the authorized deadline; never force GO.
+        deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+        ingest_started = time.monotonic()
+        while _now_ns() < deadline_ns:
             source.require_authorized_session()
-            coverage = runtime.measure()
-            candles = runtime.candles("AAPL")
-            observational = list(getattr(coverage, "observational", ()) or ())
-            if (
-                coverage.clock_ok
-                and len(observational) >= SHORTLIST_SIZE
-                and len(candles) >= 256
-            ):
-                sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-                if sample is not None and len(sample.request.candles) >= 256:
-                    observed = {sample.contract.instrument_id, *(c.contract.instrument_id for c in sample.cycle_candidates)}
-                    if observed == set(shortlist):
-                        break
-                    sample = None
+            candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+            warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
+            # Initial candle loading can lag the first sample; zero bars are not yet a session verdict.
+            settled = (
+                warmup.underlying_bars > 0
+                or warmup.minutes_to_close == 0
+                or time.monotonic() - ingest_started >= WARMUP_SETTLE_S
+            )
+            if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled:
+                _fail(
+                    "SESSION_INSUFFICIENT: same-session M1 warmup cannot complete before close",
+                    detail={
+                        "warmup": warmup.dump(),
+                        "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+                    },
+                )
+            if warmup.ready and candidate is not None and len(candidate.request.candles) >= forecasting.context_bars:
+                observed = {candidate.contract.instrument_id, *(c.contract.instrument_id for c in candidate.cycle_candidates)}
+                if observed == set(shortlist):
+                    sample = candidate
+                    break
             time.sleep(0.5)
         if sample is None:
-            _fail("preflight did not obtain a 256-context observation covering the frozen five-contract shortlist")
+            _fail(
+                "preflight warmup did not reach READY covering the frozen five-contract shortlist before the authorized deadline",
+                detail={
+                    "warmup": None if warmup is None else warmup.dump(),
+                    "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+                },
+            )
         clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
-        full = run_full_load_preflight(
-            sample,
-            forecasting=forecasting,
-            pricing=inputs.pricing,
-            fees=inputs.fees,
-            clock=clock,
-            config=config,
-            shortlist=shortlist,
-            models_root=Path.cwd(),
-            load_models=True,
-            attestation_path=attestation_path_from_env() or None,
-            inputs_path=inputs.source_path,
-            git_head=current_git_head(),
-            kronos=kronos,
-            chronos=chronos,
-            models_already_warm=True,
-        )
-        if not full.success:
-            write_full_preflight_json(failed_path, full)
+        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+        if not risk.passed:
+            _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
+        batches = []
+        while len(batches) < SUSTAINED_BATCHES_REQUIRED:
+            if sample is None:
+                if _now_ns() >= deadline_ns:
+                    break
+                source.require_authorized_session()
+                candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+                if candidate is not None and {
+                    candidate.contract.instrument_id,
+                    *(c.contract.instrument_id for c in candidate.cycle_candidates),
+                } == set(shortlist):
+                    sample = candidate
+                else:
+                    time.sleep(0.5)
+                    continue
+            batch = run_full_load_preflight(
+                sample,
+                forecasting=forecasting,
+                pricing=inputs.pricing,
+                fees=inputs.fees,
+                clock=clock,
+                config=config,
+                shortlist=shortlist,
+                models_root=Path.cwd(),
+                load_models=True,
+                attestation_path=attestation_path_from_env() or None,
+                inputs_path=inputs.source_path,
+                git_head=current_git_head(),
+                kronos=kronos,
+                chronos=chronos,
+                models_already_warm=True,
+                risk_diagnostic=risk,
+            )
+            batches.append(batch)
+            sample = None
+            if not batch.success:
+                break
+        # Sequential batches: no queue, so backlog is structurally zero here.
+        sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
+        full = batches[-1] if batches else None
+        if full is None or not sustained.success:
+            if full is not None:
+                write_full_preflight_json(failed_path, full)
             if report_path.is_file():
                 report_path.unlink()
             if detail_path.is_file():
                 detail_path.unlink()
             _fail(
-                "strict full-load preflight did not pass",
+                "strict full-load preflight did not complete 5/5 valid batches",
                 detail={
-                    "load_ok": full.load_ok,
-                    "health_ok": full.health_ok,
-                    "pipeline_ok": full.pipeline_ok,
-                    "completed_contracts": full.completed_contracts,
-                    "abstention_class": full.abstention_class,
-                    "decision_kind": full.decision_kind,
-                    "reasons": list(full.reasons),
-                    "measurements": full.measurements,
+                    "sustained": sustained.metrics(),
+                    "warmup": None if warmup is None else warmup.dump(),
+                    "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+                    "last_batch": None
+                    if full is None
+                    else {
+                        "load_ok": full.load_ok,
+                        "health_ok": full.health_ok,
+                        "pipeline_ok": full.pipeline_ok,
+                        "completed_contracts": full.completed_contracts,
+                        "abstention_class": full.abstention_class,
+                        "decision_kind": full.decision_kind,
+                        "reasons": list(full.reasons),
+                        "measurements": full.measurements,
+                    },
                 },
             )
-        from datetime import datetime, timezone
+        assert full is not None
+        from optionsbeta.market_data.sessions import market_date
 
+        executed_ns = _now_ns()
         report = write_preflight_report(
             report_path,
             {
@@ -317,12 +376,24 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                 "session_id": auth.session_id,
                 "load_ok": True,
                 "health_ok": True,
-                "executed_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "executed_utc": datetime.fromtimestamp(executed_ns / 1_000_000_000, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
                 "shortlist_digest": full.digests["shortlist_digest"],
                 "inputs_digest": full.digests["inputs_digest"],
                 "attestation_digest": full.digests["attestation_digest"],
-                "tree_clean": True,
+                "tree_clean": git_tree_clean(),
                 "config_digest": full.digests["config_digest"],
+                "pipeline_ok": full.pipeline_ok,
+                "completed_contracts": full.completed_contracts,
+                "abstention_class": full.abstention_class,
+                "decision_kind": full.decision_kind,
+                "session_date": market_date(executed_ns).isoformat(),
+                "expiry": EXPIRY.isoformat(),
+                "frame_digest": full.digests["frame_digest"],
+                "decision_digest": full.digests["decision_digest"],
+                "sustained_valid_batches": sustained.complete_valid_batches,
+                "risk_exercised": risk.exercised,
             },
         )
         write_full_preflight_json(detail_path, full)
@@ -344,6 +415,10 @@ def cmd_preflight(args: argparse.Namespace) -> None:
                     "decision_kind": full.decision_kind,
                     "abstention_class": full.abstention_class,
                     "measurements": full.measurements,
+                    "sustained": sustained.metrics(),
+                    "warmup": None if warmup is None else warmup.dump(),
+                    "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+                    "risk_diagnostic": risk.dump(),
                     "report_path": report.path,
                     "full_report_path": str(detail_path),
                     "authorization_basis": full.authorization_basis,

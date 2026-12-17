@@ -22,6 +22,7 @@ from optionsbeta.activation.retention import (
     genuine_execution_permitted,
 )
 from optionsbeta.activation.review import content_digest
+from optionsbeta.activation.risk_diagnostic import RiskDiagnostic
 from optionsbeta.activation.scope import SHORTLIST_SIZE
 from optionsbeta.config import AppConfig, ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
@@ -155,6 +156,7 @@ def run_full_load_preflight(
     kronos: object | None = None,
     chronos: object | None = None,
     models_already_warm: bool = False,
+    risk_diagnostic: RiskDiagnostic | None = None,
 ) -> FullPreflightResult:
     wall_start = time.perf_counter_ns()
     permissions = evaluate_permissions(attestation_path=attestation_path)
@@ -344,7 +346,11 @@ def run_full_load_preflight(
         "completed_contract_ids": [item.contract.instrument_id for item in complete_items],
         "routing_disabled": True,
         "live_routing": False,
-        "risk_independent": True,
+        # Scoring assumes a flat book; that is not an exercise of risk/OMS gates.
+        "risk_scored_with_flat_book_assumption": True,
+        "risk_exercised": bool(risk_diagnostic is not None and risk_diagnostic.exercised),
+        "risk_diagnostic": None if risk_diagnostic is None else risk_diagnostic.dump(),
+        "underlying_reuses": computed.underlying_reuses,
         "open_positions": 0,
     }
     return FullPreflightResult(
@@ -388,6 +394,77 @@ def dump_full_preflight(result: FullPreflightResult) -> dict[str, object]:
         "live_routing": result.live_routing,
         "recorded_as": "full_load_preflight_routing_disabled_strict",
     }
+
+
+SUSTAINED_BATCHES_REQUIRED = SHORTLIST_SIZE
+
+
+def _percentile(values: list[int], q: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def _reason_category(reason: str) -> str:
+    lowered = reason.lower()
+    for marker in MISSING_EVIDENCE_MARKERS:
+        if marker in lowered:
+            return marker
+    return "other"
+
+
+@dataclass(frozen=True, slots=True)
+class SustainedPreflight:
+    """Aggregate of consecutive strict batches. Carries no raw market values."""
+
+    batches: tuple[FullPreflightResult, ...]
+    required_batches: int = SUSTAINED_BATCHES_REQUIRED
+    max_backlog: int = 0
+
+    @property
+    def complete_valid_batches(self) -> int:
+        return sum(1 for item in self.batches if item.success)
+
+    @property
+    def success(self) -> bool:
+        return (
+            len(self.batches) == self.required_batches
+            and self.complete_valid_batches == self.required_batches
+            and self.max_backlog <= 1
+        )
+
+    def metrics(self) -> dict[str, object]:
+        latencies = [
+            int(item.measurements["wall_latency_ns"])
+            for item in self.batches
+            if isinstance(item.measurements.get("wall_latency_ns"), int)
+        ]
+        abstention: dict[str, int] = {}
+        decisions: dict[str, int] = {}
+        categories: dict[str, int] = {}
+        for item in self.batches:
+            abstention[item.abstention_class] = abstention.get(item.abstention_class, 0) + 1
+            decisions[item.decision_kind] = decisions.get(item.decision_kind, 0) + 1
+            for reason in item.reasons:
+                key = _reason_category(reason)
+                categories[key] = categories.get(key, 0) + 1
+        return {
+            "sample_size": len(self.batches),
+            "required_batches": self.required_batches,
+            "complete_valid_batches": self.complete_valid_batches,
+            "wall_latency_ns": {
+                "p50": _percentile(latencies, 0.50),
+                "p95": _percentile(latencies, 0.95),
+                "p99": _percentile(latencies, 0.99),
+                "max": max(latencies) if latencies else None,
+            },
+            "max_backlog": self.max_backlog,
+            "abstention_class_counts": abstention,
+            "decision_kind_counts": decisions,
+            "reason_category_counts": categories,
+        }
 
 
 def write_full_preflight_json(path: Path, result: FullPreflightResult) -> None:

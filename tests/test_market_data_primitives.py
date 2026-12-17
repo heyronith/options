@@ -282,9 +282,17 @@ def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(
     assert put(original, 102) == Update.ACCEPTED
     first = state.latest("id", 103, 20)
     assert first.quote == synthetic("SIM-OPT", 100, "id")
+    assert first.auxiliary is not None
+    assert first.auxiliary.implied_volatility == Decimal(".25")
+    assert first.auxiliary.iv_status == "present"
+    assert first.auxiliary.delta == Decimal("0.5")
+    assert first.auxiliary.last == Decimal("1.2")
+    assert (first.auxiliary.volume, first.auxiliary.open_interest) == (1, 12)
+    assert first.auxiliary.last_trade_timestamp_ns == 99
     # Auxiliary-only change with same quote_time remains a duplicate without a new request.
     assert put(changed, 110) == Update.DUPLICATE
     assert state.latest("id", 111, 20) is first
+    assert state.latest("id", 111, 20).auxiliary.implied_volatility == Decimal(".25")
     assert (first.received_ns, first.available_ns) == (102, 103)
     if conflict:
         assert put(synthetic("SIM-OPT", 100, "id", **conflict), 112) == Update.CONFLICT
@@ -293,14 +301,36 @@ def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(
     assert put(changed, 113) == Update.DUPLICATE
     assert state.latest("id", 114, 20) is None
     assert put(synthetic("SIM-OPT", 115, "id"), 116) == Update.ACCEPTED
-    assert state.latest("id", 117, 20).quote.timestamp_ns == 115
+    accepted = state.latest("id", 117, 20)
+    assert accepted.quote.timestamp_ns == 115
+    assert accepted.auxiliary.iv_status == "missing"
+    assert accepted.auxiliary.implied_volatility is None
+    # A newer HTTP request with an unchanged BBO is a reobservation: the BBO
+    # stamp is preserved and the new payload's auxiliaries ride with it.
+    assert put(changed.model_copy(update={"timestamp_ns": 115}), 120, requested=118) == Update.REOBSERVED
+    reobserved = state.latest("id", 121, 20)
+    assert reobserved.quote == synthetic("SIM-OPT", 115, "id")
+    assert reobserved.requested_ns == 118
+    assert reobserved.auxiliary.implied_volatility == Decimal(".3")
+    assert reobserved.auxiliary.delta == Decimal(".6")
+    assert reobserved.auxiliary.last_trade_timestamp_ns == 108
     # Auxiliary-only payload at the same quote_change remains a duplicate; HTTP
     # quote-change age no longer invents ingest STALE.
     assert (
-        put(changed.model_copy(update={"timestamp_ns": 115, "last_trade_timestamp_ns": 136}), 136)
+        put(
+            changed.model_copy(
+                update={
+                    "timestamp_ns": 115,
+                    "last_trade_timestamp_ns": 136,
+                    "implied_volatility": Decimal(".9"),
+                }
+            ),
+            136,
+        )
         == Update.DUPLICATE
     )
     assert state.latest("id", 130, 20).quote.timestamp_ns == 115
+    assert state.latest("id", 130, 20).auxiliary.implied_volatility == Decimal(".3")
     # Decision-end cutoff still fails closed.
     assert (
         state.put_quote(
@@ -310,3 +340,34 @@ def test_option_book_clock_excludes_auxiliary_updates_and_preserves_suppression(
         )
         == Update.STALE
     )
+
+
+def test_option_auxiliary_iv_status_is_never_invented() -> None:
+    from optionsbeta.market_data.state import _bbo_only, _extract_auxiliary
+
+    base = synthetic("SIM-OPT", 100, "id")
+    assert _extract_auxiliary(base).iv_status == "missing"
+    assert _extract_auxiliary(base).implied_volatility is None
+    zero = base.model_copy(update={"implied_volatility": Decimal("0")})
+    assert _extract_auxiliary(zero).iv_status == "invalid"
+    assert _extract_auxiliary(zero).implied_volatility is None
+    nan = base.model_copy(update={"implied_volatility": Decimal("NaN")})
+    assert _extract_auxiliary(nan).iv_status == "invalid"
+    good = base.model_copy(update={"implied_volatility": Decimal("0.31"), "vega": Decimal("0.02")})
+    aux = _extract_auxiliary(good)
+    assert (aux.iv_status, aux.implied_volatility, aux.vega) == ("present", Decimal("0.31"), Decimal("0.02"))
+    assert _bbo_only(good) == base
+
+
+def test_supplied_auxiliary_conflicting_with_payload_fails_closed() -> None:
+    from optionsbeta.market_data.state import _extract_auxiliary
+
+    state = MarketState(max_instruments=2, candles_per_instrument=1, synthetic=True)
+    state.replace(("SIM",), (contract(),))
+    payload = synthetic("SIM-OPT", 100, "id", implied_volatility=".25")
+    with pytest.raises(ValueError, match="ambiguous"):
+        state.put_quote(
+            "id",
+            Observation(payload, 102, "synthetic", auxiliary=_extract_auxiliary(payload)),
+            max_provider_event_lag_ns=20,
+        )

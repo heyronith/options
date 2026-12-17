@@ -135,10 +135,13 @@ class WebullReadOnlyAdapter:
     """
 
     def __init__(self, transport: ReadOnlyGetTransport, *, max_identities: int = 25000) -> None:
+        from optionsbeta.market_data.field_presence import FieldPresenceAggregate
+
         self._capacity = max_identities
         self._transport = transport
         self._instrument_ids_by_symbol: dict[str, str] = {}
         self._symbols_by_instrument_id: dict[str, str] = {}
+        self.field_presence = FieldPresenceAggregate()
 
     async def get_option_snapshots(self, symbols: Sequence[str]) -> tuple[OptionQuote, ...]:
         if len(symbols) > MAX_OPTION_SYMBOLS_PER_REQUEST:
@@ -166,7 +169,9 @@ class WebullReadOnlyAdapter:
         for record in response:
             if not isinstance(record, Mapping):
                 raise BrokerDataError("option snapshot records must be objects")
+            self.field_presence.note_provider_raw(record)
             quote = _normalize_snapshot(record)
+            self.field_presence.note_normalized(quote)
             if quote.symbol not in requested:
                 raise BrokerDataError("provider returned a symbol that was not requested")
             if quote.symbol in returned:

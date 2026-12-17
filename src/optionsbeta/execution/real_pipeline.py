@@ -11,7 +11,7 @@ current executable quote — never a non-winning primary book.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from optionsbeta.config import ForecastingConfig, PricingConfig
@@ -73,6 +73,38 @@ class RealFrame:
 
 
 @dataclass(frozen=True, slots=True)
+class BookUpdate:
+    """Per-instrument executable book for held/pending safety. Not a decision frame."""
+
+    contract: OptionContract
+    option_book: ResearchBook
+    underlying_book: ResearchBook
+    source_kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class SampleCycle:
+    """One source sample: optional decision frame plus every deliverable book."""
+
+    frame: RealFrame | None
+    books: tuple[BookUpdate, ...] = ()
+
+
+def book_updates_from_frame(frame: RealFrame | None) -> tuple[BookUpdate, ...]:
+    if frame is None:
+        return ()
+    return tuple(
+        BookUpdate(
+            contract=item.contract,
+            option_book=item.option_book,
+            underlying_book=item.underlying_book,
+            source_kind=item.source_kind,
+        )
+        for item in (frame, *frame.cycle_candidates)
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ContractCompute:
     """Independent forecast/pricing result for one option ID."""
 
@@ -109,6 +141,7 @@ class RealPipelineCompute:
     contracts: tuple[ResearchContract, ...] = ()
     option_books: tuple[ResearchBook, ...] = ()
     underlying_books: tuple[ResearchBook, ...] = ()
+    underlying_reuses: int = 0
 
 
 def real_forecasting(base: ForecastingConfig) -> ForecastingConfig:
@@ -167,22 +200,60 @@ def _cycle_frames(frame: RealFrame) -> tuple[RealFrame, ...]:
     return tuple(ordered)
 
 
-def _compute_one_contract(
+def _post_clock(clock: Clock, *, floor_ns: int, floor_mono_ns: int) -> tuple[int, int]:
+    """Paired wall/mono read taken after a compute step; never earlier than the step start."""
+    return max(clock.utc_now_ns(), floor_ns), max(clock.monotonic_ns(), floor_mono_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class _ForecastStep:
+    checked: RealFrame
+    admitted: RealFrame
+    request: ForecastRequest
+    research: ResearchContract
+    option_book: ResearchBook
+    underlying_book: ResearchBook
+    missing: tuple[str, ...]
+    clock_ok: bool
+    complete: tuple[Forecast, ...] | None
+    forecast_published_utc_ns: int | None
+    post_ns: int
+    post_mono_ns: int
+    failure: tuple[str, ...] = ()
+
+
+def _abstained(step: _ForecastStep, reasons: tuple[str, ...], *, forecasts=(), forecast_published=None) -> ContractCompute:
+    return ContractCompute(
+        frame=step.admitted,
+        request=step.request,
+        forecasts=forecasts,
+        pricing_batch=None,
+        contract=step.research,
+        option_book=step.option_book,
+        underlying_book=step.underlying_book,
+        abstain_reasons=reasons,
+        forecast_published_utc_ns=forecast_published,
+        pricing_published_utc_ns=None,
+        clock_ok=step.clock_ok,
+    )
+
+
+def _forecast_one_contract(
     frame: RealFrame,
     *,
     forecasting: ForecastingConfig,
     pricing: PricingConfig,
     worker: ForecastWorker,
     registry: ForecastRegistry,
-    pricing_worker: PricingWorker,
     fence: ForecastHealthFence,
     clock: Clock,
     now_ns: int,
     now_mono_ns: int,
     clock_domain_id: str,
-) -> ContractCompute:
+) -> _ForecastStep:
     checked = require_real_frame(frame)
-    request = checked.request.model_copy(update={"mono_ns": now_mono_ns})
+    # Freeze/sample mono stays authoritative; it bounds request age end to end.
+    request = checked.request
     option_book, underlying_book = recompute_books(
         checked.option_book,
         checked.underlying_book,
@@ -213,27 +284,30 @@ def _compute_one_contract(
         missing.append("current books are not observationally fresh")
     if not observational_skew_ok(option_book, underlying_book):
         missing.append("paired observational skew exceeds 1 s")
+    step = _ForecastStep(
+        checked=checked,
+        admitted=admitted,
+        request=request,
+        research=research,
+        option_book=option_book,
+        underlying_book=underlying_book,
+        missing=tuple(missing),
+        clock_ok=clock_ok,
+        complete=None,
+        forecast_published_utc_ns=None,
+        post_ns=now_ns,
+        post_mono_ns=now_mono_ns,
+    )
     if checked.observed_iv is None:
-        return ContractCompute(
-            frame=admitted,
-            request=request,
-            forecasts=(),
-            pricing_batch=None,
-            contract=research,
-            option_book=option_book,
-            underlying_book=underlying_book,
-            abstain_reasons=tuple(missing) or ("observed IV is missing",),
-            forecast_published_utc_ns=None,
-            pricing_published_utc_ns=None,
-            clock_ok=clock_ok,
-        )
+        return _replace_step(step, failure=tuple(missing) or ("observed IV is missing",))
     try:
         forecasts = worker.process_request(request)
+        post_ns, post_mono = _post_clock(clock, floor_ns=now_ns, floor_mono_ns=now_mono_ns)
         registry.publish_batch(
             forecasts,
             health=health,
-            now_ns=now_ns,
-            now_mono_ns=now_mono_ns,
+            now_ns=post_ns,
+            now_mono_ns=post_mono,
             expected_digest=request.input_digest(),
             request=request,
         )
@@ -244,30 +318,57 @@ def _compute_one_contract(
             pricing=pricing,
             kronos=kronos,
             chronos=chronos,
-            now_ns=now_ns,
-            now_mono_ns=now_mono_ns,
+            now_ns=post_ns,
+            now_mono_ns=post_mono,
         )
     except (ForecastRejected, PricingRejected, ValueError) as exc:
-        reasons = tuple(missing) + (str(exc) or "complete operational forecast batch required",)
-        return ContractCompute(
-            frame=admitted,
-            request=request,
-            forecasts=(),
-            pricing_batch=None,
-            contract=research,
-            option_book=option_book,
-            underlying_book=underlying_book,
-            abstain_reasons=reasons,
-            forecast_published_utc_ns=None,
-            pricing_published_utc_ns=None,
-            clock_ok=clock_ok,
+        return _replace_step(step, failure=tuple(missing) + (str(exc) or "complete operational forecast batch required",))
+    stamps = [item.publication_timestamp_ns for item in complete]
+    if not complete or any(stamp is None for stamp in stamps):
+        return _replace_step(
+            step,
+            complete=complete,
+            post_ns=post_ns,
+            post_mono_ns=post_mono,
+            failure=tuple(missing) + ("forecast publication timestamp is missing",),
         )
-    published_stamps = [
-        item.publication_timestamp_ns
-        for item in complete
-        if item.publication_timestamp_ns is not None
-    ]
-    forecast_published = min(published_stamps) if published_stamps else now_ns
+    return _replace_step(
+        step,
+        complete=complete,
+        forecast_published_utc_ns=min(int(stamp) for stamp in stamps if stamp is not None),
+        post_ns=post_ns,
+        post_mono_ns=post_mono,
+    )
+
+
+def _replace_step(step: _ForecastStep, **changes: object) -> _ForecastStep:
+    return replace(step, **changes)  # type: ignore[arg-type]
+
+
+def _price_one_contract(
+    step: _ForecastStep,
+    *,
+    pricing_worker: PricingWorker,
+    kronos: bool,
+    chronos: bool,
+) -> ContractCompute:
+    if step.failure or step.complete is None or step.forecast_published_utc_ns is None:
+        return _abstained(
+            step,
+            step.failure or ("complete operational forecast batch required",),
+            forecasts=step.complete or (),
+            forecast_published=step.forecast_published_utc_ns,
+        )
+    checked = step.checked
+    request = step.request
+    option_book = step.option_book
+    underlying_book = step.underlying_book
+    complete = step.complete
+    forecast_published = step.forecast_published_utc_ns
+    missing = list(step.missing)
+    research = step.research
+    admitted = step.admitted
+    clock_ok = step.clock_ok
     observed = ObservedPricingInputs(
         cutoff_ns=request.cutoff_ns,
         underlying_id=request.symbol,
@@ -303,7 +404,14 @@ def _compute_one_contract(
             pricing_published_utc_ns=None,
             clock_ok=clock_ok,
         )
-    pricing_published = batch.publication_timestamp_ns if batch.publication_timestamp_ns is not None else now_ns
+    pricing_published = batch.publication_timestamp_ns
+    if pricing_published is None:
+        return _abstained(
+            step,
+            tuple(missing) + ("pricing publication timestamp is missing",),
+            forecasts=complete,
+            forecast_published=forecast_published,
+        )
     return ContractCompute(
         frame=admitted,
         request=request,
@@ -337,27 +445,33 @@ def compute_real_forecast_pricing(
     stages: dict[str, tuple[int, int]] = {}
     kronos = worker._kronos is not None
     chronos = worker._chronos is not None
+    reuses_before = int(getattr(worker, "underlying_reuses", 0))
     started = clock.monotonic_ns()
-    computes: list[ContractCompute] = []
-    for item in _cycle_frames(checked):
-        computes.append(
-            _compute_one_contract(
-                item,
-                forecasting=forecasting,
-                pricing=pricing,
-                worker=worker,
-                registry=registry,
-                pricing_worker=pricing_worker,
-                fence=fence,
-                clock=clock,
-                now_ns=now_ns,
-                now_mono_ns=now_mono_ns,
-                clock_domain_id=clock_domain_id,
-            )
+    # Forecast every contract first: shared-candle Kronos passes are reused across contracts.
+    steps = [
+        _forecast_one_contract(
+            item,
+            forecasting=forecasting,
+            pricing=pricing,
+            worker=worker,
+            registry=registry,
+            fence=fence,
+            clock=clock,
+            now_ns=now_ns,
+            now_mono_ns=now_mono_ns,
+            clock_domain_id=clock_domain_id,
         )
+        for item in _cycle_frames(checked)
+    ]
+    forecast_ended = clock.monotonic_ns()
+    computes = [
+        _price_one_contract(step, pricing_worker=pricing_worker, kronos=kronos, chronos=chronos)
+        for step in steps
+    ]
     ended = clock.monotonic_ns()
-    stages["forecast"] = (started, ended)
-    stages["pricing"] = (started, ended)
+    stages["forecast"] = (started, forecast_ended)
+    stages["pricing"] = (forecast_ended, ended)
+    underlying_reuses = int(getattr(worker, "underlying_reuses", 0)) - reuses_before
     primary = next(
         (item for item in computes if item.frame.contract.instrument_id == checked.contract.instrument_id),
         computes[0] if computes else None,
@@ -408,6 +522,7 @@ def compute_real_forecast_pricing(
         contracts=tuple(item.contract for item in computes),
         option_books=tuple(item.option_book for item in computes),
         underlying_books=tuple(item.underlying_book for item in computes),
+        underlying_reuses=underlying_reuses,
     )
 
 
