@@ -1,6 +1,6 @@
 # Phase 8 plan — paper execution loop and shadow monitoring
 
-**Status:** targeted revision after independent HOLD [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930) on exact head `a9f5356d52479ccc3556fda8095a7c6fdd2a1684`. Same-component paper loop, read-only shadow, and monitoring architecture were accepted in principle. This revision is submitted for independent review on the consolidated remaining-architecture head. Implementation is not authorized until that review accepts the plan and the owner authorizes implementation. A later owner dashboard amendment is [PHASE8_DASHBOARD_PLAN.md](PHASE8_DASHBOARD_PLAN.md); independent plan ACCEPT [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) does not authorize dashboard implementation.
+**Status:** Phase 8 engineering is implemented on `phase-08-integrated-dashboard` and submitted for independent review. Plan HOLD [PR #17 comment 7791191930](https://github.com/heyronith/options/pull/17#issuecomment-7791191930) was later superseded by remaining-architecture plan acceptance. Phase 7 engineering ACCEPT [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976) and the owner's proceed instruction authorized this engineering start. Dashboard amendment ACCEPT [PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792) remains binding. This is not Phase 8 engineering ACCEPT, collection authorization, real-quote activation, or live trading.
 **Dependencies:** Phase 7 engineering ACCEPT and ownership interfaces; Phase 6 `research_paper_v1` and `conservative_limit_v1`. Real-quote activation is a later gate.
 **Sequence:** [docs/REMAINING_ARCHITECTURE_SEQUENCE.md](docs/REMAINING_ARCHITECTURE_SEQUENCE.md)
 **Defaults:** offline/mock, paper/order/live submission disabled. Live trading stays outside V1.
@@ -95,7 +95,7 @@ Disable entries on stale data, disconnect, unknown orders, model errors, clock s
 
 ## 5. Modules
 
-No new third-party dependency.
+The original paper-loop plan forbade new third-party dependencies. The independently accepted dashboard amendment later authorized a pinned local FastAPI and React/TypeScript stack. Paper-loop modules remain:
 
 ```text
 src/optionsbeta/execution/paper_loop.py
@@ -142,4 +142,4 @@ Plan: offline suite plus scan. Later engineering adds paper-loop, reconciliation
 
 Stop if Phase 7 engineering is not accepted, if real-quote activation would skip 3E/3F-real or per-session authorization, if fills would occur before simulated arrival, or if any path would submit a live order.
 
-No Phase 8 implementation in this plan PR. Phase 9 remains a later evidence review.
+Phase 8 engineering is now submitted for independent review. Phase 9 remains a later evidence review.

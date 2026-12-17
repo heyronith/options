@@ -1,5 +1,47 @@
 # Project progress
 
+## December 16, 2026 — Phase 8 integrated loop and dashboard submitted for independent review
+
+**Owner instruction:** Phase 7 engineering is independently ACCEPTED at exact head `e95f98a9b7be973316e5327566e5ba03190c27d5`. Merge PR #21 and verify the resulting main branch. Immediately begin Phase 8 production implementation according to the accepted paper-trading and dashboard plans, including binding requirements in independent acceptance comment 7796516976. Implement the integrated trading loop, React/TypeScript dashboard, FastAPI interface, REST/WebSocket communication, session controls, detailed Webull data health monitoring, positions, orders, P&L and system diagnostics. Prioritize end-to-end integration, operational reliability, backend-authoritative controls, latency and resource efficiency. Submit completed Phase 8 engineering for independent review. Preserve all existing risk limits and real-data activation gates. No live orders or unauthorized persistence.
+
+### Phase 7 merge
+
+Independent scoped engineering ACCEPT: [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976) on exact head `e95f98a9b7be973316e5327566e5ba03190c27d5` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Owner-authorized merge used `--match-head-commit e95f98a9b7be973316e5327566e5ba03190c27d5`. Resulting `main` is merge commit `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`. The accepted head is an ancestor of that main. Phase 8 engineering then started on `phase-08-integrated-dashboard`. This record is not independent Phase 8 review.
+
+### Phase 8 engineering
+
+Binding Phase 8 obligations from ACCEPT 7796516976 and dashboard ACCEPT 7794727792 were implemented without reopening accepted Phase 7 accounting, without changing frozen `research_paper_v1` / `conservative_limit_v1`, and without weakening 5%/5% caps, settled-cash, single-position, long-call/put, or no-overnight limits.
+
+- `PaperLoop` drives the same research policy and Phase 7 runtime. Missing forecast, pricing, contract, or book inputs abstain. Shadow records intents and submits no orders. Forecast reversal remains unavailable until a later complete publication.
+- Fixture E2E uses policy-sized quantity 2 at ask `$0.02`: after two `$0.02` fills cash is `$95.98`. A later close of quantity 2 at bid `$0.03` leaves cash `$101.96` and realized P&L `$1.96`. Duplicate books do not consume liquidity twice. Partial fill, timeout, restart, session-end unresolved exposure, and model-health-false safety liquidation are exercised through the loop.
+- Health matrix reports Webull authentication/entitlement as unknown/unavailable while collection is off; underlying BBO is not substituted from option quotes; optional Greeks stay optional; local rate/dividend/fee assumptions stay distinct from vendor feeds; quote-change age is diagnostic only; HTTP recency remains request-start; observational freshness 2 s and skew 1 s stay candidate policy.
+- FastAPI is loopback-only. Mutations require local bearer token, Origin, Host, and CSRF. WebSocket requires token and Origin. No CORS middleware. Commands are idempotent, revision-checked, bounded, and acknowledged applied or rejected. Trading start is rejected when the backend does not actually start. Dashboard disconnect shows `NOT_READY` and does not halt the engine. UI never writes SQLite or receives broker credentials.
+- React/TypeScript dashboard is a static local bundle with no CDN or telemetry. Session dollars and backend percentages are displayed. Remaining trade budget is backend-computed. Phase 9 baseline stays null.
+- Committed defaults remain `dashboard.enabled=false`, loopback bind, paper/order/live submission off, collection off, real persistence off, R2 off. Local dashboard start is operator-initiated and still shadow/paper-disabled.
+
+Pinned dashboard stack, observed locally on Darwin ARM64:
+
+- Python extra `dashboard`: FastAPI 0.168.1 MIT, Starlette 1.10.0 BSD-3-Clause, Uvicorn 0.58.0 BSD-3-Clause, websockets 17.4 BSD-3-Clause, httpx 0.28.1 BSD-3-Clause
+- Frontend lockfile: React 19.3.1 MIT, react-dom 19.3.1 MIT, TypeScript 7.0.2 Apache-2.0, Vite 8.4.4 MIT, `@vitejs/plugin-react` 6.3.1 MIT, vitest 5.1.2 MIT; Node 22.23.4; npm 10.9.9
+- Production bundle: `index-BvSfZz2C.js` 225.30 kB, gzip 70.26 kB; CSS `index-BCrjmZGu.css`; no CDN/telemetry strings in `dashboard/dist`
+- Measured local REST snapshot p50 0.961 ms / p95 1.368 ms over 20 loopback requests; static JS fetch 2.966 ms. These are author measurements, not independent review.
+
+Author validation on `phase-08-integrated-dashboard`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 471 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 1 frontend test passed; production build succeeded
+```
+
+Local browser verification on `http://127.0.0.1:8787`: health bar, capital/risk dollars and percents, unknown entitlement, unavailable vendor quotes, baseline unavailable, WebSocket connect after local token, and Start remaining fail-closed while market health is not ready. Scan and CI for the submitted head are recorded with the Phase 8 pull request after they complete.
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence/dashboard auto-start off. No live orders. No authenticated collection. Phase 9 remains gated.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7796138407
 
 **Owner instruction:** Resolve the single remaining HOLD in review comment 7796138407. Separate BUY and SELL fill eligibility. Safety exits and position risk marking must remain operational during forecasting model failures, provided market-data and clock validation pass. Extend the existing regression test to demonstrate completed liquidation and exact financial accounting while model health remains false. Preserve all other accepted corrections. No unrelated changes or architectural expansion.
