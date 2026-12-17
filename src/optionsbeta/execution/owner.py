@@ -7,6 +7,7 @@ import os
 import resource
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
@@ -60,6 +61,7 @@ FRESH_NS = 2_000_000_000
 COMMAND_QUEUE_MAX = 32
 EMERGENCY_QUEUE_MAX = 8
 FRAME_QUEUE_MAX = 8
+QUOTE_QUEUE_MAX = 8
 
 
 @dataclass(slots=True)
@@ -123,6 +125,16 @@ class FixtureRuntimeOwner:
         self._commands: Queue[_QueuedCommand | None] = Queue(maxsize=COMMAND_QUEUE_MAX)
         self._emergency: Queue[_QueuedCommand | None] = Queue(maxsize=EMERGENCY_QUEUE_MAX)
         self._frames: Queue[tuple[FixtureFrame, Future[PipelineResult]]] = Queue(maxsize=FRAME_QUEUE_MAX)
+        self._quotes: Queue[FixtureFrame] = Queue(maxsize=QUOTE_QUEUE_MAX)
+        self._compute_backlog: deque[tuple[FixtureFrame, Future[PipelineResult]]] = deque()
+        self._applied_quotes: set[tuple[str, int, int]] = set()
+        self._admit_generation = 0
+        self._latest_quote_key: tuple[int, int, int] | None = None
+        self.frame_gaps = 0
+        self.quote_gaps = 0
+        self._command_lock = threading.Lock()
+        self.capture_dir = self.sqlite_path.with_suffix(".frames")
+        self.capture_seq = 0
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._closed = threading.Event()
@@ -149,7 +161,7 @@ class FixtureRuntimeOwner:
         self.command_fault: str | None = None
         self._publish_hook = None
         self._lock = threading.Lock()
-        self._inflight_commands: dict[str, Future[CommandResult]] = {}
+        self._inflight_commands: dict[str, tuple[str, Future[CommandResult]]] = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fixture-infer")
         self._clock_ticks = 0
         self._inference_inflight = False
@@ -170,6 +182,17 @@ class FixtureRuntimeOwner:
                 queue.put_nowait(None)
             except Exception:
                 pass
+        while True:
+            try:
+                _frame, future = self._frames.get_nowait()
+            except Empty:
+                break
+            if not future.done():
+                future.set_exception(RuntimeError("owner closed"))
+        while self._compute_backlog:
+            _frame, future = self._compute_backlog.popleft()
+            if not future.done():
+                future.set_exception(RuntimeError("owner closed"))
         if self._thread is not None:
             self._closed.wait(timeout=5)
             self._thread.join(timeout=5)
@@ -246,8 +269,21 @@ class FixtureRuntimeOwner:
     def enqueue_frame(self, frame: FixtureFrame, *, timeout_s: float = 30.0) -> PipelineResult:
         require_synthetic_frame(frame)
         future: Future[PipelineResult] = Future()
-        self._frames.put((frame, future), timeout=timeout_s)
+        try:
+            self._frames.put_nowait((frame, future))
+        except Full as exc:
+            self.frame_gaps += 1
+            raise CommandRejected("compute queue is full") from exc
         return future.result(timeout=timeout_s)
+
+    def admit_quote(self, frame: FixtureFrame) -> bool:
+        require_synthetic_frame(frame)
+        try:
+            self._quotes.put_nowait(frame)
+            return True
+        except Full:
+            self.quote_gaps += 1
+            return False
 
     def ingest_default_frame(self, **changes: object) -> PipelineResult:
         frame = default_fixture_frame(**changes)  # type: ignore[arg-type]
@@ -258,39 +294,46 @@ class FixtureRuntimeOwner:
         command_id = str(payload.get("command_id") or "")
         if not command_id:
             raise CommandRejected("command_id is required")
-        existing = self._inflight_commands.get(command_id)
-        if existing is not None:
+        digest = payload_digest(payload)
+        queued: _QueuedCommand | None = None
+        with self._command_lock:
+            existing = self._inflight_commands.get(command_id)
+            if existing is not None:
+                prior_digest, future = existing
+                if prior_digest != digest:
+                    raise CommandRejected("command_id reused with a conflicting payload")
+            else:
+                queued = _QueuedCommand(payload=dict(payload), future=Future(), emergency=kind == "emergency_stop")
+                future = queued.future
+                self._inflight_commands[command_id] = (digest, future)
+        if queued is not None:
             try:
-                return existing.result(timeout=timeout_s)
-            except TimeoutError as exc:
-                raise CommandRejected(
-                    "command timed out; retry the same command_id with the identical payload"
-                ) from exc
-        queued = _QueuedCommand(payload=dict(payload), future=Future(), emergency=kind == "emergency_stop")
-        if queued.emergency:
-            if self._emergency.full():
-                raise CommandRejected("emergency command queue is full")
-            try:
-                self._emergency.put(queued, timeout=timeout_s)
-            except Full as exc:
-                raise CommandRejected("emergency command queue is full") from exc
-        else:
-            if self._commands.full():
-                raise CommandRejected("command queue is full")
-            try:
-                self._commands.put(queued, timeout=timeout_s)
-            except Full as exc:
-                raise CommandRejected("command queue is full") from exc
-        self._inflight_commands[command_id] = queued.future
+                if queued.emergency:
+                    if self._emergency.full():
+                        raise CommandRejected("emergency command queue is full")
+                    self._emergency.put_nowait(queued)
+                else:
+                    if self._commands.full():
+                        raise CommandRejected("command queue is full")
+                    self._commands.put_nowait(queued)
+            except (Full, CommandRejected):
+                with self._command_lock:
+                    current = self._inflight_commands.get(command_id)
+                    if current is not None and current[1] is queued.future:
+                        self._inflight_commands.pop(command_id, None)
+                raise
         try:
-            return queued.future.result(timeout=timeout_s)
+            return future.result(timeout=timeout_s)
         except TimeoutError as exc:
             raise CommandRejected(
                 "command timed out; retry the same command_id with the identical payload"
             ) from exc
         finally:
-            if queued.future.done():
-                self._inflight_commands.pop(command_id, None)
+            if future.done():
+                with self._command_lock:
+                    current = self._inflight_commands.get(command_id)
+                    if current is not None and current[1] is future:
+                        self._inflight_commands.pop(command_id, None)
 
     def copy_snapshot(self) -> dict[str, object] | None:
         with self._lock:
@@ -312,6 +355,10 @@ class FixtureRuntimeOwner:
             "command_queue": self._commands.qsize(),
             "emergency_queue": self._emergency.qsize(),
             "frame_queue": self._frames.qsize(),
+            "quote_queue": self._quotes.qsize(),
+            "compute_backlog": len(self._compute_backlog),
+            "frame_gaps": self.frame_gaps,
+            "quote_gaps": self.quote_gaps,
             "hub_dropped": self.hub_dropped,
             "pipeline_runs": self.pipeline_runs,
             "forecast_publications": self.forecast_count,
@@ -394,6 +441,8 @@ class FixtureRuntimeOwner:
             if now - last_clock_mono >= CLOCK_INTERVAL_S:
                 self._tick_clock()
                 last_clock_mono = now
+            self._drain_quotes()
+            self._drain_producer_frames()
             self._drain_commands(limit=4)
             self._drain_frames(limit=1)
             stamp = self.sample_clock().utc_ns
@@ -416,6 +465,7 @@ class FixtureRuntimeOwner:
                 replay = self._clock
                 assert isinstance(replay, ReplayClock)
                 replay.advance_to(utc_ns)
+                self._persist_clock(utc_ns)
                 self._tick_clock()
                 self._publish_snapshot(heartbeat=True)
                 future.set_result(None)
@@ -460,31 +510,54 @@ class FixtureRuntimeOwner:
     def _pump_while_waiting(self) -> None:
         self._drain_emergency()
         self._drain_replay()
+        self._drain_quotes()
+        self._drain_producer_frames()
         self._tick_clock()
         self._drain_commands(limit=2)
 
-    def _apply_queued_quotes(self) -> None:
-        pending: list[tuple[FixtureFrame, Future[PipelineResult]]] = []
+    def _quote_key(self, frame: FixtureFrame) -> tuple[int, int, int]:
+        request_ns = frame.option_book.request_ns if frame.option_book.request_ns is not None else frame.option_book.receipt_ns
+        return (frame.option_book.available_ns, request_ns, frame.request.cutoff_ns)
+
+    def _drain_quotes(self) -> None:
+        while True:
+            try:
+                frame = self._quotes.get_nowait()
+            except Empty:
+                return
+            self._apply_quote_once(frame)
+
+    def _drain_producer_frames(self) -> None:
         while True:
             try:
                 frame, future = self._frames.get_nowait()
             except Empty:
-                break
-            self._apply_quote(frame)
-            pending.append((frame, future))
-        for item in pending:
-            self._frames.put(item)
+                return
+            self._apply_quote_once(frame)
+            if len(self._compute_backlog) >= FRAME_QUEUE_MAX:
+                self.frame_gaps += 1
+                future.set_exception(CommandRejected("compute backlog overflow"))
+                continue
+            self._compute_backlog.append((frame, future))
 
-    def _apply_quote(self, frame: FixtureFrame) -> None:
+    def _apply_quote_once(self, frame: FixtureFrame) -> bool:
         loop = self.loop
         if loop is None:
-            return
+            return False
         require_synthetic_frame(frame)
+        ident = (frame.request.request_id, frame.option_book.available_ns, frame.request.cutoff_ns)
+        if ident in self._applied_quotes:
+            return False
+        key = self._quote_key(frame)
+        if self._latest_quote_key is not None and key < self._latest_quote_key:
+            self._applied_quotes.add(ident)
+            return False
         if self._replay:
             replay = self._clock
             assert isinstance(replay, ReplayClock)
             if frame.request.cutoff_ns > replay.utc_now_ns():
                 replay.advance_to(frame.request.cutoff_ns)
+                self._persist_clock(frame.request.cutoff_ns)
         clock = self.sample_clock()
         option, underlying = recompute_books(frame.option_book, frame.underlying_book, now_ns=clock.utc_ns)
         self.last_frame = FixtureFrame(
@@ -496,17 +569,21 @@ class FixtureRuntimeOwner:
             synthetic=True,
         )
         loop.last_book = option
+        self._latest_quote_key = key
+        self._applied_quotes.add(ident)
+        self._admit_generation += 1
         health = self.health_for_sample(clock, entry=True)
         loop.on_clock(LoopTick(clock=clock, health=health, book=option, synthetic=True, underlying_book=underlying))
+        self._persist_quote(frame, clock)
         self._tick_clock()
+        return True
 
     def _drain_frames(self, *, limit: int) -> None:
         processed = 0
         while processed < limit:
-            try:
-                frame, future = self._frames.get_nowait()
-            except Empty:
+            if not self._compute_backlog:
                 return
+            frame, future = self._compute_backlog.popleft()
             try:
                 result = self._process_frame(frame)
                 future.set_result(result)
@@ -536,6 +613,8 @@ class FixtureRuntimeOwner:
         )
         self.context_bars = len(admitted.request.candles)
         pipeline_start = self._clock.monotonic_ns()
+        generation = self._admit_generation
+        self._persist_frame_capture(admitted)
         self._inference_inflight = True
         compute_future = self._executor.submit(
             self._compute_off_owner,
@@ -545,7 +624,6 @@ class FixtureRuntimeOwner:
         )
         while not compute_future.done() and not self._stop.is_set():
             self._pump_while_waiting()
-            self._apply_queued_quotes()
             time.sleep(0.005)
         computed = compute_future.result()
         self._inference_inflight = False
@@ -585,50 +663,76 @@ class FixtureRuntimeOwner:
         self.forecast_published_utc_ns = result.forecast_published_utc_ns
         self.pricing_published_utc_ns = result.pricing_published_utc_ns
         self.last_pipeline = result
-        self.last_frame = FixtureFrame(
-            request=frame.request,
-            contract=frame.contract,
-            option_book=option,
-            underlying_book=underlying,
-            observed_iv=frame.observed_iv,
-            synthetic=True,
+        superseded = self._admit_generation != generation
+        if not superseded and (
+            self.last_frame is None
+            or self._quote_key(self.last_frame) <= self._quote_key(
+                FixtureFrame(
+                    request=frame.request,
+                    contract=frame.contract,
+                    option_book=option,
+                    underlying_book=underlying,
+                    observed_iv=frame.observed_iv,
+                    synthetic=True,
+                )
+            )
+        ):
+            self.last_frame = FixtureFrame(
+                request=frame.request,
+                contract=frame.contract,
+                option_book=option,
+                underlying_book=underlying,
+                observed_iv=frame.observed_iv,
+                synthetic=True,
+            )
+            loop.last_book = option
+        admit_clock = self.sample_clock()
+        admit_now = max(admit_clock.utc_ns, admitted.request.cutoff_ns)
+        admit_sample = ClockSample(
+            utc_ns=admit_now,
+            mono_ns=admit_clock.mono_ns,
+            clock_domain_id=admit_clock.clock_domain_id,
         )
-        market_health = self.health_for_sample(score_clock)
-        entry_health = self.health_for_sample(score_clock, entry=True)
+        current_option = option if self.last_frame is None else self.last_frame.option_book
+        current_underlying = underlying if self.last_frame is None else self.last_frame.underlying_book
+        market_health = self.health_for_sample(admit_sample)
+        entry_health = self.health_for_sample(admit_sample, entry=True)
         loop._observe(
-            score_clock,
+            admit_sample,
             market_health,
-            option,
+            current_option,
             synthetic=True,
             contract=result.contract,
             gates=None,
-            underlying_book=underlying,
+            underlying_book=current_underlying,
         )
         loop.last_contract = result.contract
         loop.last_decision = result.decision
         loop.evaluate(
             tick=LoopTick(
-                clock=score_clock,
+                clock=admit_sample,
                 health=entry_health,
-                book=option,
+                book=current_option,
                 contract=result.contract,
                 synthetic=True,
             ),
             decision=result.decision,
         )
         tick = LoopTick(
-            clock=score_clock,
+            clock=admit_sample,
             health=entry_health,
-            book=option,
+            book=current_option,
             contract=result.contract,
             synthetic=True,
-            underlying_book=underlying,
-            order_id=f"entry-{score_clock.utc_ns}",
+            underlying_book=current_underlying,
+            order_id=f"entry-{admit_sample.utc_ns}",
         )
         stale = any("stale" in reason or "freshness" in reason for reason in result.decision.reasons)
+        if superseded:
+            stale = True
         if not stale:
             self._auto_submit(tick, result.decision)
-        self._persist_admit(frame, result, score_clock)
+        self._persist_admit(frame, result, admit_sample, superseded=superseded)
         self._tick_clock()
         self.pipeline_runs += 1
         self.latency.record("pipeline_total", start_ns=started, end_ns=time.monotonic_ns())
@@ -803,6 +907,9 @@ class FixtureRuntimeOwner:
         )
 
     def persist_command_intent(self, command_id: str, digest: str, payload: dict[str, object]) -> None:
+        store = self._store
+        if store is not None and store.get_event(f"phase8-cmd-intent-{command_id}") is not None:
+            return
         self._journal(
             event_key=f"phase8-cmd-intent-{command_id}",
             kind="phase8_command_intent",
@@ -813,6 +920,91 @@ class FixtureRuntimeOwner:
                 "payload": payload,
             },
         )
+
+    def persist_command_plan(self, command_id: str, digest: str, clock: ClockSample, kind: str) -> None:
+        existing = self.load_command_plan(command_id)
+        if existing is not None:
+            if str(existing.get("digest") or "") != digest:
+                raise CommandRejected("command_id reused with a conflicting payload")
+            return
+        self._journal(
+            event_key=f"phase8-cmd-plan-{command_id}",
+            kind="phase8_command_plan",
+            payload={
+                "command_id": command_id,
+                "digest": digest,
+                "kind": kind,
+                "utc_ns": clock.utc_ns,
+                "mono_ns": clock.mono_ns,
+                "clock_domain_id": clock.clock_domain_id,
+            },
+        )
+
+    def persist_command_effect(
+        self,
+        command_id: str,
+        digest: str,
+        *,
+        kind: str,
+        effect_key: str,
+        applied: dict[str, object] | None,
+    ) -> None:
+        existing = self.load_command_effect(command_id)
+        if existing is not None:
+            if str(existing.get("digest") or "") != digest:
+                raise CommandRejected("command_id reused with a conflicting payload")
+            return
+        self._journal(
+            event_key=f"phase8-cmd-effect-{command_id}",
+            kind="phase8_command_effect",
+            payload={
+                "command_id": command_id,
+                "digest": digest,
+                "kind": kind,
+                "effect_key": effect_key,
+                "applied": applied,
+            },
+        )
+
+    def load_command_result(self, command_id: str) -> tuple[str, CommandResult] | None:
+        store = self._store
+        if store is None:
+            return None
+        event = store.get_event(f"phase8-cmd-{command_id}")
+        if event is None:
+            return None
+        body = json.loads(str(event["payload_json"]))
+        payload = body.get("payload")
+        result_body = body.get("result")
+        if not isinstance(payload, dict) or not isinstance(result_body, dict):
+            return None
+        result = CommandResult(
+            command_id=command_id,
+            status=str(result_body.get("status") or "rejected"),
+            detail=str(result_body.get("detail") or ""),
+            applied=result_body.get("applied") if isinstance(result_body.get("applied"), dict) else None,
+        )
+        return (str(body.get("digest") or payload_digest(payload)), result)
+
+    def load_command_plan(self, command_id: str) -> dict[str, object] | None:
+        store = self._store
+        if store is None:
+            return None
+        event = store.get_event(f"phase8-cmd-plan-{command_id}")
+        if event is None:
+            return None
+        body = json.loads(str(event["payload_json"]))
+        return body if isinstance(body, dict) else None
+
+    def load_command_effect(self, command_id: str) -> dict[str, object] | None:
+        store = self._store
+        if store is None:
+            return None
+        event = store.get_event(f"phase8-cmd-effect-{command_id}")
+        if event is None:
+            return None
+        body = json.loads(str(event["payload_json"]))
+        return body if isinstance(body, dict) else None
 
     def persist_command(self, result: CommandResult, payload: dict[str, object]) -> None:
         self._journal(
@@ -829,48 +1021,147 @@ class FixtureRuntimeOwner:
 
     def reconcile_command(self, kind: str, payload: dict[str, object]) -> CommandResult | None:
         loop = self.loop
-        if loop is None:
+        store = self._store
+        if loop is None or store is None:
             return None
         command_id = str(payload.get("command_id") or "")
-        runtime = loop.runtime
-        if kind == "trading_start" and runtime.started:
+        digest = payload_digest(payload)
+        effect = self.load_command_effect(command_id)
+        if effect is not None:
+            if str(effect.get("digest") or "") != digest:
+                raise CommandRejected("command_id reused with a conflicting payload")
             return CommandResult(
                 command_id,
                 "applied",
-                "trading start reconciled from durable control event",
-                {"supervisor": runtime.supervisor.state.value, "started": True},
+                "command effect reconciled from durable command binding",
+                effect.get("applied") if isinstance(effect.get("applied"), dict) else None,
             )
-        if kind == "emergency_stop" and runtime.emergency_latched:
-            return CommandResult(
-                command_id,
-                "applied",
-                "emergency stop reconciled from durable control event",
-                {"supervisor": runtime.supervisor.state.value},
-            )
-        if kind == "graceful_stop" and runtime.graceful_latched:
-            return CommandResult(
-                command_id,
-                "applied",
-                "graceful stop reconciled from durable control event",
-                {"supervisor": runtime.supervisor.state.value},
-            )
-        if kind == "session_config":
+        plan = self.load_command_plan(command_id)
+        if plan is None or str(plan.get("digest") or "") != digest:
+            return None
+        utc_ns = int(plan.get("utc_ns") or 0)
+        effect_key = ""
+        applied: dict[str, object] | None = None
+        if kind == "trading_start":
+            effect_key = f"phase7-start-{utc_ns}"
+            event = store.get_event(effect_key)
+            if event is None or str(event.get("status")) != "COMMITTED":
+                return None
+            applied = {"supervisor": loop.runtime.supervisor.state.value, "started": True}
+        elif kind == "emergency_stop":
+            effect_key = f"phase7-emergency-{utc_ns}"
+            event = store.get_event(effect_key)
+            if event is None:
+                return None
+            applied = {"supervisor": loop.runtime.supervisor.state.value}
+        elif kind == "graceful_stop":
+            effect_key = f"phase7-graceful-{utc_ns}"
+            event = store.get_event(effect_key)
+            if event is None:
+                return None
+            applied = {"supervisor": loop.runtime.supervisor.state.value}
+        elif kind == "session_config":
             expected = payload.get("expected_config_version")
-            if expected is not None and runtime.config.version == int(expected) + 1:
-                return CommandResult(
-                    command_id,
-                    "applied",
-                    "session config reconciled from durable config event",
-                    {
-                        "version": runtime.config.version,
-                        "allocated_capital": format(runtime.config.allocated_capital, "f"),
-                    },
-                )
-        return None
+            if expected is None:
+                return None
+            effect_key = f"phase7-config-{int(expected) + 1}"
+            event = store.get_event(effect_key)
+            if event is None:
+                return None
+            body = json.loads(str(event["payload_json"]))
+            config = body.get("config") if isinstance(body, dict) else None
+            proposed = payload.get("config")
+            if not isinstance(config, dict) or not isinstance(proposed, dict):
+                return None
+            for field in ("max_daily_loss", "max_risk_per_trade", "allocated_capital"):
+                if field in proposed and str(config.get(field)) != str(proposed.get(field)):
+                    return None
+            applied = {
+                "version": int(config.get("version") or int(expected) + 1),
+                "allocated_capital": str(config.get("allocated_capital")),
+            }
+        else:
+            return None
+        self.persist_command_effect(command_id, digest, kind=kind, effect_key=effect_key, applied=applied)
+        return CommandResult(command_id, "applied", "command effect reconciled from durable Phase 7 event", applied)
 
-    def _persist_admit(self, frame: FixtureFrame, result: PipelineResult, clock: ClockSample) -> None:
-        event_key = f"phase8-admit-{frame.request.request_id}-{clock.utc_ns}"
-        self.admit_refs.append(event_key)
+    def _write_frame_sidecar(self, frame: FixtureFrame) -> tuple[int, str, str]:
+        self.capture_seq += 1
+        self.capture_dir.mkdir(parents=True, exist_ok=True)
+        digest = frame.request.input_digest()
+        name = f"{self.capture_seq:06d}-{digest}.json"
+        path = self.capture_dir / name
+        payload = {
+            "seq": self.capture_seq,
+            "digest": digest,
+            "request": frame.request.model_dump(mode="json"),
+            "contract": frame.contract.model_dump(mode="json"),
+            "option_book": frame.option_book.model_dump(mode="json"),
+            "underlying_book": frame.underlying_book.model_dump(mode="json"),
+            "observed_iv": format(frame.observed_iv, "f"),
+            "synthetic": True,
+            "fee_version": self.fees.version,
+            "policy_id": "research_paper_v1",
+        }
+        path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        return self.capture_seq, digest, name
+
+    def _persist_frame_capture(self, frame: FixtureFrame) -> None:
+        seq, digest, name = self._write_frame_sidecar(frame)
+        self._journal(
+            event_key=f"phase8-frame-{seq:06d}",
+            kind="phase8_frame_ref",
+            payload={
+                "seq": seq,
+                "digest": digest,
+                "file": name,
+                "request_id": frame.request.request_id,
+                "cutoff_ns": frame.request.cutoff_ns,
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
+            },
+        )
+        self.admit_refs.append(f"phase8-frame-{seq:06d}")
+
+    def _persist_quote(self, frame: FixtureFrame, clock: ClockSample) -> None:
+        seq, digest, name = self._write_frame_sidecar(frame)
+        self._journal(
+            event_key=f"phase8-quote-{frame.request.request_id}-{frame.option_book.available_ns}-{clock.utc_ns}",
+            kind="phase8_quote",
+            payload={
+                "request_id": frame.request.request_id,
+                "available_ns": frame.option_book.available_ns,
+                "bid": format(frame.option_book.bid, "f"),
+                "ask": format(frame.option_book.ask, "f"),
+                "utc_ns": clock.utc_ns,
+                "generation": self._admit_generation,
+                "seq": seq,
+                "digest": digest,
+                "file": name,
+                "fee_version": self.fees.version,
+                "policy_id": "research_paper_v1",
+            },
+        )
+
+    def _persist_clock(self, utc_ns: int) -> None:
+        store = self._store
+        if store is not None and store.get_event(f"phase8-clock-{utc_ns}") is not None:
+            return
+        self._journal(
+            event_key=f"phase8-clock-{utc_ns}",
+            kind="phase8_clock",
+            payload={"utc_ns": utc_ns},
+        )
+
+    def _persist_admit(
+        self,
+        frame: FixtureFrame,
+        result: PipelineResult,
+        clock: ClockSample,
+        *,
+        superseded: bool,
+    ) -> None:
+        event_key = f"phase8-admit-{self.capture_seq:06d}-{frame.request.request_id}-{clock.utc_ns}"
         self._journal(
             event_key=event_key,
             kind="phase8_admit",
@@ -884,6 +1175,8 @@ class FixtureRuntimeOwner:
                 "instrument_id": result.decision.instrument_id,
                 "quantity": result.decision.quantity,
                 "utc_ns": clock.utc_ns,
+                "superseded": superseded,
+                "frame_ref": None if not self.admit_refs else self.admit_refs[-1],
             },
         )
 

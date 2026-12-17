@@ -1,5 +1,36 @@
 # Project progress
 
+## December 17, 2026 — Phase 8 HOLD 7798024478 correction submitted for re-review
+
+**Owner instruction:** Resolve the three targeted HOLD findings in independent review comment 7798024478. Ensure newer market observations cannot be overwritten by older inference results, queue saturation cannot block safety operations, and recovered commands are tied to their exact durable effects. Demonstrate independent replay from recorded events and successful liquidation of an existing position while inference remains busy. Preserve all accepted components. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7798024478 corrections
+
+Independent targeted engineering HOLD on exact head `be7fe4f9535f5560043eeaac4791b5164200df97` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7798024478](https://github.com/heyronith/options/pull/23#issuecomment-7798024478). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Quote admission is a bounded nonblocking queue, separate from the compute backlog. Each admitted quote is applied once. Overflow increments a gap counter and never blocks the owner. A later quote never regresses the latest book. Inference results are generation-bound to the admitted state at start; a superseded result is not auto-submitted and does not replace the newer book. Final admission resamples the paired clock after scoring. The owner remains the single OMS writer.
+- Concurrent compute saturation fail-closes with nonblocking overflow. Emergency stop continues on the reserved channel. The weighted delayed-worker test opens a position, saturates the compute queue, admits a newer changed quote within 2 s, applies emergency stop, and liquidates while inference remains inflight. Default CI still cannot open a weighted position; that liquidation demonstration stays in the separately reported weighted suite.
+- Dashboard commands bind durable identity and digest to the exact Phase 7 effect. Inflight admission is synchronized and payload-checked. Cache misses reload the durable receipt. Reconciliation uses this command's plan clock and matching Phase 7 event payload, never an unrelated latch or config version. Tests cover A/B conflicting recovery, concurrent same-id conflicting payload, timeout/retry, and result-cache eviction.
+- Durable sidecar frames are written before decision effects, together with ordered quote, clock, and command events plus policy/cost identities. Independent replay reopens the recorded sqlite journal and sidecar files and reconstructs the dest session. Default CI reconstructs the abstention trace. The weighted suite reconstructs the entry/exit fill and cash trace from the recorded delayed-worker liquidation session.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 485 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 496 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
 ## December 17, 2026 — Phase 8 HOLD 7797720572 correction submitted for re-review
 
 **Owner instruction:** Resolve the targeted Phase 8 HOLD findings in independent review comment 7797720572. Prioritize nonblocking forecasting, independent safety exits, current-clock trade admission, durable dashboard commands and accurate system health measurements. Preserve the integrated production components, existing financial limits and resource constraints. Demonstrate slow-inference safety, automatic execution, dashboard failure isolation and exact replay consistency. No architectural expansion, unauthorized collection or live orders. Submit corrected engineering with completed CI evidence. Do not merge without authorization.

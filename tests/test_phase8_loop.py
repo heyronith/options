@@ -18,7 +18,9 @@ from optionsbeta.execution.fixture_pipeline import (
     synthetic_book,
     synthetic_aapl_contract,
 )
+from optionsbeta.execution.fixture_replay import replay_recorded_session
 from optionsbeta.execution.owner import FixtureRuntimeOwner, production_storage_budgets
+from optionsbeta.dashboard.commands import CommandRejected
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.execution.paper_loop import LoopTick, PaperLoop
 from optionsbeta.execution.paper_runtime import PaperRuntime
@@ -316,6 +318,146 @@ def test_weighted_owner_can_auto_enter_exit_and_liquidate(tmp_path: Path) -> Non
     owner.close()
 
 
+def test_newer_quote_is_not_overwritten_by_older_inference(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    owner.inference_delay_s = 0.4
+    worker = threading.Thread(target=owner.ingest_default_frame)
+    worker.start()
+    time.sleep(0.1)
+    newer = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns,
+        ask="0.09",
+        bid="0.08",
+        request_id="newer-quote-1",
+    )
+    assert owner.admit_quote(newer) is True
+    worker.join(timeout=10)
+    assert owner.last_frame is not None
+    assert format(owner.last_frame.option_book.bid, "f") == "0.08"
+    assert format(owner.last_frame.option_book.ask, "f") == "0.09"
+    assert owner.last_frame.request.request_id == "newer-quote-1"
+    owner.close()
+
+
+def test_queue_saturation_does_not_block_emergency(tmp_path: Path) -> None:
+    frame = default_fixture_frame()
+    owner = _owner(tmp_path, clock=AlignedWallClock(frame.request.cutoff_ns))
+    owner.ingest_default_frame()
+    owner.inference_delay_s = 0.5
+    worker = threading.Thread(target=owner.ingest_default_frame)
+    worker.start()
+    time.sleep(0.05)
+    overflow = 0
+
+    def _enqueue(index: int) -> None:
+        nonlocal overflow
+        try:
+            owner.enqueue_frame(
+                _later_frame(
+                    cutoff_ns=frame.request.cutoff_ns + index + 1,
+                    ask="0.04",
+                    bid="0.01",
+                    request_id=f"sat-{index}",
+                ),
+                timeout_s=20.0,
+            )
+        except Exception:
+            overflow += 1
+
+    threads = [threading.Thread(target=_enqueue, args=(index,)) for index in range(16)]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.05)
+    started = time.monotonic()
+    emergency = owner.submit_command({"command_id": "em-sat", "kind": "emergency_stop"})
+    assert emergency.status == "applied"
+    assert time.monotonic() - started < 2.0
+    worker.join(timeout=10)
+    for thread in threads:
+        thread.join(timeout=10)
+    owner.close()
+    assert overflow >= 1
+
+
+def test_command_recovery_is_tied_to_exact_effect(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    owner.command_fault = "after_intent"
+    first = {
+        "command_id": "cfg-a",
+        "kind": "session_config",
+        "expected_config_version": 1,
+        "config": {"max_daily_loss": "3.00"},
+    }
+    with pytest.raises(Exception, match="fault after command identity"):
+        owner.submit_command(first)
+    owner.command_fault = None
+    second = owner.submit_command(
+        {
+            "command_id": "cfg-b",
+            "kind": "session_config",
+            "expected_config_version": 1,
+            "config": {"max_daily_loss": "4.00"},
+        }
+    )
+    assert second.status == "applied"
+    retry = owner.submit_command(first)
+    assert retry.status == "rejected"
+    assert owner.loop is not None
+    assert format(owner.loop.runtime.config.max_daily_loss, "f") == "4.00"
+    owner.close()
+
+
+def test_concurrent_conflicting_command_id_and_durable_lookup(tmp_path: Path) -> None:
+    owner = _owner(tmp_path)
+    owner.ingest_default_frame()
+    errors: list[str] = []
+    results: list[str] = []
+
+    def _submit(payload: dict[str, object]) -> None:
+        try:
+            result = owner.submit_command(payload)
+            results.append(result.status)
+        except Exception as exc:
+            errors.append(str(exc))
+
+    left = threading.Thread(
+        target=_submit,
+        args=({"command_id": "same-id", "kind": "trading_start"},),
+    )
+    right = threading.Thread(
+        target=_submit,
+        args=({"command_id": "same-id", "kind": "graceful_stop"},),
+    )
+    left.start()
+    right.start()
+    left.join(timeout=5)
+    right.join(timeout=5)
+    assert any("conflicting" in item for item in errors)
+    owner.close()
+
+    lookup = _owner(tmp_path, name="lookup.sqlite")
+    lookup.ingest_default_frame()
+    started = lookup.submit_command({"command_id": "start-lookup", "kind": "trading_start"})
+    assert started.status == "applied"
+    lookup.submit_command({"command_id": "grace-lookup", "kind": "graceful_stop"})
+    lookup.commands._max_results = 1
+    lookup.commands._results.clear()
+    retry = lookup.submit_command({"command_id": "start-lookup", "kind": "trading_start"})
+    assert retry.status == "applied"
+    timed = None
+    try:
+        lookup.submit_command({"command_id": "timeout-1", "kind": "emergency_stop"}, timeout_s=0.0)
+    except Exception as exc:
+        timed = str(exc)
+    retry_timeout = lookup.submit_command({"command_id": "timeout-1", "kind": "emergency_stop"})
+    assert retry_timeout.status == "applied"
+    _ = timed
+    lookup.close()
+
+
 @pytest.mark.skipif(not WEIGHTS, reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download")
 def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -> None:
     frame = default_fixture_frame()
@@ -346,17 +488,65 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
         args=(_later_frame(cutoff_ns=owner.sample_clock().utc_ns, ask="0.05", bid="0.03", request_id="slow-exit"),),
     )
     worker.start()
-    time.sleep(0.2)
+    time.sleep(0.15)
+    overflow = 0
+
+    def _saturate(index: int) -> None:
+        nonlocal overflow
+        try:
+            owner.enqueue_frame(
+                _later_frame(
+                    cutoff_ns=owner.sample_clock().utc_ns + index + 1,
+                    ask="0.05",
+                    bid="0.03",
+                    request_id=f"sat-delay-{index}",
+                ),
+                timeout_s=20.0,
+            )
+        except Exception:
+            overflow += 1
+
+    saturators = [threading.Thread(target=_saturate, args=(index,)) for index in range(16)]
+    for thread in saturators:
+        thread.start()
+    time.sleep(0.05)
     ticks_before = owner.resource_stats()["clock_ticks"]
+    newer = _later_frame(
+        cutoff_ns=owner.sample_clock().utc_ns,
+        ask="0.09",
+        bid="0.08",
+        request_id="newer-delay-quote",
+    )
+    assert owner.admit_quote(newer) is True
+    started = time.monotonic()
     emergency = owner.submit_command({"command_id": "em-weighted-delay", "kind": "emergency_stop"})
     assert emergency.status == "applied"
+    assert time.monotonic() - started < 2.0
     liq_at = owner.sample_clock().utc_ns
-    owner.enqueue_frame(_later_frame(cutoff_ns=liq_at, ask="0.05", bid="0.03", request_id="liq-delay-1"))
-    time.sleep((LATENCY_V1_NS + 30_000_000) / 1_000_000_000)
-    worker.join(timeout=15)
-    assert owner.resource_stats()["clock_ticks"] > ticks_before
+    owner.admit_quote(_later_frame(cutoff_ns=liq_at, ask="0.05", bid="0.03", request_id="liq-delay-1"))
+    time.sleep((LATENCY_V1_NS + 40_000_000) / 1_000_000_000)
+    assert owner.resource_stats()["inference_inflight"] is True or worker.is_alive()
     assert owner.loop.runtime.positions.open_quantity() == 0
+    worker.join(timeout=15)
+    for thread in saturators:
+        thread.join(timeout=15)
+    assert overflow >= 1
+    assert owner.resource_stats()["clock_ticks"] > ticks_before
+    sqlite_path = owner.sqlite_path
+    cash = format(owner.loop.runtime.ledger.cash, "f")
     owner.close()
+    replayed = replay_recorded_session(
+        sqlite_path,
+        fees=FEES,
+        dest_sqlite=tmp_path / "weighted-replay.sqlite",
+        load_models=True,
+        paper_submission_enabled=True,
+    )
+    assert replayed["used_sidecar_frames"] is True
+    assert replayed["quote_count"] >= 1
+    assert replayed["cash"] == cash
+    assert replayed["open_qty"] == 0
+    assert replayed["fills"]
 
 
 def test_exclusive_runtime_ownership_and_forecast_reversal_unavailable(tmp_path: Path) -> None:
@@ -458,38 +648,43 @@ def test_delayed_worker_keeps_clock_and_rejects_stale_admission(tmp_path: Path) 
 
 
 def test_exact_fixture_replay_identity(tmp_path: Path) -> None:
-    def _run(name: str) -> dict[str, object]:
-        owner = _owner(tmp_path, paper=True, shadow=False, name=name)
-        first = owner.ingest_default_frame()
-        owner.submit_command({"command_id": f"start-{name}", "kind": "trading_start"})
-        second = owner.ingest_default_frame()
-        assert owner.loop is not None
-        snapshot = owner.copy_snapshot()
-        identity = {
-            "first_kind": first.decision.kind.value,
-            "second_kind": second.decision.kind.value,
-            "instrument": second.decision.instrument_id,
-            "quantity": second.decision.quantity,
-            "cash": format(owner.loop.runtime.ledger.cash, "f"),
-            "open_qty": owner.loop.runtime.positions.open_quantity(),
-            "orders": sorted(owner.loop.runtime.orders.orders),
-            "admit_refs": list(owner.admit_refs),
-        }
-        owner.close()
-        identity["snapshot_ready"] = None if snapshot is None else snapshot.get("engine_readiness")
-        return identity
-
-    left = _run("replay-a.sqlite")
-    right = _run("replay-b.sqlite")
-    assert left["first_kind"] == right["first_kind"]
-    assert left["second_kind"] == right["second_kind"]
-    assert left["instrument"] == right["instrument"]
-    assert left["quantity"] == right["quantity"]
-    assert left["cash"] == right["cash"]
-    assert left["open_qty"] == right["open_qty"]
-    assert left["orders"] == right["orders"]
-    assert left["admit_refs"]
-    assert len(left["admit_refs"]) == len(right["admit_refs"])
+    owner = _owner(tmp_path, paper=True, shadow=False, name="source.sqlite")
+    first = owner.ingest_default_frame()
+    owner.submit_command({"command_id": "start-replay", "kind": "trading_start"})
+    second = owner.ingest_default_frame()
+    owner.advance_replay(default_fixture_frame().request.cutoff_ns + 1)
+    assert owner.loop is not None
+    source = {
+        "first_kind": first.decision.kind.value,
+        "second_kind": second.decision.kind.value,
+        "instrument": second.decision.instrument_id,
+        "quantity": second.decision.quantity,
+        "cash": format(owner.loop.runtime.ledger.cash, "f"),
+        "open_qty": owner.loop.runtime.positions.open_quantity(),
+        "orders": sorted(owner.loop.runtime.orders.orders),
+        "admit_refs": list(owner.admit_refs),
+        "fee_version": FEES.version,
+    }
+    sqlite_path = owner.sqlite_path
+    owner.close()
+    replayed = replay_recorded_session(
+        sqlite_path,
+        fees=FEES,
+        dest_sqlite=tmp_path / "replayed.sqlite",
+        paper_submission_enabled=True,
+    )
+    assert replayed["used_sidecar_frames"] is True
+    assert replayed["frame_count"] == 2
+    assert replayed["quote_count"] >= 1
+    assert replayed["decisions"][0]["kind"] == source["first_kind"]
+    assert replayed["decisions"][1]["kind"] == source["second_kind"]
+    assert replayed["decisions"][1]["instrument_id"] == source["instrument"]
+    assert replayed["decisions"][1]["quantity"] == source["quantity"]
+    assert replayed["cash"] == source["cash"]
+    assert replayed["open_qty"] == source["open_qty"]
+    assert replayed["orders"] == source["orders"]
+    assert replayed["fee_version"] == source["fee_version"]
+    assert source["admit_refs"]
 
 
 def test_measured_monotonic_pipeline_and_queue_stats(tmp_path: Path) -> None:

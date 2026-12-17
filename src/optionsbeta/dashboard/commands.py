@@ -18,6 +18,7 @@ from decimal import Decimal
 from hashlib import sha256
 
 from optionsbeta.risk.session_config import SessionConfigError, SessionTradingConfig
+from optionsbeta.risk.types import ClockSample, HealthSample
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
 
 FRESH_NS = 2_000_000_000
@@ -94,6 +95,11 @@ class CommandQueue:
             raise CommandRejected("command_id is required")
         digest = payload_digest(payload)
         existing = self._results.get(command_id)
+        if existing is None:
+            durable = owner.load_command_result(command_id)
+            if durable is not None:
+                existing = durable
+                self._remember(command_id, durable[0], durable[1])
         if existing is not None:
             prior_digest, prior = existing
             if prior_digest != digest:
@@ -117,7 +123,15 @@ class CommandQueue:
             if reconciled is not None:
                 result = reconciled
             else:
-                result = self._apply(owner, command_id, kind, payload)
+                result = self._apply(owner, command_id, kind, payload, digest)
+            if result.status == "applied":
+                owner.persist_command_effect(
+                    command_id,
+                    digest,
+                    kind=kind,
+                    effect_key=_effect_key(kind, payload, result),
+                    applied=result.applied,
+                )
             if getattr(owner, "command_fault", None) == "after_effect":
                 raise CommandFault("fault after command effect before receipt")
         except CommandFault:
@@ -143,12 +157,30 @@ class CommandQueue:
         command_id: str,
         kind: str,
         payload: dict[str, object],
+        digest: str,
     ) -> CommandResult:
+        _ = digest
         loop = owner.loop
         if loop is None:
             raise CommandRejected("owner runtime is unavailable")
-        clock = owner.sample_clock()
-        health = owner.health_for_sample(clock)
+        plan = owner.load_command_plan(command_id)
+        if plan is None:
+            clock = owner.sample_clock()
+            owner.persist_command_plan(command_id, digest, clock, kind)
+        else:
+            clock = ClockSample(
+                utc_ns=int(plan["utc_ns"]),
+                mono_ns=int(plan["mono_ns"]),
+                clock_domain_id=str(plan["clock_domain_id"]),
+            )
+        health = owner.health_for_sample(owner.sample_clock())
+        health = HealthSample(
+            utc_ns=clock.utc_ns,
+            mono_ns=clock.mono_ns,
+            clock_domain_id=clock.clock_domain_id,
+            ready=health.ready,
+            reasons=health.reasons,
+        )
         expected = payload.get("expected_config_version")
         if kind == "session_config":
             if expected is None:
@@ -204,6 +236,19 @@ class CommandQueue:
                 {"version": applied.version, "allocated_capital": format(applied.allocated_capital, "f")},
             )
         raise CommandRejected("unknown command")
+
+
+def _effect_key(kind: str, payload: dict[str, object], result: CommandResult) -> str:
+    applied = result.applied or {}
+    if kind == "session_config":
+        return f"phase7-config-{applied.get('version')}"
+    if kind == "trading_start":
+        return "phase7-start"
+    if kind == "emergency_stop":
+        return "phase7-emergency"
+    if kind == "graceful_stop":
+        return "phase7-graceful"
+    return kind
 
 
 def _session_from_payload(loop, payload: dict[str, object]) -> SessionTradingConfig:
