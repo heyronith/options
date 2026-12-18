@@ -35,7 +35,14 @@ from optionsbeta.activation.review import (
     preflight_path_from_env,
     review_path_from_env,
 )
-from optionsbeta.activation.scope import DATED_SCOPE_ID, ScopeRejected, dated_scope_valid, load_frozen_shortlist, require_dated_scope
+from optionsbeta.activation.scope import (
+    DATED_SCOPE_ID,
+    SHORTLIST_SIZE,
+    ScopeRejected,
+    dated_scope_valid,
+    load_frozen_shortlist,
+    require_dated_scope,
+)
 from optionsbeta.config import load_config
 from optionsbeta.market_data.sessions import market_date
 from optionsbeta.market_data.webull_contracts import EXPIRY
@@ -128,7 +135,7 @@ def build_readiness_packet(
     try:
         scope = require_dated_scope(now_ns=now, shortlist=shortlist)
         if not scope.frozen:
-            blockers.append("dated AAPL five-contract shortlist is not frozen")
+            blockers.append(f"dated AAPL {SHORTLIST_SIZE}-contract shortlist is not frozen")
         else:
             verified["shortlist_frozen"] = True
     except ScopeRejected as exc:

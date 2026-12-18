@@ -12,7 +12,8 @@ from optionsbeta.market_data.state import standard
 from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION
 
 DATED_SCOPE_ID = "dated_aapl_monthly_20261218"
-SHORTLIST_SIZE = 5
+# Dec 18 session: four healthy contracts after excluding illiquid 1044606927 (zero bid/size).
+SHORTLIST_SIZE = 4
 UNDERLYING = "AAPL"
 
 
@@ -57,12 +58,14 @@ def require_dated_scope(
     if not dated_scope_valid(now_ns=now_ns):
         raise ScopeRejected("dated AAPL monthly scope is expired or outside reviewed hours; G5 review required")
     if shortlist and len(shortlist) != SHORTLIST_SIZE:
-        raise ScopeRejected("frozen shortlist must contain exactly five contracts")
+        raise ScopeRejected(f"frozen shortlist must contain exactly {SHORTLIST_SIZE} contracts")
     if len(set(shortlist)) != len(shortlist):
         raise ScopeRejected("frozen shortlist identities must be unique")
     if contracts:
         if len(contracts) != SHORTLIST_SIZE:
-            raise ScopeRejected("admitted contracts must match the frozen five-contract shortlist")
+            raise ScopeRejected(
+                f"admitted contracts must match the frozen {SHORTLIST_SIZE}-contract shortlist"
+            )
         ids = tuple(item.instrument_id for item in contracts)
         if shortlist and ids != shortlist:
             raise ScopeRejected("admitted contracts do not match the frozen shortlist")

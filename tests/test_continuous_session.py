@@ -30,7 +30,7 @@ from optionsbeta.execution.real_source import SourceRejected, WebullReadOnlySour
 from optionsbeta.market_data.sessions import MINUTE, instant
 from optionsbeta.operator import __main__ as operator_module
 
-SHORTLIST = ("C1", "C2", "C3", "C4", "C5")
+SHORTLIST = ("C1", "C2", "C3", "C4")
 D18 = date(2026, 12, 18)
 FAR_FUTURE = "2099-01-01T00:00:00Z"
 

@@ -1,7 +1,7 @@
 """Strict full-load preflight: both models, five complete contracts, measured clocks.
 
 Success requires healthy Kronos and Chronos, actual complete per-contract
-forecast/pricing for the frozen five-contract shortlist, scoring at a paired
+forecast/pricing for the frozen shortlist (SHORTLIST_SIZE), scoring at a paired
 end clock with routing disabled, and digests of actual file content. ABSTAIN
 from missing evidence is not readiness success. Legitimate NO_TRADE after
 complete marks is allowed. Does not authorize live orders.
@@ -198,7 +198,9 @@ def run_full_load_preflight(
             completed_contracts=0,
             decision_kind="ABSTAIN",
             contract_id=None,
-            reasons=("frozen five-contract shortlist identity is required for full-load preflight",),
+            reasons=(
+                f"frozen {SHORTLIST_SIZE}-contract shortlist identity is required for full-load preflight",
+            ),
             digests={},
             authorization_basis=permissions.authorization_basis,
             policy_amendment=POLICY_AMENDMENT_ID,
@@ -281,19 +283,21 @@ def run_full_load_preflight(
     ]
     completed_contracts = len({item.contract.instrument_id for item in complete_items})
     coverage_ok = shortlist_set == observed_set and len(observed_set) == SHORTLIST_SIZE
-    five_complete = completed_contracts == SHORTLIST_SIZE and coverage_ok
+    shortlist_complete = completed_contracts == SHORTLIST_SIZE and coverage_ok
 
     decision_kind = result.decision.kind.value
     reasons = tuple(result.decision.reasons) + model_reasons
     if not coverage_ok:
-        reasons = reasons + ("observed contracts do not match the frozen five-contract shortlist",)
+        reasons = reasons + (
+            f"observed contracts do not match the frozen {SHORTLIST_SIZE}-contract shortlist",
+        )
     if completed_contracts != SHORTLIST_SIZE:
         reasons = reasons + (
             f"complete healthy per-contract forecast/pricing required for all {SHORTLIST_SIZE} contracts;"
             f" completed={completed_contracts}",
         )
 
-    if not five_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
+    if not shortlist_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
         abstention_class = "missing_evidence"
         pipeline_ok = False
     elif decision_kind == DecisionKind.RESEARCH_PAPER_CANDIDATE.value:
