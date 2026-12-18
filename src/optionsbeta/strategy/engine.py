@@ -16,6 +16,7 @@ from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, TargetKind
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.pricing.types import PricingBatch
+from optionsbeta.risk.session_config import HARD_RISK_PCT
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.capture import ProductionCapture
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
@@ -821,7 +822,7 @@ def _risk_breached(
     loss = cost - proceeds
     if loss < 0:
         loss = Decimal("0")
-    daily_cap = (_STARTING_EQUITY * Decimal("5")) / Decimal("100")
+    daily_cap = (_STARTING_EQUITY * HARD_RISK_PCT) / Decimal("100")
     return daily_loss + loss >= daily_cap or loss >= daily_cap
 
 

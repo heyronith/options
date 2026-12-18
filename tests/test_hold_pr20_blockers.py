@@ -100,6 +100,8 @@ def test_late_fill_starts_hold_at_actual_fill_timestamp(tmp_path: Path) -> None:
         exit_decision_book=exit_decision,
         exit_decision_underlying=_under(exit_decision, cutoff=cutoff, clock=clock),
         exit_book=None,
+        cash=Decimal("5"),
+        settled_cash=Decimal("5"),
     )
     assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED
     assert cycle.exit_intent is not None
@@ -220,6 +222,8 @@ def test_emergency_and_preclose_exit_before_horizon(tmp_path: Path) -> None:
         fixture,
         books,
         emergency=True,
+        cash=Decimal("5"),
+        settled_cash=Decimal("5"),
         exit_decision_book=emergency_book,
         exit_decision_underlying=_under(emergency_book, cutoff=cutoff, clock=clock),
         exit_book=_book(

@@ -1,4 +1,4 @@
-"""Hard and session exposure limits. Session values cannot weaken 5 percent caps."""
+"""Hard and session exposure limits. Session values cannot weaken 50 percent caps."""
 
 from __future__ import annotations
 

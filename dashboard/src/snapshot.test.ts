@@ -4,8 +4,10 @@ import {
   commandFailed,
   displayHealthValue,
   displayMetric,
+  displayNs,
   displayReadiness,
   isSnapshotStale,
+  minOptionPoints,
   needsResync,
   type DashboardSnapshot,
 } from "./snapshot";
@@ -27,10 +29,10 @@ const snapshot = {
   session: {
     version: 1,
     allocated_capital: "100.00",
-    max_risk_per_trade: "5.00",
-    max_risk_per_trade_pct: "5",
-    max_daily_loss: "5.00",
-    max_daily_loss_pct: "5",
+    max_risk_per_trade: "50.00",
+    max_risk_per_trade_pct: "50",
+    max_daily_loss: "50.00",
+    max_daily_loss_pct: "50",
     daily_net_realized_profit_target: null,
     profit_target_blocks_entries: false,
     started: true,
@@ -44,8 +46,8 @@ const snapshot = {
     unsettled: {},
     open_premium: "0",
     daily_loss: "0",
-    remaining_trade_budget: "5.00",
-    remaining_trade_budget_pct: "5",
+    remaining_trade_budget: "50.00",
+    remaining_trade_budget_pct: "50",
   },
   pnl: {
     realized_closed_subtotal: "0.98",
@@ -90,5 +92,26 @@ describe("backend snapshot rendering", () => {
     expect(commandFailed("rejected")).toBe(true);
     expect(commandFailed("indeterminate")).toBe(true);
     expect(commandFailed("applied")).toBe(false);
+  });
+});
+
+describe("source surfaces", () => {
+  it("shows unavailable instead of inventing latency or warmup values", () => {
+    expect(displayNs(null)).toBe("unavailable");
+    expect(displayNs(1_500_000)).toBe("1.50 ms");
+    expect(minOptionPoints(null)).toBeNull();
+    expect(
+      minOptionPoints({
+        state: "WARMING_UP",
+        underlying_bars: 256,
+        underlying_source: "historical_bootstrap",
+        context_bars_required: 256,
+        option_points: { C1: 4, C2: 9 },
+        option_points_required: 32,
+        minutes_to_close: 300,
+        earliest_ready_utc_ns: null,
+        reasons: [],
+      }),
+    ).toBe(4);
   });
 });

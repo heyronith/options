@@ -1,5 +1,103 @@
 # Project progress
 
+## December 17, 2026 — Final paper-trading preparation for December 18 (uncommitted → submit)
+
+**Owner instruction:** Prepare the architecture for a full-session autonomous paper test on 2026-12-18: historical underlying bootstrap, 50% paper risk, continuous lifecycle, dashboard surfaces, integrated validation. Preserve `60757ca` A–G. No fabricated data, no live orders, no unauthorized merge.
+
+**Cohesive correction summary**
+
+| Area | Result |
+|---|---|
+| Historical underlying M1 | Session-aware bootstrap ≥256 RTH bars; overnight gaps only at verified boundaries; live refresh |
+| Option IV/mid | Webull historical option bars lack IV/BBO — retain 32-minute live warmup |
+| Paper risk | `HARD_RISK_PCT=50` → $50/$50 on $100; single position; settled cash; no leverage/overnight |
+| Lifecycle | `operator session --authorize-read-only`: STARTING→WARMING_UP→READY→in-process preflight→paper rebind without discarding models/RAM context |
+| Dashboard | warmup, source_health, field_presence, capital/risk, decisions, latency, positions/PnL |
+| Mapping | [docs/PAPER_PREP_20261218.md](docs/PAPER_PREP_20261218.md), [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md) |
+
+**Exact SHA for independent review:** _(filled after commit)_
+
+**Author validation (offline; no Webull):**
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 635 passed, 14 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_pricing_integration.py
+# 9 passed (weighted lifecycle tests clamp to $5 unit-lot for fill assertions; production default remains $50)
+
+uv run --locked python scripts/scan.py
+# passed
+cd dashboard && npm test && npm run build
+# 3 passed; vite build OK
+```
+
+**Blockers reported together:** (1) independent review ACCEPT; (2) owner Webull session auths for Dec 18; (3) live verification that Webull returns prior-session RTH bars pre-open; (4) clean tree at paper handoff; (5) no authenticate/merge/live without separate auth. Paper GO remains unauthorized until those clear.
+
+## December 17, 2026 — Continuous operator lifecycle and dashboard source surfaces (owner-requested, uncommitted)
+
+**Status:** Author pass on top of `60757ca` (A–G preserved) and the uncommitted session-aware context / 50% risk changes. Not committed, not independently reviewed. No Webull access was made; every source in the new tests is an offline stub or gated double. Live and broker order submission stay disabled.
+
+**Decision.** Separate `preflight` and `paper` processes discard the warm context: disconnect throws away the same-session IV/premium series (32+ minutes), and the paper process has to start over. The new `operator session --authorize-read-only` keeps one process and one `WebullReadOnlySource` from warmup through paper. Alternatives considered: persisting series between processes (rejected, because no-market-data-retention mode forbids it); attaching the dashboard over IPC to a separate owner (rejected, because the source can't be shared between processes).
+
+**Changes.**
+- `execution/real_source.py`: `rebind_authorization(mode=..., authorization_path=...)` re-parses the new session file and only allows `read_only_preflight -> paper_session`, or a same-mode refresh that keeps the same session id. It re-checks dated scope, review and attestation for authenticated sources, then updates the bound mode, session id and path. It never stops the runtime thread or clears the bootstrap or series. Anything else fails closed and leaves state unchanged. `health_status()` returns connection aggregates only (session-id presence as a boolean, never the id).
+- `execution/owner.py` / `real_owner.py`: optional `kronos=`/`chronos=` (both or neither). When injected, `_run_loop` skips `load_fixture_models`. `resource_stats` adds `book_update_gaps`, `arrivals_deduped` and `frames_coalesced`. The pump thread, which is the only sampler, caches warmup and field-presence aggregates at most once per second. The owner snapshot path (every 250 ms) never walks source series.
+- `dashboard/snapshot.py`: `warmup`, `warmup_computed_utc_ns`, `source_health` and `field_presence` are `null` when the owner has no real source. `dashboard/__main__.py`: `serve_owner()` is extracted. Paper sessions load models by default unless `OPTIONSBETA_FORECAST_WEIGHTS` overrides it.
+- `operator/__main__.py`: `cmd_preflight` is split into `_preflight_gates`, `_warm_models_or_fail` and `_preflight_on_source`. Behaviour is unchanged, and preflight still disconnects. `cmd_session` flow:
+  1. Same gates as preflight. Warm the models once, connect, and print JSON warmup lines (aggregates only) on every state change and every 30 s.
+  2. Run the in-process 5/5 full-load preflight. On failure, disconnect and exit 2 (the warm context is discarded).
+  3. On success, print `preflighted_awaiting_paper`. Keep sampling so the series stay contiguous, and poll `--paper-authorization`, `OPTIONSBETA_PAPER_AUTHORIZATION_PATH` or the session path for a `paper_session` file. If the bound read-only authorization expires first, fail closed.
+  4. When paper authorization is present: readiness must be GO (otherwise refuse), then `rebind_authorization`, then start `RealRuntimeOwner` (simulated paper routing, injected warm models) on the same source, and serve the dashboard in-process. Entries still need an explicit dashboard `trading_start`.
+- `dashboard/src`: top bar shows Webull connection, warmup state, cash and reserved. A new panel shows source health, warmup aggregates and reasons, last decision kind and reasons, pump counters, and a per-stage latency p50/p95 table. Missing values display as `unavailable`.
+- `tests/test_audit_7820974049.py`: the waiter source-inspection now covers `cmd_preflight` plus `_preflight_on_source`. The assertions are unchanged.
+
+**Validation (offline):**
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q \
+  tests/test_continuous_session.py tests/test_session_aware_context.py tests/test_phase8_dashboard.py \
+  tests/test_audit_7820974049.py -x --tb=short
+# 69 passed
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 635 passed, 14 skipped, 1 warning
+cd dashboard && npm run build && npm test
+# tsc + vite build OK; 3 passed
+```
+
+**Unverified / remaining.** `cmd_session` has not been run end to end against Webull. Stub tests cover warmup progress, SESSION_INSUFFICIENT, awaiting paper and rebind, but not owner start on a real source. Readiness at handoff still needs a clean git tree and a digest-matching preflight report, so an uncommitted tree is NO-GO at the paper handoff. If the same authorization path is rewritten from preflight to paper mode, the rewrite is detected on the next poll. A malformed rewrite fails closed and discards the context. Independent review is still required.
+
+## December 17, 2026 — Session-aware historical underlying M1 bootstrap (owner-authorized architecture change, uncommitted)
+
+**Status:** Author pass on top of `60757ca` (A–G preserved), not committed, not independently reviewed. Owner authorized this change for Dec 18 paper prep. No Webull access was made; all tests use synthetic or gated-double bars.
+
+**Decision.** Before this pass, the underlying needed 256 same-session M1 bars, so READY was impossible before about 13:46 ET. Now underlying context may use trailing verified RTH bars across sessions. Bars are contiguous within a session. The only admitted gap runs from a session's `close_ns` to the open of the immediately next verified regular session (overnight, weekend or holiday). This lets the underlying be ready before the open from Webull historical RTH bars. Option series are unchanged: Webull OpenAPI option history is trade OHLCV only (no historical IV, bid/ask or mid), so IV and premium stay same-session live observations. They need at least 32 contiguous points aligned to the trailing candle ends, and earliest READY is the open plus 32 minutes. Alternatives considered: keep same-session-only (rejected, no Dec 18 READY before 13:46); fill or forward-carry missing minutes (rejected, fabricates bars); seed option IV from option trade OHLC (rejected, trade prints are not IV or mid).
+
+**Changes.**
+- `market_data/sessions.py`: `next_regular_session`, `previous_regular_session`, `bar_session`, `m1_follows` (session-aware continuity) and `last_rth_minute_end`.
+- `intelligence/leakage.py`: each candle must lie in a verified regular session; continuity uses `m1_follows`; the latest candle must be in the cutoff session. Option points must lie in the cutoff session, keep M1 spacing and stay aligned to the trailing candle ends, with the endpoint in session and `min_context_bars` points.
+- `market_data/candles.py`: `completed_historical_bars` parses multi-session RTH bars (rejects non-RTH rows, future rows and conflicts; a missing minute or non-boundary gap raises `BarGap` and maps to INCOMPLETE). `CandleIngestor.bootstrap_context` keeps the trailing `context_bars`; the tail must be the latest complete RTH minute, and today must be complete when in session. `refresh` keeps prior-session bars, still requires today's bars complete, appends onto a verified stored tail and rebuilds when the stored tail predates the response. `BarCoverage` gains `source`, `context` and `prior_session` counts. The request count stays 390, because a last-N RTH query of 390 covers at least one full prior session (at least 256). It is not raised to an unverified value.
+- `market_data/runtime.py`: loop-only `bootstrap_underlying_context` (idempotent; resolves identity through the stock snapshot if stream recovery has not run). A bar lock serializes it with the bar loop. `candles()` serves a verified bootstrap out of session and requires the stream in session. Out of session, the bar loop reseeds a cleared bootstrap at most once per minute.
+- `activation/warmup.py`: `session_aware_bar_count`; states `STARTING`, `WARMING_UP`, `READY` and `SESSION_INSUFFICIENT` (`COLD`, `INGESTING` and `CONTEXT_PARTIAL` remain enum aliases). Pre-open is `WARMING_UP` with earliest READY at the open plus 32 minutes. This also fixes an off-by-one in the earliest-ready estimate at exact minute boundaries.
+- `execution/real_source.py`: authenticated connect calls the bootstrap on the runtime loop after universe and shortlist binding, before sampling. A failure is non-fatal and its counts are kept in `bootstrap_coverage`. `warmup_status` reports the session-aware underlying count plus `underlying_source` (`historical_bootstrap` or `live`). Option points count only over today's live bars.
+
+**Validation (offline):**
+
+```text
+uv run --locked --extra storage pytest -q tests/test_candles.py tests/test_audit_7820974049.py \
+  tests/test_m1_option_series.py tests/test_session_aware_context.py -x --tb=short
+# 59 passed
+uv run --locked --extra storage pytest -q
+# 626 passed, 14 skipped, 1 warning
+```
+
+**Unverified / remaining.** It is not yet verified that Webull returns prior-session RTH M1 bars before the open for a last-N `RTH` query, or that the documented `count` ceiling allows more than 390. A minute missing from a prior session within the 390-row response blocks underlying context until that minute leaves the window (fail closed). Pre-open shortlist binding still depends on stream identity recovery. `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` F4 (READY not before about 13:46) and the dashboard and lifecycle displays have not been updated to the new states.
+
 ## December 17, 2026 — Audit 7820974049 consolidated real-data integration correction (PR #24)
 
 **Status:** Corrections for audit [7820974049](https://github.com/heyronith/options/pull/24#issuecomment-7820974049) findings A–G submitted on `phase-08-real-activation` (base `1b21a50`) for independent review on [PR #24](https://github.com/heyronith/options/pull/24). Full finding→correction→test map: [docs/AUDIT_7820974049.md](docs/AUDIT_7820974049.md). Operator runbook: [docs/AUTHORIZED_WEBULL_PREFLIGHT.md](docs/AUTHORIZED_WEBULL_PREFLIGHT.md). Dec 18 session prep: [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). This is an author pass, not an independent review ACCEPT. **Paper GO is still unauthorized.** After independent review ACCEPT of the exact committed SHA, a separately authorized real read-only preflight must reach same-session warmup `READY`, complete 5/5 valid batches with `pipeline_ok`, and leave a digest-bound marker that readiness accepts. No authenticated Webull access, orders, market-data persistence, licensing work, strategy features, merge, or financial-limit changes in this pass. No market data was fabricated; every test book is a labeled gated or synthetic double.

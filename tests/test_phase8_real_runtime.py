@@ -1340,6 +1340,16 @@ def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> Non
 def test_weighted_positive_paper_roundtrip(tmp_path: Path) -> None:
     owner = _owner(tmp_path, paper=True, load_models=True)
     try:
+        # Assert one-lot lifecycle; clamp below the paper 50%/$50 default.
+        cfg = owner.submit_command(
+            {
+                "command_id": "cfg-pos-unit",
+                "kind": "session_config",
+                "expected_config_version": 1,
+                "config": {"max_risk_per_trade": "5.00", "max_daily_loss": "5.00"},
+            }
+        )
+        assert cfg.status == "applied", cfg.detail
         first = owner.enqueue_frame(gated_real_frame())
         assert first.kronos is True and first.chronos is True
         start = owner.submit_command({"command_id": "start-pos", "kind": "trading_start"})

@@ -10,6 +10,37 @@ export type HealthField = {
   symbol: string | null;
 };
 
+export type LatencyStage = {
+  count: number;
+  p50_ns: number | null;
+  p95_ns: number | null;
+  max_ns: number | null;
+};
+
+export type WarmupStatus = {
+  state: string;
+  underlying_bars: number;
+  underlying_source: string;
+  context_bars_required: number;
+  option_points: Record<string, number>;
+  option_points_required: number;
+  minutes_to_close: number;
+  earliest_ready_utc_ns: number | null;
+  reasons: string[];
+};
+
+export type SourceHealth = {
+  connected: boolean;
+  connect_mode?: string | null;
+  authorized_mode?: string | null;
+  authenticated?: boolean;
+  session_authorization_bound?: boolean;
+  source_kind?: string;
+  runtime_error?: string | null;
+  source_disconnected?: boolean;
+  pending_source_fault?: string | null;
+};
+
 export const STALE_MS = 2000;
 
 export type DashboardSnapshot = {
@@ -71,8 +102,20 @@ export type DashboardSnapshot = {
   positions: unknown;
   orders: unknown;
   health_matrix: HealthField[];
-  latency: { measured: boolean; sample_count: number };
+  latency: { measured: boolean; sample_count: number; stages?: Record<string, LatencyStage> };
   activity: Array<Record<string, unknown>>;
+  last_decision?: {
+    kind: string;
+    reasons: string[];
+    instrument_id: string | null;
+    quantity: number | null;
+    policy_id: string | null;
+  } | null;
+  warmup?: WarmupStatus | null;
+  warmup_computed_utc_ns?: number | null;
+  source_health?: SourceHealth | null;
+  field_presence?: Record<string, unknown> | null;
+  resources?: Record<string, unknown>;
   phase9: {
     forecast_accuracy: null;
     baseline: null;
@@ -135,6 +178,21 @@ export function commandFailed(status: string | undefined): boolean {
 
 export function displayMetric(value: string | null | undefined): string {
   return value == null ? "unavailable" : value;
+}
+
+export function displayNs(value: number | null | undefined): string {
+  if (value == null) {
+    return "unavailable";
+  }
+  return `${(value / 1_000_000).toFixed(2)} ms`;
+}
+
+export function minOptionPoints(warmup: WarmupStatus | null | undefined): number | null {
+  if (!warmup) {
+    return null;
+  }
+  const counts = Object.values(warmup.option_points);
+  return counts.length ? Math.min(...counts) : 0;
 }
 
 export function displayHealthValue(value: unknown): string {

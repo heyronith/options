@@ -43,6 +43,7 @@ from optionsbeta.storage.records import ObservationKind, StoredOptionQuote, Stor
 
 SOURCE_PUMP_INTERVAL_S = 0.05
 AUTH_RECHECK_S = 1.0
+SOURCE_STATUS_INTERVAL_S = 1.0
 
 
 class RealRuntimeOwner(FixtureRuntimeOwner):
@@ -67,6 +68,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         provenance_mode: str = GATED_SOURCE,
         retention_mode: str | None = None,
         hold_publication: bool = False,
+        kronos: object | None = None,
+        chronos: object | None = None,
     ) -> None:
         resolved_models = models_root if models_root is not None else Path(__file__).resolve().parents[3]
         super().__init__(
@@ -84,6 +87,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             else production_storage_budgets(config if config is not None else __import__("optionsbeta.config", fromlist=["load_config"]).load_config("config/system.yaml")),
             fixture_mode=False,
             hold_publication=hold_publication,
+            kronos=kronos,
+            chronos=chronos,
         )
         if provenance_mode not in {GATED_SOURCE, REAL_SOURCE}:
             raise ValueError("real owner provenance mode is not admitted")
@@ -113,6 +118,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._last_scored_frame: RealFrame | None = None
         self._last_contract_computes: tuple = ()
         self._pending_source_fault: str | None = None
+        self._source_status: dict[str, object] | None = None
+        self._source_status_mono: float | None = None
 
     def start(self, *, timeout_s: float = 10.0) -> None:
         if self.provenance_mode == REAL_SOURCE:
@@ -683,6 +690,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                     self._signal_source_fault("market source is disconnected")
                     return
                 self._pump_once(source)
+                self._refresh_source_status(source)
             except SourceRejected as exc:
                 self._signal_source_fault(str(exc) or "market source rejected a sample")
                 return
@@ -695,6 +703,72 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 self._signal_source_fault("source pump fault")
                 return
             time.sleep(SOURCE_PUMP_INTERVAL_S)
+
+    def _refresh_source_status(self, source: ObservationSource, *, force: bool = False) -> None:
+        """Warmup and field-presence aggregates, computed on the pump thread (sole sampler).
+
+        Published as one immutable dict so the owner snapshot path never walks
+        source series. Absent source methods yield ``None``; nothing is invented.
+        """
+        now = time.monotonic()
+        if not force and self._source_status_mono is not None and now - self._source_status_mono < SOURCE_STATUS_INTERVAL_S:
+            return
+        self._source_status_mono = now
+        warmup = None
+        warmup_status = getattr(source, "warmup_status", None)
+        if warmup_status is not None:
+            try:
+                forecasting = self._forecasting_config()
+                warmup = warmup_status(
+                    now_ns=self.sample_clock().utc_ns,
+                    min_option_points=forecasting.min_context_bars,
+                ).dump()
+            except Exception:
+                warmup = None
+        presence = None
+        report = getattr(source, "field_presence_report", None)
+        if report is not None:
+            try:
+                presence = dict(report())
+            except Exception:
+                presence = None
+        self._source_status = {
+            "warmup": warmup,
+            "field_presence": presence,
+            "computed_utc_ns": self.sample_clock().utc_ns,
+        }
+
+    def source_status_snapshot(self) -> dict[str, object]:
+        """Dashboard source surfaces. Health is read live; warmup/presence from the pump cache."""
+        cached = self._source_status or {}
+        source = self.source
+        health: dict[str, object] | None = None
+        if source is not None:
+            status = getattr(source, "health_status", None)
+            if status is not None:
+                try:
+                    health = dict(status())
+                except Exception:
+                    health = {"connected": False, "runtime_error": "source health is unavailable"}
+            else:
+                try:
+                    health = {"connected": bool(source.connected())}
+                except Exception:
+                    health = {"connected": False}
+            health["source_disconnected"] = self.source_disconnected
+            health["pending_source_fault"] = self._pending_source_fault
+        return {
+            "warmup": cached.get("warmup"),
+            "warmup_computed_utc_ns": cached.get("computed_utc_ns"),
+            "field_presence": cached.get("field_presence"),
+            "source_health": health,
+        }
+
+    def resource_stats(self) -> dict[str, object]:
+        stats = super().resource_stats()
+        stats["arrivals_deduped"] = self.arrivals_deduped
+        stats["frames_coalesced"] = self.frames_coalesced
+        return stats
 
     def replay_recorded(self) -> dict[str, object]:
         if not self._persist_market_sidecars():

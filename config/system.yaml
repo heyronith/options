@@ -62,8 +62,8 @@ pricing:
   admission_max_contracts: 8
 
 risk:
-  max_trade_risk_pct: "5.00"
-  max_daily_loss_pct: "5.00"
+  max_trade_risk_pct: "50.00"
+  max_daily_loss_pct: "50.00"
   max_open_positions: 1
   require_settled_cash: true
   allow_leverage: false
@@ -79,8 +79,8 @@ execution:
 session:
   config_version: 1
   allocated_capital: "100.00"
-  max_risk_per_trade: "5.00"
-  max_daily_loss: "5.00"
+  max_risk_per_trade: "50.00"
+  max_daily_loss: "50.00"
   daily_net_realized_profit_target: null
   trading_start_ns: null
   graceful_stop: false

@@ -89,6 +89,22 @@ def _owner(
     return owner
 
 
+def _clamp_unit_lot_paper_risk(owner: FixtureRuntimeOwner, *, command_id: str) -> None:
+    """Lifecycle tests assert one-lot fills; clamp below the paper 50%/$50 default."""
+    applied = owner.submit_command(
+        {
+            "command_id": command_id,
+            "kind": "session_config",
+            "expected_config_version": 1,
+            "config": {
+                "max_risk_per_trade": "5.00",
+                "max_daily_loss": "5.00",
+            },
+        }
+    )
+    assert applied.status == "applied", applied.detail
+
+
 def _fill_trace(runtime) -> list[dict[str, object]]:
     fills = []
     for order in runtime.orders.orders.values():
@@ -302,6 +318,7 @@ def test_independent_clock_and_dashboard_isolation(tmp_path: Path) -> None:
 @pytest.mark.skipif(not WEIGHTS, reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download")
 def test_weighted_owner_can_auto_enter_exit_and_liquidate(tmp_path: Path) -> None:
     owner = _owner(tmp_path, paper=True, shadow=False, load_models=True)
+    _clamp_unit_lot_paper_risk(owner, command_id="cfg-weighted-unit")
     first = owner.ingest_default_frame()
     assert first.kronos is True
     assert first.chronos is True
@@ -495,6 +512,7 @@ def test_weighted_delayed_worker_safety_exit_without_stale_buy(tmp_path: Path) -
         load_models=True,
         clock=ReplayClock(frame.request.cutoff_ns),
     )
+    _clamp_unit_lot_paper_risk(owner, command_id="cfg-weighted-delay-unit")
     first = owner.enqueue_frame(
         _later_frame(cutoff_ns=frame.request.cutoff_ns, ask="0.04", bid="0.01", request_id="weighted-delay-first")
     )

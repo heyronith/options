@@ -10,7 +10,7 @@ import uvicorn
 from optionsbeta.activation.inputs import InputsRejected, inputs_path_from_env, load_verified_inputs
 from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted, retention_mode_from_env
 from optionsbeta.activation.scope import load_frozen_shortlist, require_dated_scope
-from optionsbeta.config import load_config
+from optionsbeta.config import AppConfig, load_config
 from optionsbeta.core.clock import ReplayClock, SystemClock
 from optionsbeta.dashboard.api import create_app
 from optionsbeta.dashboard.security import LOOPBACK_HOSTS, DashboardSecurity
@@ -120,7 +120,7 @@ def main() -> None:
                 shadow=not paper_session,
                 clock=SystemClock(),
                 clock_domain_id="real-operator",
-                load_models=os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") == "1",
+                load_models=os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS", "1" if paper_session else "0") == "1",
                 pricing=inputs.pricing,
                 forecasting=config.forecasting.model_copy(update={"enabled": True}),
                 provenance_mode=REAL_SOURCE,
@@ -154,6 +154,15 @@ def main() -> None:
             load_models=False,
         )
         owner.start()
+    serve_owner(owner, config=config)
+
+
+def serve_owner(owner: FixtureRuntimeOwner, *, config: AppConfig) -> None:
+    """Serve the loopback dashboard for an already-started owner; closes it on exit."""
+    dashboard = config.dashboard
+    if dashboard.bind_host not in LOOPBACK_HOSTS:
+        owner.close()
+        raise SystemExit("dashboard bind host must be loopback")
     security = DashboardSecurity(
         bind_host=dashboard.bind_host,
         bind_port=dashboard.bind_port,

@@ -6,7 +6,9 @@ import argparse
 import json
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import NoReturn
 
 from optionsbeta.activation.authorization import AuthorizationRejected, authorization_path_from_env, require_session_authorization
 from optionsbeta.activation.discovery import next_dated_monthly_procedure
@@ -170,76 +172,87 @@ def cmd_discover(args: argparse.Namespace) -> None:
         source.disconnect()
 
 
-def cmd_preflight(args: argparse.Namespace) -> None:
-    if not args.authorize_read_only:
-        _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
-    from optionsbeta.activation.full_preflight import (
-        SUSTAINED_BATCHES_REQUIRED,
-        SustainedPreflight,
-        run_full_load_preflight,
-        warm_models,
-        write_full_preflight_json,
-    )
-    from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
-    from optionsbeta.market_data.webull_contracts import EXPIRY
-    from optionsbeta.activation.retention import (
-        attestation_path_from_env,
-        evaluate_permissions,
-        genuine_execution_permitted,
-    )
-    from optionsbeta.activation.review import (
-        git_tree_clean,
-        preflight_path_from_env,
-        write_preflight_report,
-    )
-    from optionsbeta.activation.scope import DATED_SCOPE_ID, SHORTLIST_SIZE
-    from datetime import datetime, timezone
+PREFLIGHT_POLL_S = 0.5
+WARMUP_SETTLE_S = 60.0
+SESSION_STATUS_INTERVAL_S = 30.0
+
+
+def _emit(status: str, **fields: object) -> None:
+    print(json.dumps({"status": status, **fields, "live_routing": False}, sort_keys=True), flush=True)
+
+
+def _preflight_paths() -> tuple[Path, Path, Path]:
+    from optionsbeta.activation.review import preflight_path_from_env
 
     report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
-    detail_path = report_path.with_suffix(".full.json")
-    failed_path = report_path.with_suffix(".failed.json")
+    return report_path, report_path.with_suffix(".full.json"), report_path.with_suffix(".failed.json")
 
-    def _fail(message: str, *, detail: dict[str, object] | None = None) -> None:
-        payload = {"status": "NO-GO", "reason": message, "live_routing": False, "go": False}
-        if detail:
-            payload["detail"] = detail
-        failed_path.parent.mkdir(parents=True, exist_ok=True)
-        failed_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        # Never leave a success report from a failed attempt.
-        if report_path.is_file():
-            report_path.unlink()
-        if detail_path.is_file():
-            detail_path.unlink()
-        print(json.dumps(payload, sort_keys=True))
-        raise SystemExit(2)
+
+def _preflight_fail(message: str, *, detail: dict[str, object] | None = None) -> NoReturn:
+    report_path, detail_path, failed_path = _preflight_paths()
+    payload: dict[str, object] = {"status": "NO-GO", "reason": message, "live_routing": False, "go": False}
+    if detail:
+        payload["detail"] = detail
+    failed_path.parent.mkdir(parents=True, exist_ok=True)
+    failed_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Never leave a success report from a failed attempt.
+    if report_path.is_file():
+        report_path.unlink()
+    if detail_path.is_file():
+        detail_path.unlink()
+    print(json.dumps(payload, sort_keys=True))
+    raise SystemExit(2)
+
+
+def _preflight_gates():
+    """read_only_preflight auth, review, attestation, verified inputs, frozen shortlist, clean tree."""
+    from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
+    from optionsbeta.activation.review import git_tree_clean
+    from optionsbeta.activation.scope import SHORTLIST_SIZE
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
-            _fail(permissions.limitation)
+            _preflight_fail(permissions.limitation)
         inputs = load_verified_inputs(inputs_path_from_env() or None)
         shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         shortlist = load_frozen_shortlist(shortlist_path)
         require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
         if len(shortlist) != SHORTLIST_SIZE:
-            _fail(
+            _preflight_fail(
                 "full-load preflight requires a preexisting frozen five-contract shortlist; "
                 "run operator discover --authorize-read-only under mode=read_only_discovery first"
             )
         if not git_tree_clean():
-            _fail("preflight requires a clean git tree for digest-bound SHA binding")
+            _preflight_fail("preflight requires a clean git tree for digest-bound SHA binding")
     except SystemExit:
         raise
     except (AuthorizationRejected, ScopeRejected, ReviewRejected, InputsRejected, Exception) as exc:
-        _fail(str(exc))
+        _preflight_fail(str(exc))
+    return auth, inputs, shortlist
 
-    config = load_config("config/system.yaml")
-    forecasting = config.forecasting.model_copy(update={"enabled": True})
+
+def _warm_models_or_fail(forecasting):
+    from optionsbeta.activation.full_preflight import warm_models
+
     kronos, chronos, model_reasons = warm_models(forecasting, models_root=Path.cwd(), load_models=True)
     if model_reasons or kronos is None or chronos is None:
-        _fail("both Kronos and Chronos must load before sampling current frames", detail={"reasons": list(model_reasons)})
+        _preflight_fail(
+            "both Kronos and Chronos must load before sampling current frames",
+            detail={"reasons": list(model_reasons)},
+        )
+    return kronos, chronos
+
+
+def cmd_preflight(args: argparse.Namespace) -> None:
+    if not args.authorize_read_only:
+        _refuse("preflight requires --authorize-read-only and a later per-session authorization file")
+    auth, inputs, shortlist = _preflight_gates()
+    config = load_config("config/system.yaml")
+    forecasting = config.forecasting.model_copy(update={"enabled": True})
+    kronos, chronos = _warm_models_or_fail(forecasting)
 
     source = WebullReadOnlySource(
         clock_domain_id="real-operator",
@@ -248,193 +261,424 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     )
     try:
         source.connect(mode="read_only_preflight")
-        runtime = source._runtime
-        if runtime is None:
-            _fail("preflight runtime is unavailable")
-        # Preserve frozen shortlist identity — never overwrite during full-load preflight.
-        source.shortlist = shortlist
-        from optionsbeta.activation.warmup import WarmupState
+        payload = _preflight_on_source(
+            source,
+            auth=auth,
+            inputs=inputs,
+            shortlist=shortlist,
+            config=config,
+            forecasting=forecasting,
+            kronos=kronos,
+            chronos=chronos,
+        )
+        print(json.dumps(payload, sort_keys=True))
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _preflight_fail(str(exc))
+    finally:
+        source.disconnect()
 
-        WARMUP_SETTLE_S = 60.0
-        sample = None
-        warmup = None
-        # Ingest continuously until READY or the authorized deadline; never force GO.
-        deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
-        ingest_started = time.monotonic()
-        while _now_ns() < deadline_ns:
-            source.require_authorized_session()
-            candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-            warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
-            # Initial candle loading can lag the first sample; zero bars are not yet a session verdict.
-            settled = (
-                warmup.underlying_bars > 0
-                or warmup.minutes_to_close == 0
-                or time.monotonic() - ingest_started >= WARMUP_SETTLE_S
-            )
-            if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled:
-                _fail(
-                    "SESSION_INSUFFICIENT: same-session M1 warmup cannot complete before close",
-                    detail={
-                        "warmup": warmup.dump(),
-                        "field_presence": getattr(source, "field_presence_report", lambda: {})(),
-                    },
-                )
-            if warmup.ready and candidate is not None and len(candidate.request.candles) >= forecasting.context_bars:
-                observed = {candidate.contract.instrument_id, *(c.contract.instrument_id for c in candidate.cycle_candidates)}
-                if observed == set(shortlist):
-                    sample = candidate
-                    break
-            time.sleep(0.5)
-        if sample is None:
+
+def _preflight_on_source(
+    source,
+    *,
+    auth,
+    inputs,
+    shortlist: tuple[str, ...],
+    config,
+    forecasting,
+    kronos,
+    chronos,
+    on_warmup: Callable[[object], None] | None = None,
+) -> dict[str, object]:
+    """Warmup to READY then 5/5 strict full-load batches on a connected source. Never disconnects."""
+    from optionsbeta.activation.full_preflight import (
+        SUSTAINED_BATCHES_REQUIRED,
+        SustainedPreflight,
+        run_full_load_preflight,
+        write_full_preflight_json,
+    )
+    from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
+    from optionsbeta.activation.retention import attestation_path_from_env
+    from optionsbeta.activation.review import git_tree_clean, write_preflight_report
+    from optionsbeta.activation.scope import DATED_SCOPE_ID
+    from optionsbeta.activation.warmup import WarmupState
+    from optionsbeta.market_data.sessions import market_date
+    from optionsbeta.market_data.webull_contracts import EXPIRY
+    from datetime import datetime, timezone
+
+    report_path, detail_path, failed_path = _preflight_paths()
+    _fail = _preflight_fail
+    runtime = source._runtime
+    if runtime is None:
+        _fail("preflight runtime is unavailable")
+    # Preserve frozen shortlist identity — never overwrite during full-load preflight.
+    source.shortlist = shortlist
+    sample = None
+    warmup = None
+    # Ingest continuously until READY or the authorized deadline; never force GO.
+    deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+    ingest_started = time.monotonic()
+    while _now_ns() < deadline_ns:
+        source.require_authorized_session()
+        candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
+        if on_warmup is not None:
+            on_warmup(warmup)
+        # Initial candle loading can lag the first sample; zero bars are not yet a session verdict.
+        settled = (
+            warmup.underlying_bars > 0
+            or warmup.minutes_to_close == 0
+            or time.monotonic() - ingest_started >= WARMUP_SETTLE_S
+        )
+        if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled:
             _fail(
-                "preflight warmup did not reach READY covering the frozen five-contract shortlist before the authorized deadline",
+                "SESSION_INSUFFICIENT: M1 warmup (same-session live option points) cannot complete before close",
                 detail={
-                    "warmup": None if warmup is None else warmup.dump(),
+                    "warmup": warmup.dump(),
                     "field_presence": getattr(source, "field_presence_report", lambda: {})(),
                 },
             )
-        clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
-        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
-        if not risk.passed:
-            _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
-        batches = []
-        while len(batches) < SUSTAINED_BATCHES_REQUIRED:
-            if sample is None:
-                if _now_ns() >= deadline_ns:
-                    break
-                source.require_authorized_session()
-                candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-                if candidate is not None and {
-                    candidate.contract.instrument_id,
-                    *(c.contract.instrument_id for c in candidate.cycle_candidates),
-                } == set(shortlist):
-                    sample = candidate
-                else:
-                    time.sleep(0.5)
-                    continue
-            batch = run_full_load_preflight(
-                sample,
-                forecasting=forecasting,
-                pricing=inputs.pricing,
-                fees=inputs.fees,
-                clock=clock,
-                config=config,
-                shortlist=shortlist,
-                models_root=Path.cwd(),
-                load_models=True,
-                attestation_path=attestation_path_from_env() or None,
-                inputs_path=inputs.source_path,
-                git_head=current_git_head(),
-                kronos=kronos,
-                chronos=chronos,
-                models_already_warm=True,
-                risk_diagnostic=risk,
-            )
-            batches.append(batch)
-            sample = None
-            if not batch.success:
+        if warmup.ready and candidate is not None and len(candidate.request.candles) >= forecasting.context_bars:
+            observed = {candidate.contract.instrument_id, *(c.contract.instrument_id for c in candidate.cycle_candidates)}
+            if observed == set(shortlist):
+                sample = candidate
                 break
-        # Sequential batches: no queue, so backlog is structurally zero here.
-        sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
-        full = batches[-1] if batches else None
-        if full is None or not sustained.success:
-            if full is not None:
-                write_full_preflight_json(failed_path, full)
-            if report_path.is_file():
-                report_path.unlink()
-            if detail_path.is_file():
-                detail_path.unlink()
-            _fail(
-                "strict full-load preflight did not complete 5/5 valid batches",
-                detail={
-                    "sustained": sustained.metrics(),
-                    "warmup": None if warmup is None else warmup.dump(),
-                    "field_presence": getattr(source, "field_presence_report", lambda: {})(),
-                    "last_batch": None
-                    if full is None
-                    else {
-                        "load_ok": full.load_ok,
-                        "health_ok": full.health_ok,
-                        "pipeline_ok": full.pipeline_ok,
-                        "completed_contracts": full.completed_contracts,
-                        "abstention_class": full.abstention_class,
-                        "decision_kind": full.decision_kind,
-                        "reasons": list(full.reasons),
-                        "measurements": full.measurements,
-                    },
-                },
-            )
-        assert full is not None
-        from optionsbeta.market_data.sessions import market_date
-
-        executed_ns = _now_ns()
-        report = write_preflight_report(
-            report_path,
-            {
-                "git_head": current_git_head(),
-                "scope": DATED_SCOPE_ID,
-                "session_id": auth.session_id,
-                "load_ok": True,
-                "health_ok": True,
-                "executed_utc": datetime.fromtimestamp(executed_ns / 1_000_000_000, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "shortlist_digest": full.digests["shortlist_digest"],
-                "inputs_digest": full.digests["inputs_digest"],
-                "attestation_digest": full.digests["attestation_digest"],
-                "tree_clean": git_tree_clean(),
-                "config_digest": full.digests["config_digest"],
-                "pipeline_ok": full.pipeline_ok,
-                "completed_contracts": full.completed_contracts,
-                "abstention_class": full.abstention_class,
-                "decision_kind": full.decision_kind,
-                "session_date": market_date(executed_ns).isoformat(),
-                "expiry": EXPIRY.isoformat(),
-                "frame_digest": full.digests["frame_digest"],
-                "decision_digest": full.digests["decision_digest"],
-                "sustained_valid_batches": sustained.complete_valid_batches,
-                "risk_exercised": risk.exercised,
+        time.sleep(PREFLIGHT_POLL_S)
+    if sample is None:
+        _fail(
+            "preflight warmup did not reach READY covering the frozen five-contract shortlist before the authorized deadline",
+            detail={
+                "warmup": None if warmup is None else warmup.dump(),
+                "field_presence": getattr(source, "field_presence_report", lambda: {})(),
             },
         )
-        write_full_preflight_json(detail_path, full)
-        if failed_path.is_file():
-            failed_path.unlink()
-        print(
-            json.dumps(
-                {
-                    "status": "preflighted",
-                    "success": True,
-                    "shortlist_frozen": True,
-                    "shortlist_count": len(shortlist),
-                    "completed_contracts": full.completed_contracts,
-                    "load_ok": report.load_ok,
-                    "health_ok": report.health_ok,
+    clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
+    risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+    if not risk.passed:
+        _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
+    batches = []
+    while len(batches) < SUSTAINED_BATCHES_REQUIRED:
+        if sample is None:
+            if _now_ns() >= deadline_ns:
+                break
+            source.require_authorized_session()
+            candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+            if candidate is not None and {
+                candidate.contract.instrument_id,
+                *(c.contract.instrument_id for c in candidate.cycle_candidates),
+            } == set(shortlist):
+                sample = candidate
+            else:
+                time.sleep(PREFLIGHT_POLL_S)
+                continue
+        batch = run_full_load_preflight(
+            sample,
+            forecasting=forecasting,
+            pricing=inputs.pricing,
+            fees=inputs.fees,
+            clock=clock,
+            config=config,
+            shortlist=shortlist,
+            models_root=Path.cwd(),
+            load_models=True,
+            attestation_path=attestation_path_from_env() or None,
+            inputs_path=inputs.source_path,
+            git_head=current_git_head(),
+            kronos=kronos,
+            chronos=chronos,
+            models_already_warm=True,
+            risk_diagnostic=risk,
+        )
+        batches.append(batch)
+        sample = None
+        if not batch.success:
+            break
+    # Sequential batches: no queue, so backlog is structurally zero here.
+    sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
+    full = batches[-1] if batches else None
+    if full is None or not sustained.success:
+        if full is not None:
+            write_full_preflight_json(failed_path, full)
+        if report_path.is_file():
+            report_path.unlink()
+        if detail_path.is_file():
+            detail_path.unlink()
+        _fail(
+            "strict full-load preflight did not complete 5/5 valid batches",
+            detail={
+                "sustained": sustained.metrics(),
+                "warmup": None if warmup is None else warmup.dump(),
+                "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+                "last_batch": None
+                if full is None
+                else {
+                    "load_ok": full.load_ok,
+                    "health_ok": full.health_ok,
                     "pipeline_ok": full.pipeline_ok,
-                    "routing_disabled": True,
-                    "context_bars": full.context_bars,
-                    "decision_kind": full.decision_kind,
+                    "completed_contracts": full.completed_contracts,
                     "abstention_class": full.abstention_class,
+                    "decision_kind": full.decision_kind,
+                    "reasons": list(full.reasons),
                     "measurements": full.measurements,
-                    "sustained": sustained.metrics(),
-                    "warmup": None if warmup is None else warmup.dump(),
-                    "field_presence": getattr(source, "field_presence_report", lambda: {})(),
-                    "risk_diagnostic": risk.dump(),
-                    "report_path": report.path,
-                    "full_report_path": str(detail_path),
-                    "authorization_basis": full.authorization_basis,
-                    "policy_amendment": full.policy_amendment,
-                    "next_scope_procedure": next_dated_monthly_procedure(),
-                    "live_routing": False,
                 },
-                sort_keys=True,
-            )
+            },
+        )
+    assert full is not None
+    executed_ns = _now_ns()
+    report = write_preflight_report(
+        report_path,
+        {
+            "git_head": current_git_head(),
+            "scope": DATED_SCOPE_ID,
+            "session_id": auth.session_id,
+            "load_ok": True,
+            "health_ok": True,
+            "executed_utc": datetime.fromtimestamp(executed_ns / 1_000_000_000, tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "shortlist_digest": full.digests["shortlist_digest"],
+            "inputs_digest": full.digests["inputs_digest"],
+            "attestation_digest": full.digests["attestation_digest"],
+            "tree_clean": git_tree_clean(),
+            "config_digest": full.digests["config_digest"],
+            "pipeline_ok": full.pipeline_ok,
+            "completed_contracts": full.completed_contracts,
+            "abstention_class": full.abstention_class,
+            "decision_kind": full.decision_kind,
+            "session_date": market_date(executed_ns).isoformat(),
+            "expiry": EXPIRY.isoformat(),
+            "frame_digest": full.digests["frame_digest"],
+            "decision_digest": full.digests["decision_digest"],
+            "sustained_valid_batches": sustained.complete_valid_batches,
+            "risk_exercised": risk.exercised,
+        },
+    )
+    write_full_preflight_json(detail_path, full)
+    if failed_path.is_file():
+        failed_path.unlink()
+    return {
+        "status": "preflighted",
+        "success": True,
+        "shortlist_frozen": True,
+        "shortlist_count": len(shortlist),
+        "completed_contracts": full.completed_contracts,
+        "load_ok": report.load_ok,
+        "health_ok": report.health_ok,
+        "pipeline_ok": full.pipeline_ok,
+        "routing_disabled": True,
+        "context_bars": full.context_bars,
+        "decision_kind": full.decision_kind,
+        "abstention_class": full.abstention_class,
+        "measurements": full.measurements,
+        "sustained": sustained.metrics(),
+        "warmup": None if warmup is None else warmup.dump(),
+        "field_presence": getattr(source, "field_presence_report", lambda: {})(),
+        "risk_diagnostic": risk.dump(),
+        "report_path": report.path,
+        "full_report_path": str(detail_path),
+        "authorization_basis": full.authorization_basis,
+        "policy_amendment": full.policy_amendment,
+        "next_scope_procedure": next_dated_monthly_procedure(),
+        "live_routing": False,
+    }
+
+
+def _warmup_progress() -> Callable[[object], None]:
+    """Print warmup aggregates on every state change and at most every 30 s otherwise."""
+    last: dict[str, object] = {"state": None, "mono": None}
+
+    def _hook(warmup) -> None:
+        now = time.monotonic()
+        state = warmup.state.value
+        if state == last["state"] and last["mono"] is not None and now - float(last["mono"]) < SESSION_STATUS_INTERVAL_S:
+            return
+        last.update(state=state, mono=now)
+        _emit("warming", **_warmup_aggregates(warmup))
+
+    return _hook
+
+
+def _warmup_aggregates(warmup) -> dict[str, object]:
+    counts = [count for _, count in warmup.option_points]
+    return {
+        "warmup_state": warmup.state.value,
+        "underlying_bars": warmup.underlying_bars,
+        "underlying_source": warmup.underlying_source,
+        "context_bars_required": warmup.context_bars_required,
+        "option_points_min": min(counts, default=0),
+        "option_points_max": max(counts, default=0),
+        "option_points_required": warmup.option_points_required,
+        "contracts": len(counts),
+        "minutes_to_close": warmup.minutes_to_close,
+        "earliest_ready_utc_ns": warmup.earliest_ready_utc_ns,
+        "reasons": list(warmup.reasons),
+    }
+
+
+def _paper_authorization(path: str):
+    try:
+        return require_session_authorization(path or None, mode="paper_session")
+    except AuthorizationRejected:
+        return None
+
+
+def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: float):
+    """Keep sampling (series stay contiguous) until a valid paper_session file appears.
+
+    Orders stay disabled: no owner or OMS exists in this phase. The bound
+    read-only authorization must remain valid while waiting; expiry fails closed.
+    """
+    _emit(
+        "preflighted_awaiting_paper",
+        orders_enabled=False,
+        paper_authorization_path_set=bool(paper_path),
+        poll_seconds=poll_s,
+    )
+    last_poll: float | None = None
+    last_status = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if last_poll is None or now - last_poll >= poll_s:
+            last_poll = now
+            paper = _paper_authorization(paper_path)
+            if paper is not None:
+                return paper
+        try:
+            source.require_authorized_session()
+        except SourceRejected:
+            # The same path may have just been rewritten to paper_session.
+            paper = _paper_authorization(paper_path)
+            if paper is not None:
+                return paper
+            raise
+        source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        if now - last_status >= SESSION_STATUS_INTERVAL_S:
+            last_status = now
+            warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
+            _emit("preflighted_awaiting_paper", orders_enabled=False, **_warmup_aggregates(warmup))
+        time.sleep(PREFLIGHT_POLL_S)
+
+
+def _start_paper_owner(source, *, paper_path: str, config, inputs, shortlist, forecasting, kronos, chronos):
+    """Readiness GO, then rebind the live source to paper_session and start the owner on it."""
+    from optionsbeta.activation.retention import retention_mode_from_env
+    from optionsbeta.dashboard.__main__ import REAL_RUNTIME_ROOT
+    from optionsbeta.execution.real_owner import RealRuntimeOwner
+    from optionsbeta.execution.real_source import REAL_SOURCE
+
+    os.environ["OPTIONSBETA_SESSION_AUTHORIZATION_PATH"] = paper_path
+    packet = build_readiness_packet()
+    write_readiness_packet(packet, Path(".local/readiness.json"))
+    if not packet.go:
+        _refuse(
+            "; ".join(packet.blockers) or "first paper session remains NO-GO",
+            extra={"blockers": list(packet.blockers), "phase": "paper_handoff"},
+        )
+    require_session_authorization(paper_path or None, mode="paper_session")
+    require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
+    parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+    paper = source.rebind_authorization(mode="paper_session", authorization_path=paper_path)
+    os.environ["OPTIONSBETA_REAL_RUNTIME"] = "1"
+    os.environ["OPTIONSBETA_PAPER_SESSION"] = "1"
+    os.environ["OPTIONSBETA_FORECAST_WEIGHTS"] = "1"
+    real_path = REAL_RUNTIME_ROOT / "session.sqlite"
+    real_path.parent.mkdir(parents=True, exist_ok=True)
+    owner = RealRuntimeOwner(
+        real_path,
+        fees=inputs.fees,
+        config=config,
+        paper_submission_enabled=True,
+        shadow=False,
+        clock=SystemClock(),
+        clock_domain_id="real-operator",
+        load_models=True,
+        pricing=inputs.pricing,
+        forecasting=forecasting,
+        provenance_mode=REAL_SOURCE,
+        retention_mode=retention_mode_from_env(),
+        source=source,
+        kronos=kronos,
+        chronos=chronos,
+    )
+    try:
+        owner.start()
+    except Exception:
+        owner.close()
+        raise
+    _emit(
+        "paper_session_started",
+        session_authorization_bound=paper.session_id is not None,
+        paper_routing="simulated_paper",
+        broker_order_submission=False,
+        trading_start_latched=False,
+        note="simulated paper routing only; entries require an explicit dashboard trading_start",
+    )
+    return owner
+
+
+def cmd_session(args: argparse.Namespace) -> None:
+    """One process: preflight warmup -> 5/5 full-load preflight -> await paper auth -> paper owner."""
+    if not args.authorize_read_only:
+        _refuse("session requires --authorize-read-only and a read_only_preflight session authorization file")
+    config = load_config("config/system.yaml")
+    if config.dashboard.bind_host not in LOOPBACK_HOSTS:
+        _refuse("dashboard bind host must be loopback")
+    if config.execution.live_trading_enabled or config.execution.order_submission_enabled:
+        _refuse("live or broker order submission is disabled")
+    preflight_path = authorization_path_from_env()
+    paper_path = (
+        args.paper_authorization
+        or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
+        or preflight_path
+    )
+    auth, inputs, shortlist = _preflight_gates()
+    _emit("STARTING", phase="models", shortlist_count=len(shortlist))
+    forecasting = config.forecasting.model_copy(update={"enabled": True})
+    kronos, chronos = _warm_models_or_fail(forecasting)
+    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256, shortlist=shortlist)
+    owner = None
+    preflighted = False
+    try:
+        source.connect(mode="read_only_preflight")
+        _emit("connected", phase="warmup", authenticated=source.authenticated, models_warm=True)
+        payload = _preflight_on_source(
+            source,
+            auth=auth,
+            inputs=inputs,
+            shortlist=shortlist,
+            config=config,
+            forecasting=forecasting,
+            kronos=kronos,
+            chronos=chronos,
+            on_warmup=_warmup_progress(),
+        )
+        preflighted = True
+        print(json.dumps(payload, sort_keys=True), flush=True)
+        _await_paper_authorization(source, paper_path=paper_path, forecasting=forecasting, poll_s=args.poll_seconds)
+        owner = _start_paper_owner(
+            source,
+            paper_path=paper_path,
+            config=config,
+            inputs=inputs,
+            shortlist=shortlist,
+            forecasting=forecasting,
+            kronos=kronos,
+            chronos=chronos,
         )
     except SystemExit:
         raise
     except Exception as exc:
-        _fail(str(exc))
+        if not preflighted:
+            _preflight_fail(str(exc))
+        _refuse(str(exc), extra={"phase": "awaiting_paper" if owner is None else "paper_session"})
     finally:
-        source.disconnect()
+        if owner is None:
+            source.disconnect()
+    from optionsbeta.dashboard.__main__ import serve_owner
+
+    serve_owner(owner, config=config)
 
 
 def cmd_paper(args: argparse.Namespace) -> None:
@@ -605,6 +849,14 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--authorize-read-only", action="store_true")
     preflight = sub.add_parser("preflight")
     preflight.add_argument("--authorize-read-only", action="store_true")
+    session = sub.add_parser("session")
+    session.add_argument("--authorize-read-only", action="store_true")
+    session.add_argument(
+        "--paper-authorization",
+        default=None,
+        help="paper_session authorization path to poll (default: OPTIONSBETA_PAPER_AUTHORIZATION_PATH or the session path)",
+    )
+    session.add_argument("--poll-seconds", type=float, default=5.0)
     paper = sub.add_parser("paper")
     paper.add_argument("--gated", action="store_true")
     sub.add_parser("stop")
@@ -625,6 +877,7 @@ def main(argv: list[str] | None = None) -> None:
         "warmup": cmd_warmup,
         "discover": cmd_discover,
         "preflight": cmd_preflight,
+        "session": cmd_session,
         "paper": cmd_paper,
         "stop": cmd_stop,
         "emergency": cmd_emergency,

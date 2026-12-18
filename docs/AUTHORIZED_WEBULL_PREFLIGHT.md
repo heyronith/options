@@ -25,7 +25,7 @@ Optional env overrides: `OPTIONSBETA_OWNER_ATTESTATION_PATH`, `OPTIONSBETA_VERIF
 4. Verified inputs (see above).
 5. Owner attestation (see above).
 6. Clean git tree for digest-bound preflight/readiness.
-7. Financial limits unchanged: simulated $100, 5%/5%, one pending/open, settled cash, long single-leg only, no overnight, live orders disabled.
+7. Paper financial limits: simulated $100, **50%/50%** trade and daily loss (max **$50** all-in), one pending/open, settled cash, long single-leg only, no overnight, live orders disabled.
 
 ## Step 0 — Bounded discovery only (optional; not GO)
 
@@ -77,13 +77,15 @@ Strict success criteria:
 - Success report written only on success; failures write `.failed.json` and remove success artifacts
 - Measured compute/score/wall latency recorded in `.full.json`, plus sustained p50/p95/p99/max wall latency, sample size, backlog, and abstention/decision/reason-category counts (no raw market values)
 
-### Same-session warmup window
+### Warmup window (session-aware underlying + live options)
 
-The preflight samples only through the thread-safe source path and reports a warmup state (`COLD`, `INGESTING`, `CONTEXT_PARTIAL`, `READY`, `SESSION_INSUFFICIENT`) with the actual underlying M1 count against 256 and the contiguous per-contract option M1 points against 32. It waits until `READY` or the authorization's `expires_utc`; it never forces GO and never fills context from a prior session.
+The preflight/session path samples only through the thread-safe source path and reports warmup states (`STARTING`, `WARMING_UP`, `READY`, `SESSION_INSUFFICIENT`; legacy aliases retained). Underlying context may use **validated session-aware historical RTH M1 bars** (overnight gaps only at verified close→next open). Option IV/mid series remain **same-session live only** — Webull option history is trade OHLCV without IV or bid/ask mid; never substitute trade closes for observed mids.
 
-- 256 same-session M1 underlying bars counted from the 09:30 ET open means `READY` is **not possible before about 13:46 ET** on that day. Option points accrue only from the live ingest itself, so `READY` also requires at least 32 contiguous minutes of ingest per frozen contract: the earliest time is the later of 13:46 ET and ingest start + 32 minutes.
-- If the remaining regular session cannot reach these counts, the preflight stops with `SESSION_INSUFFICIENT` NO-GO and reports the actual counts.
-- The current scope expires **2026-12-18** (regular close 16:00 ET). The next attempt must be planned for that day, with an authorization window that starts ingest by about 13:14 ET (32 minutes before 13:46 ET) and expires before regular close, otherwise the dated scope ends and a **G5 review of the next monthly** is required. The scope is never rolled silently.
+- **Underlying:** bootstrap ≥256 complete RTH bars via Webull stock bars **before the open** when the provider returns sufficient prior-session history; refresh continuously with live bars.
+- **Options:** ≥32 contiguous live M1 points per frozen contract after 09:30 ET ⇒ earliest option READY ≈ **10:02 ET**.
+- Prefer `python -m optionsbeta.operator session --authorize-read-only` so preflight does not discard RAM context before paper rebind.
+- If the remaining regular session cannot reach option counts, stop with `SESSION_INSUFFICIENT` NO-GO and report actual counts.
+- Scope expires **2026-12-18** 16:00 ET; otherwise G5 for the next monthly. No silent roll.
 
 ## Step 2 — First paper session (only if readiness is GO)
 

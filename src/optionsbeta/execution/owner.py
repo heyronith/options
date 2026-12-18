@@ -146,7 +146,15 @@ class FixtureRuntimeOwner:
         storage_budgets: StorageBudgets | None = None,
         fixture_mode: bool = True,
         hold_publication: bool = False,
+        kronos: object | None = None,
+        chronos: object | None = None,
     ) -> None:
+        if (kronos is None) != (chronos is None):
+            raise ValueError("injected forecast engines require both Kronos and Chronos")
+        self._injected_kronos = kronos
+        self._injected_chronos = chronos
+        if kronos is not None and load_models is None:
+            load_models = True
         self.sqlite_path = Path(sqlite_path)
         self.fees = fees
         self.config = config if config is not None else load_config("config/system.yaml")
@@ -781,6 +789,7 @@ class FixtureRuntimeOwner:
             "free_space_reserve_bytes": self.storage_budgets.free_space_reserve_bytes,
             "clock_ticks": self._clock_ticks,
             "inference_inflight": self._inference_inflight,
+            "book_update_gaps": self.book_update_gaps,
         }
 
     def _run(self) -> None:
@@ -832,7 +841,9 @@ class FixtureRuntimeOwner:
         forecasting = self._forecasting_config()
         pricing = self._pricing_config()
         kronos = chronos = None
-        if self._load_models:
+        if self._injected_kronos is not None:
+            kronos, chronos = self._injected_kronos, self._injected_chronos
+        elif self._load_models:
             kronos, chronos = load_fixture_models(forecasting, models_root=self._models_root)
         fence, registry, worker, pricing_worker, published = make_workers(
             forecasting=forecasting,

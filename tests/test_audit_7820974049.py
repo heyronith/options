@@ -127,9 +127,9 @@ def test_sample_view_timeout_and_monitor_error_fail_closed(monkeypatch: pytest.M
 
 
 def test_preflight_waiter_uses_source_sample_not_raw_runtime() -> None:
-    from optionsbeta.operator.__main__ import cmd_preflight
+    from optionsbeta.operator.__main__ import _preflight_on_source, cmd_preflight
 
-    text = inspect.getsource(cmd_preflight)
+    text = inspect.getsource(cmd_preflight) + inspect.getsource(_preflight_on_source)
     assert "runtime.measure(" not in text
     assert "runtime.candles(" not in text
     assert "source.sample(" in text

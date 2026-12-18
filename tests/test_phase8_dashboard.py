@@ -65,7 +65,7 @@ def test_snapshot_is_backend_authoritative_and_fail_closed_on_missing_health(tmp
     greeks = next(item for item in body["health_matrix"] if item["field_id"] == "option.observed_greeks")
     assert greeks["required"] is False
     remaining = body["ledger"]["remaining_trade_budget"]
-    assert remaining == "5.00"
+    assert remaining == "50.00"
     owner.close()
 
 
@@ -130,7 +130,7 @@ def test_session_command_cannot_raise_caps_or_bankroll(tmp_path: Path) -> None:
                     "command_id": "cfg-1",
                     "kind": "session_config",
                     "expected_config_version": 1,
-                    "config": {"max_daily_loss": "5.01"},
+                    "config": {"max_daily_loss": "50.01"},
                 },
             )
             assert raised.status_code == 200
@@ -300,7 +300,7 @@ def test_halt_is_not_paper_ready_and_budget_is_affordable(tmp_path: Path) -> Non
     assert snapshot["paper_readiness"] == "NOT_READY"
     assert snapshot["engine_readiness"] == "HALTED"
     remaining = snapshot["ledger"]["remaining_trade_budget"]
-    assert remaining == "5.00"
+    assert remaining == "50.00"
     owner.close()
     _ = client
 

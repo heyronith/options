@@ -1,4 +1,9 @@
-"""Supervised, read-only ingestion. Decisions use immutable current views on the owner loop."""
+"""Supervised, read-only ingestion. Decisions use immutable current views on the owner loop.
+
+Underlying M1 context may be seeded from Webull historical RTH bars before the
+open. Webull OpenAPI option history is trade OHLCV only (no historical IV,
+bid/ask or mid); option series keep the 32-minute same-session live warmup.
+"""
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
@@ -12,14 +17,14 @@ from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
 from optionsbeta.config import UniverseConfig
 from optionsbeta.core.schemas import OptionContract
 
-from .candles import BarCoverage, CandleIngestor
+from .candles import HISTORICAL_BOOTSTRAP, BarCoverage, CandleIngestor
 from .discovery import Discovery, Universe
 from .equity_stream import EquityStream, EquityTransport
 from .mqtt import MQTT, StreamingClient
 from .polling import DEFAULT_POLICY, Admission, Policy, Poller
 from .rate_limit import SECOND, Budgets, Endpoint
 from .sdk import Failure, ProviderError, WebullHTTP, stock_symbols
-from .sessions import MINUTE, in_session
+from .sessions import MINUTE, in_session, last_rth_minute_end
 from .state import CandleObservation, MarketState, Observation, Update, standard
 from .stream_lifecycle import StreamStatus
 from .temporal import ClockSample, paired_elapsed_ok
@@ -157,6 +162,8 @@ class MarketRuntime:
         self.state.replace(config.tickers, ())
         self.ingestor = CandleIngestor(queries, budgets, self.state)
         self.bar_coverage: dict[str, BarCoverage] = {}
+        self._bar_lock = asyncio.Lock()
+        self._bootstrap: dict[str, int] = {}
         self._bars = asyncio.Event()
         self.poller = Poller(broker, budgets, self.state, policy)
         self.poller.on_clock_fault = self._clock_fault
@@ -755,33 +762,85 @@ class MarketRuntime:
                 await self._wait(self._poll, None if delay is None else delay / SECOND)
 
     def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
-        """Only a contiguous, complete tail through the last closed RTH minute."""
+        """Session-aware contiguous complete tail through the latest closed RTH minute.
+
+        In session this requires a ready stream. Out of session only a verified
+        historical bootstrap is served, so the underlying can warm before the open.
+        """
         now = self.clock.utc_now_ns()
         coverage = self.bar_coverage.get(symbol)
-        if (
-            self._halt.is_set()
-            or not self.stream.ready
-            or not in_session(now)
-            or not coverage
-            or coverage.failure
-        ):
+        if self._halt.is_set() or not coverage or coverage.failure:
+            return ()
+        if in_session(now):
+            if not self.stream.ready:
+                return ()
+        elif coverage.source != HISTORICAL_BOOTSTRAP:
             return ()
         bars = self.state.bar_history(symbol, now)
-        return bars if bars and bars[-1].candle.end_ns == now - now % MINUTE else ()
+        return bars if bars and bars[-1].candle.end_ns == last_rth_minute_end(now) else ()
+
+    async def _resolve_identity(self, symbol: str) -> str:
+        known = self._identities.get(symbol)
+        if known:
+            return known
+        rows = await self.budgets.call(
+            Endpoint.STOCKS, partial(self.queries.stocks, (symbol,), self.categories[symbol])
+        )
+        try:
+            return snapshot_ids((symbol,), rows)[symbol]
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError(Failure.MALFORMED) from None
+
+    async def bootstrap_underlying_context(self, symbol: str, *, context_bars: int = 256) -> BarCoverage:
+        """Seed trailing RTH M1 context from Webull history. Await on the runtime loop only.
+
+        Underlying only: option history is trade OHLCV (no IV, bid/ask or mid),
+        so option series keep the same-session live warmup. Idempotent while a
+        healthy coverage already holds ``context_bars``.
+        """
+        if symbol not in self.categories:
+            raise ValueError("unknown bootstrap symbol")
+        if not 1 <= context_bars <= self.state.candle_capacity:
+            raise ValueError("context_bars must fit the candle capacity")
+        self._bootstrap[symbol] = context_bars
+        async with self._bar_lock:
+            current = self.bar_coverage.get(symbol)
+            if current and not current.failure and current.context >= context_bars:
+                return current
+            try:
+                pid = await self._resolve_identity(symbol)
+            except ProviderError as exc:
+                report = BarCoverage(context_bars, 0, context_bars, exc.kind, HISTORICAL_BOOTSTRAP)
+            else:
+                report = await self.ingestor.bootstrap_context(
+                    symbol, self.categories[symbol], pid, context_bars=context_bars
+                )
+            self.bar_coverage[symbol] = report
+            self.changed.set()
+            return report
 
     async def _bar_loop(self) -> None:
         while True:
             self._bars.clear()
-            if self.stream.ready and not self._recovered and in_session(self.clock.utc_now_ns()):
+            now = self.clock.utc_now_ns()
+            live = in_session(now)
+            if self.stream.ready and not self._recovered and live:
                 generation = self.stream.generation
                 for symbol, category in self.categories.items():
-                    report = await self.ingestor.refresh(symbol, category, self._identities[symbol])
+                    async with self._bar_lock:
+                        report = await self.ingestor.refresh(symbol, category, self._identities[symbol])
                     if not self.stream.ready or self.stream.generation != generation:
                         break
                     self.bar_coverage[symbol] = report
                     self.changed.set()
+            elif not live:
+                # Invalidation clears bootstrap context; reseed at most once per minute out of session.
+                for symbol, bars in tuple(self._bootstrap.items()):
+                    current = self.bar_coverage.get(symbol)
+                    if current is None or current.failure:
+                        await self.bootstrap_underlying_context(symbol, context_bars=bars)
             next_minute = (MINUTE - self.clock.utc_now_ns() % MINUTE) / SECOND + 1
-            retry = any(r.failure for r in self.bar_coverage.values())
+            retry = live and any(r.failure for r in self.bar_coverage.values())
             await self._wait(self._bars, min(10, next_minute) if retry else next_minute)
 
     def refresh(self) -> None:

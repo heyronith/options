@@ -4,11 +4,14 @@ import {
   commandFailed,
   displayHealthValue,
   displayMetric,
+  displayNs,
   displayReadiness,
   isSnapshotStale,
+  minOptionPoints,
   needsResync,
   type DashboardSnapshot,
   type HealthField,
+  type LatencyStage,
 } from "./snapshot";
 
 const TOKEN_KEY = "optionsbeta.dashboard.token";
@@ -22,8 +25,8 @@ export function App() {
   const [receivedAtMs, setReceivedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [allocated, setAllocated] = useState("100.00");
-  const [tradeRisk, setTradeRisk] = useState("5.00");
-  const [dailyLoss, setDailyLoss] = useState("5.00");
+  const [tradeRisk, setTradeRisk] = useState("50.00");
+  const [dailyLoss, setDailyLoss] = useState("50.00");
   const [profitTarget, setProfitTarget] = useState("");
   const latestRef = useRef<DashboardSnapshot | null>(snapshot);
   latestRef.current = snapshot;
@@ -200,6 +203,17 @@ export function App() {
         </span>
         <span>paper {snapshot?.paper_readiness ?? snapshot?.paper_routing ?? "unknown"}</span>
         <span>connection {live ? "connected" : "disconnected"}</span>
+        <span>
+          webull{" "}
+          {snapshot?.source_health == null
+            ? "unavailable"
+            : snapshot.source_health.connected
+              ? `connected ${snapshot.source_health.connect_mode ?? ""}`.trim()
+              : "disconnected"}
+        </span>
+        <span>warmup {snapshot?.warmup?.state ?? "unavailable"}</span>
+        <span>cash {snapshot?.ledger.cash ?? "unavailable"}</span>
+        <span>reserved {snapshot?.ledger.reserved ?? "unavailable"}</span>
         <span>snapshot {snapshot?.snapshot_utc_ns ?? "unavailable"}</span>
         <span>version {snapshot?.snapshot_version ?? "unavailable"}</span>
         <span>live routing {snapshot?.live_routing ? "enabled" : "disabled"}</span>
@@ -302,6 +316,36 @@ export function App() {
           <pre>{JSON.stringify(snapshot?.orders ?? {}, null, 2)}</pre>
         </article>
         <article className="panel">
+          <h2>Source, warmup, and last decision</h2>
+          <p>
+            source {snapshot?.source_health == null ? "unavailable" : snapshot.source_health.connected ? "connected" : "disconnected"}
+            {" · "}mode {snapshot?.source_health?.connect_mode ?? "unavailable"}
+            {" · "}session bound {String(snapshot?.source_health?.session_authorization_bound ?? false)}
+          </p>
+          <p>source fault {snapshot?.source_health?.runtime_error ?? snapshot?.source_health?.pending_source_fault ?? "none"}</p>
+          <p>
+            warmup {snapshot?.warmup?.state ?? "unavailable"}
+            {snapshot?.warmup
+              ? ` · underlying ${snapshot.warmup.underlying_bars}/${snapshot.warmup.context_bars_required} (${snapshot.warmup.underlying_source})` +
+                ` · min option points ${minOptionPoints(snapshot.warmup)}/${snapshot.warmup.option_points_required}` +
+                ` · minutes to close ${snapshot.warmup.minutes_to_close}`
+              : ""}
+          </p>
+          <p>warmup reasons {snapshot?.warmup?.reasons.join(" · ") || "none"}</p>
+          <p>
+            last decision {snapshot?.last_decision?.kind ?? "unavailable"}
+            {snapshot?.last_decision?.instrument_id ? ` ${snapshot.last_decision.instrument_id}` : ""}
+          </p>
+          <p>decision reasons {snapshot?.last_decision?.reasons.join(" · ") || "none"}</p>
+          <p>
+            pump deduped {displayHealthValue(snapshot?.resources?.arrivals_deduped)} · coalesced{" "}
+            {displayHealthValue(snapshot?.resources?.frames_coalesced)} · book gaps{" "}
+            {displayHealthValue(snapshot?.resources?.book_update_gaps)} · inference inflight{" "}
+            {displayHealthValue(snapshot?.resources?.inference_inflight)}
+          </p>
+          <LatencyTable stages={snapshot?.latency.stages ?? {}} />
+        </article>
+        <article className="panel">
           <h2>Webull and system health</h2>
           <HealthTable fields={snapshot?.health_matrix ?? []} />
         </article>
@@ -316,6 +360,35 @@ export function App() {
         </article>
       </section>
     </main>
+  );
+}
+
+function LatencyTable({ stages }: { stages: Record<string, LatencyStage> }) {
+  const entries = Object.entries(stages);
+  if (!entries.length) {
+    return <p>latency unavailable</p>;
+  }
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th>stage</th>
+          <th>count</th>
+          <th>p50</th>
+          <th>p95</th>
+        </tr>
+      </thead>
+      <tbody>
+        {entries.map(([stage, item]) => (
+          <tr key={stage}>
+            <td>{stage}</td>
+            <td>{item.count}</td>
+            <td>{displayNs(item.p50_ns)}</td>
+            <td>{displayNs(item.p95_ns)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 

@@ -480,6 +480,10 @@ class MarketState:
                 return None
         return a, b
 
+    @property
+    def candle_capacity(self) -> int:
+        return self._candle_capacity
+
     def clear_candles(self, key: str) -> None:
         self._candles.pop(key, None)
 

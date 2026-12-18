@@ -3,6 +3,10 @@
 Offline tests inject a fake transport at the WebullReadOnlyAdapter interface.
 Authenticated login is implemented and remains blocked until independent review,
 verified processing permission, and explicit per-session authorization.
+
+Underlying M1 context may be bootstrapped from Webull historical RTH bars at
+connect. Webull OpenAPI option history is trade OHLCV only (no historical IV,
+bid/ask or mid), so IV/premium series keep the 32-minute same-session live warmup.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from typing import Protocol
 
 from optionsbeta.activation.authorization import (
     AuthorizationRejected,
+    SessionAuthorization,
     authorization_path_from_env,
     require_session_authorization,
 )
@@ -35,7 +40,12 @@ from optionsbeta.core.schemas import (
     SettlementType,
     UnderlyingQuote,
 )
-from optionsbeta.activation.warmup import WarmupDiagnostics, same_session_bar_count, warmup_diagnostics
+from optionsbeta.activation.warmup import (
+    WarmupDiagnostics,
+    same_session_bar_count,
+    session_aware_bar_count,
+    warmup_diagnostics,
+)
 from optionsbeta.execution.fixture_pipeline import FRESH_NS, recompute_books
 from optionsbeta.execution.real_pipeline import (
     REAL_UNDERLYING,
@@ -50,7 +60,9 @@ from optionsbeta.intelligence.forecast_types import (
     SeriesProvenance,
     trusted_real_observation_series,
 )
+from optionsbeta.market_data.candles import HISTORICAL_BOOTSTRAP, LIVE, BarCoverage
 from optionsbeta.market_data.runtime import MarketRuntime, SampleView, capture_sample_view
+from optionsbeta.market_data.sdk import ProviderError
 from optionsbeta.market_data.sessions import MINUTE, instant
 from optionsbeta.market_data.field_presence import FieldPresenceAggregate
 from optionsbeta.market_data.state import IV_PRESENT, classify_iv
@@ -651,6 +663,14 @@ class AdapterTransportSource:
 
 REAL_CLOCK_DOMAIN = "real-operator"
 REAL_RUN_ID = "webull-aapl"
+REBIND_MODES = frozenset({"read_only_preflight", "paper_session"})
+REBIND_TRANSITIONS = frozenset(
+    {
+        ("read_only_preflight", "read_only_preflight"),
+        ("read_only_preflight", "paper_session"),
+        ("paper_session", "paper_session"),
+    }
+)
 
 
 class WebullReadOnlySource:
@@ -694,6 +714,7 @@ class WebullReadOnlySource:
         self._authorized_mode: str | None = None
         self._authorized_session_id: str | None = None
         self.last_view: SampleView | None = None
+        self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
@@ -802,6 +823,29 @@ class WebullReadOnlySource:
             except SourceRejected:
                 self.disconnect()
                 raise
+        self._bootstrap_underlying(runtime)
+
+    def _bootstrap_underlying(self, runtime: MarketRuntime, *, timeout_s: float = 60.0) -> None:
+        """Seed underlying RTH M1 context on the runtime loop before sampling. Non-fatal.
+
+        A failed bootstrap leaves warmup to the live refresh; the coverage is
+        kept as counts only in ``bootstrap_coverage``.
+        """
+        import concurrent.futures
+
+        loop, thread = self._loop, self._thread
+        if loop is None or thread is None or not thread.is_alive():
+            raise SourceRejected(self._runtime_error or "Webull runtime is unavailable for context bootstrap")
+        future = asyncio.run_coroutine_threadsafe(
+            runtime.bootstrap_underlying_context(REAL_UNDERLYING, context_bars=self.context_bars), loop
+        )
+        try:
+            self.bootstrap_coverage = future.result(timeout=timeout_s)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            self.bootstrap_coverage = None
+        except (ProviderError, ValueError, OverflowError) as exc:
+            raise SourceRejected(str(exc) or "underlying context bootstrap failed") from exc
 
     def _bind_frozen_shortlist(
         self,
@@ -1116,13 +1160,19 @@ class WebullReadOnlySource:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
     def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
-        """Counts from the last atomic view and causal raw series. Same session only."""
+        """Counts from the last atomic view and causal raw series.
+
+        Underlying bars are session-aware (historical bootstrap may span the
+        overnight gap). Option points stay same-session live only.
+        """
         view = self.last_view
         candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
         cutoff = now_ns if view is None else view.coverage.cutoff_ns
         bars = tuple(item for item in candles if item.end_ns <= cutoff and item.end_ns - item.start_ns == MINUTE)
-        underlying = same_session_bar_count([item.end_ns for item in bars], now_ns=cutoff)
-        session_bars = bars[-underlying:] if underlying else ()
+        ends = [item.end_ns for item in bars]
+        underlying = session_aware_bar_count(ends, now_ns=cutoff)
+        live = same_session_bar_count(ends, now_ns=cutoff)
+        session_bars = bars[-live:] if live else ()
         points: dict[str, int] = {}
         for contract_id in self.shortlist:
             counts = []
@@ -1137,6 +1187,7 @@ class WebullReadOnlySource:
             shortlist=self.shortlist,
             context_bars=self.context_bars,
             min_option_points=min_option_points,
+            underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,
         )
 
     def field_presence_report(self) -> dict[str, object]:
@@ -1174,6 +1225,57 @@ class WebullReadOnlySource:
             raise SourceRejected(str(exc)) from exc
         if auth.session_id != self._authorized_session_id:
             raise SourceRejected("session authorization identity no longer matches the connected source")
+
+    def rebind_authorization(self, *, mode: str, authorization_path: str | None = None) -> SessionAuthorization:
+        """Bind a new session authorization to the live connection without reconnecting.
+
+        The runtime thread, bootstrap context, and causal IV/premium series stay
+        intact. Only ``read_only_preflight -> paper_session`` or a same-mode,
+        same-session refresh are admitted; anything else fails closed.
+        """
+        if not self.connected():
+            raise SourceRejected("rebind requires a connected source")
+        current = self._authorized_mode or self.connect_mode
+        if mode not in REBIND_MODES or current not in REBIND_MODES:
+            raise SourceRejected("session rebind admits read_only_preflight and paper_session only")
+        if (current, mode) not in REBIND_TRANSITIONS:
+            raise SourceRejected("session rebind cannot downgrade from paper_session")
+        path = authorization_path if authorization_path is not None else self.authorization_path
+        try:
+            auth = require_session_authorization(path or None, mode=mode)
+        except AuthorizationRejected as exc:
+            raise SourceRejected(str(exc)) from exc
+        if mode == current and self._authorized_session_id is not None and auth.session_id != self._authorized_session_id:
+            raise SourceRejected("same-mode rebind must keep the bound session identity")
+        if self.authenticated and not self.gated:
+            from optionsbeta.activation.scope import ScopeRejected, require_dated_scope
+            from optionsbeta.core.clock import SystemClock
+
+            try:
+                require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=self.shortlist)
+                parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+            except (ScopeRejected, ReviewRejected) as exc:
+                raise SourceRejected(str(exc)) from exc
+            permissions = evaluate_permissions()
+            if not genuine_execution_permitted(permissions):
+                raise SourceRejected(permissions.limitation)
+        self.authorization_path = str(path)
+        self._authorized_mode = mode
+        self._authorized_session_id = auth.session_id
+        self.connect_mode = mode
+        return auth
+
+    def health_status(self) -> dict[str, object]:
+        """Connection aggregates only. No credentials, tokens, or session identifiers."""
+        return {
+            "connected": self.connected(),
+            "connect_mode": self.connect_mode,
+            "authorized_mode": self._authorized_mode,
+            "authenticated": self.authenticated,
+            "session_authorization_bound": self._authorized_session_id is not None,
+            "source_kind": self.source_kind,
+            "runtime_error": self._runtime_error,
+        }
 
     def disconnect(self) -> None:
         if self._adapter_source is not None:

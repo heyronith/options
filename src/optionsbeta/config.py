@@ -14,6 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from decimal import Decimal
 
 from optionsbeta.core.schemas import NonNegativeDecimal
+from optionsbeta.risk.session_config import HARD_RISK_PCT, STARTING_EQUITY
+
+_HARD_SESSION_CAP = (STARTING_EQUITY * HARD_RISK_PCT) / Decimal("100")
 
 
 class ConfigurationError(ValueError):
@@ -259,16 +262,16 @@ class PricingConfig(StrictConfig):
 
 
 class RiskConfig(StrictConfig):
-    max_trade_risk_pct: NonNegativeDecimal = "5.00"
-    max_daily_loss_pct: NonNegativeDecimal = "5.00"
+    max_trade_risk_pct: NonNegativeDecimal = "50.00"
+    max_daily_loss_pct: NonNegativeDecimal = "50.00"
     max_open_positions: int = Field(default=1, ge=1, le=1)
     require_settled_cash: bool = True
     allow_leverage: bool = False
 
     @model_validator(mode="after")
     def validate_risk_limits(self) -> RiskConfig:
-        if self.max_trade_risk_pct > 5 or self.max_daily_loss_pct > 5:
-            raise ValueError("V1 trade and daily risk limits may not exceed 5 percent")
+        if self.max_trade_risk_pct > HARD_RISK_PCT or self.max_daily_loss_pct > HARD_RISK_PCT:
+            raise ValueError("V1 trade and daily risk limits may not exceed 50 percent")
         if not self.require_settled_cash or self.allow_leverage:
             raise ValueError("V1 requires settled cash and disallows leverage")
         return self
@@ -291,9 +294,9 @@ class ExecutionConfig(StrictConfig):
 
 class SessionConfig(StrictConfig):
     config_version: int = Field(default=1, ge=1)
-    allocated_capital: NonNegativeDecimal = "100.00"
-    max_risk_per_trade: NonNegativeDecimal = "5.00"
-    max_daily_loss: NonNegativeDecimal = "5.00"
+    allocated_capital: NonNegativeDecimal = STARTING_EQUITY
+    max_risk_per_trade: NonNegativeDecimal = _HARD_SESSION_CAP
+    max_daily_loss: NonNegativeDecimal = _HARD_SESSION_CAP
     daily_net_realized_profit_target: NonNegativeDecimal | None = None
     trading_start_ns: int | None = Field(default=None, strict=True, gt=0)
     graceful_stop: bool = False
@@ -301,15 +304,15 @@ class SessionConfig(StrictConfig):
 
     @model_validator(mode="after")
     def session_limits_cannot_weaken_hard_caps(self) -> SessionConfig:
-        if self.allocated_capital <= 0 or self.allocated_capital > Decimal("100.00"):
+        if self.allocated_capital <= 0 or self.allocated_capital > STARTING_EQUITY:
             raise ValueError("allocated capital must be positive and at most simulated starting equity")
-        alloc_cap = (self.allocated_capital * Decimal("5")) / Decimal("100")
-        if self.max_risk_per_trade <= 0 or self.max_risk_per_trade > Decimal("5.00"):
-            raise ValueError("max risk per trade cannot exceed the binding 5 dollar / 5 percent cap")
-        if self.max_daily_loss <= 0 or self.max_daily_loss > Decimal("5.00"):
-            raise ValueError("max daily loss cannot exceed the binding 5 dollar / 5 percent cap")
+        alloc_cap = (self.allocated_capital * HARD_RISK_PCT) / Decimal("100")
+        if self.max_risk_per_trade <= 0 or self.max_risk_per_trade > _HARD_SESSION_CAP:
+            raise ValueError("max risk per trade cannot exceed the binding 50 dollar / 50 percent cap")
+        if self.max_daily_loss <= 0 or self.max_daily_loss > _HARD_SESSION_CAP:
+            raise ValueError("max daily loss cannot exceed the binding 50 dollar / 50 percent cap")
         if self.max_risk_per_trade > alloc_cap or self.max_daily_loss > alloc_cap:
-            raise ValueError("session risk cannot exceed 5 percent of allocated capital")
+            raise ValueError("session risk cannot exceed 50 percent of allocated capital")
         if self.max_risk_per_trade > self.allocated_capital or self.max_daily_loss > self.allocated_capital:
             raise ValueError("session risk cannot exceed allocated capital")
         if self.daily_net_realized_profit_target is not None and self.daily_net_realized_profit_target <= 0:

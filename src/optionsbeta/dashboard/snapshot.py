@@ -169,6 +169,7 @@ def build_snapshot(
     ]
     ws_connected = dashboard_connected if websocket_connected is None else websocket_connected
     snapshot_utc = None if loop.last_clock is None else loop.last_clock.utc_ns
+    source_status = _source_status(owner)
     return {
         "snapshot_utc_ns": snapshot_utc,
         "snapshot_version": snapshot_version,
@@ -232,6 +233,10 @@ def build_snapshot(
         "positions": snap["positions"],
         "orders": snap["orders"],
         "health_matrix": [field.dump() for field in health_fields],
+        "warmup": source_status.get("warmup"),
+        "warmup_computed_utc_ns": source_status.get("warmup_computed_utc_ns"),
+        "source_health": source_status.get("source_health"),
+        "field_presence": source_status.get("field_presence"),
         "latency": loop.latency.snapshot(),
         "activity": list(loop.activity),
         "last_decision": None
@@ -259,6 +264,18 @@ def build_snapshot(
             "real_persistence": config.storage.allow_real_market_persistence,
         },
     }
+
+
+def _source_status(owner) -> dict[str, object]:
+    """Owner-provided source surfaces; empty when the owner has no real source."""
+    provider = getattr(owner, "source_status_snapshot", None) if owner is not None else None
+    if provider is None:
+        return {}
+    try:
+        status = provider()
+    except Exception:
+        return {}
+    return dict(status) if isinstance(status, dict) else {}
 
 
 def _pct(amount: Decimal, allocated: Decimal) -> str | None:

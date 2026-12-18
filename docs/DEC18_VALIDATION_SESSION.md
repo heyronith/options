@@ -1,88 +1,93 @@
-# December 18, 2026 — authorized real-data validation session (prep)
+# December 18, 2026 — full-session paper-trading preparation
 
-Prepared with the audit 7820974049 correction at SHA `60757ca021020ae05cbd015bf770cc090bc59067`. **Not an authorization.** Do not authenticate, run preflight, or paper-trade until the owner issues a dated session authorization for the exact reviewed SHA and an independent review ACCEPT is on file.
+Prepared on the post-`60757ca` paper-prep correction. **Not an authorization to authenticate, trade, or merge.** Independent review ACCEPT of the exact submitted SHA plus dated owner session authorizations are required before any Webull connect or paper routing.
 
-## Objective
+## Architecture changes for tomorrow
 
-One authenticated Webull **read-only full-load preflight** on the reviewed AAPL monthly scope `dated_aapl_monthly_20261218`, with enough same-session warmup for 256 underlying M1 bars and ≥32 contiguous option M1 points per frozen contract, then measured 5/5 full-pipeline batches (latency, coverage, failure handling). No orders, no market-data persistence, no paid services, no financial-limit changes.
+| Area | Behavior |
+|---|---|
+| Underlying context | Session-aware historical M1 RTH bootstrap (≥256 bars via Webull stock bars before open). Overnight/weekend gaps only at verified session close→next open. Live refresh appends today's bars. |
+| Option IV / mid | Webull option history is **trade OHLCV only** — no historical IV or bid/ask mid. Retain **≥32 contiguous live minutes** after the open. Never substitute trade closes for observed mids. |
+| Paper risk (paper only) | $100 simulated equity; **50%** max risk/trade and daily loss ⇒ **$50** all-in ceiling; 1 pending/open; settled cash; no leverage/overnight/shorts. Full premium+fees must fit. |
+| Lifecycle | `operator session --authorize-read-only`: one process STARTING→WARMING_UP→READY→in-process preflight→await paper auth→`rebind_authorization`→owner+dashboard without clearing models or RAM market context. Orders stay disabled until dashboard `trading_start` after paper auth. |
+| Dashboard | Connection/source health, warmup, capital/reserved/limits, last decision+reasons, latency p50/p95, positions/orders/PnL, field-presence aggregates. |
 
 ## Timing (America/New_York)
 
-| Milestone | Clock | Why |
+| Milestone | Clock | Notes |
 |---|---|---|
-| Regular open | 09:30 ET | Same-session M1 bar clock starts |
-| Start ingest (recommended) | ≤ 13:14 ET | 32 minutes before earliest context READY |
-| Earliest underlying context READY | ~13:46 ET | 256 × 1-minute bars from open |
-| Earliest option-series READY | ingest_start + 32 min | Contiguous per-contract M1 option points |
-| Preflight compute / 5/5 batches | after READY | Measure p50/p95/p99/max wall latency |
-| Authorization expiry | before 16:00 ET | Regular close; scope ends after Dec 18 |
-| Hard stop | 16:00 ET | No overnight; no silent scope roll |
+| Pre-open connect + hist bootstrap + model warm | before 09:30 ET | Underlying can become context-ready from history |
+| Regular open / option ingest | 09:30 ET | Live option IV/mid series start |
+| Earliest option READY | ≥ 10:02 ET | 32 contiguous live M1 option points |
+| In-process read-only preflight | after READY | 5/5 batches; keep RAM context |
+| Paper auth + rebind | after preflight success + review ACCEPT | Same process; no model reload |
+| Hard stop | 16:00 ET | No overnight; scope expiry day |
 
-If independent review or owner authorization arrives too late for the 13:14 ET ingest start, either (a) accept `SESSION_INSUFFICIENT` NO-GO with measured counts, or (b) stop and request G5 for the next dated monthly. Do not weaken context or reuse prior-session bars.
+If contracts in the frozen shortlist are no longer eligible at open: fail closed, report evidence, request reviewed refresh — **no auto-roll**.
 
-## Prerequisites (offline)
+## Prerequisites
 
-1. Exact git SHA under independent activation review **ACCEPT** (`OPTIONSBETA_ACTIVATION_REVIEW_PATH`).
-2. Clean git tree at that SHA (digest-bound readiness).
-3. Frozen five-contract shortlist still valid for Dec 18 terms (`.local/shortlist.txt`). If IDs invalid: report evidence and request reviewed refresh — no auto-roll.
-4. `.local/owner_attestation.txt` and `.local/verified_inputs.txt` (already prepared; no new licensing paperwork).
-5. Local Kronos/Chronos weights available for weighted preflight.
-6. Financial limits unchanged: simulated $100, 5%/5%, one pending/open, settled cash, long single-leg only, no overnight, live orders disabled.
+1. Exact git SHA under independent activation review **ACCEPT**
+2. Clean git tree at that SHA
+3. Frozen shortlist still valid for `dated_aapl_monthly_20261218`
+4. `.local/owner_attestation.txt`, `.local/verified_inputs.txt`
+5. Local Kronos/Chronos weights
+6. Paper risk config at 50%/50%/$50 (committed `system.yaml` + `HARD_RISK_PCT`)
 
-## Session authorization template (owner fills; outside git)
+## Authorization templates (owner fills; outside git)
+
+**Phase A — continuous session / preflight (start before open):**
 
 ```text
 OPTIONSBETA_SESSION_AUTHORIZATION
-session_id: webull-preflight-20261218-1
+session_id: webull-session-20261218-1
 mode: read_only_preflight
 scope: dated_aapl_monthly_20261218
 expires_utc: 2026-12-18T20:59:00-06:00
-owner_statement: authenticated read-only Webull full-load preflight on <EXACT_SHA>; routing disabled; no orders; no market persistence; measure warmup and 5/5 pipeline latency
+owner_statement: continuous read-only session on <EXACT_SHA>; hist bootstrap + live ingest; in-process preflight; no orders; no market persistence
 ```
 
-Optional discovery-only (only if shortlist must be rebuilt under reviewed procedure):
+**Phase B — promote to paper (same process; rewrite or replace auth file):**
 
 ```text
 OPTIONSBETA_SESSION_AUTHORIZATION
-session_id: webull-discovery-20261218-1
-mode: read_only_discovery
+session_id: webull-session-20261218-1
+mode: paper_session
 scope: dated_aapl_monthly_20261218
 expires_utc: 2026-12-18T20:59:00-06:00
-owner_statement: read-only discovery aggregates only; no OMS; no market persistence; not readiness GO
+owner_statement: paper_session on <EXACT_SHA> after successful in-process preflight; simulated routing only; no live orders; no market persistence
 ```
 
-## Operator commands (after authorization)
+## Operator commands
 
 ```bash
-# Confirm SHA and clean tree
-git rev-parse HEAD
-git status --porcelain
+git rev-parse HEAD && git status --porcelain   # must be clean reviewed SHA
 
 export OPTIONSBETA_ACTIVATION_REVIEW_PATH="$PWD/.local/activation_review.txt"
 export OPTIONSBETA_OWNER_ATTESTATION_PATH="$PWD/.local/owner_attestation.txt"
 export OPTIONSBETA_VERIFIED_INPUTS_PATH="$PWD/.local/verified_inputs.txt"
 export OPTIONSBETA_SHORTLIST_PATH="$PWD/.local/shortlist.txt"
 export OPTIONSBETA_PREFLIGHT_REPORT_PATH="$PWD/.local/preflight_report.txt"
-export OPTIONSBETA_SESSION_AUTHORIZATION_PATH="$PWD/.local/session_preflight.txt"
+export OPTIONSBETA_SESSION_AUTHORIZATION_PATH="$PWD/.local/session_auth.txt"
 export OPTIONSBETA_RETENTION_MODE=no_market_data_retention
+export OPTIONSBETA_FORECAST_WEIGHTS=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 
-# Full-load read-only preflight (in-app verify_session approval expected)
-uv run --locked --extra storage --extra forecast --extra pricing \
-  python -m optionsbeta.operator preflight --authorize-read-only
-
-# After success artifact only:
+# One process: bootstrap → warm → READY → preflight → await paper auth → dashboard
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
-  python -m optionsbeta.operator readiness
+  python -m optionsbeta.operator session --authorize-read-only
 ```
 
-## Success / failure recording
+After Phase B auth is in place and readiness is GO, use the dashboard `trading_start` for entries. `operator stop` / `emergency` / `recover` / `report` remain available over IPC.
 
-**Success requires:** warmup `READY`; `risk_exercised`; 5/5 complete valid batches; `pipeline_ok`; digest-bound marker `.txt` with required fields; aggregates-only latency (p50/p95/p99/max), coverage, field-presence counts; `orders=false`, `market_persistence=false`, `live_routing=false`.
+Legacy split commands (`preflight` then `paper`) still exist but **discard** RAM option context between processes; prefer `session` for tomorrow.
 
-**NO-GO is valid** for `SESSION_INSUFFICIENT`, missing IV/aux, incomplete batches, stale/missing evidence, or latency causing honest freshness abstention. Failures write `.failed.json` only — never claim GO from discovery or a failed preflight.
+## Success / failure
 
-**Do not:** merge PRs, enable paper_session, submit live orders, persist market series, or change risk caps without separate explicit authorization.
+**Success:** warmup READY; risk_exercised; 5/5 `pipeline_ok`; digest-bound marker; paper rebind without restart; dashboard shows genuine runtime fields; `orders` live submission false; no market persistence.
 
-## Prior measured baseline (Dec 17 on `1b21a50`)
+**Valid NO-GO:** missing hist bars, incomplete option warmup, stale data, freshness abstention, ineligible shortlist, unclean tree at handoff.
 
-Discovery froze shortlist IDs `1044604142`, `1044605620`, `1044605958`, `1044606052`, `1044606927`. Full-load preflight on that SHA was **NO-GO** (`observed IV is missing`) before this correction. Dec 18 re-run must use the reviewed post-7820974049 SHA, not `1b21a50`.
+## Out of scope without separate auth
+
+Authenticate before review ACCEPT; merge PR #23/#24; live-money orders; G1 persistence; paid services; multi-ticker screening; fabricated data; relaxing freshness; weakening settled-cash / single-position / no-overnight invariants.
