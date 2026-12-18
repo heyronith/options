@@ -44,7 +44,7 @@ session_id: webull-session-20261218-1
 mode: read_only_preflight
 scope: dated_aapl_monthly_20261218
 expires_utc: 2026-12-18T20:59:00-06:00
-owner_statement: continuous read-only session on <EXACT_SHA>; hist bootstrap + live ingest; in-process preflight; no orders; no market persistence
+owner_statement: continuous read-only session on 02dfe281405dca908803589b7ac59da8b698a1bd; hist bootstrap + live ingest; in-process preflight; no orders; no market persistence
 ```
 
 **Phase B — promote to paper (same process; rewrite or replace auth file):**
@@ -55,7 +55,7 @@ session_id: webull-session-20261218-1
 mode: paper_session
 scope: dated_aapl_monthly_20261218
 expires_utc: 2026-12-18T20:59:00-06:00
-owner_statement: paper_session on <EXACT_SHA> after successful in-process preflight; simulated routing only; no live orders; no market persistence
+owner_statement: paper_session on 02dfe281405dca908803589b7ac59da8b698a1bd after successful in-process preflight; simulated routing only; no live orders; no market persistence
 ```
 
 ## Operator commands

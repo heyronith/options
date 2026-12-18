@@ -15,7 +15,7 @@
 | Dashboard | warmup, source_health, field_presence, capital/risk, decisions, latency, positions/PnL |
 | Mapping | [docs/PAPER_PREP_20261218.md](docs/PAPER_PREP_20261218.md), [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md) |
 
-**Exact SHA for independent review:** _(filled after commit)_
+**Exact SHA for independent review:** `02dfe281405dca908803589b7ac59da8b698a1bd`
 
 **Author validation (offline; no Webull):**
 
