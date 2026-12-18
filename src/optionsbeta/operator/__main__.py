@@ -59,11 +59,13 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
 
 
 def _discovery_or_scope(*, require_frozen: bool) -> None:
+    from optionsbeta.activation.scope import SHORTLIST_SIZE
+
     shortlist = load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
     if require_frozen:
         require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
-        if len(shortlist) != 5:
-            raise ScopeRejected("dated AAPL five-contract shortlist is not frozen")
+        if len(shortlist) != SHORTLIST_SIZE:
+            raise ScopeRejected(f"dated AAPL {SHORTLIST_SIZE}-contract shortlist is not frozen")
         return
     require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
 
@@ -222,7 +224,7 @@ def _preflight_gates():
         require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
         if len(shortlist) != SHORTLIST_SIZE:
             _preflight_fail(
-                "full-load preflight requires a preexisting frozen five-contract shortlist; "
+                f"full-load preflight requires a preexisting frozen {SHORTLIST_SIZE}-contract shortlist; "
                 "run operator discover --authorize-read-only under mode=read_only_discovery first"
             )
         if not git_tree_clean():
@@ -292,7 +294,7 @@ def _preflight_on_source(
     chronos,
     on_warmup: Callable[[object], None] | None = None,
 ) -> dict[str, object]:
-    """Warmup to READY then 5/5 strict full-load batches on a connected source. Never disconnects."""
+    """Warmup to READY then SHORTLIST_SIZE strict full-load batches on a connected source. Never disconnects."""
     from optionsbeta.activation.full_preflight import (
         SUSTAINED_BATCHES_REQUIRED,
         SustainedPreflight,
@@ -348,7 +350,7 @@ def _preflight_on_source(
         time.sleep(PREFLIGHT_POLL_S)
     if sample is None:
         _fail(
-            "preflight warmup did not reach READY covering the frozen five-contract shortlist before the authorized deadline",
+            "preflight warmup did not reach READY covering the frozen shortlist before the authorized deadline",
             detail={
                 "warmup": None if warmup is None else warmup.dump(),
                 "field_presence": getattr(source, "field_presence_report", lambda: {})(),
@@ -406,7 +408,7 @@ def _preflight_on_source(
         if detail_path.is_file():
             detail_path.unlink()
         _fail(
-            "strict full-load preflight did not complete 5/5 valid batches",
+            f"strict full-load preflight did not complete {SUSTAINED_BATCHES_REQUIRED}/{SUSTAINED_BATCHES_REQUIRED} valid batches",
             detail={
                 "sustained": sustained.metrics(),
                 "warmup": None if warmup is None else warmup.dump(),
@@ -619,7 +621,7 @@ def _start_paper_owner(source, *, paper_path: str, config, inputs, shortlist, fo
 
 
 def cmd_session(args: argparse.Namespace) -> None:
-    """One process: preflight warmup -> 5/5 full-load preflight -> await paper auth -> paper owner."""
+    """One process: preflight warmup -> full-load preflight -> await paper auth -> paper owner."""
     if not args.authorize_read_only:
         _refuse("session requires --authorize-read-only and a read_only_preflight session authorization file")
     config = load_config("config/system.yaml")

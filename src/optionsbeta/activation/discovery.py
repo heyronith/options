@@ -1,4 +1,4 @@
-"""Discovery preflight can freeze a five-contract shortlist. Scope does not auto-roll."""
+"""Discovery preflight can freeze a SHORTLIST_SIZE contract shortlist. Scope does not auto-roll."""
 
 from __future__ import annotations
 

@@ -46,7 +46,7 @@ from optionsbeta.market_data.state import CandleObservation, MarketState
 
 D16, D17, D18 = date(2026, 12, 16), date(2026, 12, 17), date(2026, 12, 18)
 D21, D23, D24, D28 = date(2026, 12, 21), date(2026, 12, 23), date(2026, 12, 24), date(2026, 12, 28)
-SHORTLIST = ("C1", "C2", "C3", "C4", "C5")
+SHORTLIST = ("C1", "C2", "C3", "C4")
 
 
 def _session(day: date):
@@ -477,6 +477,43 @@ def test_source_warmup_status_reports_historical_bootstrap_aggregates() -> None:
     status = source.warmup_status(now_ns=now)
     assert status.underlying_bars == 256 and status.underlying_source == HISTORICAL_BOOTSTRAP
     assert status.state is WarmupState.WARMING_UP
+    assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
+
+
+def test_warmup_status_uses_runtime_candle_store_when_last_view_empty() -> None:
+    """Transient empty last_view must not report underlying_bars=0 when store has context."""
+    from optionsbeta.execution.real_source import WebullReadOnlySource
+    from optionsbeta.market_data.runtime import SampleView
+
+    # Same pre-open cutoff as the view-based aggregate test so session-aware
+    # counting of prior-session RTH bars is unchanged.
+    now = instant(D18, 8, 0)
+    store_obs = tuple(_observation(start) for start in starts(D17, 256))
+
+    class _State:
+        def candles(self, instrument_id: str, *, now_ns: int):
+            assert instrument_id == "AAPL"
+            return tuple(item.candle for item in store_obs if item.available_ns <= now_ns)
+
+    class _Runtime:
+        state = _State()
+
+    empty_view = SampleView(
+        coverage=SimpleNamespace(cutoff_ns=now),  # type: ignore[arg-type]
+        candle_tails=(),
+        state_generation=1,
+        stream_generation=1,
+        revision=1,
+        stock_generation=1,
+        synthetic=False,
+        position=None,
+    )
+    source = WebullReadOnlySource(shortlist=SHORTLIST)
+    source._runtime = _Runtime()  # type: ignore[assignment]
+    source.last_view = empty_view
+    status = source.warmup_status(now_ns=now)
+    assert status.underlying_bars == 256
+    assert status.state is not WarmupState.SESSION_INSUFFICIENT
     assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
 
 

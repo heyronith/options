@@ -1,5 +1,23 @@
 # Project progress
 
+## December 18, 2026 — Four-contract session correction (for independent review)
+
+**Owner instruction:** Exclude only `1044606927` (illiquid zero bid/size; never accrued option points). Keep four healthy IDs. Set shortlist cardinality / preflight / readiness / report validation to **4/4**. Fix transient underlying warmup diagnostic without inventing readiness. Submit tracked changes for review. No paper activation.
+
+**Measured root cause for `1044606927`:** OCC `AAPL261218C00350000`; snapshot had IV and ask, but `bid=0` / `bid_size=0` → `put_quote` `Update.INCOMPLETE` → suppress; frozen `quote_time` prevented recovery. Evidence: `.local/session_20261218_contract_6927_diag.json`.
+
+**Functional changes (branch `phase-08-four-contract-warmup`):**
+- `activation/scope.py`: `SHORTLIST_SIZE = 4`
+- Gates/messages in discovery, full_preflight, review, readiness, operator, `real_source` bind use `SHORTLIST_SIZE`
+- `real_source._verify_webull_session`: in-app verify before MarketRuntime (no outside-git monkey patch)
+- `real_source.warmup_status`: prefer runtime candle **store** over briefly empty `last_view` (no invented bars/option points)
+- Tracked runner: `scripts/authorized_continuous_session.py`; `.local/run_dec18_continuous_session.py` is a thin delegate only
+- Frozen shortlist (outside git): drop `1044606927` — keep `1044604142`, `1044605620`, `1044605958`, `1044606052`
+
+**Unchanged:** forecasting, pricing, risk caps, execution/OMS, observational 2s/1s policy, no live orders, no market-data persistence. Paper still requires separate authorization after ACCEPT.
+
+**Live process note:** Prior PID on `02dfe28` was left running during authoring; applying this SHA requires a reviewed restart (cannot hot-load). Accumulated IV/mid for the four healthy contracts cannot transfer across process boundary under no-market-data-retention.
+
 ## December 17, 2026 — Final paper-trading preparation for December 18 (uncommitted → submit)
 
 **Owner instruction:** Prepare the architecture for a full-session autonomous paper test on 2026-12-18: historical underlying bootstrap, 50% paper risk, continuous lifecycle, dashboard surfaces, integrated validation. Preserve `60757ca` A–G. No fabricated data, no live orders, no unauthorized merge.

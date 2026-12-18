@@ -781,6 +781,38 @@ class WebullReadOnlySource:
         self._http_client = http
         # Metadata-only: no MarketRuntime, no quote sampling, no OMS.
 
+    def _verify_webull_session(self, http, budgets) -> None:
+        """Probe-style config check + in-app verify_session before runtime start."""
+        import asyncio
+        from functools import partial
+
+        from optionsbeta.market_data.rate_limit import Endpoint
+
+        auth_wait_s = 480
+
+        async def _run() -> str:
+            await budgets.warmup()
+            needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
+            if not needs_app:
+                return "session_verified_no_app_check"
+            pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
+            try:
+                async with asyncio.timeout(auth_wait_s):
+                    for _ in range(max(1, auth_wait_s // 5)):
+                        if not pending:
+                            break
+                        await budgets.sleep(5)
+                        pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
+            except TimeoutError as exc:
+                raise SourceRejected("webull in-app session verification timed out") from exc
+            if pending:
+                raise SourceRejected("webull in-app session verification timed out")
+            return "session_verified"
+
+        status = asyncio.run(_run())
+        if status not in {"session_verified", "session_verified_no_app_check"}:
+            raise SourceRejected(f"webull authentication did not complete: {status}")
+
     def _connect_authenticated(self, *, require_frozen_shortlist: bool) -> None:
         import os
 
@@ -797,7 +829,9 @@ class WebullReadOnlySource:
         if require_frozen_shortlist:
             require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=shortlist)
             if len(shortlist) != SHORTLIST_SIZE:
-                raise SourceRejected("preflight/paper require a frozen five-contract shortlist")
+                raise SourceRejected(
+                    f"preflight/paper require a frozen {SHORTLIST_SIZE}-contract shortlist"
+                )
         else:
             # Discovery-only: dated scope must still be valid; shortlist may be empty until freeze.
             require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=())
@@ -805,6 +839,9 @@ class WebullReadOnlySource:
         budgets = Budgets(SystemClock(), environment=self.environment)
         http, stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)
         self._http_client = http
+        # Probe-style in-app verify before MarketRuntime; official connect previously skipped this
+        # and discovery/bind failed closed when the session token still required a challenge.
+        self._verify_webull_session(http, budgets)
         runtime = MarketRuntime(
             UniverseConfig(tickers=("AAPL",), directions=("CALL", "PUT"), min_dte=0, max_dte=1),
             {"AAPL": "US_STOCK"},
@@ -813,7 +850,7 @@ class WebullReadOnlySource:
             stream,
             WebullReadOnlyAdapter(http),
             synthetic=False,
-            shortlist=5,
+            shortlist=SHORTLIST_SIZE,
         )
         self._runtime = runtime
         self._start_runtime(runtime)
@@ -1110,7 +1147,9 @@ class WebullReadOnlySource:
         if self.shortlist:
             extras = set(by_id) - set(self.shortlist)
             if extras:
-                raise SourceRejected("observed contracts are outside the frozen five-contract shortlist")
+                raise SourceRejected(
+                    f"observed contracts are outside the frozen {len(self.shortlist)}-contract shortlist"
+                )
             ordered = [by_id[item] for item in self.shortlist if item in by_id]
         else:
             ordered = list(coverage.observational)
@@ -1160,31 +1199,39 @@ class WebullReadOnlySource:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
     def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
-        """Counts from the last atomic view and causal raw series.
+        """Counts from causal candle/option series.
 
         Underlying bars are session-aware (historical bootstrap may span the
-        overnight gap). Option points stay same-session live only.
+        overnight gap). Prefer the runtime candle store when ``last_view`` is
+        briefly empty so a transient unavailable observation cannot report
+        ``underlying_bars=0`` and false-trip SESSION_INSUFFICIENT. Option
+        points stay same-session live only and are never invented.
         """
         view = self.last_view
-        candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
         cutoff = now_ns if view is None else view.coverage.cutoff_ns
+        view_candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
+        store_candles: tuple = ()
+        runtime = self._runtime
+        if runtime is not None and getattr(runtime, "state", None) is not None:
+            store_candles = tuple(runtime.state.candles(REAL_UNDERLYING, now_ns=cutoff))
+        candles = store_candles if len(store_candles) >= len(view_candles) else view_candles
         bars = tuple(item for item in candles if item.end_ns <= cutoff and item.end_ns - item.start_ns == MINUTE)
         ends = [item.end_ns for item in bars]
         underlying = session_aware_bar_count(ends, now_ns=cutoff)
         live = same_session_bar_count(ends, now_ns=cutoff)
         session_bars = bars[-live:] if live else ()
         points: dict[str, int] = {}
-        for contract_id in self.shortlist:
+        for contract_id in self.shortlist or ():
             counts = []
             for store in (self._iv, self._premium):
                 rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff]
                 counts.append(len(_m1_series_from_raw(rows, session_bars, min_bars=1)) if session_bars else 0)
-            points[contract_id] = min(counts)
+            points[contract_id] = min(counts) if counts else 0
         return warmup_diagnostics(
             now_ns=now_ns,
             underlying_bars=underlying,
             option_points=points,
-            shortlist=self.shortlist,
+            shortlist=self.shortlist or (),
             context_bars=self.context_bars,
             min_option_points=min_option_points,
             underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,

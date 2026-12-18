@@ -596,7 +596,6 @@ def test_dynamic_readiness_drops_satisfied_local_gates(tmp_path: Path, monkeypat
                 "AAPL261218C00105000",
                 "AAPL261218P00100000",
                 "AAPL261218P00095000",
-                "AAPL261218C00110000",
             ]
         )
         + "\n",
@@ -608,7 +607,7 @@ def test_dynamic_readiness_drops_satisfied_local_gates(tmp_path: Path, monkeypat
     packet = build_readiness_packet(git_head=head, now_ns=gated_real_frame().request.cutoff_ns)
     assert "independent activation review path is missing" not in packet.blockers
     assert "verified fee, rate, and dividend inputs are missing" not in packet.blockers
-    assert "dated AAPL five-contract shortlist is not frozen" not in packet.blockers
+    assert "dated AAPL 4-contract shortlist is not frozen" not in packet.blockers
     assert packet.go is False
     assert any(
         "attestation" in item or "preflight" in item or "authorization" in item or "7818703537" in item
@@ -672,7 +671,7 @@ def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None
     now = gated_real_frame().request.cutoff_ns
     discovered = discover_shortlist(runtime, now_ns=now)  # type: ignore[arg-type]
     assert discovered.frozen is False
-    assert len(discovered.shortlist) == 5
+    assert len(discovered.shortlist) == 4
     assert calls == [("AAPL", now, 2_000_000_000, 7)]
     frozen = freeze_shortlist(tmp_path / "shortlist.txt", discovered)
     assert frozen.frozen is True
@@ -691,7 +690,7 @@ def test_discovery_ranks_by_current_spot_not_universe_order() -> None:
     )
     runtime, _ = _discovery_runtime(contracts, spot="100.00")
     discovered = discover_shortlist(runtime, now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
-    expected = runtime.universe.shortlist({"AAPL": Decimal("100.00")}, 5, None)
+    expected = runtime.universe.shortlist({"AAPL": Decimal("100.00")}, 4, None)
     assert discovered.contracts == expected
     assert "AAPL261218C00150000" not in discovered.shortlist
     assert "AAPL261218C00140000" not in discovered.shortlist
@@ -989,7 +988,6 @@ def test_full_load_preflight_rejects_missing_models_and_single_contract(
         "AAPL261218C00105000",
         "AAPL261218P00100000",
         "AAPL261218P00095000",
-        "AAPL261218C00110000",
     )
     missing_models = run_full_load_preflight(
         frame,
@@ -1011,24 +1009,24 @@ def test_full_load_preflight_rejects_missing_models_and_single_contract(
     assert missing_models.pipeline_ok is False
     assert missing_models.success is False
     assert missing_models.abstention_class == "missing_evidence"
-    assert missing_models.completed_contracts < 5
+    assert missing_models.completed_contracts < 4
     assert file_content_digest(attestation) == missing_models.digests["attestation_digest"]
     assert file_content_digest(inputs) == missing_models.digests["inputs_digest"]
 
-    # One primary contract alone cannot claim five-contract readiness even with a shortlist label.
+    # One primary contract alone cannot claim shortlist readiness even with a shortlist label.
     assert len({frame.contract.instrument_id, *(c.contract.instrument_id for c in frame.cycle_candidates)}) == 1
 
 
 _PASSING_PREFLIGHT_OUTCOME: dict[str, object] = {
     "pipeline_ok": True,
-    "completed_contracts": 5,
+    "completed_contracts": 4,
     "abstention_class": "legitimate_no_trade",
     "decision_kind": "NO_TRADE",
     "session_date": "2026-12-17",
     "expiry": "2026-12-18",
     "frame_digest": "frame-digest",
     "decision_digest": "decision-digest",
-    "sustained_valid_batches": 5,
+    "sustained_valid_batches": 4,
     "risk_exercised": True,
 }
 
@@ -1065,7 +1063,6 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
                 "AAPL261218C00105000",
                 "AAPL261218P00100000",
                 "AAPL261218P00095000",
-                "AAPL261218C00110000",
             ]
         )
         + "\n",
@@ -1117,7 +1114,6 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
                         "AAPL261218C00105000",
                         "AAPL261218P00100000",
                         "AAPL261218P00095000",
-                        "AAPL261218C00110000",
                     ]
                 }
             ),
@@ -1162,7 +1158,7 @@ def test_provenance_mismatch_and_shortlist_rejection(tmp_path: Path) -> None:
             candles=lambda: gated_candles(),
         ),
         gated=True,
-        shortlist=("AAPL261218C00105000", "AAPL261218C00100000", "AAPL261218P00100000", "AAPL261218P00095000", "AAPL261218C00110000"),
+        shortlist=("AAPL261218C00105000", "AAPL261218C00100000", "AAPL261218P00100000", "AAPL261218P00095000"),
         clock_domain_id="real-operator",
         context_bars=256,
     )
@@ -1264,7 +1260,6 @@ def test_multi_contract_histories_and_clock_domain(tmp_path: Path, monkeypatch: 
             second_contract.instrument_id,
             "AAPL261218P00100000",
             "AAPL261218P00095000",
-            "AAPL261218C00110000",
         ),
         clock_domain_id=REAL_CLOCK_DOMAIN,
         context_bars=256,
@@ -1284,7 +1279,7 @@ def test_multi_contract_histories_and_clock_domain(tmp_path: Path, monkeypatch: 
     bad = WebullReadOnlySource(
         runtime=_Runtime(),  # type: ignore[arg-type]
         gated=False,
-        shortlist=("ONLY1", "ONLY2", "ONLY3", "ONLY4", "ONLY5"),
+        shortlist=("ONLY1", "ONLY2", "ONLY3", "ONLY4"),
         clock_domain_id=REAL_CLOCK_DOMAIN,
     )
     bad._connected = True
