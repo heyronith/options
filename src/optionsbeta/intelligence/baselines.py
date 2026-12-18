@@ -12,6 +12,7 @@ from optionsbeta.intelligence.forecast_types import (
     InferencePolicy,
     TargetKind,
     forecast_identity,
+    forecast_limitations,
 )
 from optionsbeta.intelligence.horizons import HorizonGrid
 
@@ -103,7 +104,8 @@ def baseline_forecasts(
                 device="cpu",
                 option_expiration_ns=request.option_expiration_ns,
                 iv_unit=request.iv_unit,
-                synthetic=True,
+                synthetic=request.synthetic,
+                limitations=forecast_limitations(synthetic=request.synthetic),
             )
         )
     return outputs[0], outputs[1]

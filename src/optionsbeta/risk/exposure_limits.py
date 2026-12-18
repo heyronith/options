@@ -1,4 +1,4 @@
-"""Hard and session exposure limits. Session values cannot weaken 5 percent caps."""
+"""Hard and session exposure limits. Session values cannot weaken 50 percent caps."""
 
 from __future__ import annotations
 
@@ -31,4 +31,17 @@ def remaining_daily_budget(config: SessionTradingConfig, ledger: CapitalLedger) 
 
 def remaining_allocated(config: SessionTradingConfig, ledger: CapitalLedger) -> Decimal:
     remaining = config.allocated_capital - ledger.reserved - ledger.open_premium
+    return remaining if remaining > 0 else Decimal("0")
+
+
+def remaining_affordable_budget(config: SessionTradingConfig, ledger: CapitalLedger) -> Decimal:
+    """Remaining premium capacity after cash, allocation, daily, and trade caps."""
+    remaining = min(
+        remaining_trade_budget(config, ledger),
+        remaining_daily_budget(config, ledger),
+        remaining_allocated(config, ledger),
+        ledger.available_settled(),
+        ledger.cash,
+        ledger.settled_cash,
+    )
     return remaining if remaining > 0 else Decimal("0")

@@ -8,7 +8,7 @@ from pydantic import Field, model_validator
 
 from optionsbeta.core.schemas import ImmutableModel, NonNegativeDecimal, PositiveDecimal
 
-HARD_RISK_PCT = Decimal("5")
+HARD_RISK_PCT = Decimal("50")
 STARTING_EQUITY = Decimal("100.00")
 
 
@@ -33,9 +33,9 @@ class SessionTradingConfig(ImmutableModel):
         if self.allocated_capital > STARTING_EQUITY:
             raise ValueError("allocated capital cannot exceed simulated starting equity")
         if self.max_risk_per_trade > hard_cap or self.max_daily_loss > hard_cap:
-            raise ValueError("session risk cannot exceed the binding 5 percent caps")
+            raise ValueError("session risk cannot exceed the binding 50 percent caps")
         if self.max_risk_per_trade > alloc_cap or self.max_daily_loss > alloc_cap:
-            raise ValueError("session risk cannot exceed 5 percent of allocated capital")
+            raise ValueError("session risk cannot exceed 50 percent of allocated capital")
         if self.max_risk_per_trade > self.allocated_capital:
             raise ValueError("max risk per trade cannot exceed allocated capital")
         if self.max_daily_loss > self.allocated_capital:

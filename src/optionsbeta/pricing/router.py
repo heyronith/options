@@ -28,6 +28,7 @@ def build_pricing_input(
     inference_policy_id=None,
     max_path_length: int | None = None,
     contractual_expiration_ns: int | None = None,
+    synthetic: bool = True,
 ) -> PricingInput:
     if not config.enabled:
         raise PricingRejected("pricing is disabled")
@@ -89,7 +90,7 @@ def build_pricing_input(
         forecast_ids=forecast_ids,
         inference_policy_id=inference_policy_id,
         max_path_length=max_path_length,
-        synthetic=True,
+        synthetic=synthetic,
     )
 
 

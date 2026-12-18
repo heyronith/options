@@ -16,6 +16,7 @@ from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest, TargetKind
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.pricing.types import PricingBatch
+from optionsbeta.risk.session_config import HARD_RISK_PCT
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.capture import ProductionCapture
 from optionsbeta.storage.parquet_writer import LocalParquetPublisher
@@ -42,7 +43,7 @@ from optionsbeta.strategy.fills import LiquidityLedger, simulate_limit_fill
 from optionsbeta.strategy.journal import ResearchOutcomeJournal
 from optionsbeta.strategy.ownership import require_writer_ownership
 from optionsbeta.strategy.replay import ReplayArrival, ReplayFrame, ReplayInvalid, exact_replay
-from optionsbeta.strategy.score import score_bound_research
+from optionsbeta.strategy.score import _observational_fresh_at, score_bound_research
 from optionsbeta.strategy.types import (
     ExitReason,
     FillResult,
@@ -602,8 +603,10 @@ def _capture_pairs(
             capture.enqueue_fixture(under)
         capture.enqueue_fixture(quote)
         capture.enqueue_fixture(frame)
-    capture.drain_wait()
-    capture.close()
+    try:
+        capture.drain_wait()
+    finally:
+        capture.close()
 
 
 def _ref_key(ref: object) -> tuple[str, str, str, str, int]:
@@ -819,7 +822,7 @@ def _risk_breached(
     loss = cost - proceeds
     if loss < 0:
         loss = Decimal("0")
-    daily_cap = (_STARTING_EQUITY * Decimal("5")) / Decimal("100")
+    daily_cap = (_STARTING_EQUITY * HARD_RISK_PCT) / Decimal("100")
     return daily_loss + loss >= daily_cap or loss >= daily_cap
 
 
@@ -850,21 +853,47 @@ def _forecast_still_clears(
     forecasting: ForecastingConfig | None,
     pricing: PricingConfig | None,
     held_horizon: int,
+    research_mode: str = "fixture",
+    score_now_ns: int | None = None,
 ) -> bool | None:
+    """Re-score the held contract at the held horizon only.
+
+    The score clock is ``score_now_ns`` when given, else the earliest causal
+    clock at which the later batch is published (never the book stamp).
+    Missing or unusable evidence returns None, not a forecast reversal.
+    """
     if (
         later_request is None
         or later_forecasts is None
         or later_pricing_batch is None
         or later_health is None
         or pair.under_book is None
+        or held_horizon <= 0
     ):
+        return None
+    if pair.book.instrument_id != research_contract.instrument_id:
         return None
     if pair.book.available_ns < later_request.cutoff_ns:
         return None
+    stamps = [later_request.cutoff_ns, later_pricing_batch.publication_timestamp_ns]
+    stamps.extend(item.publication_timestamp_ns for item in later_forecasts)
+    if any(stamp is None for stamp in stamps):
+        return None
+    published_by = max(int(stamp) for stamp in stamps if stamp is not None)
+    if score_now_ns is None:
+        score_now_ns = published_by
+    if score_now_ns < published_by:
+        return None
+    if not any(item.horizon_seconds == held_horizon for item in later_pricing_batch.comparisons):
+        return None
+    if not _observational_fresh_at(pair.book, now_ns=score_now_ns) or not _observational_fresh_at(
+        pair.under_book, now_ns=score_now_ns
+    ):
+        return None
     decision = score_bound_research(
         cutoff_ns=later_request.cutoff_ns,
-        now_ns=pair.book.available_ns,
-        now_mono_ns=later_request.mono_ns,
+        now_ns=score_now_ns,
+        now_mono_ns=now_mono_ns,
         request=later_request,
         forecasts=later_forecasts,
         pricing_batches=(later_pricing_batch,),
@@ -875,12 +904,13 @@ def _forecast_still_clears(
         settled_cash=settled_cash,
         daily_loss=daily_loss,
         open_positions=0,
-        research_mode="fixture",
+        research_mode=research_mode,
         forecasting=forecasting,
         pricing=pricing,
         health=later_health,
         registry=later_registry,
         underlying_books=(pair.under_book,),
+        horizons=(held_horizon,),
     )
     if decision.kind.value != "RESEARCH_PAPER_CANDIDATE":
         if "complete" in " ".join(decision.reasons).lower() or decision.kind.value == "ABSTAIN":
@@ -1056,6 +1086,7 @@ def _event_loop(
                 forecasting=forecasting,
                 pricing=pricing,
                 held_horizon=horizon,
+                score_now_ns=at_ns,
             )
             if still_clears is not None:
                 forecast_exit_evidence = "evaluated_later_complete_batch"

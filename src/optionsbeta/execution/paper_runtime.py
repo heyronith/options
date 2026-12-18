@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -43,7 +44,23 @@ from optionsbeta.strategy.types import (
     Side,
     UnresolvedExit,
 )
+from optionsbeta.storage.rights import Provenance
 from optionsbeta.storage.sqlite_store import SqliteOperationalStore
+
+def book_for_instrument(
+    instrument_id: str,
+    book: ResearchBook | None,
+    books: Mapping[str, ResearchBook] | None,
+) -> ResearchBook | None:
+    """Instrument-bound book only. A different contract's book is never a fallback."""
+    if books is not None:
+        candidate = books.get(instrument_id)
+        if candidate is not None and candidate.instrument_id == instrument_id:
+            return candidate
+    if book is not None and book.instrument_id == instrument_id:
+        return book
+    return None
+
 
 _WRITERS: dict[str, threading.RLock] = {}
 _OWNERS: dict[str, int] = {}
@@ -78,6 +95,7 @@ class PaperRuntime:
         live_trading_enabled: bool = False,
         committed_runtime: bool = True,
         multiplier: int = 100,
+        journal_provenance: Provenance = Provenance.TRUSTED_SYNTHETIC,
     ) -> None:
         if live_trading_enabled:
             raise LiveRoutingForbidden("live trading is disabled")
@@ -88,7 +106,7 @@ class PaperRuntime:
                 raise RuntimeError("paper runtime already owns this operational store")
             _OWNERS[self._owner_key] = id(self)
         self._lock = _writer_lock(store._path)
-        self.journal = PaperJournal(store)
+        self.journal = PaperJournal(store, provenance=journal_provenance)
         self.fees = fees
         self.multiplier = multiplier
         self.paper_submission_enabled = paper_submission_enabled
@@ -522,8 +540,13 @@ class PaperRuntime:
         *,
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
+        books: Mapping[str, ResearchBook] | None = None,
     ) -> None:
-        self._run("clock apply failed after journal", lambda: self._on_clock(clock, book=book, health=health))
+        self._run(
+            "clock apply failed after journal",
+            lambda: self._on_clock(clock, book=book, health=health, event_seq=event_seq, books=books),
+        )
 
     def _on_clock(
         self,
@@ -531,15 +554,18 @@ class PaperRuntime:
         *,
         book: ResearchBook | None = None,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
+        books: Mapping[str, ResearchBook] | None = None,
     ) -> None:
         self._apply_due_settlements(clock.utc_ns)
         for order in list(self.orders.orders.values()):
             if order.machine.working and not order.machine.terminal:
                 self.orders.crash_after = self.crash_after
-                eligible = self._fill_eligible(order, book, clock=clock, health=health)
+                order_book = book_for_instrument(order.intent.instrument_id, book, books)
+                eligible = self._fill_eligible(order, order_book, clock=clock, health=health)
                 updated = self.orders.apply_book(
                     order.order_id,
-                    book,
+                    order_book,
                     now_ns=clock.utc_ns,
                     fill_eligible=eligible,
                 )
@@ -551,18 +577,25 @@ class PaperRuntime:
                             clock,
                             "residual sell timeout left unresolved exposure",
                         )
-        self._mark_from_book(book, clock=clock, health=health)
+        held = [item for item, position in self.positions.positions.items() if position.quantity > 0]
+        mark_book = book_for_instrument(held[0], book, books) if held else book
+        self._mark_from_book(mark_book, clock=clock, health=health, event_seq=event_seq)
         for instrument_id, position in list(self.positions.positions.items()):
             if position.quantity <= 0:
                 continue
             self.manage_exits(
                 instrument_id=instrument_id,
-                book=book,
+                book=book_for_instrument(instrument_id, book, books),
                 clock=clock,
                 emergency=self.emergency_latched,
                 risk_breached=self._risk_breached(),
             )
-        self.persist_snapshot(event_key=f"phase7-snap-clock-{clock.utc_ns}")
+        snap_key = (
+            f"phase7-snap-clock-{clock.utc_ns}"
+            if event_seq is None
+            else f"phase7-snap-clock-{clock.utc_ns}-{event_seq}"
+        )
+        self.persist_snapshot(event_key=snap_key)
 
     def manage_exits(
         self,
@@ -573,6 +606,7 @@ class PaperRuntime:
         emergency: bool = False,
         risk_breached: bool = False,
         horizon_seconds: int | None = None,
+        forecast_still_clears: bool | None = None,
     ) -> PaperOrder | None:
         return self._run(
             "exit apply failed after journal",
@@ -583,6 +617,7 @@ class PaperRuntime:
                 emergency=emergency,
                 risk_breached=risk_breached,
                 horizon_seconds=horizon_seconds,
+                forecast_still_clears=forecast_still_clears,
             ),
         )
 
@@ -595,10 +630,15 @@ class PaperRuntime:
         emergency: bool = False,
         risk_breached: bool = False,
         horizon_seconds: int | None = None,
+        forecast_still_clears: bool | None = None,
     ) -> PaperOrder | None:
+        from optionsbeta.strategy.exit import forecast_exit_reasons
+
         position = self.positions.positions.get(instrument_id)
         if position is None or position.quantity <= 0:
             return None
+        if book is not None and book.instrument_id != instrument_id:
+            book = None
         entry_ns = min((fill.utc_ns for fill in position.fills), default=clock.utc_ns)
         session_end = position.session_decision_end_ns or clock.utc_ns
         horizon = horizon_seconds if horizon_seconds is not None else position.horizon_seconds
@@ -611,7 +651,7 @@ class PaperRuntime:
             emergency=emergency or self.emergency_latched,
             latency_ns=LATENCY_V1_NS,
             timeout_ns_span=TIMEOUT_V1_NS,
-        )
+        ) + forecast_exit_reasons(still_clears=forecast_still_clears)
         if not reasons:
             return None
         self._cancel_residual_buys(instrument_id, clock.utc_ns)
@@ -862,6 +902,7 @@ class PaperRuntime:
         *,
         clock: ClockSample,
         health: HealthSample | None = None,
+        event_seq: int | None = None,
     ) -> None:
         if self.positions.open_quantity() <= 0:
             self.ledger.mark_unrealized(Decimal("0"))
@@ -890,10 +931,20 @@ class PaperRuntime:
             return
         self.ledger.mark_unrealized(total)
         self.mark_available = True
+        mark_key = (
+            f"phase7-mark-{clock.utc_ns}-{book.instrument_id}"
+            if event_seq is None
+            else f"phase7-mark-{clock.utc_ns}-{event_seq}-{book.instrument_id}"
+        )
         self.journal.append(
-            event_key=f"phase7-mark-{clock.utc_ns}-{book.instrument_id}",
+            event_key=mark_key,
             kind="phase7_mark",
-            payload={"utc_ns": clock.utc_ns, "instrument_id": book.instrument_id, "unrealized_pnl": format(total, "f")},
+            payload={
+                "utc_ns": clock.utc_ns,
+                "instrument_id": book.instrument_id,
+                "unrealized_pnl": format(total, "f"),
+                "event_seq": event_seq,
+            },
         )
 
     def _risk_breached(self) -> bool:

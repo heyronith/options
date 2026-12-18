@@ -24,7 +24,7 @@ from optionsbeta.intelligence.forecast_types import (
     TargetKind,
     apply_operational_policy,
     operational_max_path_length,
-    require_trusted_fixture_request,
+    require_admitted_request,
 )
 from optionsbeta.intelligence.health import ForecastHealth, ForecastHealthFence
 from optionsbeta.intelligence.horizons import build_horizon_grid
@@ -103,7 +103,7 @@ class ForecastWorker:
 
     def process_request(self, request: ForecastRequest) -> tuple[Forecast, ...]:
         try:
-            request = require_trusted_fixture_request(request)
+            request = require_admitted_request(request)
         except ValueError as exc:
             raise ForecastRejected(str(exc)) from exc
         if len(request.candles) > self._config.context_bars:

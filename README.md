@@ -5,8 +5,8 @@ Python 3.12, offline-first and non-agentic. Phases 0–2 provide validated confi
 ## Setup
 
 ```bash
-uv sync --extra dev --extra storage --extra forecast --extra pricing --locked
-uv run --locked --extra storage --extra forecast --extra pricing pytest
+uv sync --extra dev --extra storage --extra forecast --extra pricing --extra dashboard --locked
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest
 uv run --locked python -c 'from optionsbeta.config import load_config; print(load_config("config/system.yaml").system.mode.value)'
 ```
 
@@ -30,4 +30,14 @@ Allow for the 60-second startup quota window. By default the probe selects an ob
 
 GitHub at [heyronith/options](https://github.com/heyronith/options) is the source of truth. Work on a phase-specific branch and open a pull request to `main`. Wait for independent technical review before merging or starting the next phase. Never merge without explicit owner authorization. Follow [AGENTS.md](AGENTS.md), keep [PROGRESS.md](PROGRESS.md) current, and audit changes for secrets and restricted data before committing.
 
-GitHub Actions runs the locked test suite, lock validation and offline safety checks on phase branch pushes and pull requests to `main`.
+The local operator dashboard is a FastAPI read/command surface plus a React/TypeScript static bundle. Committed defaults keep `dashboard.enabled=false`, loopback bind, paper/live submission off, and collection off. Start it only on localhost after setting `OPTIONSBETA_DASHBOARD_TOKEN` in the private environment:
+
+```bash
+cd dashboard && npm ci && npm run build
+uv run --locked --extra dashboard python -m optionsbeta.dashboard
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness
+```
+
+The default dashboard command remains fixture/offline. Real-source operator modes are documented in [docs/REAL_DATA_OPERATOR.md](docs/REAL_DATA_OPERATOR.md). The functional real-data runtime is implemented for offline gated validation. First genuine paper trading remains NO-GO until permitted processing/recovery, dated scope/inputs/health, independent review, and explicit session authorization.
+
+GitHub Actions runs the locked test suite, lock validation, offline safety checks, and the local dashboard build on phase branch pushes and pull requests to `main`.

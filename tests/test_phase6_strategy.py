@@ -127,7 +127,7 @@ def test_candidate_requires_both_marks_and_keeps_ranking_unset() -> None:
     assert decision.probability_of_profit is None
     reserve = all_in_entry_reserve(ask=Decimal("0.04"), quantity=decision.quantity, multiplier=100, fees=FEES)
     assert decision.all_in_reserve == reserve
-    assert reserve <= Decimal("5.00")
+    assert reserve <= Decimal("50.00")
 
 
 def test_missing_rate_or_fees_or_iv_abstains() -> None:

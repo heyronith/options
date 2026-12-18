@@ -7,6 +7,7 @@ from decimal import Decimal
 from pydantic import Field
 
 from optionsbeta.core.schemas import ImmutableModel, NonNegativeDecimal, PositiveDecimal
+from optionsbeta.risk.session_config import HARD_RISK_PCT
 
 
 class CostRejected(ValueError):
@@ -54,10 +55,10 @@ def require_reserve_capacity(
     reserve: Decimal,
     settled_cash: Decimal,
     equity: Decimal,
-    max_trade_risk_pct: Decimal = Decimal("5"),
+    max_trade_risk_pct: Decimal = HARD_RISK_PCT,
 ) -> None:
     cap = (equity * max_trade_risk_pct) / Decimal("100")
     if reserve > settled_cash:
         raise CostRejected("all-in reserve exceeds settled cash")
     if reserve > cap:
-        raise CostRejected("all-in reserve exceeds 5 percent full-premium cap")
+        raise CostRejected("all-in reserve exceeds 50 percent full-premium cap")

@@ -56,8 +56,8 @@ class PricingInput(ImmutableModel):
 
     @model_validator(mode="after")
     def synthetic_and_dividends(self) -> PricingInput:
-        if not self.synthetic:
-            raise ValueError("Phase 5 pricing inputs must be marked synthetic")
+        if not isinstance(self.synthetic, bool):
+            raise ValueError("pricing input synthetic flag must be boolean")
         if self.dividend_schedule_kind not in {"unknown", "continuous_yield", "discrete_schedule"}:
             raise ValueError("unsupported dividend schedule kind")
         if self.dividend_schedule_kind == "unknown":
@@ -135,8 +135,8 @@ class JointScenario(ImmutableModel):
 
     @model_validator(mode="after")
     def unweighted_sensitivity_only(self) -> JointScenario:
-        if not self.synthetic:
-            raise ValueError("Phase 5 scenarios must be marked synthetic")
+        if not isinstance(self.synthetic, bool):
+            raise ValueError("scenario synthetic flag must be boolean")
         if self.probability_weight is not None:
             raise ValueError("probability_weight stays unset until a calibrated dependence model exists")
         return self
@@ -173,8 +173,8 @@ class ObservedPricingInputs(ImmutableModel):
 
     @model_validator(mode="after")
     def bound_to_cutoff(self) -> ObservedPricingInputs:
-        if not self.synthetic:
-            raise ValueError("Phase 5 observed pricing inputs must be marked synthetic")
+        if not isinstance(self.synthetic, bool):
+            raise ValueError("observed pricing synthetic flag must be boolean")
         for stamp, available, name in (
             (self.spot_timestamp_ns, self.spot_available_ns, "spot"),
             (self.iv_timestamp_ns, self.iv_available_ns, "iv"),
@@ -265,8 +265,8 @@ class PricingBatch(ImmutableModel):
 
     @model_validator(mode="after")
     def complete_and_synthetic(self) -> PricingBatch:
-        if not self.synthetic:
-            raise ValueError("Phase 5 pricing batches must be marked synthetic")
+        if not isinstance(self.synthetic, bool):
+            raise ValueError("pricing batch synthetic flag must be boolean")
         if (self.publication_timestamp_ns is None) != (self.publication_mono_ns is None):
             raise ValueError("publication timestamps must both be present or both absent")
         if self.decision_end_ns > self.contractual_expiration_ns:

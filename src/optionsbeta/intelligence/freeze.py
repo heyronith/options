@@ -8,9 +8,10 @@ from optionsbeta.intelligence.forecast_types import (
     ForecastRequest,
     FrozenCandle,
     SeriesPoint,
+    require_real_observation_request,
     require_trusted_fixture_request,
 )
-from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime
+from optionsbeta.market_data.runtime import DualCoverage, MarketRuntime, SampleView
 from optionsbeta.market_data.state import CandleObservation
 from optionsbeta.storage.decision_replay import ReconstructedDecisionView, candle_row_content_digest
 from optionsbeta.storage.records import StoredCandle, StoredOptionQuote
@@ -88,7 +89,7 @@ def freeze_runtime_request(
     elif iv_series or premium_series:
         raise ForecastRejected("option series require an exact selected contract snapshot")
     request = ForecastRequest(
-        request_id=f"{run_id}:{symbol}:{coverage.cutoff_ns}",
+        request_id=f"{run_id}:{contract_id or symbol}:{coverage.cutoff_ns}",
         cutoff_ns=coverage.cutoff_ns,
         mono_ns=coverage.mono_ns,
         generation=generation,
@@ -114,6 +115,119 @@ def freeze_runtime_request(
     )
     try:
         return require_trusted_fixture_request(request)
+    except ValueError as exc:
+        raise ForecastRejected(str(exc)) from exc
+
+
+def freeze_real_candles(
+    observations: tuple[CandleObservation, ...],
+    *,
+    context_bars: int,
+    generation: int,
+    stock_generation: int,
+    cutoff_ns: int,
+) -> tuple[FrozenCandle, ...]:
+    selected = observations[-context_bars:]
+    frozen = []
+    for item in selected:
+        if item.candle.data_quality is not DataQuality.COMPLETE_FIELDS:
+            raise ForecastRejected("incomplete or non-observed candle quality denied")
+        if item.generation != stock_generation:
+            raise ForecastRejected("stale candle generation denied")
+        if item.available_ns > cutoff_ns or item.received_ns > cutoff_ns:
+            raise ForecastRejected("candle availability leaks past the cutoff")
+        frozen.append(
+            FrozenCandle(
+                candle=item.candle,
+                received_ns=item.received_ns,
+                available_ns=item.available_ns,
+                generation=generation,
+            )
+        )
+    return tuple(frozen)
+
+
+def freeze_real_runtime_request(
+    runtime: MarketRuntime | SampleView,
+    coverage: DualCoverage,
+    *,
+    run_id: str,
+    clock_domain: str,
+    symbol: str,
+    context_bars: int,
+    health_epoch: int,
+    iv_series: tuple[SeriesPoint, ...] = (),
+    premium_series: tuple[SeriesPoint, ...] = (),
+    contract_id: str | None = None,
+    option_expiration_ns: int | None = None,
+) -> ForecastRequest:
+    view = isinstance(runtime, SampleView)
+    if view and runtime.coverage is not coverage:
+        raise ForecastRejected("coverage is not from the same atomic sample view")
+    if runtime.synthetic if view else runtime.state.synthetic:
+        raise ForecastRejected("synthetic runtime denied on the real observation path")
+    if view:
+        generation = runtime.state_generation
+        stream_generation = runtime.stream_generation
+        revision = runtime.revision
+        stock_generation = runtime.stock_generation
+    else:
+        generation = runtime.state.generation
+        stream_generation = runtime.stream.generation
+        revision = runtime.poller.revision
+        stock_generation = runtime.state.stock_generation
+    if not coverage.clock_ok:
+        raise ForecastRejected("clock fault; forecast input not frozen")
+    observations = runtime.candles(symbol)
+    if not observations:
+        raise ForecastRejected("runtime has no current complete candles")
+    if contract_id is None and any(
+        item.contract.underlying == symbol for item in coverage.observational
+    ):
+        raise ForecastRejected("real observation freeze requires an explicit contract_id")
+    snapshot = _exact_snapshot(coverage, symbol=symbol, contract_id=contract_id)
+    if snapshot is not None:
+        generation = snapshot.generation
+        stream_generation = snapshot.stream_generation
+        revision = snapshot.revision
+        authoritative = snapshot.contract.decision_end_ns
+        if option_expiration_ns is None:
+            option_expiration_ns = authoritative
+        elif option_expiration_ns != authoritative:
+            raise ForecastRejected("option expiration cannot override authoritative contract terms")
+        if coverage.cutoff_ns >= option_expiration_ns:
+            raise ForecastRejected("contract expired at or before the decision cutoff")
+        if contract_id != snapshot.contract.instrument_id:
+            raise ForecastRejected("frozen contract identity mismatch")
+    elif iv_series or premium_series:
+        raise ForecastRejected("option series require an exact selected contract snapshot")
+    request = ForecastRequest(
+        request_id=f"{run_id}:{contract_id or symbol}:{coverage.cutoff_ns}",
+        cutoff_ns=coverage.cutoff_ns,
+        mono_ns=coverage.mono_ns,
+        generation=generation,
+        stream_generation=stream_generation,
+        revision=revision,
+        run_id=run_id,
+        clock_domain=clock_domain,
+        health_epoch=health_epoch,
+        symbol=symbol,
+        candles=freeze_real_candles(
+            observations,
+            context_bars=context_bars,
+            generation=generation,
+            stock_generation=stock_generation,
+            cutoff_ns=coverage.cutoff_ns,
+        ),
+        iv_series=iv_series,
+        premium_series=premium_series,
+        contract_id=contract_id,
+        option_expiration_ns=option_expiration_ns,
+        iv_unit="annualized_decimal" if iv_series else None,
+        synthetic=False,
+    )
+    try:
+        return require_real_observation_request(request)
     except ValueError as exc:
         raise ForecastRejected(str(exc)) from exc
 
@@ -252,7 +366,7 @@ def freeze_reconstructed_request(
     elif iv_series or premium_series:
         raise ForecastRejected("option series require an exact selected contract snapshot")
     request = ForecastRequest(
-        request_id=f"{view.run_id}:{symbol}:{view.cutoff_ns}",
+        request_id=f"{view.run_id}:{contract_id or symbol}:{view.cutoff_ns}",
         cutoff_ns=view.cutoff_ns,
         mono_ns=view.mono_ns,
         generation=view.state_generation,

@@ -103,6 +103,8 @@ def test_two_price_partial_entry_and_exit_use_vwap_consideration(tmp_path: Path)
         exit_underlying=_under(first_exit, cutoff=cutoff, clock=clock),
         extra_exit_book=second_exit,
         extra_exit_underlying=_under(second_exit, cutoff=cutoff, clock=clock),
+        cash=Decimal("5"),
+        settled_cash=Decimal("5"),
     )
     assert cycle.decision.quantity == 2
     assert cycle.fill is not None
@@ -286,6 +288,8 @@ def test_time_limit_deadline_does_not_wait_for_later_healthy_book(tmp_path: Path
         exit_decision_underlying=_under(late_decision, cutoff=cutoff, clock=clock),
         exit_book=late_fill,
         exit_underlying=_under(late_fill, cutoff=cutoff, clock=clock),
+        cash=Decimal("5"),
+        settled_cash=Decimal("5"),
     )
     assert cycle.fill is not None and cycle.fill.status is FillStatus.FILLED
     assert cycle.unresolved is True

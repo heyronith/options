@@ -198,7 +198,7 @@ def test_research_quantity_respects_remaining_daily_loss_budget() -> None:
         cash="100.00",
         settled_cash="100.00",
         open_positions=0,
-        daily_loss="4.90",
+        daily_loss="49.90",
         starting_equity="100.00",
     )
     qty, reserve = research_quantity(
@@ -464,8 +464,8 @@ def test_cumulative_fixture_forecast_price_score_fill_replay(tmp_path: Path) -> 
         contract=contract,
         book=decision,
         fees=FEES,
-        cash=Decimal("100"),
-        settled_cash=Decimal("100"),
+        cash=Decimal("5"),
+        settled_cash=Decimal("5"),
         daily_loss=Decimal("0"),
         now_ns=cutoff,
         now_mono_ns=request.mono_ns,

@@ -271,7 +271,7 @@ def test_session_allocation_binds_percent_caps_and_invested_floor(tmp_path: Path
                 update={
                     "version": 2,
                     "allocated_capital": Decimal("20.00"),
-                    "max_risk_per_trade": Decimal("5.00"),
+                    "max_risk_per_trade": Decimal("10.01"),
                     "max_daily_loss": Decimal("1.00"),
                 }
             ),

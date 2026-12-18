@@ -38,23 +38,23 @@ DAY = date(2026, 12, 16)
 def test_committed_session_config_preserves_hard_caps() -> None:
     config = load_config(ROOT / "config" / "system.yaml")
     assert config.session.allocated_capital == Decimal("100.00")
-    assert config.session.max_risk_per_trade == Decimal("5.00")
-    assert config.session.max_daily_loss == Decimal("5.00")
+    assert config.session.max_risk_per_trade == Decimal("50.00")
+    assert config.session.max_daily_loss == Decimal("50.00")
     assert config.execution.paper_submission_enabled is False
     with pytest.raises(Exception):
-        SessionConfig(max_risk_per_trade="5.01")
+        SessionConfig(max_risk_per_trade="50.01")
     with pytest.raises(Exception):
         SessionTradingConfig(
             version=1,
             allocated_capital="100.00",
-            max_risk_per_trade="5.01",
-            max_daily_loss="5.00",
+            max_risk_per_trade="50.01",
+            max_daily_loss="50.00",
         )
     with pytest.raises(Exception):
         SessionTradingConfig(
             version=1,
             allocated_capital="20.00",
-            max_risk_per_trade="5.00",
+            max_risk_per_trade="10.01",
             max_daily_loss="1.00",
         )
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from optionsbeta.intelligence.errors import ForecastRejected
-from optionsbeta.intelligence.forecast_types import ForecastRequest, require_trusted_fixture_request
+from optionsbeta.intelligence.forecast_types import ForecastRequest, require_admitted_request
 
 
 class ForecastTapResult(StrEnum):
@@ -64,7 +64,7 @@ class ForecastTap:
 
     def try_enqueue(self, request: ForecastRequest) -> ForecastTapResult:
         try:
-            request = require_trusted_fixture_request(request)
+            request = require_admitted_request(request)
         except (ForecastRejected, ValueError):
             with self._lock:
                 self.stats.denied += 1

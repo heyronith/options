@@ -1,6 +1,6 @@
 # Phase 8 dashboard plan amendment — local operator interface
 
-**Status:** independently ACCEPTED at exact head `6566372db32748026dde002b5f8cfa85144d325a` ([PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792)) and merged as `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding implementation clarifications from that ACCEPT remain in force. This is a plan amendment only. It is not implementation authorization, Phase 8 engineering ACCEPT, collection authorization, or permission to trade. Dashboard implementation still waits for Phase 7 engineering ACCEPT and later owner authorization.
+**Status:** independently ACCEPTED at exact head `6566372db32748026dde002b5f8cfa85144d325a` ([PR #22 comment 7794727792](https://github.com/heyronith/options/pull/22#issuecomment-7794727792)) and merged as `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Binding implementation clarifications from that ACCEPT remain in force. Phase 7 engineering ACCEPT and the owner's proceed instruction now authorize dashboard engineering as part of Phase 8. Dashboard engineering is submitted for independent review. This is not Phase 8 engineering ACCEPT, collection authorization, or permission to trade.
 **Dependencies:** Phase 7 engineering ACCEPT before any dashboard implementation; existing Phase 8 paper/shadow plan in [PHASE8_PLAN.md](PHASE8_PLAN.md); Workstream A ownership; `research_paper_v1` and `conservative_limit_v1`.
 **Owner instruction:** 2026-12-16 session authorization to prepare this amendment in parallel with Phase 7 engineering.
 **Defaults:** offline/mock. Paper/order/live submission disabled. Collection and real persistence disabled. Local hosting only.
@@ -179,7 +179,7 @@ Synthetic profit is not edge. One session is not certification.
 | 8A–8E | Existing paper/shadow loop plus dashboard on fixtures | Engineering ACCEPT; no real session required |
 | Real-quote activation | Later per-session authorization | G1, fees, clock, health, collection gates |
 
-Dashboard implementation must not start on this plan PR.
+Dashboard engineering is now submitted with the Phase 8 implementation pull request.
 
 ---
 

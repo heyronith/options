@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from optionsbeta.risk.session_config import HARD_RISK_PCT
 from optionsbeta.strategy.compare import both_clear_ask_plus_fees, disagreement_exceeds_spread
 from optionsbeta.strategy.costs import (
     CostRejected,
@@ -94,7 +95,7 @@ def _gate_reasons(
         reasons.append("known simulated settled cash required")
     if gates.open_positions >= 1:
         reasons.append("one open position maximum")
-    daily_cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
+    daily_cap = (gates.starting_equity * HARD_RISK_PCT) / Decimal("100")
     if gates.daily_loss >= daily_cap:
         reasons.append("daily-loss cap reached")
     if horizon_seconds not in HORIZONS:
@@ -105,7 +106,7 @@ def _gate_reasons(
 
 
 def remaining_daily_budget(gates: ResearchGates) -> Decimal:
-    daily_cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
+    daily_cap = (gates.starting_equity * HARD_RISK_PCT) / Decimal("100")
     remaining = daily_cap - gates.daily_loss
     return remaining if remaining > 0 else Decimal("0")
 
@@ -117,7 +118,7 @@ def research_quantity(
     fees: VerifiedFeeSchedule,
     gates: ResearchGates,
 ) -> tuple[int, Decimal]:
-    trade_cap = (gates.starting_equity * Decimal("5")) / Decimal("100")
+    trade_cap = (gates.starting_equity * HARD_RISK_PCT) / Decimal("100")
     budget = min(gates.settled_cash, trade_cap, remaining_daily_budget(gates))
     unit = all_in_entry_reserve(ask=ask, quantity=1, multiplier=multiplier, fees=fees)
     if unit <= 0 or unit > budget:

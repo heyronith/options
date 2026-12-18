@@ -1,6 +1,6 @@
 # G1 — Owner evidence package (permissions gate)
 
-**Status:** **not satisfied**. Owner confirmation on 2026-12-16 reopened 3E planning. Independent Workstream A plan ACCEPT treats missing G1 fields as an activation blocker, not an engineering blocker. The evidence file remains unrecorded. Public FAQ/ToS remain insufficient.
+**Status:** **not satisfied**. Owner confirmation on 2026-12-16 reopened 3E planning. Independent Workstream A plan ACCEPT treats missing G1 fields as an activation blocker, not an engineering blocker. The evidence file remains unrecorded. Public FAQ/ToS remain insufficient. December 17, 2026 inspection found no owner-supplied G1 file in the repository, `.local/`, or `data/`. Missing fields are listed in `PROGRESS.md`; they were not invented.
 **Marker string `G1_RIGHTS_EVIDENCE_RECORDED` must not appear in this file.**  
 **Do not enable real market-data persistence until evidence is recorded, independently reviewed, and owner-accepted.**
 See [OWNER_AUTHORIZATION_2026-12-16.md](OWNER_AUTHORIZATION_2026-12-16.md).

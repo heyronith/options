@@ -1,5 +1,743 @@
 # Project progress
 
+## December 17, 2026 — Final paper-trading preparation for December 18 (uncommitted → submit)
+
+**Owner instruction:** Prepare the architecture for a full-session autonomous paper test on 2026-12-18: historical underlying bootstrap, 50% paper risk, continuous lifecycle, dashboard surfaces, integrated validation. Preserve `60757ca` A–G. No fabricated data, no live orders, no unauthorized merge.
+
+**Cohesive correction summary**
+
+| Area | Result |
+|---|---|
+| Historical underlying M1 | Session-aware bootstrap ≥256 RTH bars; overnight gaps only at verified boundaries; live refresh |
+| Option IV/mid | Webull historical option bars lack IV/BBO — retain 32-minute live warmup |
+| Paper risk | `HARD_RISK_PCT=50` → $50/$50 on $100; single position; settled cash; no leverage/overnight |
+| Lifecycle | `operator session --authorize-read-only`: STARTING→WARMING_UP→READY→in-process preflight→paper rebind without discarding models/RAM context |
+| Dashboard | warmup, source_health, field_presence, capital/risk, decisions, latency, positions/PnL |
+| Mapping | [docs/PAPER_PREP_20261218.md](docs/PAPER_PREP_20261218.md), [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md) |
+
+**Exact SHA for independent review:** `02dfe281405dca908803589b7ac59da8b698a1bd` (functional paper-prep). Branch tip with docs: `9e3255d807dd4dfbca7f6a5a129aa504dbe89f13`.
+
+**Author validation (offline; no Webull):**
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 635 passed, 14 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_pricing_integration.py
+# 9 passed (weighted lifecycle tests clamp to $5 unit-lot for fill assertions; production default remains $50)
+
+uv run --locked python scripts/scan.py
+# passed
+cd dashboard && npm test && npm run build
+# 3 passed; vite build OK
+```
+
+**Blockers reported together:** (1) independent review ACCEPT; (2) owner Webull session auths for Dec 18; (3) live verification that Webull returns prior-session RTH bars pre-open; (4) clean tree at paper handoff; (5) no authenticate/merge/live without separate auth. Paper GO remains unauthorized until those clear.
+
+## December 17, 2026 — Continuous operator lifecycle and dashboard source surfaces (owner-requested, uncommitted)
+
+**Status:** Author pass on top of `60757ca` (A–G preserved) and the uncommitted session-aware context / 50% risk changes. Not committed, not independently reviewed. No Webull access was made; every source in the new tests is an offline stub or gated double. Live and broker order submission stay disabled.
+
+**Decision.** Separate `preflight` and `paper` processes discard the warm context: disconnect throws away the same-session IV/premium series (32+ minutes), and the paper process has to start over. The new `operator session --authorize-read-only` keeps one process and one `WebullReadOnlySource` from warmup through paper. Alternatives considered: persisting series between processes (rejected, because no-market-data-retention mode forbids it); attaching the dashboard over IPC to a separate owner (rejected, because the source can't be shared between processes).
+
+**Changes.**
+- `execution/real_source.py`: `rebind_authorization(mode=..., authorization_path=...)` re-parses the new session file and only allows `read_only_preflight -> paper_session`, or a same-mode refresh that keeps the same session id. It re-checks dated scope, review and attestation for authenticated sources, then updates the bound mode, session id and path. It never stops the runtime thread or clears the bootstrap or series. Anything else fails closed and leaves state unchanged. `health_status()` returns connection aggregates only (session-id presence as a boolean, never the id).
+- `execution/owner.py` / `real_owner.py`: optional `kronos=`/`chronos=` (both or neither). When injected, `_run_loop` skips `load_fixture_models`. `resource_stats` adds `book_update_gaps`, `arrivals_deduped` and `frames_coalesced`. The pump thread, which is the only sampler, caches warmup and field-presence aggregates at most once per second. The owner snapshot path (every 250 ms) never walks source series.
+- `dashboard/snapshot.py`: `warmup`, `warmup_computed_utc_ns`, `source_health` and `field_presence` are `null` when the owner has no real source. `dashboard/__main__.py`: `serve_owner()` is extracted. Paper sessions load models by default unless `OPTIONSBETA_FORECAST_WEIGHTS` overrides it.
+- `operator/__main__.py`: `cmd_preflight` is split into `_preflight_gates`, `_warm_models_or_fail` and `_preflight_on_source`. Behaviour is unchanged, and preflight still disconnects. `cmd_session` flow:
+  1. Same gates as preflight. Warm the models once, connect, and print JSON warmup lines (aggregates only) on every state change and every 30 s.
+  2. Run the in-process 5/5 full-load preflight. On failure, disconnect and exit 2 (the warm context is discarded).
+  3. On success, print `preflighted_awaiting_paper`. Keep sampling so the series stay contiguous, and poll `--paper-authorization`, `OPTIONSBETA_PAPER_AUTHORIZATION_PATH` or the session path for a `paper_session` file. If the bound read-only authorization expires first, fail closed.
+  4. When paper authorization is present: readiness must be GO (otherwise refuse), then `rebind_authorization`, then start `RealRuntimeOwner` (simulated paper routing, injected warm models) on the same source, and serve the dashboard in-process. Entries still need an explicit dashboard `trading_start`.
+- `dashboard/src`: top bar shows Webull connection, warmup state, cash and reserved. A new panel shows source health, warmup aggregates and reasons, last decision kind and reasons, pump counters, and a per-stage latency p50/p95 table. Missing values display as `unavailable`.
+- `tests/test_audit_7820974049.py`: the waiter source-inspection now covers `cmd_preflight` plus `_preflight_on_source`. The assertions are unchanged.
+
+**Validation (offline):**
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q \
+  tests/test_continuous_session.py tests/test_session_aware_context.py tests/test_phase8_dashboard.py \
+  tests/test_audit_7820974049.py -x --tb=short
+# 69 passed
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 635 passed, 14 skipped, 1 warning
+cd dashboard && npm run build && npm test
+# tsc + vite build OK; 3 passed
+```
+
+**Unverified / remaining.** `cmd_session` has not been run end to end against Webull. Stub tests cover warmup progress, SESSION_INSUFFICIENT, awaiting paper and rebind, but not owner start on a real source. Readiness at handoff still needs a clean git tree and a digest-matching preflight report, so an uncommitted tree is NO-GO at the paper handoff. If the same authorization path is rewritten from preflight to paper mode, the rewrite is detected on the next poll. A malformed rewrite fails closed and discards the context. Independent review is still required.
+
+## December 17, 2026 — Session-aware historical underlying M1 bootstrap (owner-authorized architecture change, uncommitted)
+
+**Status:** Author pass on top of `60757ca` (A–G preserved), not committed, not independently reviewed. Owner authorized this change for Dec 18 paper prep. No Webull access was made; all tests use synthetic or gated-double bars.
+
+**Decision.** Before this pass, the underlying needed 256 same-session M1 bars, so READY was impossible before about 13:46 ET. Now underlying context may use trailing verified RTH bars across sessions. Bars are contiguous within a session. The only admitted gap runs from a session's `close_ns` to the open of the immediately next verified regular session (overnight, weekend or holiday). This lets the underlying be ready before the open from Webull historical RTH bars. Option series are unchanged: Webull OpenAPI option history is trade OHLCV only (no historical IV, bid/ask or mid), so IV and premium stay same-session live observations. They need at least 32 contiguous points aligned to the trailing candle ends, and earliest READY is the open plus 32 minutes. Alternatives considered: keep same-session-only (rejected, no Dec 18 READY before 13:46); fill or forward-carry missing minutes (rejected, fabricates bars); seed option IV from option trade OHLC (rejected, trade prints are not IV or mid).
+
+**Changes.**
+- `market_data/sessions.py`: `next_regular_session`, `previous_regular_session`, `bar_session`, `m1_follows` (session-aware continuity) and `last_rth_minute_end`.
+- `intelligence/leakage.py`: each candle must lie in a verified regular session; continuity uses `m1_follows`; the latest candle must be in the cutoff session. Option points must lie in the cutoff session, keep M1 spacing and stay aligned to the trailing candle ends, with the endpoint in session and `min_context_bars` points.
+- `market_data/candles.py`: `completed_historical_bars` parses multi-session RTH bars (rejects non-RTH rows, future rows and conflicts; a missing minute or non-boundary gap raises `BarGap` and maps to INCOMPLETE). `CandleIngestor.bootstrap_context` keeps the trailing `context_bars`; the tail must be the latest complete RTH minute, and today must be complete when in session. `refresh` keeps prior-session bars, still requires today's bars complete, appends onto a verified stored tail and rebuilds when the stored tail predates the response. `BarCoverage` gains `source`, `context` and `prior_session` counts. The request count stays 390, because a last-N RTH query of 390 covers at least one full prior session (at least 256). It is not raised to an unverified value.
+- `market_data/runtime.py`: loop-only `bootstrap_underlying_context` (idempotent; resolves identity through the stock snapshot if stream recovery has not run). A bar lock serializes it with the bar loop. `candles()` serves a verified bootstrap out of session and requires the stream in session. Out of session, the bar loop reseeds a cleared bootstrap at most once per minute.
+- `activation/warmup.py`: `session_aware_bar_count`; states `STARTING`, `WARMING_UP`, `READY` and `SESSION_INSUFFICIENT` (`COLD`, `INGESTING` and `CONTEXT_PARTIAL` remain enum aliases). Pre-open is `WARMING_UP` with earliest READY at the open plus 32 minutes. This also fixes an off-by-one in the earliest-ready estimate at exact minute boundaries.
+- `execution/real_source.py`: authenticated connect calls the bootstrap on the runtime loop after universe and shortlist binding, before sampling. A failure is non-fatal and its counts are kept in `bootstrap_coverage`. `warmup_status` reports the session-aware underlying count plus `underlying_source` (`historical_bootstrap` or `live`). Option points count only over today's live bars.
+
+**Validation (offline):**
+
+```text
+uv run --locked --extra storage pytest -q tests/test_candles.py tests/test_audit_7820974049.py \
+  tests/test_m1_option_series.py tests/test_session_aware_context.py -x --tb=short
+# 59 passed
+uv run --locked --extra storage pytest -q
+# 626 passed, 14 skipped, 1 warning
+```
+
+**Unverified / remaining.** It is not yet verified that Webull returns prior-session RTH M1 bars before the open for a last-N `RTH` query, or that the documented `count` ceiling allows more than 390. A minute missing from a prior session within the 390-row response blocks underlying context until that minute leaves the window (fail closed). Pre-open shortlist binding still depends on stream identity recovery. `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` F4 (READY not before about 13:46) and the dashboard and lifecycle displays have not been updated to the new states.
+
+## December 17, 2026 — Audit 7820974049 consolidated real-data integration correction (PR #24)
+
+**Status:** Corrections for audit [7820974049](https://github.com/heyronith/options/pull/24#issuecomment-7820974049) findings A–G submitted on `phase-08-real-activation` (base `1b21a50`) for independent review on [PR #24](https://github.com/heyronith/options/pull/24). Full finding→correction→test map: [docs/AUDIT_7820974049.md](docs/AUDIT_7820974049.md). Operator runbook: [docs/AUTHORIZED_WEBULL_PREFLIGHT.md](docs/AUTHORIZED_WEBULL_PREFLIGHT.md). Dec 18 session prep: [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). This is an author pass, not an independent review ACCEPT. **Paper GO is still unauthorized.** After independent review ACCEPT of the exact committed SHA, a separately authorized real read-only preflight must reach same-session warmup `READY`, complete 5/5 valid batches with `pipeline_ok`, and leave a digest-bound marker that readiness accepts. No authenticated Webull access, orders, market-data persistence, licensing work, strategy features, merge, or financial-limit changes in this pass. No market data was fabricated; every test book is a labeled gated or synthetic double.
+
+**Exact SHA for independent review:** `60757ca021020ae05cbd015bf770cc090bc59067` (functional A–G correction). Doc follow-ups that only bind this SHA live on the same branch tip.
+
+### Finding → file map
+
+| Finding | Correction | Files |
+|---|---|---|
+| A | `OptionAuxiliary` on `Observation`; BBO-only quote identity; IV status present/missing/invalid; field-presence aggregates (raw/normalized/admitted/consumed); storage bridge reads aux | `market_data/state.py`, `market_data/field_presence.py`, `broker/webull_read_only.py`, `storage/runtime_bridge.py`, `execution/real_source.py` |
+| B | Causal M1 IV/premium grids; continuous ingest; warmup states + 256/32 same-session counters; no prior-session fill | `execution/real_source.py`, `activation/warmup.py`, `operator/__main__.py` |
+| C | `request_id` includes `contract_id`; `_obs_ident`/`_quote_key` bind instrument; ATM discovery; `bind_frozen_shortlist` | `intelligence/freeze.py`, `execution/owner.py`, `activation/discovery.py`, `market_data/runtime.py`, `execution/real_source.py` |
+| D1 | Immutable `SampleView` captured by `MarketRuntime.atomic_sample_view` on the runtime loop (monitor, then measure, then candles, without yielding). `WebullReadOnlySource` reaches it only through `run_coroutine_threadsafe`, with a 2 s timeout that fails closed. Freezing requires coverage from the same view. `cmd_preflight` waits through `source.sample` and warmup status, never raw `runtime.measure/candles` | `market_data/runtime.py`, `intelligence/freeze.py`, `execution/real_source.py`, `operator/__main__.py` |
+| D2 | Pump delivers per-instrument `BookUpdate`s through a bounded queue without bumping the admission generation. Identical arrivals (liquidity identity + availability) dedupe. At most one decision frame is in flight and only the newest waiting frame is kept. Held and pending books always update. The per-candidate `admit_quote` that starved the generation is removed | `execution/owner.py`, `execution/real_owner.py`, `execution/real_pipeline.py` |
+| D3 | `_process_frame` keeps the sample/freeze `request.mono_ns`; queue wait counts against request age | `execution/owner.py`; gated test helpers stamp mono to match the replay clock (`execution/real_source.py::gated_real_frame(mono_ns=)`, `tests/test_phase8_real_runtime.py::_later`) |
+| D4 | Source and quote-change stamps that lead receipt or now by more than 150 ms make a book not observationally fresh. `source_change` books with receipt − provider event over 2 s are not fresh. No as-of time is invented | `execution/fixture_pipeline.py` (`source_stamps_ok`), `strategy/score.py` |
+| D5 | No `now_ns` fallback when a publication stamp is missing (the contract abstains). Paired post-inference clocks. All contracts are forecast first (reusing the underlying Kronos result), then priced. Forecast and pricing stage times are measured and `underlying_reuses` is recorded | `execution/real_pipeline.py` |
+| E1/E2 | Per-instrument book map. Health, pending BUY, held SELL, marks, and `manage_exits` use only the instrument's own book (`book_for_instrument`). A book for another contract is never used as a fallback | `execution/owner.py`, `execution/paper_runtime.py`, `execution/real_owner.py` |
+| E3 | `_after_score` keeps a candidate score only. It becomes `_entry_score` only after an approved, submitted entry for the same instrument, and is cleared only when that instrument goes flat after an exit | `execution/real_owner.py` |
+| E4 | `_forecast_still_clears` scores at an explicit clock (or the causal publication time), only at `held_horizon`. Missing horizon, a clock before publication, or a stale book returns `None` (missing evidence), never a false reversal | `strategy/engine.py`, `strategy/score.py` (`horizons=`) |
+| E5 | `require_authorized_session` re-parses the authorization with expiry and mode and checks the session ID. Owner health and the pump re-check authorization, attestation, and permissions (throttled to 1 s) | `execution/real_source.py`, `execution/real_owner.py` |
+| E6 | Books for every contract, held first, are delivered even when no decision frame can be frozen (IV or model not ready) | `execution/real_source.py` (`sample_cycle`) |
+| F1 | Warmup states `COLD`, `INGESTING`, `CONTEXT_PARTIAL`, `READY`, `SESSION_INSUFFICIENT`, with same-session underlying M1 count vs 256 and per-contract contiguous option M1 points vs 32. Preflight waits until `READY` or the authorization's expiry. `SESSION_INSUFFICIENT` is a NO-GO that reports actual counts; it becomes final only after candles have arrived, at session end, or after a 60 s settle period, so slow initial candle loading cannot cause a false verdict. Prior-session bars are never used | `activation/warmup.py`, `execution/real_source.py` (`warmup_status`), `operator/__main__.py` |
+| F2 | Separate routing-disabled risk/OMS diagnostic on labeled gated double books in a throwaway store: one approved entry; stale-health, identity-mismatch, trade-cap, and second-position rejections, each checked for its intended reason. `risk_exercised` is recorded apart from paper authorization. `risk_independent` is renamed to `risk_scored_with_flat_book_assumption`. Sustained 5/5 batches with p50/p95/p99/max wall latency, sample size, backlog, and abstention, decision, and reason-category counts only | `activation/risk_diagnostic.py`, `activation/full_preflight.py`, `operator/__main__.py` |
+| F3 | The marker `.txt` requires `pipeline_ok`, `completed_contracts`, `abstention_class`, `decision_kind`, `session_date`, `expiry`, frame and decision digests, `sustained_valid_batches`, and `risk_exercised`. Parsing rejects anything short of `pipeline_ok=true`, 5 contracts, 5/5 batches, an allowed outcome consistent with its decision kind, risk exercised, and a `session_date` matching execution. Readiness also blocks on a stale-session artifact, an execution time ahead of the clock, an expiry mismatch, missing current inputs digest, scope or session-date mismatch with the paper authorization, and an unclean tree | `activation/review.py`, `activation/readiness.py`, `operator/__main__.py` |
+| F4 | Warmup window: 256 M1 bars from 09:30 ET means no `READY` before about 13:46 ET, and at least 32 minutes of live ingest per contract are also needed. The Dec 18 expiry means the next window must be planned before that day's regular close, otherwise G5 for the next monthly. No silent roll | `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` |
+| Tests | Regressions for all of the above | `tests/test_audit_7820974049.py` (new, 23 tests); updated `tests/test_phase8_real_runtime.py` |
+
+### Author validation (offline; no Webull)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py tests/test_m1_option_series.py \
+  tests/test_market_data_primitives.py tests/test_audit_7820974049.py -x --tb=short
+# 130 passed, 3 skipped (weight-gated)
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 605 passed, 14 skipped (weight-gated and R2-live), 1 warning
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --locked \
+  --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py tests/test_audit_7820974049.py -k "weighted or weight"
+# 3 passed (local pinned weights; gated test-double frames, not market data)
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --locked \
+  --extra storage --extra forecast --extra pricing pytest -q tests/test_forecast_benchmark_local.py \
+  tests/test_forecast_integration.py tests/test_forecast_replay.py tests/test_forecast_weights_local.py \
+  tests/test_pricing_integration.py
+# 10 passed
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+GitHub CI on tip 39e4a96 (includes docs binding correction SHA 60757ca):
+# push  https://github.com/heyronith/options/actions/runs/50167453135  SUCCESS
+# pull_request https://github.com/heyronith/options/actions/runs/50167460939  SUCCESS
+```
+
+### Remaining blockers (honest)
+
+- **No real validation of these corrections.** The new `cmd_preflight` path (warmup wait, risk diagnostic, 5/5 batches, new marker fields) has only static and unit coverage. It has not run end to end against Webull, and doing so needs a new per-attempt owner authorization.
+- **Latency budget unmeasured on real data.** Because `request.mono_ns` is now preserved, the 2 s request age covers queue wait plus five-contract inference. If real five-contract compute exceeds 2 s, every contract will honestly abstain and preflight will NO-GO. Real p50/p95/p99 are unknown until an authorized run.
+- **The risk/OMS diagnostic uses a double.** It drives the accepted `PaperRuntime`/`PaperAdapter` path on labeled gated books in a throwaway store. It shows the gates fire; it is not evidence about live quotes or broker behavior.
+- **Warmup timing.** Same-session `READY` is not possible before about 13:46 ET, plus at least 32 minutes of option ingest. The current scope expires 2026-12-18, so the only remaining window is that day before regular close; otherwise G5 for the next monthly. No silent roll.
+- **Preflight backlog metric is structurally zero** because batches run sequentially in preflight. Runtime coalescing and dedupe counters (`frames_coalesced`, `arrivals_deduped`, `book_update_gaps`) exist on the owner but are not yet exported to the preflight report.
+- Independent review ACCEPT of the exact submitted SHA is required before any authorized Dec 18 preflight. PRs #23/#24 remain unmerged; merge is unauthorized.
+- Dec 18 session prep (timing, auth templates, commands): [docs/DEC18_VALIDATION_SESSION.md](docs/DEC18_VALIDATION_SESSION.md). No authentication until owner authorizes that attempt.
+
+## December 17, 2026 — Authorized read-only Webull discovery + full-load preflight on `1b21a50`
+
+**Owner authorization:** One real Webull read-only discovery session and one full-load read-only preflight on commit `1b21a509a801dbb3fece38eb54d8eb3f9a97d7c9`, scope `dated_aapl_monthly_20261218`, before December 18 regular close. No real-money orders, no market-data persistence, no paid services.
+
+### Session outcomes (measured)
+
+| Session | ID | Auth | Result |
+|---|---|---|---|
+| Discovery | `webull-discovery-20261217-1` | `session_verified` | Shortlist frozen (5 Webull instrument IDs); `universe_n=240`; elapsed ~89.3 s. Discovery is not readiness GO. |
+| Preflight | `webull-preflight-20261217-1` | `session_verified` | **NO-GO** / `success=false`. All five frozen contracts observed; Kronos+Chronos warmed (`model_warm_s=2.514`); `health_ok=true`, `load_ok=true`, routing disabled, orders=false, market_persistence=false. Pipeline failed: `observed IV is missing`; `completed_contracts=0`; `decision_kind=ABSTAIN` / `missing_evidence`. `sample_wait_s=95.069`. |
+
+Frozen shortlist identities (numeric Webull IDs): `1044604142`, `1044605620`, `1044605958`, `1044606052`, `1044606927`. Digests recorded in `.local/preflight_result.json` / `.local/preflight_report.failed.json` (outside git). Shortlist digest `5a4dc94b7e028ba0a69e8af516f0d1467daba021337583b713222aea84cd0cdc`.
+
+### Operational notes
+
+- Tracked tree held at authorized SHA for the live runs. Outside-git runner `.local/run_authorized_webull_sessions.py` preserved the frozen shortlist across the preflight attempt and pinned sampling to those five IDs after an earlier preflight abort (`SourceRejected: observed contracts are outside the frozen five-contract shortlist`) when MarketRuntime selection differed from the freeze.
+- In-app `verify_session` approval required for both sessions.
+- Failures write `.failed.json` only; no success preflight artifact claimed.
+- This record is measured validation evidence, not independent ACCEPT and not paper-session or live-money authorization. Readiness remains **NO-GO** until a successful strict full-load preflight (complete healthy per-contract marks including observed IV) and remaining readiness gates.
+
+### Safety invariants observed
+
+`live_routing=false`, `orders=false`, `market_persistence=false`, `open_positions=0`, `routing_disabled=true`, `risk_independent=true`. No orders submitted. No market-data persistence. No paid services used.
+
+## December 17, 2026 — HOLD 7819275429 strict preflight predicate and local attestation
+
+**Owner instruction:** Implement focused corrections in comment 7819275429. Create the local owner attestation using authorization already provided (no further licensing/document requests). Correct preflight success criteria and configuration validation. Prioritize actual Webull connectivity/discovery/full-load validation under a separately authorized read-only session. Avoid unnecessary features or repetitive synthetic testing. Next deliverable must be measured real-market-data readiness evidence.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7819275429](https://github.com/heyronith/options/pull/24#issuecomment-7819275429) on prior head `46dbf4b69a4b467f7ca576433d718b82871dfb84`. PR #23 remains OPEN/unmerged at accepted `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN. Merge of either PR is unauthorized. Not live-money authorization. No authenticated Webull access in this author pass.
+
+### Local artifacts (outside git)
+
+Created from the owner’s prior confirmation under amendment 7818703537 — not a new paperwork request:
+
+- `.local/owner_attestation.txt` — internal authorization basis for no-retention paper/preflight
+- `.local/verified_inputs.txt` — verified fee/rate/dividend inputs for paper simulation
+
+Defaults resolve to these paths when env vars are unset. G1 remains locked.
+
+### Preflight false-positive fixed
+
+- Warm Kronos **and** Chronos before sampling current frames.
+- `health_ok` requires both models + 256-context load.
+- `pipeline_ok` / `success` require all five frozen contracts with complete healthy forecast/pricing, paired end-clock score, routing disabled.
+- Missing-evidence `ABSTAIN` is failure; legitimate `NO_TRADE` or `RESEARCH_PAPER_CANDIDATE` after complete marks may pass.
+- Digests hash actual attestation/inputs/shortlist/config content; readiness re-compares current digests + clean tree.
+- Success report written only on success; failures write `.failed.json` and delete success artifacts.
+- Frozen shortlist identity preserved on full-load preflight; `read_only_discovery` + `operator discover` allow discovery without a preexisting shortlist (not GO).
+
+### Author validation
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 564 passed, 14 skipped, 1 warning
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Attestation/inputs established from .local; remaining blockers are
+# missing frozen shortlist, session authorization, independent review ACCEPT
+# for exact SHA, and digest-bound authenticated preflight.
+# Next: separately authorize read_only_discovery and/or read_only_preflight
+# on the reviewed revision (docs/AUTHORIZED_WEBULL_PREFLIGHT.md).
+# No licensing probes. No orders. No synthetic readiness claim.
+```
+
+## December 17, 2026 — HOLD 7818703537 owner attestation policy amendment and per-contract readiness
+
+**Owner instruction:** Implement the owner-authorized policy amendment and remaining technical corrections in review comment 7818703537. Remove the internal independent licensing-evidence requirement for personal no-market-data-retention paper trading; accept owner confirmation as the internal authorization basis; stop unnecessary licensing investigations; complete contract-specific forecasting/selection/pricing/execution and operational readiness validation; prioritize actual Webull market-data validation over repetitive synthetic testing; preserve accepted components, financial risk limits, and execution safety. Immediate deliverable: functional system ready for its first authorized real-data paper-trading session.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7818703537](https://github.com/heyronith/options/pull/24#issuecomment-7818703537) on prior head `40992aaf4e98063d64ac8edd88752f970c805e40`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review. This is not live-money authorization.
+
+### Policy amendment 7818703537
+
+- Versioned plan: `docs/POLICY_AMENDMENT_7818703537.md`. Owner confirmation is the internal authorization basis for narrow `no_market_data_retention` paper/preflight only.
+- Explicit non-claims: not independent verification of Webull terms; not a manufactured provider grant; not G1; does not waive actual access/rate/auth restrictions; does not authorize persistence, R2, live orders, or PR merge.
+- `evaluate_permissions` establishes transient processing + operational records from a validated owner attestation file (`OPTIONSBETA_OWNER_ATTESTATION_PATH`). Forged entitlement JSON does not unlock.
+- Operator `entitlement` probe is stopped. `docs/AUTHORIZED_WEBULL_PREFLIGHT.md` now requests authenticated full-load preflight after attestation, not licensing probes.
+
+### Per-contract forecast / price / score / OMS
+
+- Cycle candidates keep contract-specific `ForecastRequest` / IV / premium histories (no primary-series reuse).
+- Each shortlist contract is independently Chronos/CRR bound, then scored alone via `score_bound_research`; winners compared with `research_tie_break_key`.
+- OMS / last_frame / exit path bind the winner’s contract and current executable quote; held-contract exit uses that contract’s independent later compute.
+- Session mode/session-id rechecked while connected.
+
+### Full-load preflight
+
+- `run_full_load_preflight` runs model/price/score with routing disabled and writes attestation/config/shortlist/decision digests.
+- Operator `preflight --authorize-read-only` requires owner attestation, 256-context sample, five-contract shortlist, and digest-bound report (+ `.full.json`).
+
+### Author validation
+
+Observed on this working tree before commit. Authenticated Webull access was not performed in this pass.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 563 passed, 14 skipped, 1 warning
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest blockers include missing owner attestation (7818703537),
+# unfrozen shortlist, missing verified inputs, missing session authorization,
+# missing independent review ACCEPT for exact SHA, missing digest-bound preflight.
+# Next bounded request: owner attestation file + authenticated read-only full-load
+# preflight (docs/AUTHORIZED_WEBULL_PREFLIGHT.md). No licensing probes. No orders.
+```
+
+Defaults remain offline/mock; live orders, R2, and real persistence stay off. Financial limits unchanged.
+
+## December 17, 2026 — HOLD 7816206618 genuine activation path; metadata-only entitlement procedure submitted
+
+**Owner instruction:** Resolve remaining activation requirements in review comment 7816206618. Prioritize the functional real-market-data path and eliminate circular activation dependencies. Prepare an independently authorized, read-only Webull entitlement verification procedure without requiring licensing documents. Complete the genuine five-contract market-data pipeline, session enforcement, and position-management integration. Preserve accepted components. Do not expand architecture or add strategy features. Submit complete offline validation evidence and the exact requirements for authorized Webull preflight.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7816206618](https://github.com/heyronith/options/pull/24#issuecomment-7816206618) on exact then-head `1b33a7c50026a728ca38dc855a34ac95e4a9f853`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review.
+
+### Circular activation removed
+
+- `entitlement` operator mode connects for metadata only. It does not require `genuine_execution_permitted` and cannot sample market observations.
+- Permission evaluation parses a validated entitlement metadata JSON schema. It no longer hard-codes false when validated grants exist. Owner attestation remains attestation-only and never unlocks processing or operational retention.
+- If a metadata probe finds no provider fields for non-display processing or operational-record retention, the limitation is recorded as unavailable and genuine execution stays NO-GO. No licensing documents are requested. G1 still gates real persistence.
+- Market-data `preflight` is distinct from shortlist discovery. After processing permission is established, it measures load/health and writes a digest-bound preflight report (SHA, scope, shortlist/inputs/entitlement/config digests, clean tree). Exact authorization requirements: `docs/AUTHORIZED_WEBULL_PREFLIGHT.md`.
+
+### Genuine five-contract source and runtime
+
+- Genuine samples bind the frozen shortlist, shared `real-operator` clock domain, context bars 256, and per-contract IV/premium histories with reobservation handling. Outside-shortlist identities fail closed. Held contracts are prioritized. Decision cycles attach available shortlist candidates for the accepted deterministic tie-break.
+- Owner provenance rejects cross-kind frame injection. Gated and genuine storage roots are isolated (`.local/gated-operator` vs `.local/real-operator`).
+- Source-pump faults are latched through `call_on_owner` / `halt_new_entries` on the owner thread. Session authorization is re-checked continuously. Runtime thread failure clears connected state.
+- Forecast-reversal exits bind to the held instrument, first-fill/entry horizon, and a genuinely later complete publication (`entry publication < later cutoff <= later publication <= now`), then call `manage_exits(..., forecast_still_clears=...)`. Missing later evidence is not reversal. Independent time/risk/emergency/session exits remain.
+
+### Author validation
+
+Observed on this working tree before commit. This is author validation, not independent review. Authenticated Webull access was not performed.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 559 passed, 14 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 571 passed, 2 skipped (live R2), 1 warning
+
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest blockers: no validated entitlement metadata report; unfrozen shortlist;
+# missing verified inputs; missing per-session authorization; missing independent review;
+# missing digest-bound authenticated preflight report.
+# Next bounded request: metadata-only entitlement probe (docs/AUTHORIZED_WEBULL_PREFLIGHT.md).
+# No market collection and no orders in that request.
+```
+
+Defaults remain offline/mock; live orders, R2, and real persistence stay off.
+
+## December 17, 2026 — HOLD 7813353335 functional real-data runtime submitted; genuine paper session remains NO-GO
+
+**Owner instruction:** Resolve the consolidated independent activation-engineering HOLD in PR #24 review comment 7813353335. Complete the functional real-data trading runtime rather than configuration gates, placeholder commands, or readiness reports. Reuse independently accepted Phase 8 execution mechanisms. Implement functional Webull connectivity, market-data ingestion, automated paper execution, operational controls, and dynamic readiness validation. Evaluate no-market-data-retention mode. Do not request licensing documents again or fabricate permissions. Complete available offline engineering and integration tests before requesting authenticated validation authorization. Preserve financial and safety constraints.
+
+### Review and merge status
+
+Independent HOLD: [PR #24 comment 7813353335](https://github.com/heyronith/options/pull/24#issuecomment-7813353335) on exact then-head `dcbf9c522148263f6d9c7a936bd039b1c891d9e5`. PR #23 remains OPEN/unmerged at accepted head `fce61d61c9172cc3eda13696c2cc51cd6913148c`. PR #24 remains OPEN pending independent re-review. Merge of either PR requires explicit owner authorization. This record is author correction, not independent review.
+
+### Functional runtime
+
+Implemented without authenticating Webull, without persisting REAL market rows, and without enabling live orders:
+
+- `RealRuntimeOwner` now subclasses the accepted `FixtureRuntimeOwner`. Generation-bound quote admission, digest/causal admission, independent quote/clock/stop processing during slow compute, BUY entry-health versus independent SELL, persist-intent-before-effect, recovery latch, bounded queues, and fail-closed unproven mutation are inherited rather than reimplemented.
+- `WebullReadOnlySource` uses the existing read-only client and `WebullReadOnlyAdapter`. Offline tests inject a fake GET transport at that adapter interface. Authenticated login is implemented and remains gated by session authorization, independent review of the exact SHA, and established processing/operational permissions.
+- A bounded source pump samples admitted frames into the owner quote and frame queues. Disconnect fail-closes new entries.
+- Genuine dashboard/paper start binds verified fee/rate/dividend inputs and dated scope, uses dedicated `.local/real-operator` storage with the accepted OS root lock, and attaches the Webull source only after permission and authorization gates. Current genuine start remains closed.
+- Gated `--gated` paper/dashboard modes use labeled `gated_test_double` frames and are distinct from genuine Webull observations. Live gated samples restamp to the current clock so observational freshness can admit them. Frozen ReplayClock tests keep the 2026-12-14 session window against the dated 2026-12-18 expiry so remaining-time structural marks match the accepted fixture scoring scenario. Accepted `disagreement_exceeds_spread` is unchanged.
+- Operator `stop`, `emergency`, `recover`, and `report` call the authoritative owner through authenticated loopback IPC and report the actual acknowledgement or live session snapshot. An unavailable owner is NO-GO. `recover` issues `session_recover` and reports actual reconciled/recovery state.
+- Discovery preflight can discover a five-contract shortlist without a pre-frozen list, then freeze before paper. Dated scope does not auto-roll. After the reviewed 2026-12-18 AAPL monthly expires or changes, independent G5 review is required before the next dated monthly.
+- Readiness derives GO/NO-GO from current SHA, dated scope, frozen shortlist, verified inputs, session authorization, independent review artifact, actual preflight report path/load-health fields, retention evaluation, and committed safety defaults. Satisfied local gates are omitted. Hardcoded unconditional blockers are not retained when those local artifacts are present.
+
+### Retention evaluation
+
+Requested paper path is `no_market_data_retention`: read-only Webull, transient RAM market inputs and forecasts, internal paper simulation, no quote/bar/derived persistence, no raw logs, no R2. Owner attestation is recorded as attestation and is not accepted G1 evidence. G1 still gates real persistence.
+
+Authenticated Webull account/entitlement metadata was not read because authenticated access is unauthorized in this engineering pass. No local machine-readable entitlement or account-permission record was found. Transient processing permission and minimum durable operational-record permission are therefore not independently established. No-retention mode does not by itself authorize ephemeral use or operational retention. If those permissions cannot later be established from authoritative metadata, genuine execution remains NO-GO. RAM-only unsafe execution and synthetic relabeling are not used.
+
+Gated labeled doubles may persist labeled capture sidecars for durable exact replay. Genuine provenance uses `OPERATIONAL` journal seals for OMS/recovery records and does not use `TRUSTED_SYNTHETIC`. No-retention mode writes metadata-only operational sidecars, reports market-data replay unavailable, and recovers accounting from permitted operational records. Capture-mode exact replay reopens durable sqlite events and sidecars, reconstructs frames, and compares admission effects plus fill traces.
+
+### Remaining genuine-session blockers
+
+`python -m optionsbeta.operator readiness` is **NO-GO**. Current honest blockers include: processing/operational-record permission not independently established; unfrozen shortlist unless a local freeze file is present; missing verified inputs unless supplied outside git; missing paper-session authorization; missing independent activation review artifact for the exact SHA; missing authenticated preflight report. Dated AAPL monthly expiry remains 2026-12-18. Financial limits remain simulated `$100`, 5%/5% caps, one pending/open position, settled cash, long single-leg only, no overnight/leverage/short/forced trades.
+
+Authenticated validation is not requested by this engineering submission.
+
+### Author validation
+
+Observed on this working tree before commit. This is author validation, not independent review.
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 554 passed, 14 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 566 passed, 2 skipped (live R2), 1 warning
+# Weighted positive real-data paper roundtrip produced a candidate, fill, and exit on labeled gated frames.
+
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+git check-ignore .env
+# .env is ignored
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator readiness
+# NO-GO. Honest current blockers: processing/operational-record permission not independently established;
+# unfrozen shortlist; missing verified inputs; missing per-session authorization;
+# missing independent activation review; missing authenticated preflight report.
+# Dated scope remains valid through the reviewed 2026-12-18 AAPL monthly.
+# Authenticated validation is not requested.
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off. No live orders. No authenticated collection.
+
+## December 17, 2026 — Offline real-data activation engineering submitted; paper session remains NO-GO
+
+**Owner instruction:** Phase 8 fixture engineering is independently ACCEPTED at exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c`, review comment 7812162520. Upon owner merge authorization, merge the accepted head and verify `main`. Proceed immediately with remaining offline real-data activation engineering under comment 7811146145. Do not reopen accepted engineering without a demonstrated regression. Complete remaining implementation, integration, operational commands and readiness checks possible without authenticated Webull access. Consolidate missing G1 evidence and final activation requirements. Preserve financial limits and safety controls.
+
+### Merge status
+
+Independent scoped engineering ACCEPT: [PR #23 comment 7812162520](https://github.com/heyronith/options/pull/23#issuecomment-7812162520) on exact head `fce61d61c9172cc3eda13696c2cc51cd6913148c` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`. PR #23 remains OPEN and unmerged. Merge requires explicit owner authorization of that exact head. This activation work is on `phase-08-real-activation` from the accepted fixture head. It is a separate activation branch, not additional scope on fixture PR #23. After authorized merge, the activation PR must target the resulting `main`.
+
+### Offline activation engineering
+
+Implemented without authenticated Webull access, without persisting REAL rows, and without enabling live orders:
+
+- Validated real-observation forecast/pricing path beside the accepted fixture path. Fixture freeze, leakage, worker admission, and `FixtureRuntimeOwner` still reject nonsynthetic frames. Real requests require complete observed M1 candles and admitted real or gated-test series provenance. Gated adapter tests use labeled `gated_test_double` frames, not genuine Webull observations.
+- `RealRuntimeOwner` is separate from `FixtureRuntimeOwner`. It keeps one timestamped owner, paired UTC/monotonic clocks, bounded queues, independent clock/risk/session/emergency exits, and fail-closed restart recovery. Scoring uses `score_bound_research` with `research_mode="real"` and rejects synthetic fee schedules. Paper fills remain internal `conservative_limit_v1`. No Webull order adapter.
+- Operator commands: `readiness`, `dashboard`, `warmup`, `preflight`, `paper`, `stop`, `emergency`, `recover`, `report`. Authenticated modes refuse without dated scope, frozen five-contract shortlist, verified fee/rate/dividend inputs, and matching per-session authorization. Even with a later authorization file, this head still blocks Webull login until independent activation review and explicit per-session approval.
+- Dashboard real-source mode is explicit (`OPTIONSBETA_REAL_RUNTIME=1` / operator dashboard). Default `python -m optionsbeta.dashboard` remains fixture/offline. Missing vendor fields stay NOT_READY.
+- Real collector remains default-deny: collection off, persistence off, G1 missing, session authorization missing.
+- Workstream A storage controls already accepted (gap journal, entitlement checks, retention, tombstone fsync, OS exclusive root ownership) remain in force. This head adds actual session-authorization and exact dated-scope checks for the real path.
+
+### Missing G1 evidence
+
+No owner-supplied G1 evidence file was found in the repository, `.local/`, `data/`, or inspected local runtime paths. Committed `rights_evidence_path` remains empty. G1 is unsatisfied. Missing fields, not invented:
+
+- owner-supplied outside-git evidence file path
+- `scope`
+- `products`
+- `feeds`
+- `source`
+- `retention`
+- `derived_use`
+- `sinks` (`local_parquet` only)
+- `effective_utc`
+- `expires_utc` or `until_revoked`
+- `review_by_utc`
+- `revocation`
+- `source_docs`
+- `fail_closed`
+
+Licensing was not reopened and Webull was not contacted.
+
+### Readiness packet
+
+`python -m optionsbeta.operator readiness` is **NO-GO**. Remaining blockers: unconfigured G1 evidence, unfrozen dated AAPL five-contract shortlist, missing verified fee/rate/dividend inputs, missing per-session authorization, independent activation review incomplete, authenticated read-only preflight unauthorized/unexecuted, and no explicit dated owner authorization for the first paper session. Dated AAPL monthly expiry remains 2026-12-18; G5 review is required if that scope expires or changes. Financial limits remain simulated `$100`, 5%/5% caps, one pending/open position, settled cash, long single-leg only, no overnight/leverage/short/forced trades.
+
+### Author validation
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 535 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 546 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-aSVwv-oQ.js 227.10 kB, gzip 70.84 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard python -m optionsbeta.operator readiness
+# NO-GO; missing G1 fields listed above
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off. No live orders. No authenticated collection. This record is not independent activation review.
+
+## December 17, 2026 — Phase 8 HOLD 7811146145 correction submitted for re-review
+
+**Owner instruction:** Follow the consolidated independent review and activation instructions in PR #23 comment 7811146145. Close the remaining fixture-engineering HOLD first. Do not merge PR #23, start a real-source activation PR against unaccepted `main`, authenticate Webull, persist real observations, or start a paper session without the sequenced independent ACCEPT and later owner authorizations.
+
+### Phase 8 HOLD 7811146145 corrections
+
+Independent scoped engineering HOLD on exact head `fea9bb43b43c5bc6967fd9cf2f15a974c6a3310d` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7811146145](https://github.com/heyronith/options/pull/23#issuecomment-7811146145). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated. Real-source activation remains a later separate PR against accepted `main`.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- `_apply_owner_clock` no longer forwards a ready entry health after a failed clock-intent persist. A missing durable clock intent now applies an explicit entry veto before the OMS tick, still attempts independently validated SELL handling when the durable OMS path remains available, and does not write a clock acknowledgement for an uncommitted intent. Clock-acknowledgement persist failure halts new entries and continues risk with the entry veto.
+- `_drain_frames` now fail-closes on any admission, submit, or acknowledgement exception, including ordinary `RuntimeError`/`OSError`. An admission without a completed effect is aborted with an indeterminate acknowledgement where durability remains available. The running owner remains alive for safety exits.
+- CommandQueue classifies ordinary exceptions from durable prebind/effect evidence. A prebound or otherwise unproven mutation is `indeterminate` and immediately latches recovery. Plan-only `CommandFault` still raises without claiming a mutation. `_apply_command` also latches when a non-`CommandFault` exception escapes after prebind or effect evidence.
+- Replay now compares the destination admission-effect record to the recorded effect in both submitted and non-submitted cases: decision identity and quantity, approval, order id/state, reasons, fee identity, destination order/fill identities, and source snapshot cash/settled/reserved when a complete snapshot exists. Copied source metadata is not reported as replay success. Incomplete or indeterminate admission chains remain unreplayable.
+
+Offline activation inventory, not an activation claim:
+
+- No owner-supplied G1 evidence file was found in the repository, `.local/`, `data/`, or the ignored local runtime paths inspected for this correction. Committed `rights_evidence_path` remains empty. G1 remains unsatisfied. Missing evidence fields are listed in the re-review request; they were not invented.
+- Independent review 7811146145 sequences real-source adapter work, authenticated read-only validation, and the first paper session after Phase 8 scoped ACCEPT, authorized merge, evidence review, activation-PR review, and separate session approval. Those later steps were not started on this fixture PR.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 518 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 529 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection.
+
+## December 17, 2026 — Phase 8 HOLD 7809891776 correction submitted for re-review
+
+**Owner instruction:** Resolve the three residual safety and recovery defects in independent review comment 7809891776. Concentrate exclusively on fail-closed execution, persistent recovery state and deterministic execution replay. Investigate the two CI timing failures. Preserve all accepted components and avoid unrelated refactoring or architectural expansion. Submit one consolidated correction with complete regression evidence.
+
+### Phase 8 HOLD 7809891776 corrections
+
+Independent consolidated engineering HOLD on exact head `03189f184e8644dc7c687c67b0a5507b4b458e6e` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7809891776](https://github.com/heyronith/options/pull/23#issuecomment-7809891776). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- Fault-continuation OMS ticks now pass explicit entry-not-ready health. A working BUY cannot fill from a cached post-arrival book while recovery, command, or model-entry state is unresolved. SELL fill eligibility remains independently quote/clock validated. Command mutation faults are classified from durable prebind/effect evidence: an unproven mutation returns `indeterminate` and halts new entries while the owner remains running. A proven effect with a missing receipt also halts immediately.
+- Startup restores persistent halt, indeterminate command receipts, unacknowledged quotes, frames without admission, admissions without a completed execution acknowledgement, and clocks without a committed acknowledgement. Recovery is not auto-cleared by a newer quote. Safety exits remain available. Rejected frames after restart complete their futures even when no prior contract is bound.
+- Clock events persist the paired UTC/monotonic sample before the OMS transition and record a committed acknowledgement afterwards. Admission persists intent before submit and an outcome acknowledgement after the Phase 7 result. Replay requires those acknowledgements, honors recorded command status, rejects incomplete traces, and compares decisions, submitted orders, fills, cash, settled cash, reserved cash, and fee identity.
+
+CI timing investigation, not labeled unrelated:
+
+- PR job 154387203318 failed `test_baselines_are_aligned_mark_errors_not_fabricated_pnl` with `TimeoutError: production capture drain timed out` on the labeled second `run_research_cycle`. Local unlabeled/labeled cycles drained in about 0.05–0.08 s. Injecting a 2.2 s publish delay reproduced the same timeout at the previous 2.0 s bound. Drain now uses the existing shutdown drain budget, reports accepted/published/pending counts, and capture close runs even if drain fails. A regression delays publish 2.2 s and requires drain success.
+- PR job 154389394421 failed `test_b3_sustained_synthetic_publish_under_budgets` with `assert 0 > 0` and `enqueued=106, dropped=0`. The 0.02 s worker sleep is a timing race: the producer can finish 24 publishes without overflowing a queue of 64 if the worker keeps up. Isolated local repeats reproduced the same dropped=0 failure. The test now holds the analytics worker until the pressure publishes complete, then asserts drops. Fifteen isolated repeats passed after that hold.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 512 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 523 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7808807227 correction submitted for re-review
+
+**Owner instruction:** Address the consolidated independent review in comment 7808807227. Do not implement isolated symptom-level patches. Resolve the underlying state-management, event-ordering, durability and concurrency invariants across the affected components. Before resubmission, conduct a comprehensive regression and fault-injection review covering every finding, including their interactions. Freeze new features. Preserve accepted forecasting, pricing, strategy, accounting and risk components. Submit one consolidated correction with complete validation evidence. No unrelated architectural expansion or unauthorized activation.
+
+### Phase 8 HOLD 7808807227 corrections
+
+Independent consolidated engineering HOLD on exact head `70a83d9226a360de8cef228456e9c51c5f3f9540` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7808807227](https://github.com/heyronith/options/pull/23#issuecomment-7808807227). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 accounting/risk, or the 5%/5% caps:
+
+- Quote admission returns `accepted`, `identical_duplicate`, or `rejected` with an immutable content digest and assigned generation. Identity includes underlying, IV, books, fees, and policy. Rejected older or conflicting observations stay rejected on retry and never take the current generation. Only an accepted current generation is computed; duplicates reuse the admitted ref/generation. Entry health is bound to the current publication generation. Superseded publications are invalidated for entry; market-only SELL checks remain independent. Computed candidate and effective veto are recorded separately. Same-UTC owner clock/book transitions use unique event-sequenced OMS keys, and marks occur before exit/risk evaluation.
+- Command recovery fail-closes as `indeterminate` when a Phase 7 mutation may have committed without a durable command binding. The window between mutation and binding is injected and restarted. Incomplete intents halt new entries until explicit reconciliation. Plan-only retries record a new attempt and current clock; they do not infer success from an unrelated control at the old plan timestamp. Reconcile validates the committed event kind, payload, stop reason, config fields including profit target, and bound clock. Durability failure after mutation does not persist a false rejected receipt. Existing start does not claim applied for a later start command.
+- Capture sequence, generation, and event sequence restore on reopen. Admission uses the compute item's frame ref and persists the final decision before execution. Replay waits on recorded quote-applied acknowledgements and generation, follows recorded clock/overflow order, rejects missing acks, tampered refs, and fee-version mismatch, and compares effective decisions, fills, orders, and balances. Sidecar writes preserve the free-space reserve plus projected bytes. Capture/queue faults halt new entries; independent risk/stop continues where the durable OMS path remains available, otherwise recovery is required. Shutdown resolves pending futures and requires writer termination.
+- Dashboard publish is coalesced and bounded at the thread boundary. Hook errors are contained. Lifespan detaches the hook and unbinds the loop. Subscriber count is limited. HTTP readiness uses monotonic owner heartbeat age and does not treat an HTTP-generated stamp as engine liveness. The UI ignores snapshot-version regressions unless the owner epoch changes, reconnects, resyncs, and retains the same command ID on ambiguous timeout.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 506 passed, 13 skipped, 1 warning (ssl.PROTOCOL_TLS deprecation in tests/test_sdk.py)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 517 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-EwrS0lTx.js 227.04 kB, gzip 70.81 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7799831830 correction submitted for re-review
+
+**Owner instruction:** Resolve the three residual HOLD defects documented in review comment 7799831830. Preserve the existing architecture and accepted implementations. Focus on deterministic event ordering, generation-bound forecasts, exact command recovery and crash-safe replay. Regression tests must demonstrate the identified failure scenarios, not merely successful normal execution. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7799831830 corrections
+
+Independent targeted engineering HOLD on exact head `d678f7d934cc6d6b49e8e7e145ae5e79e1bd0a04` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7799831830](https://github.com/heyronith/options/pull/23#issuecomment-7799831830). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Compute backlog items keep the generation assigned at admission. A later admitted frame cannot make an older backlog frame look current. Stale backlog is discarded before compute or before decision. Per-pump quote and frame drains are bounded, with emergency stop and clock ticks first. Overflow invalidates entry until a newer admitted generation.
+- Command execution samples health from the same current paired clock. A plan-only crash does not replay a stale plan timestamp. Recovery returns applied only when this command's durable effect binding names the exact Phase 7 event key and committed payload. Unproven start/stop/config effects fail closed. Profit-target-only differences are compared.
+- Quote and frame sidecars are content-hashed, atomically written with fsync, and bounded by storage budgets. The durable quote ref is persisted before book/OMS effects. Reopen verifies the full-frame hash and fee/policy identity. Replay holds publication until the recorded admit event so intervening quote/clock/emergency events keep recorded order. The weighted delayed path must exercise a candidate, liquidate while inference is busy, and match replay fills, orders, decisions, and balances.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 491 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 502 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7798024478 correction submitted for re-review
+
+**Owner instruction:** Resolve the three targeted HOLD findings in independent review comment 7798024478. Ensure newer market observations cannot be overwritten by older inference results, queue saturation cannot block safety operations, and recovered commands are tied to their exact durable effects. Demonstrate independent replay from recorded events and successful liquidation of an existing position while inference remains busy. Preserve all accepted components. No architectural expansion or unrelated refactoring. Submit the corrected exact head with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7798024478 corrections
+
+Independent targeted engineering HOLD on exact head `be7fe4f9535f5560043eeaac4791b5164200df97` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7798024478](https://github.com/heyronith/options/pull/23#issuecomment-7798024478). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Quote admission is a bounded nonblocking queue, separate from the compute backlog. Each admitted quote is applied once. Overflow increments a gap counter and never blocks the owner. A later quote never regresses the latest book. Inference results are generation-bound to the admitted state at start; a superseded result is not auto-submitted and does not replace the newer book. Final admission resamples the paired clock after scoring. The owner remains the single OMS writer.
+- Concurrent compute saturation fail-closes with nonblocking overflow. Emergency stop continues on the reserved channel. The weighted delayed-worker test opens a position, saturates the compute queue, admits a newer changed quote within 2 s, applies emergency stop, and liquidates while inference remains inflight. Default CI still cannot open a weighted position; that liquidation demonstration stays in the separately reported weighted suite.
+- Dashboard commands bind durable identity and digest to the exact Phase 7 effect. Inflight admission is synchronized and payload-checked. Cache misses reload the durable receipt. Reconciliation uses this command's plan clock and matching Phase 7 event payload, never an unrelated latch or config version. Tests cover A/B conflicting recovery, concurrent same-id conflicting payload, timeout/retry, and result-cache eviction.
+- Durable sidecar frames are written before decision effects, together with ordered quote, clock, and command events plus policy/cost identities. Independent replay reopens the recorded sqlite journal and sidecar files and reconstructs the dest session. Default CI reconstructs the abstention trace. The weighted suite reconstructs the entry/exit fill and cash trace from the recorded delayed-worker liquidation session.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 485 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 496 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7797720572 correction submitted for re-review
+
+**Owner instruction:** Resolve the targeted Phase 8 HOLD findings in independent review comment 7797720572. Prioritize nonblocking forecasting, independent safety exits, current-clock trade admission, durable dashboard commands and accurate system health measurements. Preserve the integrated production components, existing financial limits and resource constraints. Demonstrate slow-inference safety, automatic execution, dashboard failure isolation and exact replay consistency. No architectural expansion, unauthorized collection or live orders. Submit corrected engineering with completed CI evidence. Do not merge without authorization.
+
+### Phase 8 HOLD 7797720572 corrections
+
+Independent targeted engineering HOLD on exact head `b87a92bd619621b46b73d06667dab2f2fd7295e1` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7797720572](https://github.com/heyronith/options/pull/23#issuecomment-7797720572). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections, without changing ForecastWorker, PricingWorker CRR, `score_bound_research`, Phase 7 OMS, or the 5%/5% caps:
+
+- Forecast and CRR pricing run on a bounded off-owner worker with immutable frame inputs. The owner remains the single OMS writer. During inference the owner continues clock ticks, quote updates, and emergency/normal commands. Admission resamples the current paired clock, recomputes observational freshness, and scores with that clock. Stale publications and requests older than 2 s are dropped. ReplayClock identity is preserved for exact fixture replay; advancing clocks expose wall delay.
+- BUY fill/admission requires current market health plus current model publication health. SELL fills continue to use independently validated market/clock quotes. `publish_health` derives `clock_ok` from domain and 150 ms lead checks rather than asserting true. Unknown model publication time fail-closes entry health.
+- Commands derive health from the same paired clock sample. An injectable clock that advances on every sample can start trading after a valid fixture frame. Emergency stop uses a reserved bounded priority queue. Command wait is bounded; timeout does not invent an applied result; retry of the same `command_id` and payload returns the in-flight or durable result. Command identity is persisted before the Phase 7 effect. Incomplete intents reconcile from durable started/stop/config state and do not report a false applied result. Faults after identity persist and after effect before receipt are tested.
+- Snapshot publication times and ages come from actual forecast/pricing publication stamps. Heartbeats do not reset model age. Readiness uses current health, stop latches, unknown/risk/profit vetoes, and fixture-versus-vendor required fields. Halted paper routing is `NOT_READY`. Remaining budget is remaining affordable capacity across trade cap, daily cap, allocation, settled cash, and cash.
+- Owner storage uses configured production `StorageBudgets`, including the 1 GiB free-space reserve. Isolated fixture tests may inject a smaller reserve explicitly. Exact same-fixture replay identity is tested. Real monotonic pipeline measurement and concurrent dashboard load/slow-client isolation record queue, drop, and writer stats. `python -m optionsbeta.dashboard` still defaults to no models and no frames. `OPTIONSBETA_FIXTURE_RUNTIME=1` selects labeled fixture-only integrated mode with paper submission still off.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 481 passed, 13 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 492 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 17, 2026 — Phase 8 HOLD 7797062508 correction submitted for re-review
+
+**Owner instruction:** Address the four Phase 8 engineering blockers documented in independent review comment 7797062508. Prioritize continuous automated trading loop using accepted production components; authoritative synchronized dashboard command execution; continuous WebSocket updates, stale-data detection and recovery; actual backend-driven health monitoring and full-pipeline latency measurement. Demonstrate end-to-end operation using permitted fixtures, including automated entries, exits, risk vetoes, restart recovery and dashboard failure isolation. Do not substitute precomputed forecasts or standalone test helpers for integrated production components. Preserve all existing financial risk limits and activation gates. Submit corrected engineering with completed CI evidence.
+
+### Phase 8 HOLD 7797062508 corrections
+
+Independent engineering HOLD on exact head `9b60484358bf501b5fb0b73ed28ba1d9744763f6` / base `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`: [PR #23 comment 7797062508](https://github.com/heyronith/options/pull/23#issuecomment-7797062508). This record is the author correction. It is not independent review. PR #23 is not merged. Phase 9 remains gated.
+
+Production corrections:
+
+- `FixtureRuntimeOwner` is the timestamped event owner. Admitted labeled synthetic AAPL frames run `ForecastWorker` → `PricingWorker` CRR → `score_bound_research` → Phase 7 OMS. Caller-supplied gates/marks are rejected. Nonsynthetic frames fail closed before journal mutation. An independent clock timer drives fills, exits, and heartbeats. Default CI without model weights still executes the production forecast/pricing path and records honest abstention when Kronos/Chronos publications are absent. Weighted local evidence with `OPTIONSBETA_FORECAST_WEIGHTS=1` produced a `research_paper_v1` candidate from actual Kronos/Chronos/CRR publications, auto-submitted quantity 1 at ask `$0.04`, filled to cash `$95.99`, then closed at bid `$0.03` to cash `$98.98` and quantity 0.
+- Dashboard commands enqueue onto the owner thread. HTTP waits for applied/rejected acknowledgment. Commands use the owner's current paired clock and health. Duplicate `command_id` values reuse a result only when the payload digest matches; conflicting reuse fail-closes. `expected_config_version` is required for session config and is not applied to emergency stop. Stale start is rejected. Emergency commands have priority. SQLite remains owner-thread only.
+- Snapshots are immutable, versioned, and published from the owner on engine events and heartbeats, not only after HTTP commands. The hub coalesces slow subscribers and records gaps. WebSocket authentication uses the first message, not a query token. Snapshot and other reads require the local bearer token. The UI treats missing or aged receipts as stale `NOT_READY`, resyncs REST on version gaps, and does not mark connected merely because the socket opened.
+- Health is measured from current books, candle counts, model publication counts, clock uncertainty, writer/queue/drop stats, and process RSS. Invalid books are unavailable. Underlying, gates, and books are replaced per observation rather than retained and relabeled. Remaining trade budget uses `remaining_trade_budget()`. Readiness distinguishes fixture, engine, paper routing, and dashboard connection; paper-disabled routing cannot display overall `READY`.
+- Risk vetoes, restart recovery, command conflict/stale/emergency, slow/disconnected dashboard isolation, and pipeline latency stages are covered with permitted fixtures. Optional stop-loss/take-profit/trailing policies were not added. Phase 9 metrics remain null.
+
+Author validation on `phase-08-integrated-dashboard` before CI:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 470 passed, 12 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 2 frontend tests passed; production bundle index-Bdn4wLZl.js 226.41 kB, gzip 70.57 kB
+uv run --locked python scripts/scan.py
+# index and reachable history scan passed
+```
+
+Defaults remain offline/mock; `dashboard.enabled=false`, paper/order/live submission off, collection/R2/real persistence off, forecasting/pricing/strategy committed-disabled. Fixture runtime enables forecasting/pricing only in memory. No live orders. No authenticated collection. Scan and CI for the corrected head are recorded with the Phase 8 pull request after they complete.
+
+## December 16, 2026 — Phase 8 integrated loop and dashboard submitted for independent review
+
+**Owner instruction:** Phase 7 engineering is independently ACCEPTED at exact head `e95f98a9b7be973316e5327566e5ba03190c27d5`. Merge PR #21 and verify the resulting main branch. Immediately begin Phase 8 production implementation according to the accepted paper-trading and dashboard plans, including binding requirements in independent acceptance comment 7796516976. Implement the integrated trading loop, React/TypeScript dashboard, FastAPI interface, REST/WebSocket communication, session controls, detailed Webull data health monitoring, positions, orders, P&L and system diagnostics. Prioritize end-to-end integration, operational reliability, backend-authoritative controls, latency and resource efficiency. Submit completed Phase 8 engineering for independent review. Preserve all existing risk limits and real-data activation gates. No live orders or unauthorized persistence.
+
+### Phase 7 merge
+
+Independent scoped engineering ACCEPT: [PR #21 comment 7796516976](https://github.com/heyronith/options/pull/21#issuecomment-7796516976) on exact head `e95f98a9b7be973316e5327566e5ba03190c27d5` / base `f86fd440608a1b282fc2f6f5511cef386f7a5988`. Owner-authorized merge used `--match-head-commit e95f98a9b7be973316e5327566e5ba03190c27d5`. Resulting `main` is merge commit `c3e67ede13b1a91a2ce55b6b8484ba842d60feee`. The accepted head is an ancestor of that main. Phase 8 engineering then started on `phase-08-integrated-dashboard`. This record is not independent Phase 8 review.
+
+### Phase 8 engineering
+
+Binding Phase 8 obligations from ACCEPT 7796516976 and dashboard ACCEPT 7794727792 were implemented without reopening accepted Phase 7 accounting, without changing frozen `research_paper_v1` / `conservative_limit_v1`, and without weakening 5%/5% caps, settled-cash, single-position, long-call/put, or no-overnight limits.
+
+- `PaperLoop` drives the same research policy and Phase 7 runtime. Missing forecast, pricing, contract, or book inputs abstain. Shadow records intents and submits no orders. Forecast reversal remains unavailable until a later complete publication.
+- Fixture E2E uses policy-sized quantity 2 at ask `$0.02`: after two `$0.02` fills cash is `$95.98`. A later close of quantity 2 at bid `$0.03` leaves cash `$101.96` and realized P&L `$1.96`. Duplicate books do not consume liquidity twice. Partial fill, timeout, restart, session-end unresolved exposure, and model-health-false safety liquidation are exercised through the loop.
+- Health matrix reports Webull authentication/entitlement as unknown/unavailable while collection is off; underlying BBO is not substituted from option quotes; optional Greeks stay optional; local rate/dividend/fee assumptions stay distinct from vendor feeds; quote-change age is diagnostic only; HTTP recency remains request-start; observational freshness 2 s and skew 1 s stay candidate policy.
+- FastAPI is loopback-only. Mutations require local bearer token, Origin, Host, and CSRF. WebSocket requires token and Origin. No CORS middleware. Commands are idempotent, revision-checked, bounded, and acknowledged applied or rejected. Trading start is rejected when the backend does not actually start. Dashboard disconnect shows `NOT_READY` and does not halt the engine. UI never writes SQLite or receives broker credentials.
+- React/TypeScript dashboard is a static local bundle with no CDN or telemetry. Session dollars and backend percentages are displayed. Remaining trade budget is backend-computed. Phase 9 baseline stays null.
+- Committed defaults remain `dashboard.enabled=false`, loopback bind, paper/order/live submission off, collection off, real persistence off, R2 off. Local dashboard start is operator-initiated and still shadow/paper-disabled.
+
+Pinned dashboard stack, observed locally on Darwin ARM64:
+
+- Python extra `dashboard`: FastAPI 0.168.1 MIT, Starlette 1.10.0 BSD-3-Clause, Uvicorn 0.58.0 BSD-3-Clause, websockets 17.4 BSD-3-Clause, httpx 0.28.1 BSD-3-Clause
+- Frontend lockfile: React 19.3.1 MIT, react-dom 19.3.1 MIT, TypeScript 7.0.2 Apache-2.0, Vite 8.4.4 MIT, `@vitejs/plugin-react` 6.3.1 MIT, vitest 5.1.2 MIT; Node 22.23.4; npm 10.9.9
+- Production bundle: `index-BvSfZz2C.js` 225.30 kB, gzip 70.26 kB; CSS `index-BCrjmZGu.css`; no CDN/telemetry strings in `dashboard/dist`
+- Measured local REST snapshot p50 0.961 ms / p95 1.368 ms over 20 loopback requests; static JS fetch 2.966 ms. These are author measurements, not independent review.
+
+Author validation on `phase-08-integrated-dashboard`:
+
+```text
+uv lock --check --python 3.12.13
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 471 passed, 11 skipped
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 480 passed, 2 skipped (live R2)
+cd dashboard && npm test && npm run build
+# 1 frontend test passed; production build succeeded
+```
+
+Local browser verification on `http://127.0.0.1:8787`: health bar, capital/risk dollars and percents, unknown entitlement, unavailable vendor quotes, baseline unavailable, WebSocket connect after local token, and Start remaining fail-closed while market health is not ready. Scan and CI for the submitted head are recorded with the Phase 8 pull request after they complete.
+
+Defaults remain offline/mock; forecasting/pricing/strategy/storage/collection/R2/orders/live/real persistence/dashboard auto-start off. No live orders. No authenticated collection. Phase 9 remains gated.
+
 ## December 16, 2026 — Phase 7 remaining HOLD 7796138407
 
 **Owner instruction:** Resolve the single remaining HOLD in review comment 7796138407. Separate BUY and SELL fill eligibility. Safety exits and position risk marking must remain operational during forecasting model failures, provided market-data and clock validation pass. Extend the existing regression test to demonstrate completed liquidation and exact financial accounting while model health remains false. Preserve all other accepted corrections. No unrelated changes or architectural expansion.

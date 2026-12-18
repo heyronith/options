@@ -384,14 +384,34 @@ class RuntimeAnalyticsBridge:
             "mono_delta_ns": _mono_delta(option),
             "gap_id": gap_id,
         }
-        observed = {
-            "implied_volatility": _dec(option.quote.implied_volatility),
-            "delta": _dec(option.quote.delta),
-            "gamma": _dec(option.quote.gamma),
-            "theta": _dec(option.quote.theta),
-            "vega": _dec(option.quote.vega),
-            "rho": _dec(option.quote.rho),
-        }
+        # BBO lives on quote; IV/Greeks/aux live on Observation.auxiliary after state normalize.
+        aux = getattr(option, "auxiliary", None)
+        if aux is not None:
+            observed = {
+                "implied_volatility": _dec(aux.implied_volatility),
+                "delta": _dec(aux.delta),
+                "gamma": _dec(aux.gamma),
+                "theta": _dec(aux.theta),
+                "vega": _dec(aux.vega),
+                "rho": _dec(aux.rho),
+            }
+            aux_volume = aux.volume
+            aux_open_interest = aux.open_interest
+            aux_last = aux.last
+            aux_last_trade_ns = aux.last_trade_timestamp_ns
+        else:
+            observed = {
+                "implied_volatility": _dec(option.quote.implied_volatility),
+                "delta": _dec(option.quote.delta),
+                "gamma": _dec(option.quote.gamma),
+                "theta": _dec(option.quote.theta),
+                "vega": _dec(option.quote.vega),
+                "rho": _dec(option.quote.rho),
+            }
+            aux_volume = option.quote.volume
+            aux_open_interest = option.quote.open_interest
+            aux_last = option.quote.last
+            aux_last_trade_ns = option.quote.last_trade_timestamp_ns
         opt_schema = 1
         if authorized_real or any(value is not None for value in observed.values()):
             opt_schema = 2
@@ -399,10 +419,10 @@ class RuntimeAnalyticsBridge:
             opt_material.update(observed)
             opt_material.update(
                 {
-                    "volume": None if option.quote.volume is None else str(option.quote.volume),
-                    "open_interest": option.quote.open_interest,
-                    "last": _dec(option.quote.last),
-                    "last_trade_ns": option.quote.last_trade_timestamp_ns,
+                    "volume": None if aux_volume is None else str(aux_volume),
+                    "open_interest": aux_open_interest,
+                    "last": _dec(aux_last),
+                    "last_trade_ns": aux_last_trade_ns,
                 }
             )
         opt_result = self._tap.try_enqueue(

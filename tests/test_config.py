@@ -27,10 +27,10 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.execution.order_submission_enabled is False
     assert config.execution.live_trading_enabled is False
     assert config.session.allocated_capital == 100
-    assert config.session.max_risk_per_trade == 5
-    assert config.session.max_daily_loss == 5
+    assert config.session.max_risk_per_trade == 50
+    assert config.session.max_daily_loss == 50
     assert config.session.daily_net_realized_profit_target is None
-    assert config.risk.max_trade_risk_pct == 5
+    assert config.risk.max_trade_risk_pct == 50
     assert config.forecasting.enabled is False
     assert config.forecasting.kronos_model == "Kronos-mini"
     assert config.forecasting.chronos_model == "chronos-2"
@@ -51,6 +51,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.strategy.fill_model == "conservative_limit_v1"
     assert config.strategy.cost_assumption_version is None
     assert config.strategy.request_max_age_ms == 2000
+    assert config.dashboard.enabled is False
+    assert config.dashboard.bind_host == "127.0.0.1"
 
 
 @pytest.mark.parametrize(
@@ -60,10 +62,12 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
         "  allow_short_options: true\n",
         "  allow_overnight: true\n",
         "  allow_leverage: true\n",
-        "  max_trade_risk_pct: '5.01'\n",
-        "  max_daily_loss_pct: '6.00'\n",
+        "  max_trade_risk_pct: '50.01'\n",
+        "  max_daily_loss_pct: '51.00'\n",
         "  order_submission_enabled: true\n",
         "  live_trading_enabled: true\n",
+        "dashboard:\n  enabled: true\n",
+        "dashboard:\n  bind_host: 0.0.0.0\n",
         "  chronos_model: chronos-3\n",
         "  kronos_model: Kronos-large\n",
         "  chronos_model: chronos-3-tiny\n",
@@ -80,9 +84,9 @@ def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) 
     elif unsafe_fragment.startswith("  allow_leverage"):
         valid = valid.replace("  allow_leverage: false", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  max_trade"):
-        valid = valid.replace('  max_trade_risk_pct: "5.00"', unsafe_fragment.rstrip())
+        valid = valid.replace('  max_trade_risk_pct: "50.00"', unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  max_daily"):
-        valid = valid.replace('  max_daily_loss_pct: "5.00"', unsafe_fragment.rstrip())
+        valid = valid.replace('  max_daily_loss_pct: "50.00"', unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  order_submission"):
         valid = valid.replace("  order_submission_enabled: false", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  live_trading"):
@@ -91,6 +95,11 @@ def test_unsafe_configuration_is_rejected(tmp_path: Path, unsafe_fragment: str) 
         valid = valid.replace("  chronos_model: chronos-2", unsafe_fragment.rstrip())
     elif unsafe_fragment.startswith("  kronos_model"):
         valid = valid.replace("  kronos_model: Kronos-mini", unsafe_fragment.rstrip())
+    elif unsafe_fragment.startswith("dashboard:"):
+        if "enabled: true" in unsafe_fragment:
+            valid = valid.replace("  enabled: false\n  bind_host:", "  enabled: true\n  bind_host:")
+        else:
+            valid = valid.replace('  bind_host: "127.0.0.1"', "  bind_host: 0.0.0.0")
 
     path = tmp_path / "unsafe.yaml"
     path.write_text(valid, encoding="utf-8")
