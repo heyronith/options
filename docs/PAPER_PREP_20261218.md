@@ -1,6 +1,6 @@
 # Paper-prep correction map — December 18, 2026
 
-Builds on audit 7820974049 / SHA `60757ca`. Author pass for independent review. Not paper GO. Not merge authorization.
+Builds on audit 7820974049 / SHA `60757ca`. **Paper-prep review SHA:** `02dfe281405dca908803589b7ac59da8b698a1bd` (tip `1582e27a67691480e497369eecc7bff808fe1de4`). Author pass for independent review. Not paper GO. Not merge authorization.
 
 | Requirement | Correction | Tests |
 |---|---|---|
