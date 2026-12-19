@@ -12,6 +12,9 @@ from optionsbeta.config import AppConfig
 from optionsbeta.dashboard.api import create_app
 from optionsbeta.dashboard.security import LOOPBACK_HOSTS, DashboardSecurity
 from optionsbeta.monitoring.latency_monitor import LatencyMonitor
+from optionsbeta.risk.types import ClockSample
+
+STARTING_CLOCK_DOMAIN = "session-starting"
 
 
 class StartingOwner:
@@ -47,10 +50,16 @@ class StartingOwner:
     def set_publish_hook(self, hook) -> None:
         self._publish = hook
 
-    def sample_clock(self) -> Any:
+    def sample_clock(self) -> ClockSample:
+        """Paired sample in the owner ``sample_clock`` shape the dashboard API reads."""
         from optionsbeta.core.clock import SystemClock
 
-        return SystemClock()
+        clock = SystemClock()
+        return ClockSample(
+            utc_ns=clock.utc_now_ns(),
+            mono_ns=clock.monotonic_ns(),
+            clock_domain_id=STARTING_CLOCK_DOMAIN,
+        )
 
     def submit_command(self, payload: dict[str, object]) -> dict[str, object]:
         kind = str(payload.get("kind") or "")
@@ -148,13 +157,17 @@ class OwnerSlot:
         self._lock = threading.RLock()
         self._owner: Any = initial if initial is not None else StartingOwner()
         self.hub_dropped = 0
-        self.heartbeat_mono_ns: int | None = getattr(self._owner, "heartbeat_mono_ns", None)
         self._publish = None
 
     @property
     def owner(self) -> Any:
         with self._lock:
             return self._owner
+
+    @property
+    def heartbeat_mono_ns(self) -> int | None:
+        """Live owner heartbeat; a cached copy would freeze at attach and read as stale."""
+        return getattr(self.owner, "heartbeat_mono_ns", None)
 
     @property
     def owner_epoch(self) -> int:
@@ -181,7 +194,6 @@ class OwnerSlot:
             if previous is not None and previous is not owner and hasattr(previous, "set_publish_hook"):
                 previous.set_publish_hook(None)
             self._owner = owner
-            self.heartbeat_mono_ns = getattr(owner, "heartbeat_mono_ns", None)
 
     def set_publish_hook(self, hook) -> None:
         with self._lock:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -75,3 +76,80 @@ def test_update_phase_under_timeout_budget() -> None:
             future.result(timeout=3.0)
         except FuturesTimeout:
             pytest.fail("StartingOwner.update_phase deadlocked or exceeded 3s for 200 updates")
+
+
+def test_dashboard_thread_bind_failure_surfaces_within_bound() -> None:
+    config = load_config("config/system.yaml")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        port = int(held.getsockname()[1])
+        config = config.model_copy(
+            update={"dashboard": config.dashboard.model_copy(update={"bind_host": "127.0.0.1", "bind_port": port})}
+        )
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="bind"):
+            start_dashboard_thread(OwnerSlot(StartingOwner()), config=config, token="test-token")
+        assert time.monotonic() - started < 6.0, "bind failure must not hang past the bounded wait"
+
+
+def test_starting_dashboard_serves_snapshot_while_phase_updates_race() -> None:
+    """HTTP reads during rapid update_phase/apply_warmup must not block (no deadlock)."""
+    import urllib.request
+
+    from optionsbeta.activation.warmup import warmup_diagnostics
+
+    config = load_config("config/system.yaml")
+    port = _free_port()
+    config = config.model_copy(
+        update={"dashboard": config.dashboard.model_copy(update={"bind_host": "127.0.0.1", "bind_port": port})}
+    )
+    owner = StartingOwner()
+    slot = OwnerSlot(owner)
+    thread, server = start_dashboard_thread(slot, config=config, token="test-token")
+    stop = threading.Event()
+    warm = warmup_diagnostics(now_ns=time.time_ns(), underlying_bars=10, option_points={"C1": 3}, shortlist=("C1",))
+
+    def _writer() -> None:
+        i = 0
+        while not stop.is_set():
+            owner.update_phase("WARMUP", underlying_bars=i)
+            owner.apply_warmup(warm)
+            i += 1
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+    try:
+        for _ in range(10):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/snapshot",
+                headers={"Host": f"127.0.0.1:{port}", "Authorization": "Bearer test-token"},
+            )
+            with urllib.request.urlopen(request, timeout=3.0) as response:
+                body = json.loads(response.read())
+            assert response.status == 200
+            assert body["live_routing"] is False and body["paper_readiness"] == "NOT_READY"
+        assert owner.copy_snapshot()["warmup"]["option_points"] == {"C1": 3}
+    finally:
+        stop.set()
+        writer.join(timeout=3.0)
+        server.should_exit = True
+        thread.join(timeout=5.0)
+    assert not writer.is_alive() and not thread.is_alive()
+
+
+def test_owner_slot_heartbeat_follows_live_owner_after_attach() -> None:
+    first = StartingOwner()
+    slot = OwnerSlot(first)
+    first.update_phase("MODELS")
+    assert slot.heartbeat_mono_ns == first.heartbeat_mono_ns
+    clock = slot.sample_clock()
+    assert clock.utc_ns > 0 and clock.mono_ns >= 0
+
+    class _Owner:
+        heartbeat_mono_ns = 1
+
+    attached = _Owner()
+    slot.attach(attached)
+    attached.heartbeat_mono_ns = 99
+    assert slot.heartbeat_mono_ns == 99, "slot must not freeze the heartbeat seen at attach"

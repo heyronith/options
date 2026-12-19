@@ -27,8 +27,10 @@ class LatencyMonitor:
         return sample
 
     def snapshot(self) -> dict[str, object]:
+        # Copy before iterating — dashboard STARTING races update_phase vs HTTP reads.
+        samples = tuple(self._samples)
         by_stage: dict[str, list[int]] = {}
-        for sample in self._samples:
+        for sample in samples:
             by_stage.setdefault(sample.stage, []).append(sample.elapsed_ns)
         stages: dict[str, object] = {}
         for stage, values in by_stage.items():
@@ -40,8 +42,8 @@ class LatencyMonitor:
                 "max_ns": ordered[-1],
             }
         return {
-            "measured": bool(self._samples),
-            "sample_count": len(self._samples),
+            "measured": bool(samples),
+            "sample_count": len(samples),
             "stages": stages,
         }
 

@@ -421,54 +421,30 @@ def _preflight_on_source(
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
+    # Every batch takes its own sample. The warmup-loop sample is never reused because
+    # warmup/health captures after it replace last_view; the ready set must be graded
+    # from the capture behind the frame being scored.
+    sample = None
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
-        if sample is None:
-            if _now_ns() >= deadline_ns:
-                break
-            source.require_authorized_session()
-            candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-            # Ready set from the same post-sample capture as this cycle's frame.
-            capture = getattr(source, "last_view", None)
-            ready = _ready_ids(
-                source,
-                now_ns=_now_ns(),
-                min_option_points=forecasting.min_context_bars,
-                fallback=shortlist,
-                warmup_ready=True,
-                view=capture,
-            )
-            observed = (
-                set()
-                if candidate is None
-                else {
-                    candidate.contract.instrument_id,
-                    *(c.contract.instrument_id for c in candidate.cycle_candidates),
-                }
-            )
-            if candidate is not None and ready and set(ready).issubset(observed):
-                sample = candidate
-            else:
-                time.sleep(PREFLIGHT_POLL_S)
-                continue
-        else:
-            ready = _ready_ids(
-                source,
-                now_ns=_now_ns(),
-                min_option_points=forecasting.min_context_bars,
-                fallback=shortlist,
-                warmup_ready=True,
-                view=getattr(source, "last_view", None),
-            )
-        if not ready:
-            sample = None
+        if _now_ns() >= deadline_ns:
+            break
+        source.require_authorized_session()
+        sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        ready = _ready_ids(
+            source,
+            now_ns=_now_ns(),
+            min_option_points=forecasting.min_context_bars,
+            fallback=shortlist,
+            warmup_ready=True,
+            view=getattr(source, "last_view", None),
+        )
+        if sample is None or not ready:
             time.sleep(PREFLIGHT_POLL_S)
             continue
         try:
             cycle_frame = filter_frame_to_ready(sample, ready)
-        except ValueError as exc:
-            sample = None
+        except ValueError:
             time.sleep(PREFLIGHT_POLL_S)
-            _ = exc
             continue
         batch = run_full_load_preflight(
             cycle_frame,

@@ -8,31 +8,30 @@
 
 | Finding | Change |
 |---|---|
-| A | `StartingOwner` uses `RLock`; `update_phase` releases before `copy_snapshot`; truthful heartbeat; `apply_warmup` + `_warmup_progress(slot=…)`; dashboard bind/startup tests |
-| B | `filter_frame_to_ready`; membership digest vs ready-set/arrival digests; ready computed after same-capture sample; `SustainedPreflight` requires 5 distinct `arrival_digest`s |
+| A | `StartingOwner` uses `RLock`; `update_phase` releases before `copy_snapshot`; truthful heartbeat; `apply_warmup` + `_warmup_progress(slot=…)`; `sample_clock` returns paired `ClockSample` (STARTING `/api/snapshot` no longer 500); live `OwnerSlot.heartbeat_mono_ns`; latency snapshot copies deque under race |
+| B | `filter_frame_to_ready`; membership vs ready/arrival digests; every preflight batch takes its own sample and grades ready from that capture; `SustainedPreflight` requires 5 distinct `arrival_digest`s |
 | C | Observational age/skew helper (not quote_time); fees in all-in affordability; `runtime._select` screens AAPL when BBOs exist (no nearest-strike force on zero admits); discover emits `screened` |
 | D | Generation/stream/stock change clears IV/mid series; capture failure never claims READY from stale `last_view`; membership_health sets degraded/ineligible/global_fault; `health_epoch` from view generation |
 | E | Distinct paper vs RO auth paths required; paper `session_id` must match preflight; post-challenge auth recheck before runtime; RO→paper rebind same session_id + distinct paths; session cleanup disconnects source |
-| F | `tests/test_review_7876059189_lifecycle.py` + weighted gated owner path with actual local weights |
+| F | `tests/test_review_7876059189_lifecycle.py` + `tests/test_review_7876059189_evidence.py` (production `_preflight_on_source` 1-ready+4-cold) + weighted gated path with actual local weights |
 
 ### Author validation (offline; no Webull authentication this turn)
 
 ```text
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
-# 654 passed, 15 skipped
+# 671 passed, 16 skipped
 
 OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_review_7876059189_evidence.py \
   tests/test_review_7876059189_lifecycle.py \
-  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
-  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
-  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
-  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
-  tests/test_pricing_integration.py
-# 18 passed (actual local M4 weights; engineering evidence, not trading evidence)
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py
+# 106 passed (actual local M4 weights; engineering evidence, not trading evidence)
 ```
 
-**Exact functional SHA:** `1b6da4932e36a059bf619571c33cc339cd130a71`. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `68327ff`.
+**Exact functional SHA:** *(set after commit)*. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `1b6da49` / `bda1e2a`.
+
+**Known limitation (non-frozen discovery path only):** runtime screening can only grade contracts already monitored; zero admits empties membership until refresh re-bootstraps nearest strikes. Frozen preflight/paper path is unaffected.
 
 ### Blockers (unchanged intent)
 
