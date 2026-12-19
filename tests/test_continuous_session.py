@@ -80,9 +80,11 @@ def _connected_source(auth_path: Path, *, mode: str, session_id: str) -> tuple[W
 
 
 def test_rebind_authorization_preserves_series_runtime_and_thread(tmp_path: Path) -> None:
-    pre = _auth_file(tmp_path / "pre.txt", session_id="pre-1", mode="read_only_preflight")
-    paper = _auth_file(tmp_path / "paper.txt", session_id="paper-1", mode="paper_session")
-    source, alive = _connected_source(pre, mode="read_only_preflight", session_id="pre-1")
+    # RO→paper must keep the same session_id on distinct auth paths (review 7876059189 E).
+    pre = _auth_file(tmp_path / "pre.txt", session_id="shared-1", mode="read_only_preflight")
+    paper = _auth_file(tmp_path / "paper.txt", session_id="shared-1", mode="paper_session")
+    mismatched = _auth_file(tmp_path / "mismatch.txt", session_id="other-1", mode="paper_session")
+    source, alive = _connected_source(pre, mode="read_only_preflight", session_id="shared-1")
     try:
         iv = {"C1": [(1, 1, 1, Decimal("0.30"))]}
         premium = {"C1": [(1, 1, 1, Decimal("1.25"))]}
@@ -90,19 +92,21 @@ def test_rebind_authorization_preserves_series_runtime_and_thread(tmp_path: Path
         view, coverage = object(), object()
         source.last_view, source.bootstrap_coverage = view, coverage  # type: ignore[assignment]
         runtime, thread = source._runtime, source._thread
+        with pytest.raises(SourceRejected, match="same session_id"):
+            source.rebind_authorization(mode="paper_session", authorization_path=str(mismatched))
         auth = source.rebind_authorization(mode="paper_session", authorization_path=str(paper))
-        assert auth.session_id == "paper-1"
+        assert auth.session_id == "shared-1"
         assert source._iv is iv and source._iv == {"C1": [(1, 1, 1, Decimal("0.30"))]}
         assert source._premium is premium
         assert source._runtime is runtime and source._thread is thread and thread.is_alive()
         assert source.last_view is view and source.bootstrap_coverage is coverage
         assert source.connected()
         assert (source.connect_mode, source._authorized_mode) == ("paper_session", "paper_session")
-        assert source._authorized_session_id == "paper-1"
+        assert source._authorized_session_id == "shared-1"
         source.require_authorized_session()
         health = source.health_status()
         assert health["session_authorization_bound"] is True
-        assert "paper-1" not in json.dumps(health), "no session identifiers on the health surface"
+        assert "shared-1" not in json.dumps(health), "no session identifiers on the health surface"
         with pytest.raises(SourceRejected, match="downgrade"):
             source.rebind_authorization(mode="read_only_preflight", authorization_path=str(pre))
         assert source._authorized_mode == "paper_session"

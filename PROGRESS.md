@@ -1,5 +1,47 @@
 # Project progress
 
+## December 19, 2026 — Independent review HOLD 7876059189 A–F consolidated correction
+
+**Owner instruction:** Address findings A–F as one cohesive correction. Prioritize end-to-end operational behavior; demonstrate startup→paper lifecycle with actual model weights and controlled market-data inputs before resubmit. No extra features, architectural expansion, unauthorized authentication, or merges.
+
+### Corrections
+
+| Finding | Change |
+|---|---|
+| A | `StartingOwner` uses `RLock`; `update_phase` releases before `copy_snapshot`; truthful heartbeat; `apply_warmup` + `_warmup_progress(slot=…)`; dashboard bind/startup tests |
+| B | `filter_frame_to_ready`; membership digest vs ready-set/arrival digests; ready computed after same-capture sample; `SustainedPreflight` requires 5 distinct `arrival_digest`s |
+| C | Observational age/skew helper (not quote_time); fees in all-in affordability; `runtime._select` screens AAPL when BBOs exist (no nearest-strike force on zero admits); discover emits `screened` |
+| D | Generation/stream/stock change clears IV/mid series; capture failure never claims READY from stale `last_view`; membership_health sets degraded/ineligible/global_fault; `health_epoch` from view generation |
+| E | Distinct paper vs RO auth paths required; paper `session_id` must match preflight; post-challenge auth recheck before runtime; RO→paper rebind same session_id + distinct paths; session cleanup disconnects source |
+| F | `tests/test_review_7876059189_lifecycle.py` + weighted gated owner path with actual local weights |
+
+### Author validation (offline; no Webull authentication this turn)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 654 passed, 15 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
+  tests/test_pricing_integration.py
+# 18 passed (actual local M4 weights; engineering evidence, not trading evidence)
+```
+
+**Exact functional SHA:** *(set after commit)*. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `68327ff`.
+
+### Blockers (unchanged intent)
+
+1. Independent ACCEPT of this SHA (author cannot self-ACCEPT).
+2. Fresh Monday session authorizations (distinct RO + paper paths, **same session_id**, scope `aapl_rule_v1_0_14_dte`).
+3. Monday discovery/screening under live Webull — authorized separately.
+4. No authenticate / paper start / merge / live orders without respective separate owner authorization.
+5. Monday readiness still conditional on live Webull terms/quotes/5 distinct cycles and independent approval.
+
 ## December 19–20, 2026 — Weekend Monday-readiness correction (PR #25 comment 7874315902)
 
 **Owner instruction:** One cohesive production correction on the PR25 stack for Monday Dec 21 08:00 CT paper readiness. Supersedes expired Dec 18 four-contract activation procedure only; preserve accepted safety. Submit exact SHA + full regression + weighted M4 benchmarks + all blockers. No auth/paper/merge/live without separate owner authorization.

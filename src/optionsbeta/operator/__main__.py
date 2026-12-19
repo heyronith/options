@@ -159,17 +159,27 @@ def cmd_discover(args: argparse.Namespace) -> None:
         if discovery is None:
             _refuse("discovery did not produce a contract universe")
         frozen = freeze_shortlist(shortlist_path, discovery)
+        note = (
+            "screened discovery aggregates only; not readiness GO and not full-load preflight"
+            if frozen.screened
+            else (
+                "nearest-strike freeze without option BBOs (screened=false); "
+                "not readiness GO — re-discover when quotes exist"
+            )
+        )
         print(
             json.dumps(
                 {
                     "status": "discovered",
                     "shortlist_frozen": frozen.frozen,
+                    "shortlist_screened": frozen.screened,
+                    "rejected_count": frozen.rejected_count,
                     "shortlist_count": len(frozen.shortlist),
                     "shortlist_path": str(shortlist_path),
                     "session_id": auth.session_id,
                     "go": False,
                     "live_routing": False,
-                    "note": "discovery aggregates only; not readiness GO and not full-load preflight",
+                    "note": note,
                 },
                 sort_keys=True,
             )
@@ -328,6 +338,7 @@ def _preflight_on_source(
     from optionsbeta.activation.full_preflight import (
         SUSTAINED_BATCHES_REQUIRED,
         SustainedPreflight,
+        filter_frame_to_ready,
         run_full_load_preflight,
         write_full_preflight_json,
     )
@@ -407,18 +418,19 @@ def _preflight_on_source(
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
-        ready = _ready_ids(
-            source,
-            now_ns=_now_ns(),
-            min_option_points=forecasting.min_context_bars,
-            fallback=shortlist,
-            warmup_ready=True,
-        )
         if sample is None:
             if _now_ns() >= deadline_ns:
                 break
             source.require_authorized_session()
             candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+            # Ready set from the same post-sample capture as this cycle's frame.
+            ready = _ready_ids(
+                source,
+                now_ns=_now_ns(),
+                min_option_points=forecasting.min_context_bars,
+                fallback=shortlist,
+                warmup_ready=True,
+            )
             observed = (
                 set()
                 if candidate is None
@@ -432,18 +444,34 @@ def _preflight_on_source(
             else:
                 time.sleep(PREFLIGHT_POLL_S)
                 continue
+        else:
+            ready = _ready_ids(
+                source,
+                now_ns=_now_ns(),
+                min_option_points=forecasting.min_context_bars,
+                fallback=shortlist,
+                warmup_ready=True,
+            )
         if not ready:
             sample = None
             time.sleep(PREFLIGHT_POLL_S)
             continue
+        try:
+            cycle_frame = filter_frame_to_ready(sample, ready)
+        except ValueError as exc:
+            sample = None
+            time.sleep(PREFLIGHT_POLL_S)
+            _ = exc
+            continue
         batch = run_full_load_preflight(
-            sample,
+            cycle_frame,
             forecasting=forecasting,
             pricing=inputs.pricing,
             fees=inputs.fees,
             clock=clock,
             config=config,
             shortlist=ready,
+            membership_shortlist=shortlist,
             models_root=Path.cwd(),
             load_models=True,
             attestation_path=attestation_path_from_env() or None,
@@ -548,8 +576,8 @@ def _preflight_on_source(
     }
 
 
-def _warmup_progress() -> Callable[[object], None]:
-    """Print warmup aggregates on every state change and at most every 30 s otherwise."""
+def _warmup_progress(*, slot: object | None = None) -> Callable[[object], None]:
+    """Print warmup aggregates and push them to the STARTING dashboard owner."""
     last: dict[str, object] = {"state": None, "mono": None}
 
     def _hook(warmup) -> None:
@@ -559,6 +587,10 @@ def _warmup_progress() -> Callable[[object], None]:
             return
         last.update(state=state, mono=now)
         _emit("warming", **_warmup_aggregates(warmup))
+        owner = getattr(slot, "owner", None) if slot is not None else None
+        apply = getattr(owner, "apply_warmup", None)
+        if apply is not None:
+            apply(warmup)
 
     return _hook
 
@@ -699,25 +731,24 @@ def cmd_session(args: argparse.Namespace) -> None:
     slot = OwnerSlot(StartingOwner())
     _dash_thread, dash_server = start_dashboard_thread(slot, config=config)
     _ = _dash_thread
-    paper_path = (
-        args.paper_authorization
-        or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
-        or ""
-    )
-    if not paper_path or paper_path == authorization_path_from_env():
-        # Prefer a distinct paper path; identical paths are allowed only when explicitly set both ways.
-        paper_path = (
-            args.paper_authorization
-            or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
-            or authorization_path_from_env()
+    preflight_auth_path = authorization_path_from_env()
+    paper_path = (args.paper_authorization or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip() or "")
+    if not paper_path or not preflight_auth_path:
+        dash_server.should_exit = True
+        _refuse(
+            "session requires distinct OPTIONSBETA_SESSION_AUTHORIZATION_PATH and "
+            "--paper-authorization / OPTIONSBETA_PAPER_AUTHORIZATION_PATH"
         )
+    if Path(paper_path).resolve() == Path(preflight_auth_path).resolve():
+        dash_server.should_exit = True
+        _refuse("paper authorization path must be distinct from the read-only preflight authorization path")
     starting = slot.owner
     if isinstance(starting, StartingOwner):
         starting.update_phase("STARTING", auth_pending=True, models_warm=False)
     _emit("STARTING", phase="gates", dashboard=True)
     auth, inputs, shortlist = _preflight_gates()
     # Recheck authorization/deadline after gates and before source start.
-    auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+    auth = require_session_authorization(preflight_auth_path or None, mode="read_only_preflight")
     if isinstance(starting, StartingOwner):
         starting.update_phase("MODELS", auth_pending=False, shortlist_count=len(shortlist))
     _emit("STARTING", phase="models", shortlist_count=len(shortlist))
@@ -725,11 +756,17 @@ def cmd_session(args: argparse.Namespace) -> None:
     kronos, chronos = _warm_models_or_fail(forecasting)
     if isinstance(starting, StartingOwner):
         starting.update_phase("CONNECTING", models_warm=True)
-    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256, shortlist=shortlist)
+    source = WebullReadOnlySource(
+        authorization_path=preflight_auth_path or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        shortlist=shortlist,
+    )
     owner = None
     preflighted = False
     try:
         source.connect(mode="read_only_preflight")
+        # Auth must remain valid after in-app challenge and before sampling.
         source.require_authorized_session()
         _emit("connected", phase="warmup", authenticated=source.authenticated, models_warm=True)
         if isinstance(starting, StartingOwner):
@@ -743,7 +780,7 @@ def cmd_session(args: argparse.Namespace) -> None:
             forecasting=forecasting,
             kronos=kronos,
             chronos=chronos,
-            on_warmup=_warmup_progress(),
+            on_warmup=_warmup_progress(slot=slot),
         )
         preflighted = True
         print(json.dumps(payload, sort_keys=True), flush=True)
@@ -786,7 +823,14 @@ def cmd_session(args: argparse.Namespace) -> None:
     finally:
         dash_server.should_exit = True
         if owner is not None:
-            owner.close()
+            try:
+                owner.close()
+            except Exception:
+                pass
+        try:
+            source.disconnect()
+        except Exception:
+            pass
 
 
 def cmd_paper(args: argparse.Namespace) -> None:

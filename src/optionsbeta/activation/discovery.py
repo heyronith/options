@@ -15,13 +15,14 @@ from optionsbeta.activation.scope import (
     ScopeRejected,
     require_rule_scope,
 )
-from optionsbeta.activation.screening import ScreenQuote, ScreeningThresholds, screen_membership
+from optionsbeta.activation.screening import ScreeningThresholds, observational_screen_quote, screen_membership
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.market_data.sdk import ProviderError
 from optionsbeta.market_data.webull_contracts import MAX_DTE, MIN_DTE, RULE_REVISION
 
 if TYPE_CHECKING:
     from optionsbeta.market_data.runtime import MarketRuntime
+    from optionsbeta.strategy.costs import VerifiedFeeSchedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,38 +34,6 @@ class DiscoveryResult:
     rejected_count: int = 0
 
 
-def _screen_quote_from_observation(item: object, *, spot: Decimal | None, now_ns: int) -> ScreenQuote | None:
-    quote = getattr(item, "quote", None)
-    if quote is None:
-        return None
-    bid = getattr(quote, "bid", None)
-    ask = getattr(quote, "ask", None)
-    bid_size = getattr(quote, "bid_size", None)
-    ask_size = getattr(quote, "ask_size", None)
-    if bid is None or ask is None or bid_size is None or ask_size is None:
-        return None
-    stamp = getattr(quote, "timestamp_ns", None)
-    received = getattr(item, "received_ns", None) or getattr(item, "available_ns", None)
-    age = None if stamp is None else max(0, now_ns - int(stamp))
-    skew = None if received is None or stamp is None else abs(int(received) - int(stamp))
-    iv = getattr(quote, "implied_volatility", None)
-    if iv is None:
-        aux = getattr(item, "auxiliary", None)
-        iv = getattr(aux, "implied_volatility", None) if aux is not None else None
-    return ScreenQuote(
-        bid=Decimal(str(bid)),
-        ask=Decimal(str(ask)),
-        bid_size=int(bid_size),
-        ask_size=int(ask_size),
-        iv=None if iv is None else Decimal(str(iv)),
-        quote_age_ns=age,
-        skew_ns=skew,
-        volume=getattr(quote, "volume", None),
-        open_interest=getattr(quote, "open_interest", None),
-        spot=spot,
-    )
-
-
 def discover_shortlist(
     runtime: "MarketRuntime",
     *,
@@ -73,6 +42,7 @@ def discover_shortlist(
     capacity: int = MAX_MONITORED_CONTRACTS,
     cash: Decimal = Decimal("100.00"),
     prior_monitored: tuple[str, ...] = (),
+    fees: "VerifiedFeeSchedule | None" = None,
 ) -> DiscoveryResult:
     """Screened membership when option BBOs are present; else nearest-strike fallback."""
     require_rule_scope(now_ns=now_ns)
@@ -88,6 +58,7 @@ def discover_shortlist(
     policy = runtime.poller.policy
     mono = runtime.clock.monotonic_ns() if now_mono_ns is None else now_mono_ns
     spots: dict[str, Decimal] = {}
+    underlying_obs: dict[str, int] = {}
     for symbol in runtime.config.tickers:
         item = runtime.state.latest(
             symbol,
@@ -99,10 +70,15 @@ def discover_shortlist(
         if bid is None or bid <= 0:
             raise ScopeRejected("current underlying observation unavailable; shortlist not selected")
         spots[symbol] = bid
+        available = getattr(item, "available_ns", None)
+        received = getattr(item, "received_ns", None)
+        obs = available if available is not None else received
+        if obs is not None:
+            underlying_obs[symbol] = int(obs)
 
     held = runtime.position
     held_ids = () if held is None else (held,)
-    quotes: dict[str, ScreenQuote] = {}
+    quotes: dict[str, object] = {}
     for contract in universe.contracts:
         item = runtime.state.latest(
             contract.instrument_id,
@@ -112,7 +88,12 @@ def discover_shortlist(
         )
         if item is None:
             continue
-        built = _screen_quote_from_observation(item, spot=spots.get(contract.underlying), now_ns=now_ns)
+        built = observational_screen_quote(
+            item,
+            spot=spots.get(contract.underlying),
+            now_ns=now_ns,
+            underlying_obs_ns=underlying_obs.get(contract.underlying),
+        )
         if built is not None:
             quotes[contract.instrument_id] = built
 
@@ -121,12 +102,13 @@ def discover_shortlist(
     if len(quotes) >= MIN_READY_FOR_ENTRY:
         result = screen_membership(
             universe.contracts,
-            quotes,
+            quotes,  # type: ignore[arg-type]
             now_ns=now_ns,
             cash=cash,
             thresholds=ScreeningThresholds(max_monitored=capacity),
             held_ids=held_ids,
             prior_monitored=prior_monitored,
+            fees=fees if fees is not None else getattr(runtime, "screening_fees", None),
         )
         selected = tuple(item.contract for item in result.admitted)
         screened = True
@@ -194,7 +176,8 @@ def next_rule_scope_procedure() -> dict[str, object]:
             "Eligible contracts are Webull-discovered AAPL CALL/PUT standard American "
             f"physical ×100 within {MIN_DTE}–{MAX_DTE} calendar DTE. Daily membership is "
             f"screened when BBOs exist and capped at {MAX_MONITORED_CONTRACTS}. Do not expand "
-            "tickers or silently widen DTE. Prior dated monthly revisions must not be reused."
+            "tickers or silently widen DTE. Prior dated monthly revisions must not be reused. "
+            "Standard equity_terms must come from provider metadata (no fabricated tick/expiry)."
         ),
     }
 

@@ -204,6 +204,9 @@ class MarketRuntime:
         self._by_symbol: dict[str, str] = {}
         self._frozen_bound = False
         self._frozen: tuple[OptionContract, ...] = ()
+        # Optional owner-loop screening inputs (verified fees + remaining cash).
+        self.screening_fees = None
+        self.screening_cash = None
 
     @classmethod
     def webull(
@@ -646,6 +649,7 @@ class MarketRuntime:
         now = self.clock.utc_now_ns()
         mono = self.clock.monotonic_ns()
         spots = {}
+        underlying_obs: dict[str, int] = {}
         for s in self.config.tickers:
             item = self.state.latest(
                 s,
@@ -655,10 +659,12 @@ class MarketRuntime:
             )
             if item:
                 spots[s] = item.quote.bid
+                obs = item.available_ns if item.available_ns is not None else item.received_ns
+                underlying_obs[s] = int(obs)
         if len(spots) != len(self.config.tickers):
             return
         self.admission = self.poller.admission(self.shortlist, self.position is not None)
-        contracts = self.universe.shortlist(spots, self.admission.limit, self.position)
+        contracts = self._screened_or_nearest(spots, underlying_obs, now=now, mono=mono)
         self.excluded_capacity = len(self.universe.contracts) - len(contracts)
         if not self.state.synthetic:
             for c in contracts:
@@ -673,6 +679,76 @@ class MarketRuntime:
         self._needs_selection = False
         if generation != self.state.generation:
             self._admitted_ns = now
+
+    def _screened_or_nearest(
+        self,
+        spots: Mapping[str, object],
+        underlying_obs: Mapping[str, int],
+        *,
+        now: int,
+        mono: int,
+    ) -> tuple[OptionContract, ...]:
+        """Prefer deterministic screening when option BBOs exist; never force nearest on zero admits."""
+        from decimal import Decimal
+
+        from optionsbeta.activation.scope import MIN_READY_FOR_ENTRY
+        from optionsbeta.activation.screening import (
+            ScreeningThresholds,
+            observational_screen_quote,
+            screen_membership,
+        )
+
+        assert self.universe is not None
+        from optionsbeta.activation.scope import UNDERLYING
+
+        # Screening is AAPL-rule scoped. Synthetic multi-ticker sims keep nearest-strike.
+        if not any(c.underlying == UNDERLYING for c in self.universe.contracts):
+            return self.universe.shortlist(spots, self.admission.limit, self.position)
+        policy = self.poller.policy
+        quotes = {}
+        for contract in self.universe.contracts:
+            item = self.state.latest(
+                contract.instrument_id,
+                now,
+                policy.max_observation_age_ns,
+                now_mono_ns=mono,
+            )
+            if item is None:
+                continue
+            built = observational_screen_quote(
+                item,
+                spot=Decimal(str(spots[contract.underlying])) if contract.underlying in spots else None,
+                now_ns=now,
+                underlying_obs_ns=underlying_obs.get(contract.underlying),
+            )
+            if built is not None:
+                quotes[contract.instrument_id] = built
+        held_ids = () if self.position is None else (self.position,)
+        prior = tuple(self.poller.contracts.keys())
+        if len(quotes) >= MIN_READY_FOR_ENTRY:
+            cash = getattr(self, "screening_cash", None) or Decimal("100.00")
+            fees = getattr(self, "screening_fees", None)
+            result = screen_membership(
+                self.universe.contracts,
+                quotes,
+                now_ns=now,
+                cash=Decimal(str(cash)),
+                thresholds=ScreeningThresholds(max_monitored=self.admission.limit),
+                held_ids=held_ids,
+                prior_monitored=prior,
+                fees=fees,
+            )
+            selected = tuple(item.contract for item in result.admitted)
+            if selected:
+                return selected
+            # Quotes were present but none admitted: keep held/pending only — no nearest-strike force.
+            if held_ids:
+                by_id = {c.instrument_id: c for c in self.universe.contracts}
+                held = tuple(by_id[i] for i in held_ids if i in by_id)
+                if held:
+                    return held
+            return ()
+        return self.universe.shortlist(spots, self.admission.limit, self.position)
 
     async def _discover(self) -> None:
         while True:

@@ -19,12 +19,13 @@ class StartingOwner:
 
     def __init__(self) -> None:
         self.hub_dropped = 0
-        self.heartbeat_mono_ns: int | None = None
+        # Heartbeat advances only on phase/warmup updates — not on every snapshot read.
+        self.heartbeat_mono_ns: int | None = time.monotonic_ns()
         self.owner_epoch = time.time_ns()
         self.latency = LatencyMonitor()
         self._phase = "STARTING"
         self._publish = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._extra: dict[str, object] = {
             "auth_pending": True,
             "models_warm": False,
@@ -35,8 +36,12 @@ class StartingOwner:
             "context_bars_required": 256,
             "option_points_required": 32,
             "underlying_bars": 0,
+            "underlying_known": False,
             "ready_count": 0,
             "warming_count": 0,
+            "option_points": {},
+            "warmup_state": "STARTING",
+            "warmup_reasons": [],
         }
 
     def set_publish_hook(self, hook) -> None:
@@ -61,9 +66,31 @@ class StartingOwner:
         with self._lock:
             self._phase = phase
             self._extra.update(fields)
-            snap = self.copy_snapshot()
+            self.heartbeat_mono_ns = time.monotonic_ns()
+        snap = self.copy_snapshot()
         if self._publish is not None and snap is not None:
             self._publish(snap)
+
+    def apply_warmup(self, warmup: object) -> None:
+        """Push actual warmup aggregates into the STARTING dashboard surface."""
+        points = dict(getattr(warmup, "option_points", ()) or ())
+        if isinstance(getattr(warmup, "option_points", None), tuple):
+            points = dict(warmup.option_points)
+        ready = sum(1 for count in points.values() if int(count) >= int(getattr(warmup, "option_points_required", 32)))
+        warming = sum(1 for count in points.values() if int(count) < int(getattr(warmup, "option_points_required", 32)))
+        self.update_phase(
+            str(getattr(getattr(warmup, "state", None), "value", self._phase)),
+            warmup_state=str(getattr(getattr(warmup, "state", None), "value", "")),
+            underlying_bars=int(getattr(warmup, "underlying_bars", 0) or 0),
+            underlying_known=bool(getattr(warmup, "underlying_known", True)),
+            context_bars_required=int(getattr(warmup, "context_bars_required", 256) or 256),
+            option_points_required=int(getattr(warmup, "option_points_required", 32) or 32),
+            option_points={str(k): int(v) for k, v in points.items()},
+            ready_count=ready,
+            warming_count=warming,
+            warmup_reasons=list(getattr(warmup, "reasons", ()) or ()),
+            minutes_to_close=int(getattr(warmup, "minutes_to_close", 0) or 0),
+        )
 
     def copy_snapshot(self) -> dict[str, object]:
         from optionsbeta.core.clock import SystemClock
@@ -72,7 +99,7 @@ class StartingOwner:
         with self._lock:
             extra = dict(self._extra)
             phase = self._phase
-        self.heartbeat_mono_ns = clock.monotonic_ns()
+            heartbeat = self.heartbeat_mono_ns
         return {
             "readiness": "NOT_READY",
             "engine_readiness": phase,
@@ -82,7 +109,7 @@ class StartingOwner:
             "phase": phase,
             "owner_epoch": self.owner_epoch,
             "snapshot_utc_ns": clock.utc_now_ns(),
-            "heartbeat_mono_ns": self.heartbeat_mono_ns,
+            "heartbeat_mono_ns": heartbeat,
             "live_routing": False,
             "orders": [],
             "positions": [],
@@ -93,12 +120,15 @@ class StartingOwner:
                 "max_daily_loss": "50.00",
             },
             "warmup": {
-                "state": phase,
+                "state": extra.get("warmup_state") or phase,
                 "underlying_bars": int(extra.get("underlying_bars") or 0),
+                "underlying_known": bool(extra.get("underlying_known")),
                 "context_bars_required": int(extra.get("context_bars_required") or 256),
                 "option_points_required": int(extra.get("option_points_required") or 32),
+                "option_points": dict(extra.get("option_points") or {}),
                 "ready_count": int(extra.get("ready_count") or 0),
                 "warming_count": int(extra.get("warming_count") or 0),
+                "reasons": list(extra.get("warmup_reasons") or []),
             },
             "latency": self.latency.snapshot(),
             "session": {
@@ -118,7 +148,7 @@ class OwnerSlot:
         self._lock = threading.RLock()
         self._owner: Any = initial if initial is not None else StartingOwner()
         self.hub_dropped = 0
-        self.heartbeat_mono_ns: int | None = None
+        self.heartbeat_mono_ns: int | None = getattr(self._owner, "heartbeat_mono_ns", None)
         self._publish = None
 
     @property
@@ -136,7 +166,6 @@ class OwnerSlot:
         latency = getattr(owner, "latency", None)
         if isinstance(latency, LatencyMonitor):
             return latency
-        # Defensive: never AttributeError on /api/snapshot during STARTING handoff races.
         fallback = LatencyMonitor()
         try:
             owner.latency = fallback
@@ -198,13 +227,29 @@ def start_dashboard_thread(
         token=token if token is not None else os.environ.get("OPTIONSBETA_DASHBOARD_TOKEN"),
     )
     app = create_app(slot, config=config, security=security, static_dir=Path("dashboard/dist"))
-    server = uvicorn.Server(
-        uvicorn.Config(app, host=dashboard.bind_host, port=dashboard.bind_port, log_level="info")
+    uvi_config = uvicorn.Config(
+        app,
+        host=dashboard.bind_host,
+        port=dashboard.bind_port,
+        log_level="warning",
     )
+    server = uvicorn.Server(uvi_config)
 
     def _run() -> None:
         server.run()
 
     thread = threading.Thread(target=_run, name="optionsbeta-dashboard", daemon=True)
     thread.start()
+    # Bounded wait for bind — surface failure instead of hanging forever.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if getattr(server, "started", False):
+            break
+        if not thread.is_alive():
+            raise RuntimeError("dashboard server thread exited before bind")
+        time.sleep(0.05)
+    else:
+        if not getattr(server, "started", False):
+            server.should_exit = True
+            raise RuntimeError("dashboard server failed to bind within 5s")
     return thread, server

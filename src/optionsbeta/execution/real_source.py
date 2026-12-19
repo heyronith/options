@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from typing import Protocol
 
 from optionsbeta.activation.authorization import (
@@ -716,6 +717,9 @@ class WebullReadOnlySource:
         self._authorized_session_id: str | None = None
         self.last_view: SampleView | None = None
         self._last_series_generation: int = 0
+        self._last_stream_generation: int = 0
+        self._last_stock_generation: int = 0
+        self._last_capture_ok: bool = False
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
 
@@ -853,6 +857,17 @@ class WebullReadOnlySource:
         # Probe-style in-app verify before MarketRuntime; official connect previously skipped this
         # and discovery/bind failed closed when the session token still required a challenge.
         self._verify_webull_session(http, budgets)
+        # Auth/deadline must still be valid after challenge before any runtime/thread starts.
+        if self.authorization_path:
+            try:
+                from optionsbeta.activation.authorization import require_session_authorization
+
+                mode = self.connect_mode or "read_only_preflight"
+                auth = require_session_authorization(self.authorization_path, mode=mode)
+                self._authorized_mode = auth.mode
+                self._authorized_session_id = auth.session_id
+            except Exception as exc:  # noqa: BLE001 - surface as source rejection
+                raise SourceRejected(f"session authorization invalid after verify: {exc}") from exc
         runtime = MarketRuntime(
             UniverseConfig(
                 tickers=("AAPL",),
@@ -1026,9 +1041,34 @@ class WebullReadOnlySource:
             tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
             view = capture_sample_view(runtime, held, symbols=tickers)
         if view.monitor_error:
+            self._last_capture_ok = False
             raise SourceRejected(view.monitor_error)
+        self._maybe_clear_series_on_generation(view)
         self.last_view = view
+        self._last_capture_ok = True
         return view
+
+    def _clear_option_series(self) -> None:
+        """Drop IV/mid histories so a reconnect cannot inherit prior-session points."""
+        with self._series_lock:
+            self._iv.clear()
+            self._premium.clear()
+
+    def _maybe_clear_series_on_generation(self, view: SampleView) -> None:
+        """On state/stream/stock generation change, require a full rewarm from empty series."""
+        state_gen = int(view.state_generation)
+        stream_gen = int(view.stream_generation)
+        stock_gen = int(view.stock_generation)
+        changed = (
+            (self._last_series_generation and state_gen != self._last_series_generation)
+            or (self._last_stream_generation and stream_gen != self._last_stream_generation)
+            or (self._last_stock_generation and stock_gen != self._last_stock_generation)
+        )
+        if changed:
+            self._clear_option_series()
+        self._last_series_generation = state_gen
+        self._last_stream_generation = stream_gen
+        self._last_stock_generation = stock_gen
 
     def _ingest_snapshot(self, snapshot) -> Decimal | None:
         """Append causal raw IV/premium points for one contract. Returns admitted IV."""
@@ -1124,7 +1164,7 @@ class WebullReadOnlySource:
                 clock_domain=self.clock_domain_id,
                 symbol=snapshot.contract.underlying,
                 context_bars=self.context_bars,
-                health_epoch=1,
+                health_epoch=int(view.state_generation),
                 contract_id=contract_id,
                 iv_series=self._series_for(self._iv, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
                 premium_series=self._series_for(self._premium, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
@@ -1217,23 +1257,35 @@ class WebullReadOnlySource:
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
-    def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
+    def warmup_status(
+        self,
+        *,
+        now_ns: int,
+        min_option_points: int = 32,
+        view: SampleView | None = None,
+    ) -> WarmupDiagnostics:
         """Counts from an immutable atomic owner-loop SampleView only.
 
         Never reads ``runtime.state.candles`` off-thread. Transient empty/unavailable
         tails report ``underlying_known=False`` (WARMING/UNKNOWN), never a floored
         peak or false READY. Option points stay same-session live IV∩mid and are
-        never invented.
+        never invented. Capture failure must not claim READY from a stale last_view.
+        A caller-supplied ``view`` (the capture behind a sampled frame) is graded
+        as-is without a second capture.
         """
-        view = self.last_view
         runtime = self._runtime
-        if runtime is not None and (self._loop is not None or getattr(runtime, "state", None) is not None):
+        capture_failed = False
+        if view is not None:
+            pass
+        elif runtime is not None and (self._loop is not None or getattr(runtime, "state", None) is not None):
             try:
                 view = self._capture_view()
             except SourceRejected:
-                # Bounded: keep last coherent view if capture fails; still never invent bars.
-                view = self.last_view
-        if view is None:
+                # Do not fall back to a stale READY claim — treat as unknown/warming.
+                capture_failed = True
+                self._last_capture_ok = False
+                view = None
+        if capture_failed or view is None:
             cutoff = now_ns
             bars = ()
             generation = 0
@@ -1255,7 +1307,8 @@ class WebullReadOnlySource:
             underlying_known = False
         session_bars = bars[-live:] if live else ()
         iv_snap, mid_snap = self._series_snapshot()
-        self._last_series_generation = generation
+        if not capture_failed and view is not None:
+            self._last_series_generation = generation
         points: dict[str, int] = {}
         for contract_id in self.shortlist or ():
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
@@ -1286,7 +1339,9 @@ class WebullReadOnlySource:
         from optionsbeta.activation.contract_lifecycle import evaluate_membership
 
         status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points)
-        view = self.last_view
+        # Never grade eligibility from a stale view after a failed atomic capture.
+        # Offline fixtures may assign last_view without a runtime capture.
+        view = self.last_view if (self._last_capture_ok or self._runtime is None) else None
         generation = self._last_series_generation if view is None else int(view.state_generation)
         cutoff = now_ns if view is None else view.coverage.cutoff_ns
         bars = ()
@@ -1301,6 +1356,12 @@ class WebullReadOnlySource:
         iv_snap, mid_snap = self._series_snapshot()
         iv_points: dict[str, int] = {}
         mid_points: dict[str, int] = {}
+        ineligible: set[str] = set()
+        degraded: set[str] = set()
+        observational = ()
+        if view is not None:
+            observational = tuple(view.coverage.observational)
+        by_obs = {snap.contract.instrument_id: snap for snap in observational}
         for contract_id in self.shortlist or ():
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
@@ -1310,6 +1371,38 @@ class WebullReadOnlySource:
             mid_points[contract_id] = (
                 len(_m1_series_from_raw(mid_rows, session_bars, min_bars=1)) if session_bars else 0
             )
+            snap = by_obs.get(contract_id)
+            if snap is None:
+                # Absent from this capture: stay WARMING via point counts (held remains monitored).
+                continue
+            quote = snap.option.quote
+            bid = getattr(quote, "bid", None)
+            ask = getattr(quote, "ask", None)
+            bid_size = getattr(quote, "bid_size", None)
+            ask_size = getattr(quote, "ask_size", None)
+            iv = self._observed_iv(snap.option)
+            hard_bbo = (
+                bid is None
+                or ask is None
+                or bid_size is None
+                or ask_size is None
+                or Decimal(str(bid)) <= 0
+                or Decimal(str(ask)) <= 0
+                or int(bid_size) <= 0
+                or int(ask_size) <= 0
+                or Decimal(str(bid)) >= Decimal(str(ask))
+            )
+            if hard_bbo:
+                degraded.add(contract_id)
+            elif iv is None or Decimal(str(iv)) <= 0:
+                # Missing IV blocks READY via point counts; treat as degraded for eligibility.
+                degraded.add(contract_id)
+            terms = snap.contract.equity_terms
+            if terms is None:
+                ineligible.add(contract_id)
+        global_fault = bool(self._runtime_error) or not self._connected
+        if view is not None and not view.coverage.clock_ok:
+            global_fault = True
         return evaluate_membership(
             shortlist=self.shortlist or (),
             iv_points=iv_points,
@@ -1317,9 +1410,11 @@ class WebullReadOnlySource:
             underlying_bars=status.underlying_bars,
             context_bars_required=status.context_bars_required,
             underlying_known=status.underlying_known,
+            ineligible=ineligible,
+            degraded=degraded,
             generation=generation,
             min_option_points=min_option_points,
-            global_fault=False,
+            global_fault=global_fault,
         )
 
     def field_presence_report(self) -> dict[str, object]:
@@ -1379,6 +1474,16 @@ class WebullReadOnlySource:
             raise SourceRejected(str(exc)) from exc
         if mode == current and self._authorized_session_id is not None and auth.session_id != self._authorized_session_id:
             raise SourceRejected("same-mode rebind must keep the bound session identity")
+        if (
+            current == "read_only_preflight"
+            and mode == "paper_session"
+            and self._authorized_session_id is not None
+            and auth.session_id != self._authorized_session_id
+        ):
+            raise SourceRejected("paper rebind must keep the same session_id as the read-only preflight")
+        if path is not None and self.authorization_path and Path(path).resolve() == Path(self.authorization_path).resolve():
+            if mode != current:
+                raise SourceRejected("paper authorization path must be distinct from the read-only preflight path")
         if self.authenticated and not self.gated:
             from optionsbeta.activation.scope import ScopeRejected, require_rule_scope
             from optionsbeta.core.clock import SystemClock

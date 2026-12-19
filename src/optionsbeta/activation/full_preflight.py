@@ -140,6 +140,28 @@ def warm_models(
     return kronos, chronos, tuple(reasons)
 
 
+def filter_frame_to_ready(frame: RealFrame, ready_ids: tuple[str, ...]) -> RealFrame:
+    """Rebuild frame so primary + cycle_candidates are exactly ``ready_ids`` in order."""
+    from dataclasses import replace
+
+    if not ready_ids or len(set(ready_ids)) != len(ready_ids):
+        raise ValueError("ready set must be nonempty unique identities")
+    by_id = {
+        item.contract.instrument_id: item
+        for item in (frame, *frame.cycle_candidates)
+    }
+    missing = [item for item in ready_ids if item not in by_id]
+    if missing:
+        raise ValueError(f"frame missing ready contracts: {missing}")
+    extras = set(by_id) - set(ready_ids)
+    if extras:
+        # Allowed in the raw sample; filtered out of the cycle frame.
+        pass
+    ordered = [by_id[item] for item in ready_ids]
+    primary = ordered[0]
+    return replace(primary, cycle_candidates=tuple(ordered[1:]))
+
+
 def run_full_load_preflight(
     frame: RealFrame,
     *,
@@ -149,6 +171,7 @@ def run_full_load_preflight(
     clock: Clock,
     config: AppConfig,
     shortlist: tuple[str, ...],
+    membership_shortlist: tuple[str, ...] | None = None,
     models_root: Path | None = None,
     load_models: bool = True,
     cash: Decimal = Decimal("100.00"),
@@ -319,9 +342,21 @@ def run_full_load_preflight(
         pipeline_ok = False
 
     attestation_file = permissions.attestation.path if permissions.attestation else (attestation_path or "")
+    membership = membership_shortlist if membership_shortlist is not None else shortlist
+    arrival_digest = content_digest(
+        {
+            "request_id": frame.request.request_id,
+            "cutoff_ns": frame.request.cutoff_ns,
+            "mono_ns": frame.request.mono_ns,
+            "contract_ids": list(observed_ids),
+        }
+    )
     digests = {
         "git_head": git_head,
-        "shortlist_digest": content_digest({"shortlist": list(shortlist)}),
+        # Handoff digest binds the FULL frozen membership, not the cycle ready subset.
+        "shortlist_digest": content_digest({"shortlist": list(membership)}),
+        "ready_set_digest": content_digest({"ready": list(shortlist)}),
+        "arrival_digest": arrival_digest,
         "inputs_digest": file_content_digest(inputs_path),
         "attestation_digest": file_content_digest(attestation_file),
         "config_digest": content_digest(config.model_dump(mode="json")),
@@ -356,6 +391,9 @@ def run_full_load_preflight(
         "stages_ns": {key: list(value) for key, value in result.stages_ns.items()},
         "observed_contract_ids": list(observed_ids),
         "completed_contract_ids": [item.contract.instrument_id for item in complete_items],
+        "membership_shortlist": list(membership),
+        "ready_set": list(shortlist),
+        "arrival_digest": arrival_digest,
         "routing_disabled": True,
         "live_routing": False,
         # Scoring assumes a flat book; that is not an exercise of risk/OMS gates.
@@ -441,10 +479,22 @@ class SustainedPreflight:
         return sum(1 for item in self.batches if item.success)
 
     @property
+    def distinct_arrival_digests(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for item in self.batches:
+            if not item.success:
+                continue
+            digest = str(item.digests.get("arrival_digest") or item.measurements.get("arrival_digest") or "")
+            if digest and digest not in seen:
+                seen.append(digest)
+        return tuple(seen)
+
+    @property
     def success(self) -> bool:
         return (
             len(self.batches) == self.required_batches
             and self.complete_valid_batches == self.required_batches
+            and len(self.distinct_arrival_digests) == self.required_batches
             and self.max_backlog <= 1
         )
 
@@ -467,6 +517,7 @@ class SustainedPreflight:
             "sample_size": len(self.batches),
             "required_batches": self.required_batches,
             "complete_valid_batches": self.complete_valid_batches,
+            "distinct_arrival_digests": len(self.distinct_arrival_digests),
             "wall_latency_ns": {
                 "p50": _percentile(latencies, 0.50),
                 "p95": _percentile(latencies, 0.95),

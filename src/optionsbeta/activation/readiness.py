@@ -231,6 +231,8 @@ def build_readiness_packet(
         if paper_auth is not None:
             if paper_auth.scope != preflight.scope:
                 blockers.append("paper session authorization scope does not match the preflight scope")
+            if paper_auth.session_id != preflight.session_id:
+                blockers.append("paper session authorization session_id does not match the preflight session_id")
             auth_expiry_ns = int(paper_auth.expires_utc.timestamp() * 1_000_000_000)
             if market_date(auth_expiry_ns).isoformat() != preflight.session_date:
                 blockers.append("paper session authorization is not bound to the preflight market session")

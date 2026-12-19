@@ -5,11 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, UNDERLYING
 from optionsbeta.core.schemas import OptionContract
+from optionsbeta.market_data.temporal import DEFAULT_TEMPORAL
+
+if TYPE_CHECKING:
+    from optionsbeta.strategy.costs import VerifiedFeeSchedule
 
 SCREENING_CONFIG_VERSION = "screening_aapl_v1_20261219"
+CLOCK_UNCERTAINTY_NS = DEFAULT_TEMPORAL.max_clock_uncertainty_ns
 
 
 class ScreenReject(StrEnum):
@@ -84,6 +90,74 @@ def relative_spread(*, bid: Decimal, ask: Decimal) -> Decimal | None:
     return (ask - bid) / ask
 
 
+def observational_screen_quote(
+    item: object,
+    *,
+    spot: Decimal | None,
+    now_ns: int,
+    underlying_obs_ns: int | None,
+    max_clock_uncertainty_ns: int = CLOCK_UNCERTAINTY_NS,
+) -> ScreenQuote | None:
+    """Build a ScreenQuote from a state observation using observational age/skew.
+
+    Observation time is ``available_ns`` (else ``received_ns``) — never Webull
+    ``quote_time``. Age is ``now - observation``. Skew is absolute option vs
+    underlying observation time. Stamps that lead ``now`` beyond the justified
+    clock-uncertainty bound are rejected (age/skew left unset → STALE_OR_SKEWED);
+    they are never clamped to zero for acceptance.
+    """
+    quote = getattr(item, "quote", None)
+    if quote is None:
+        return None
+    bid = getattr(quote, "bid", None)
+    ask = getattr(quote, "ask", None)
+    bid_size = getattr(quote, "bid_size", None)
+    ask_size = getattr(quote, "ask_size", None)
+    if bid is None or ask is None or bid_size is None or ask_size is None:
+        return None
+    available = getattr(item, "available_ns", None)
+    received = getattr(item, "received_ns", None)
+    obs_ns = available if available is not None else received
+    if obs_ns is None:
+        return None
+    obs_ns = int(obs_ns)
+    # Future beyond uncertainty → unset age so evaluate_candidate rejects STALE_OR_SKEWED.
+    if obs_ns > now_ns + max_clock_uncertainty_ns:
+        age: int | None = None
+        skew: int | None = None
+    else:
+        age = max(0, now_ns - obs_ns)
+        skew = None if underlying_obs_ns is None else abs(obs_ns - int(underlying_obs_ns))
+    iv = getattr(quote, "implied_volatility", None)
+    if iv is None:
+        aux = getattr(item, "auxiliary", None)
+        iv = getattr(aux, "implied_volatility", None) if aux is not None else None
+    return ScreenQuote(
+        bid=Decimal(str(bid)),
+        ask=Decimal(str(ask)),
+        bid_size=int(bid_size),
+        ask_size=int(ask_size),
+        iv=None if iv is None else Decimal(str(iv)),
+        quote_age_ns=age,
+        skew_ns=skew,
+        volume=getattr(quote, "volume", None),
+        open_interest=getattr(quote, "open_interest", None),
+        spot=spot,
+    )
+
+
+def all_in_premium(
+    *,
+    ask: Decimal,
+    multiplier: int,
+    fees: "VerifiedFeeSchedule | None",
+) -> Decimal:
+    premium = ask * Decimal(multiplier)
+    if fees is None:
+        return premium
+    return premium + fees.round_trip_total(1)
+
+
 def evaluate_candidate(
     contract: OptionContract,
     quote: ScreenQuote,
@@ -92,6 +166,7 @@ def evaluate_candidate(
     cash: Decimal,
     thresholds: ScreeningThresholds,
     require_affordability: bool,
+    fees: "VerifiedFeeSchedule | None" = None,
 ) -> ScreenReject | None:
     if contract.underlying != UNDERLYING:
         return ScreenReject.NOT_AAPL
@@ -110,8 +185,11 @@ def evaluate_candidate(
     if contract.decision_end_ns - now_ns < thresholds.min_exit_headroom_ns:
         return ScreenReject.INSUFFICIENT_HEADROOM
     if require_affordability:
-        # Full premium at ask for one contract (×100 multiplier dollars already in ask convention).
-        all_in = quote.ask * Decimal(contract.contract_multiplier or 100)
+        all_in = all_in_premium(
+            ask=quote.ask,
+            multiplier=int(contract.contract_multiplier or 100),
+            fees=fees,
+        )
         if all_in > thresholds.max_all_in_premium or all_in > cash:
             return ScreenReject.UNAFFORDABLE
     spread = relative_spread(bid=quote.bid, ask=quote.ask)
@@ -154,6 +232,7 @@ def screen_membership(
     held_ids: tuple[str, ...] = (),
     pending_ids: tuple[str, ...] = (),
     prior_monitored: tuple[str, ...] = (),
+    fees: "VerifiedFeeSchedule | None" = None,
 ) -> ScreenResult:
     """Select up to max_monitored contracts. Held/pending reserved first; never drop them for affordability."""
     thr = thresholds or ScreeningThresholds()
@@ -174,7 +253,13 @@ def screen_membership(
             reserved_ids.append(instrument_id)
             continue
         fault = evaluate_candidate(
-            contract, quote, now_ns=now_ns, cash=cash, thresholds=thr, require_affordability=False
+            contract,
+            quote,
+            now_ns=now_ns,
+            cash=cash,
+            thresholds=thr,
+            require_affordability=False,
+            fees=fees,
         )
         if fault in {ScreenReject.MISSING_BBO, ScreenReject.NONPOSITIVE_BBO, ScreenReject.CROSSED, ScreenReject.UNKNOWN_TERMS}:
             rejected.append((instrument_id, fault, fault.value))
@@ -195,7 +280,13 @@ def screen_membership(
             rejected.append((contract.instrument_id, ScreenReject.MISSING_BBO, "no quote for screening"))
             continue
         fault = evaluate_candidate(
-            contract, quote, now_ns=now_ns, cash=cash, thresholds=thr, require_affordability=True
+            contract,
+            quote,
+            now_ns=now_ns,
+            cash=cash,
+            thresholds=thr,
+            require_affordability=True,
+            fees=fees,
         )
         if fault is not None:
             rejected.append((contract.instrument_id, fault, fault.value))

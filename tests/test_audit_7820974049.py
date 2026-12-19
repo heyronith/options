@@ -501,7 +501,7 @@ def test_sustained_preflight_requires_five_batches_independent_of_membership() -
 
     membership = 3  # membership size must not dictate batch count
 
-    def _batch(*, success: bool, latency: int) -> FullPreflightResult:
+    def _batch(*, success: bool, latency: int, arrival: str) -> FullPreflightResult:
         return FullPreflightResult(
             load_ok=True,
             health_ok=True,
@@ -513,16 +513,19 @@ def test_sustained_preflight_requires_five_batches_independent_of_membership() -
             decision_kind="NO_TRADE" if success else "ABSTAIN",
             contract_id=GATED_CONTRACT_ID,
             reasons=() if success else ("forecast publication timestamp is missing",),
-            digests={},
+            digests={"arrival_digest": arrival} if success else {},
             authorization_basis=None,
             policy_amendment="test",
-            measurements={"wall_latency_ns": latency},
+            measurements={"wall_latency_ns": latency, "arrival_digest": arrival},
             abstention_class="legitimate_no_trade" if success else "missing_evidence",
         )
 
     assert SUSTAINED_BATCHES_REQUIRED == 5
     passing = SustainedPreflight(
-        batches=tuple(_batch(success=True, latency=100 * (i + 1)) for i in range(SUSTAINED_BATCHES_REQUIRED))
+        batches=tuple(
+            _batch(success=True, latency=100 * (i + 1), arrival=f"arrival-{i}")
+            for i in range(SUSTAINED_BATCHES_REQUIRED)
+        )
     )
     assert passing.success
     metrics = passing.metrics()
@@ -531,14 +534,18 @@ def test_sustained_preflight_requires_five_batches_independent_of_membership() -
     assert metrics["decision_kind_counts"] == {"NO_TRADE": SUSTAINED_BATCHES_REQUIRED}
     incomplete = SustainedPreflight(
         batches=(
-            *(_batch(success=True, latency=1) for _ in range(SUSTAINED_BATCHES_REQUIRED - 1)),
-            _batch(success=False, latency=1),
+            *(_batch(success=True, latency=1, arrival=f"ok-{i}") for i in range(SUSTAINED_BATCHES_REQUIRED - 1)),
+            _batch(success=False, latency=1, arrival="fail"),
         )
     )
     assert not incomplete.success
     assert incomplete.metrics()["reason_category_counts"] == {"missing": 1}
     assert not SustainedPreflight(
-        batches=tuple(_batch(success=True, latency=1) for _ in range(SUSTAINED_BATCHES_REQUIRED - 1))
+        batches=tuple(_batch(success=True, latency=1, arrival=f"short-{i}") for i in range(SUSTAINED_BATCHES_REQUIRED - 1))
+    ).success
+    # Duplicate arrivals among five successful batches are not sustained evidence.
+    assert not SustainedPreflight(
+        batches=tuple(_batch(success=True, latency=1, arrival="same") for _ in range(SUSTAINED_BATCHES_REQUIRED))
     ).success
 
 
