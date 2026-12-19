@@ -41,7 +41,7 @@ OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 # 10 passed (actual local M4 weights; engineering evidence, not trading evidence)
 ```
 
-**Exact functional SHA:** (set after commit on this branch). Base: `872718a` (four-contract tip). Branch: `phase-08-four-contract-warmup` / PR #25 stack.
+**Exact functional SHA:** `2cd9a53a7c8a116897909cb9cd5e762eab9ef1e9`. Base: `872718a` (four-contract tip). Branch: `phase-08-four-contract-warmup` / PR #25 stack.
 
 ### Blockers for independent review (together)
 
