@@ -189,6 +189,25 @@ def _emit(status: str, **fields: object) -> None:
     print(json.dumps({"status": status, **fields, "live_routing": False}, sort_keys=True), flush=True)
 
 
+def _ready_ids(
+    source: object,
+    *,
+    now_ns: int,
+    min_option_points: int,
+    fallback: tuple[str, ...],
+    warmup_ready: bool = False,
+) -> tuple[str, ...]:
+    """Prefer membership_health ready set; stubs without it use fallback once session warmup is READY.
+
+    Never re-enter ``warmup_status`` here — callers already sampled it once per loop.
+    """
+    health_fn = getattr(source, "membership_health", None)
+    if health_fn is not None:
+        health = health_fn(now_ns=now_ns, min_option_points=min_option_points)
+        return tuple(health.ready_ids)
+    return fallback if warmup_ready else ()
+
+
 def _preflight_paths() -> tuple[Path, Path, Path]:
     from optionsbeta.activation.review import preflight_path_from_env
 
@@ -352,15 +371,31 @@ def _preflight_on_source(
                     "field_presence": getattr(source, "field_presence_report", lambda: {})(),
                 },
             )
-        if warmup.ready and candidate is not None and len(candidate.request.candles) >= forecasting.context_bars:
-            observed = {candidate.contract.instrument_id, *(c.contract.instrument_id for c in candidate.cycle_candidates)}
-            if observed == set(shortlist):
+        ready = _ready_ids(
+            source,
+            now_ns=_now_ns(),
+            min_option_points=forecasting.min_context_bars,
+            fallback=shortlist,
+            warmup_ready=bool(warmup.ready),
+        )
+        if (
+            warmup.ready
+            and ready
+            and candidate is not None
+            and len(candidate.request.candles) >= forecasting.context_bars
+        ):
+            observed = {
+                candidate.contract.instrument_id,
+                *(c.contract.instrument_id for c in candidate.cycle_candidates),
+            }
+            # Nonempty ready set must be covered; cold siblings may remain outside this cycle.
+            if set(ready).issubset(observed):
                 sample = candidate
                 break
         time.sleep(PREFLIGHT_POLL_S)
     if sample is None:
         _fail(
-            "preflight warmup did not reach READY covering the frozen shortlist before the authorized deadline",
+            "preflight warmup did not reach READY with a nonempty ready set before the authorized deadline",
             detail={
                 "warmup": None if warmup is None else warmup.dump(),
                 "field_presence": getattr(source, "field_presence_report", lambda: {})(),
@@ -372,19 +407,35 @@ def _preflight_on_source(
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
+        ready = _ready_ids(
+            source,
+            now_ns=_now_ns(),
+            min_option_points=forecasting.min_context_bars,
+            fallback=shortlist,
+            warmup_ready=True,
+        )
         if sample is None:
             if _now_ns() >= deadline_ns:
                 break
             source.require_authorized_session()
             candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-            if candidate is not None and {
-                candidate.contract.instrument_id,
-                *(c.contract.instrument_id for c in candidate.cycle_candidates),
-            } == set(shortlist):
+            observed = (
+                set()
+                if candidate is None
+                else {
+                    candidate.contract.instrument_id,
+                    *(c.contract.instrument_id for c in candidate.cycle_candidates),
+                }
+            )
+            if candidate is not None and ready and set(ready).issubset(observed):
                 sample = candidate
             else:
                 time.sleep(PREFLIGHT_POLL_S)
                 continue
+        if not ready:
+            sample = None
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
         batch = run_full_load_preflight(
             sample,
             forecasting=forecasting,
@@ -392,7 +443,7 @@ def _preflight_on_source(
             fees=inputs.fees,
             clock=clock,
             config=config,
-            shortlist=shortlist,
+            shortlist=ready,
             models_root=Path.cwd(),
             load_models=True,
             attestation_path=attestation_path_from_env() or None,

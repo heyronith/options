@@ -441,10 +441,18 @@ def test_warmup_states_and_session_insufficient() -> None:
     partial = warmup_diagnostics(
         now_ns=instant(day, 14, 0),
         underlying_bars=256,
-        option_points={**full, SHORTLIST[0]: 31},
+        option_points={item: 31 for item in SHORTLIST},
         shortlist=SHORTLIST,
     )
     assert partial.state is WarmupState.CONTEXT_PARTIAL
+    # One individually ready sibling is session READY; cold peers do not block.
+    mixed = warmup_diagnostics(
+        now_ns=instant(day, 14, 0),
+        underlying_bars=256,
+        option_points={**full, SHORTLIST[0]: 31},
+        shortlist=SHORTLIST,
+    )
+    assert mixed.state is WarmupState.READY
     ready = warmup_diagnostics(now_ns=instant(day, 14, 0), underlying_bars=256, option_points=full, shortlist=SHORTLIST)
     assert ready.ready
     late = warmup_diagnostics(

@@ -674,7 +674,8 @@ def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None
     discovered = discover_shortlist(runtime, now_ns=now)  # type: ignore[arg-type]
     assert discovered.frozen is False
     assert len(discovered.shortlist) == 5
-    assert calls == [("AAPL", now, 2_000_000_000, 7)]
+    assert calls[0] == ("AAPL", now, 2_000_000_000, 7)
+    assert all(item[1:] == (now, 2_000_000_000, 7) for item in calls)
     frozen = freeze_shortlist(tmp_path / "shortlist.txt", discovered)
     assert frozen.frozen is True
     assert (tmp_path / "shortlist.txt").read_text(encoding="utf-8").splitlines() == list(frozen.shortlist)

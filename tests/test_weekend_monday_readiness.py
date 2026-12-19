@@ -85,6 +85,19 @@ def test_unknown_underlying_is_warming_not_session_insufficient() -> None:
     assert status.underlying_known is False
 
 
+def test_one_ready_contract_is_session_ready_despite_cold_sibling() -> None:
+    now = instant(SESSION, 10, 0)
+    status = warmup_diagnostics(
+        now_ns=now,
+        underlying_bars=256,
+        option_points={"ready": 32, "cold": 2},
+        shortlist=("ready", "cold"),
+        underlying_known=True,
+    )
+    assert status.state is WarmupState.READY
+    assert "still warming" in " ".join(status.reasons)
+
+
 def test_cold_sibling_does_not_block_ready() -> None:
     health = evaluate_membership(
         shortlist=("ready", "cold", "illiquid"),

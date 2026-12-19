@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import uvicorn
@@ -10,6 +11,7 @@ import uvicorn
 from optionsbeta.config import AppConfig
 from optionsbeta.dashboard.api import create_app
 from optionsbeta.dashboard.security import LOOPBACK_HOSTS, DashboardSecurity
+from optionsbeta.monitoring.latency_monitor import LatencyMonitor
 
 
 class StartingOwner:
@@ -18,6 +20,8 @@ class StartingOwner:
     def __init__(self) -> None:
         self.hub_dropped = 0
         self.heartbeat_mono_ns: int | None = None
+        self.owner_epoch = time.time_ns()
+        self.latency = LatencyMonitor()
         self._phase = "STARTING"
         self._publish = None
         self._lock = threading.Lock()
@@ -28,6 +32,11 @@ class StartingOwner:
             "paper_authorization_pending": True,
             "entries_enabled": False,
             "live_routing": False,
+            "context_bars_required": 256,
+            "option_points_required": 32,
+            "underlying_bars": 0,
+            "ready_count": 0,
+            "warming_count": 0,
         }
 
     def set_publish_hook(self, hook) -> None:
@@ -37,6 +46,16 @@ class StartingOwner:
         from optionsbeta.core.clock import SystemClock
 
         return SystemClock()
+
+    def submit_command(self, payload: dict[str, object]) -> dict[str, object]:
+        kind = str(payload.get("kind") or "")
+        if kind in {"trading_start", "emergency_stop", "graceful_stop", "session_recover"}:
+            return {
+                "status": "rejected",
+                "reason": "authoritative owner not attached; entries and control remain disabled during STARTING",
+                "live_routing": False,
+            }
+        return {"status": "rejected", "reason": f"unknown or unavailable command during STARTING: {kind}"}
 
     def update_phase(self, phase: str, **fields: object) -> None:
         with self._lock:
@@ -51,23 +70,42 @@ class StartingOwner:
 
         clock = SystemClock()
         with self._lock:
-            return {
-                "readiness": "NOT_READY",
-                "engine_readiness": self._phase,
-                "paper_readiness": "NOT_READY",
-                "source_readiness": self._phase,
-                "blocking_reasons": ["session still starting; entries disabled"],
-                "phase": self._phase,
-                "snapshot_utc_ns": clock.utc_now_ns(),
-                "heartbeat_mono_ns": clock.monotonic_ns(),
-                "live_routing": False,
-                "orders": [],
-                "positions": [],
-                "session": {
-                    "phase": self._phase,
-                    **self._extra,
-                },
-            }
+            extra = dict(self._extra)
+            phase = self._phase
+        self.heartbeat_mono_ns = clock.monotonic_ns()
+        return {
+            "readiness": "NOT_READY",
+            "engine_readiness": phase,
+            "paper_readiness": "NOT_READY",
+            "source_readiness": phase,
+            "blocking_reasons": ["session still starting; entries disabled"],
+            "phase": phase,
+            "owner_epoch": self.owner_epoch,
+            "snapshot_utc_ns": clock.utc_now_ns(),
+            "heartbeat_mono_ns": self.heartbeat_mono_ns,
+            "live_routing": False,
+            "orders": [],
+            "positions": [],
+            "ledger": {
+                "cash": "100.00",
+                "starting_equity": "100.00",
+                "max_risk_per_trade": "50.00",
+                "max_daily_loss": "50.00",
+            },
+            "warmup": {
+                "state": phase,
+                "underlying_bars": int(extra.get("underlying_bars") or 0),
+                "context_bars_required": int(extra.get("context_bars_required") or 256),
+                "option_points_required": int(extra.get("option_points_required") or 32),
+                "ready_count": int(extra.get("ready_count") or 0),
+                "warming_count": int(extra.get("warming_count") or 0),
+            },
+            "latency": self.latency.snapshot(),
+            "session": {
+                "phase": phase,
+                **extra,
+            },
+        }
 
     def close(self) -> None:
         return None
@@ -88,6 +126,24 @@ class OwnerSlot:
         with self._lock:
             return self._owner
 
+    @property
+    def owner_epoch(self) -> int:
+        return int(getattr(self.owner, "owner_epoch", 0) or 0)
+
+    @property
+    def latency(self) -> LatencyMonitor:
+        owner = self.owner
+        latency = getattr(owner, "latency", None)
+        if isinstance(latency, LatencyMonitor):
+            return latency
+        # Defensive: never AttributeError on /api/snapshot during STARTING handoff races.
+        fallback = LatencyMonitor()
+        try:
+            owner.latency = fallback
+        except Exception:
+            pass
+        return fallback
+
     def attach(self, owner: Any) -> None:
         with self._lock:
             previous = self._owner
@@ -96,6 +152,7 @@ class OwnerSlot:
             if previous is not None and previous is not owner and hasattr(previous, "set_publish_hook"):
                 previous.set_publish_hook(None)
             self._owner = owner
+            self.heartbeat_mono_ns = getattr(owner, "heartbeat_mono_ns", None)
 
     def set_publish_hook(self, hook) -> None:
         with self._lock:
@@ -108,6 +165,13 @@ class OwnerSlot:
 
     def copy_snapshot(self) -> dict[str, object] | None:
         return self.owner.copy_snapshot()
+
+    def submit_command(self, payload: dict[str, object]) -> dict[str, object]:
+        owner = self.owner
+        submit = getattr(owner, "submit_command", None)
+        if submit is None:
+            return {"status": "rejected", "reason": "owner cannot accept commands", "live_routing": False}
+        return submit(payload)
 
     def close(self) -> None:
         owner = self.owner
@@ -123,6 +187,7 @@ def start_dashboard_thread(
 ) -> tuple[threading.Thread, uvicorn.Server]:
     """Serve loopback dashboard immediately; caller keeps the process alive."""
     import os
+    from pathlib import Path
 
     dashboard = config.dashboard
     if dashboard.bind_host not in LOOPBACK_HOSTS:
@@ -132,7 +197,7 @@ def start_dashboard_thread(
         bind_port=dashboard.bind_port,
         token=token if token is not None else os.environ.get("OPTIONSBETA_DASHBOARD_TOKEN"),
     )
-    app = create_app(slot, config=config, security=security, static_dir=__import__("pathlib").Path("dashboard/dist"))
+    app = create_app(slot, config=config, security=security, static_dir=Path("dashboard/dist"))
     server = uvicorn.Server(
         uvicorn.Config(app, host=dashboard.bind_host, port=dashboard.bind_port, log_level="info")
     )

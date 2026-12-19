@@ -18,6 +18,7 @@ class ScreenReject(StrEnum):
     NONPOSITIVE_BBO = "nonpositive_bbo_or_size"
     CROSSED = "crossed_book"
     STALE_OR_SKEWED = "stale_or_skewed"
+    WIDE_SPREAD = "relative_spread_above_threshold"
     MISSING_IV = "missing_valid_iv"
     UNKNOWN_TERMS = "unknown_or_nonstandard_terms"
     UNAFFORDABLE = "unaffordable_vs_cash_risk"
@@ -114,8 +115,10 @@ def evaluate_candidate(
         if all_in > thresholds.max_all_in_premium or all_in > cash:
             return ScreenReject.UNAFFORDABLE
     spread = relative_spread(bid=quote.bid, ask=quote.ask)
-    if spread is None or spread > thresholds.max_relative_spread:
-        return ScreenReject.MISSING_BBO if spread is None else ScreenReject.STALE_OR_SKEWED
+    if spread is None:
+        return ScreenReject.MISSING_BBO
+    if spread > thresholds.max_relative_spread:
+        return ScreenReject.WIDE_SPREAD
     return None
 
 
@@ -203,7 +206,7 @@ def screen_membership(
 
     pool.sort(key=lambda item: _tie_key(item[0], item[1]))
 
-    # Hysteresis: keep prior monitored that remain eligible before filling with colder candidates.
+    # Hysteresis: keep prior monitored that remain eligible; displace only with clear spread improvement.
     prior_set = set(prior_monitored)
     keep: list[ScreenedCandidate] = []
     rest: list[ScreenedCandidate] = []
@@ -212,9 +215,16 @@ def screen_membership(
             keep.append(candidate)
         else:
             rest.append(candidate)
-    ordered = keep + rest
-
     capacity = max(0, thr.max_monitored - len(reserved))
+    ordered = list(keep)
+    for challenger in rest:
+        if len(ordered) < capacity:
+            ordered.append(challenger)
+            continue
+        # Replace the worst kept name only when the challenger improves spread by the configured margin.
+        worst_i = max(range(len(ordered)), key=lambda i: ordered[i].relative_spread)
+        if challenger.relative_spread + thr.replace_spread_improvement < ordered[worst_i].relative_spread:
+            ordered[worst_i] = challenger
     admitted = tuple(reserved + ordered[:capacity])
     return ScreenResult(
         admitted=admitted,

@@ -711,9 +711,11 @@ class WebullReadOnlySource:
         self.source_kind = GATED_SOURCE if self.gated else REAL_SOURCE
         self._iv: dict[str, list[RawPoint]] = {}
         self._premium: dict[str, list[RawPoint]] = {}
+        self._series_lock = threading.Lock()
         self._authorized_mode: str | None = None
         self._authorized_session_id: str | None = None
         self.last_view: SampleView | None = None
+        self._last_series_generation: int = 0
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
 
@@ -1041,23 +1043,26 @@ class WebullReadOnlySource:
         quote_time = int(quote.timestamp_ns)
         available = int(observation.available_ns or snapshot.cutoff_ns)
         receipt_ns = int(observation.received_ns)
+        with self._series_lock:
+            if iv is not None:
+                self._iv[contract_id] = _ingest_raw(
+                    self._iv.setdefault(contract_id, []),
+                    available_ns=available,
+                    receipt_ns=receipt_ns,
+                    quote_time_ns=quote_time,
+                    value=iv,
+                )
+            if premium is not None:
+                self._premium[contract_id] = _ingest_raw(
+                    self._premium.setdefault(contract_id, []),
+                    available_ns=available,
+                    receipt_ns=receipt_ns,
+                    quote_time_ns=quote_time,
+                    value=premium,
+                )
         if iv is not None:
-            self._iv[contract_id] = _ingest_raw(
-                self._iv.setdefault(contract_id, []),
-                available_ns=available,
-                receipt_ns=receipt_ns,
-                quote_time_ns=quote_time,
-                value=iv,
-            )
             self.field_presence.note_consumed(implied_volatility=True)
         if premium is not None:
-            self._premium[contract_id] = _ingest_raw(
-                self._premium.setdefault(contract_id, []),
-                available_ns=available,
-                receipt_ns=receipt_ns,
-                quote_time_ns=quote_time,
-                value=premium,
-            )
             self.field_presence.note_consumed(premium=True)
         return iv
 
@@ -1249,14 +1254,15 @@ class WebullReadOnlySource:
         if underlying_known and underlying == 0:
             underlying_known = False
         session_bars = bars[-live:] if live else ()
+        iv_snap, mid_snap = self._series_snapshot()
+        self._last_series_generation = generation
         points: dict[str, int] = {}
         for contract_id in self.shortlist or ():
-            counts = []
-            for store in (self._iv, self._premium):
-                rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff]
-                counts.append(len(_m1_series_from_raw(rows, session_bars, min_bars=1)) if session_bars else 0)
-            points[contract_id] = min(counts) if counts else 0
-        _ = generation  # captured with the view for membership_health callers
+            iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
+            mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
+            iv_n = len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
+            mid_n = len(_m1_series_from_raw(mid_rows, session_bars, min_bars=1)) if session_bars else 0
+            points[contract_id] = min(iv_n, mid_n)
         return warmup_diagnostics(
             now_ns=now_ns,
             underlying_bars=underlying,
@@ -1268,35 +1274,36 @@ class WebullReadOnlySource:
             underlying_known=underlying_known,
         )
 
+    def _series_snapshot(self) -> tuple[dict[str, tuple], dict[str, tuple]]:
+        """Immutable IV/mid copies under lock — never walk mutable deques off the writer."""
+        with self._series_lock:
+            iv_snap = {key: tuple(rows) for key, rows in self._iv.items()}
+            mid_snap = {key: tuple(rows) for key, rows in self._premium.items()}
+        return iv_snap, mid_snap
+
     def membership_health(self, *, now_ns: int, min_option_points: int = 32):
-        """Per-contract lifecycle from the same atomic capture as warmup_status."""
+        """Per-contract lifecycle from the same atomic capture + locked series snapshot."""
         from optionsbeta.activation.contract_lifecycle import evaluate_membership
 
-        view = self.last_view
-        generation = 0 if view is None else int(view.state_generation)
         status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points)
+        view = self.last_view
+        generation = self._last_series_generation if view is None else int(view.state_generation)
+        cutoff = now_ns if view is None else view.coverage.cutoff_ns
+        bars = ()
+        if view is not None:
+            bars = tuple(
+                item.candle
+                for item in view.candles(REAL_UNDERLYING)
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            )
+        live = same_session_bar_count([item.end_ns for item in bars], now_ns=cutoff)
+        session_bars = bars[-live:] if live else ()
+        iv_snap, mid_snap = self._series_snapshot()
         iv_points: dict[str, int] = {}
         mid_points: dict[str, int] = {}
-        cutoff = now_ns if self.last_view is None else self.last_view.coverage.cutoff_ns
-        live = same_session_bar_count(
-            [
-                item.candle.end_ns
-                for item in (() if self.last_view is None else self.last_view.candles(REAL_UNDERLYING))
-                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
-            ],
-            now_ns=cutoff,
-        )
-        session_bars = ()
-        if self.last_view is not None and live:
-            bars = [
-                item.candle
-                for item in self.last_view.candles(REAL_UNDERLYING)
-                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
-            ]
-            session_bars = tuple(bars[-live:])
         for contract_id in self.shortlist or ():
-            iv_rows = [row for row in self._iv.get(contract_id, ()) if row[0] <= cutoff]
-            mid_rows = [row for row in self._premium.get(contract_id, ()) if row[0] <= cutoff]
+            iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
+            mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
             iv_points[contract_id] = (
                 len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
             )
