@@ -66,7 +66,7 @@ from optionsbeta.market_data.sdk import ProviderError
 from optionsbeta.market_data.sessions import MINUTE, instant
 from optionsbeta.market_data.field_presence import FieldPresenceAggregate
 from optionsbeta.market_data.state import IV_PRESENT, classify_iv
-from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION
+from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION, rule_revision_for_expiry
 from optionsbeta.strategy.types import ResearchBook
 
 GATED_SESSION = date(2026, 12, 14)
@@ -97,7 +97,7 @@ class ObservationSource(Protocol):
 
 def gated_aapl_contract() -> OptionContract:
     terms = EquityTerms(
-        source_revision=RULE_REVISION,
+        source_revision=rule_revision_for_expiry(EXPIRY),
         underlying_id="AAPL",
         clearing_method="PHYSICAL",
         effective_ns=instant(date(2026, 12, 14), 0),
@@ -816,7 +816,14 @@ class WebullReadOnlySource:
     def _connect_authenticated(self, *, require_frozen_shortlist: bool) -> None:
         import os
 
-        from optionsbeta.activation.scope import SHORTLIST_SIZE, load_frozen_shortlist, require_dated_scope
+        from optionsbeta.activation.scope import (
+            MAX_DTE,
+            MAX_MONITORED_CONTRACTS,
+            MIN_DTE,
+            MIN_READY_FOR_ENTRY,
+            load_frozen_shortlist,
+            require_rule_scope,
+        )
         from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
         from optionsbeta.config import UniverseConfig
         from optionsbeta.core.clock import SystemClock
@@ -826,15 +833,17 @@ class WebullReadOnlySource:
         if self.environment not in HOSTS:
             raise SourceRejected("unknown Webull environment")
         shortlist = self.shortlist or load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
+        now_ns = SystemClock().utc_now_ns()
         if require_frozen_shortlist:
-            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=shortlist)
-            if len(shortlist) != SHORTLIST_SIZE:
+            require_rule_scope(now_ns=now_ns, shortlist=shortlist)
+            if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
                 raise SourceRejected(
-                    f"preflight/paper require a frozen {SHORTLIST_SIZE}-contract shortlist"
+                    f"preflight/paper require a frozen membership of "
+                    f"{MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts"
                 )
         else:
-            # Discovery-only: dated scope must still be valid; shortlist may be empty until freeze.
-            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=())
+            # Discovery-only: rule scope must still be valid; membership may be empty until freeze.
+            require_rule_scope(now_ns=now_ns, shortlist=())
         self.shortlist = shortlist
         budgets = Budgets(SystemClock(), environment=self.environment)
         http, stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)
@@ -843,18 +852,23 @@ class WebullReadOnlySource:
         # and discovery/bind failed closed when the session token still required a challenge.
         self._verify_webull_session(http, budgets)
         runtime = MarketRuntime(
-            UniverseConfig(tickers=("AAPL",), directions=("CALL", "PUT"), min_dte=0, max_dte=1),
+            UniverseConfig(
+                tickers=("AAPL",),
+                directions=("CALL", "PUT"),
+                min_dte=MIN_DTE,
+                max_dte=MAX_DTE,
+            ),
             {"AAPL": "US_STOCK"},
             budgets,
             http,
             stream,
             WebullReadOnlyAdapter(http),
             synthetic=False,
-            shortlist=SHORTLIST_SIZE,
+            shortlist=MAX_MONITORED_CONTRACTS,
         )
         self._runtime = runtime
         self._start_runtime(runtime)
-        if len(shortlist) == SHORTLIST_SIZE:
+        if MIN_READY_FOR_ENTRY <= len(shortlist) <= MAX_MONITORED_CONTRACTS:
             try:
                 self._bind_frozen_shortlist(runtime, shortlist)
             except SourceRejected:
@@ -1199,26 +1213,41 @@ class WebullReadOnlySource:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
     def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
-        """Counts from causal candle/option series.
+        """Counts from an immutable atomic owner-loop SampleView only.
 
-        Underlying bars are session-aware (historical bootstrap may span the
-        overnight gap). Prefer the runtime candle store when ``last_view`` is
-        briefly empty so a transient unavailable observation cannot report
-        ``underlying_bars=0`` and false-trip SESSION_INSUFFICIENT. Option
-        points stay same-session live only and are never invented.
+        Never reads ``runtime.state.candles`` off-thread. Transient empty/unavailable
+        tails report ``underlying_known=False`` (WARMING/UNKNOWN), never a floored
+        peak or false READY. Option points stay same-session live IV∩mid and are
+        never invented.
         """
         view = self.last_view
-        cutoff = now_ns if view is None else view.coverage.cutoff_ns
-        view_candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
-        store_candles: tuple = ()
         runtime = self._runtime
-        if runtime is not None and getattr(runtime, "state", None) is not None:
-            store_candles = tuple(runtime.state.candles(REAL_UNDERLYING, now_ns=cutoff))
-        candles = store_candles if len(store_candles) >= len(view_candles) else view_candles
-        bars = tuple(item for item in candles if item.end_ns <= cutoff and item.end_ns - item.start_ns == MINUTE)
+        if runtime is not None and (self._loop is not None or getattr(runtime, "state", None) is not None):
+            try:
+                view = self._capture_view()
+            except SourceRejected:
+                # Bounded: keep last coherent view if capture fails; still never invent bars.
+                view = self.last_view
+        if view is None:
+            cutoff = now_ns
+            bars = ()
+            generation = 0
+            underlying_known = False
+        else:
+            cutoff = view.coverage.cutoff_ns
+            generation = int(view.state_generation)
+            bars = tuple(
+                item.candle
+                for item in view.candles(REAL_UNDERLYING)
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            )
+            # Empty or stale atomic tails are UNKNOWN — never a proven 256-bar terminal shortfall.
+            underlying_known = bool(bars)
         ends = [item.end_ns for item in bars]
-        underlying = session_aware_bar_count(ends, now_ns=cutoff)
-        live = same_session_bar_count(ends, now_ns=cutoff)
+        underlying = session_aware_bar_count(ends, now_ns=cutoff) if underlying_known else 0
+        live = same_session_bar_count(ends, now_ns=cutoff) if underlying_known else 0
+        if underlying_known and underlying == 0:
+            underlying_known = False
         session_bars = bars[-live:] if live else ()
         points: dict[str, int] = {}
         for contract_id in self.shortlist or ():
@@ -1227,6 +1256,7 @@ class WebullReadOnlySource:
                 rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff]
                 counts.append(len(_m1_series_from_raw(rows, session_bars, min_bars=1)) if session_bars else 0)
             points[contract_id] = min(counts) if counts else 0
+        _ = generation  # captured with the view for membership_health callers
         return warmup_diagnostics(
             now_ns=now_ns,
             underlying_bars=underlying,
@@ -1235,6 +1265,54 @@ class WebullReadOnlySource:
             context_bars=self.context_bars,
             min_option_points=min_option_points,
             underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,
+            underlying_known=underlying_known,
+        )
+
+    def membership_health(self, *, now_ns: int, min_option_points: int = 32):
+        """Per-contract lifecycle from the same atomic capture as warmup_status."""
+        from optionsbeta.activation.contract_lifecycle import evaluate_membership
+
+        view = self.last_view
+        generation = 0 if view is None else int(view.state_generation)
+        status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points)
+        iv_points: dict[str, int] = {}
+        mid_points: dict[str, int] = {}
+        cutoff = now_ns if self.last_view is None else self.last_view.coverage.cutoff_ns
+        live = same_session_bar_count(
+            [
+                item.candle.end_ns
+                for item in (() if self.last_view is None else self.last_view.candles(REAL_UNDERLYING))
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            ],
+            now_ns=cutoff,
+        )
+        session_bars = ()
+        if self.last_view is not None and live:
+            bars = [
+                item.candle
+                for item in self.last_view.candles(REAL_UNDERLYING)
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            ]
+            session_bars = tuple(bars[-live:])
+        for contract_id in self.shortlist or ():
+            iv_rows = [row for row in self._iv.get(contract_id, ()) if row[0] <= cutoff]
+            mid_rows = [row for row in self._premium.get(contract_id, ()) if row[0] <= cutoff]
+            iv_points[contract_id] = (
+                len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
+            )
+            mid_points[contract_id] = (
+                len(_m1_series_from_raw(mid_rows, session_bars, min_bars=1)) if session_bars else 0
+            )
+        return evaluate_membership(
+            shortlist=self.shortlist or (),
+            iv_points=iv_points,
+            mid_points=mid_points,
+            underlying_bars=status.underlying_bars,
+            context_bars_required=status.context_bars_required,
+            underlying_known=status.underlying_known,
+            generation=generation,
+            min_option_points=min_option_points,
+            global_fault=False,
         )
 
     def field_presence_report(self) -> dict[str, object]:
@@ -1295,11 +1373,11 @@ class WebullReadOnlySource:
         if mode == current and self._authorized_session_id is not None and auth.session_id != self._authorized_session_id:
             raise SourceRejected("same-mode rebind must keep the bound session identity")
         if self.authenticated and not self.gated:
-            from optionsbeta.activation.scope import ScopeRejected, require_dated_scope
+            from optionsbeta.activation.scope import ScopeRejected, require_rule_scope
             from optionsbeta.core.clock import SystemClock
 
             try:
-                require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=self.shortlist)
+                require_rule_scope(now_ns=SystemClock().utc_now_ns(), shortlist=self.shortlist or ())
                 parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
             except (ScopeRejected, ReviewRejected) as exc:
                 raise SourceRejected(str(exc)) from exc

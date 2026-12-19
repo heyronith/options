@@ -59,15 +59,17 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
 
 
 def _discovery_or_scope(*, require_frozen: bool) -> None:
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, MIN_READY_FOR_ENTRY, require_rule_scope
 
     shortlist = load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
     if require_frozen:
-        require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
-        if len(shortlist) != SHORTLIST_SIZE:
-            raise ScopeRejected(f"dated AAPL {SHORTLIST_SIZE}-contract shortlist is not frozen")
+        require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
+        if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
+            raise ScopeRejected(
+                f"AAPL monitored membership of {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} is not frozen"
+            )
         return
-    require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
+    require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
 
 
 def cmd_entitlement(args: argparse.Namespace) -> None:
@@ -108,11 +110,15 @@ def cmd_discover(args: argparse.Namespace) -> None:
         _refuse("discovery requires --authorize-read-only and mode=read_only_discovery session auth")
     from optionsbeta.activation.discovery import discover_shortlist, freeze_shortlist
     from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.scope import (
+        MAX_MONITORED_CONTRACTS,
+        MIN_READY_FOR_ENTRY,
+        require_rule_scope,
+    )
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_discovery")
-        require_dated_scope(now_ns=_now_ns(), shortlist=())
+        require_rule_scope(now_ns=_now_ns(), shortlist=())
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
@@ -121,7 +127,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
         _refuse(str(exc))
     shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
     existing = load_frozen_shortlist(shortlist_path)
-    if len(existing) == SHORTLIST_SIZE:
+    if MIN_READY_FOR_ENTRY <= len(existing) <= MAX_MONITORED_CONTRACTS:
         print(
             json.dumps(
                 {
@@ -210,7 +216,11 @@ def _preflight_gates():
     """read_only_preflight auth, review, attestation, verified inputs, frozen shortlist, clean tree."""
     from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
     from optionsbeta.activation.review import git_tree_clean
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.scope import (
+        MAX_MONITORED_CONTRACTS,
+        MIN_READY_FOR_ENTRY,
+        require_rule_scope,
+    )
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
@@ -221,10 +231,11 @@ def _preflight_gates():
         inputs = load_verified_inputs(inputs_path_from_env() or None)
         shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         shortlist = load_frozen_shortlist(shortlist_path)
-        require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
-        if len(shortlist) != SHORTLIST_SIZE:
+        require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
+        if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
             _preflight_fail(
-                f"full-load preflight requires a preexisting frozen {SHORTLIST_SIZE}-contract shortlist; "
+                f"full-load preflight requires a frozen membership of "
+                f"{MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts; "
                 "run operator discover --authorize-read-only under mode=read_only_discovery first"
             )
         if not git_tree_clean():
@@ -294,7 +305,7 @@ def _preflight_on_source(
     chronos,
     on_warmup: Callable[[object], None] | None = None,
 ) -> dict[str, object]:
-    """Warmup to READY then SHORTLIST_SIZE strict full-load batches on a connected source. Never disconnects."""
+    """Warmup to READY then SUSTAINED_BATCHES_REQUIRED strict full-load batches. Never disconnects."""
     from optionsbeta.activation.full_preflight import (
         SUSTAINED_BATCHES_REQUIRED,
         SustainedPreflight,
@@ -304,10 +315,9 @@ def _preflight_on_source(
     from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
     from optionsbeta.activation.retention import attestation_path_from_env
     from optionsbeta.activation.review import git_tree_clean, write_preflight_report
-    from optionsbeta.activation.scope import DATED_SCOPE_ID
+    from optionsbeta.activation.scope import RULE_SCOPE_ID, eligible_expiry_window
     from optionsbeta.activation.warmup import WarmupState
     from optionsbeta.market_data.sessions import market_date
-    from optionsbeta.market_data.webull_contracts import EXPIRY
     from datetime import datetime, timezone
 
     report_path, detail_path, failed_path = _preflight_paths()
@@ -328,13 +338,13 @@ def _preflight_on_source(
         warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
         if on_warmup is not None:
             on_warmup(warmup)
-        # Initial candle loading can lag the first sample; zero bars are not yet a session verdict.
+        # Initial candle loading can lag; UNKNOWN/unavailable tails are not terminal shortfall.
         settled = (
-            warmup.underlying_bars > 0
+            (warmup.underlying_known and warmup.underlying_bars > 0)
             or warmup.minutes_to_close == 0
             or time.monotonic() - ingest_started >= WARMUP_SETTLE_S
         )
-        if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled:
+        if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled and warmup.underlying_known:
             _fail(
                 "SESSION_INSUFFICIENT: M1 warmup (same-session live option points) cannot complete before close",
                 detail={
@@ -433,7 +443,7 @@ def _preflight_on_source(
         report_path,
         {
             "git_head": current_git_head(),
-            "scope": DATED_SCOPE_ID,
+            "scope": RULE_SCOPE_ID,
             "session_id": auth.session_id,
             "load_ok": True,
             "health_ok": True,
@@ -450,7 +460,7 @@ def _preflight_on_source(
             "abstention_class": full.abstention_class,
             "decision_kind": full.decision_kind,
             "session_date": market_date(executed_ns).isoformat(),
-            "expiry": EXPIRY.isoformat(),
+            "expiry": eligible_expiry_window(now_ns=executed_ns)[1].isoformat(),
             "frame_digest": full.digests["frame_digest"],
             "decision_digest": full.digests["decision_digest"],
             "sustained_valid_batches": sustained.complete_valid_batches,
@@ -621,7 +631,11 @@ def _start_paper_owner(source, *, paper_path: str, config, inputs, shortlist, fo
 
 
 def cmd_session(args: argparse.Namespace) -> None:
-    """One process: preflight warmup -> full-load preflight -> await paper auth -> paper owner."""
+    """One process: dashboard from STARTING -> models -> preflight -> paper auth -> paper owner.
+
+    Dashboard HTTP starts before Webull authentication/models so the operator has a
+    live STARTING view. Auth files remain separate; no automatic trading on startup.
+    """
     if not args.authorize_read_only:
         _refuse("session requires --authorize-read-only and a read_only_preflight session authorization file")
     config = load_config("config/system.yaml")
@@ -629,22 +643,46 @@ def cmd_session(args: argparse.Namespace) -> None:
         _refuse("dashboard bind host must be loopback")
     if config.execution.live_trading_enabled or config.execution.order_submission_enabled:
         _refuse("live or broker order submission is disabled")
-    preflight_path = authorization_path_from_env()
+    from optionsbeta.dashboard.session_host import OwnerSlot, StartingOwner, start_dashboard_thread
+
+    slot = OwnerSlot(StartingOwner())
+    _dash_thread, dash_server = start_dashboard_thread(slot, config=config)
+    _ = _dash_thread
     paper_path = (
         args.paper_authorization
         or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
-        or preflight_path
+        or ""
     )
+    if not paper_path or paper_path == authorization_path_from_env():
+        # Prefer a distinct paper path; identical paths are allowed only when explicitly set both ways.
+        paper_path = (
+            args.paper_authorization
+            or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
+            or authorization_path_from_env()
+        )
+    starting = slot.owner
+    if isinstance(starting, StartingOwner):
+        starting.update_phase("STARTING", auth_pending=True, models_warm=False)
+    _emit("STARTING", phase="gates", dashboard=True)
     auth, inputs, shortlist = _preflight_gates()
+    # Recheck authorization/deadline after gates and before source start.
+    auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+    if isinstance(starting, StartingOwner):
+        starting.update_phase("MODELS", auth_pending=False, shortlist_count=len(shortlist))
     _emit("STARTING", phase="models", shortlist_count=len(shortlist))
     forecasting = config.forecasting.model_copy(update={"enabled": True})
     kronos, chronos = _warm_models_or_fail(forecasting)
+    if isinstance(starting, StartingOwner):
+        starting.update_phase("CONNECTING", models_warm=True)
     source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256, shortlist=shortlist)
     owner = None
     preflighted = False
     try:
         source.connect(mode="read_only_preflight")
+        source.require_authorized_session()
         _emit("connected", phase="warmup", authenticated=source.authenticated, models_warm=True)
+        if isinstance(starting, StartingOwner):
+            starting.update_phase("WARMUP", authenticated=True, models_warm=True)
         payload = _preflight_on_source(
             source,
             auth=auth,
@@ -658,6 +696,12 @@ def cmd_session(args: argparse.Namespace) -> None:
         )
         preflighted = True
         print(json.dumps(payload, sort_keys=True), flush=True)
+        if isinstance(starting, StartingOwner):
+            starting.update_phase(
+                "AWAITING_PAPER",
+                preflight_pending=False,
+                paper_authorization_pending=True,
+            )
         _await_paper_authorization(source, paper_path=paper_path, forecasting=forecasting, poll_s=args.poll_seconds)
         owner = _start_paper_owner(
             source,
@@ -669,18 +713,29 @@ def cmd_session(args: argparse.Namespace) -> None:
             kronos=kronos,
             chronos=chronos,
         )
+        slot.attach(owner)
     except SystemExit:
+        dash_server.should_exit = True
         raise
     except Exception as exc:
+        dash_server.should_exit = True
         if not preflighted:
             _preflight_fail(str(exc))
         _refuse(str(exc), extra={"phase": "awaiting_paper" if owner is None else "paper_session"})
     finally:
         if owner is None:
-            source.disconnect()
-    from optionsbeta.dashboard.__main__ import serve_owner
-
-    serve_owner(owner, config=config)
+            try:
+                source.disconnect()
+            except Exception:
+                pass
+    # Keep the already-running dashboard; do not restart HTTP/models/data.
+    try:
+        while not dash_server.should_exit:
+            time.sleep(0.5)
+    finally:
+        dash_server.should_exit = True
+        if owner is not None:
+            owner.close()
 
 
 def cmd_paper(args: argparse.Namespace) -> None:

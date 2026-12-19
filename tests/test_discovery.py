@@ -159,19 +159,21 @@ def test_dated_equity_terms_and_signed_price_bands():
     assert regular_session(date(2026, 12, 24)).close_ns == instant(date(2026, 12, 24), 13)
     for day in (date(2026, 12, 25), date(2026, 12, 26), date(2027, 1, 4)):
         assert regular_session(day) is None
+    # WEEKLY cycles are admitted under the 0–14 DTE rule when other terms match.
+    assert check(dict(expired_cycle="WEEKLY")).rejected == 0
     for change in (
         dict(tradable_status="CO"),
         dict(ppind=False),
         dict(ppind="true"),
-        dict(expired_cycle="WEEKLY"),
         dict(symbol="AAPL261218P00001000"),
         dict(settlement_method="CASH"),
         dict(underlying_instrument_id="wrong"),
         dict(deliverables=[dict(row["deliverables"][0], amount="99")]),
-        dict(expiration_date="2026-12-24"),
+        dict(expiration_date="2026-12-24"),  # OCC symbol still Dec 18 → identity reject
         dict(root_symbol="AAPL1"),
         dict(multiplier="100.1"),
         dict(underlying_type="ETF_CALL_OPTION"),
+        dict(expiration_date="2027-02-01"),  # outside 0–14 DTE from discovery now
     ):
         assert check(change).rejected == 1
     for code in ("CCC", "BTOB", "PHYSICAL", "PHYS", "CADF", "POST", "UNKNOWN", None):
@@ -184,6 +186,7 @@ def test_dated_equity_terms_and_signed_price_bands():
         assert check(dict(strike_price=price)).contracts == (contract,)
     for price in ("1.000000000000000000000000000000001", True, 1.0, "1.001", "1e0", "1.1", None):
         assert check(dict(strike_price=price)).rejected == 1
-    for cutoff in (terms.effective_ns - 1, terms.last_regular_ns, terms.expiration_ns):
+    # Past the expiry's last regular session (or contractual end) fails closed.
+    for cutoff in (terms.last_regular_ns, terms.expiration_ns):
         with pytest.raises(ValueError):
             documented_row(row, cutoff)

@@ -51,7 +51,7 @@ The requested paper path is `no_market_data_retention`: read-only Webull, transi
 
 ## Session authorization file
 
-Store outside git. Required fields: marker `OPTIONSBETA_SESSION_AUTHORIZATION`, `session_id`, `mode` (`read_only_preflight` or `paper_session`), `scope` (`dated_aapl_monthly_20261218`), `expires_utc`, `owner_statement`. Set `OPTIONSBETA_SESSION_AUTHORIZATION_PATH`.
+Store outside git. Required fields: marker `OPTIONSBETA_SESSION_AUTHORIZATION`, `session_id`, `mode` (`read_only_preflight` or `paper_session`), `scope` (`aapl_rule_v1_0_14_dte`), `expires_utc`, `owner_statement`. Set `OPTIONSBETA_SESSION_AUTHORIZATION_PATH`. Prefer a distinct `OPTIONSBETA_PAPER_AUTHORIZATION_PATH` for paper handoff.
 
 ## Verified inputs file
 

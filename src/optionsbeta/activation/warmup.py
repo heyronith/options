@@ -34,11 +34,13 @@ class WarmupState(StrEnum):
     STARTING = "STARTING"
     WARMING_UP = "WARMING_UP"
     READY = "READY"
+    DEGRADED = "DEGRADED"
     SESSION_INSUFFICIENT = "SESSION_INSUFFICIENT"
     # Legacy names from 60757ca, kept as enum aliases.
     COLD = "STARTING"
     INGESTING = "WARMING_UP"
     CONTEXT_PARTIAL = "WARMING_UP"
+    UNKNOWN = "WARMING_UP"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +54,7 @@ class WarmupDiagnostics:
     earliest_ready_utc_ns: int | None
     reasons: tuple[str, ...]
     underlying_source: str = "live"
+    underlying_known: bool = True
 
     @property
     def ready(self) -> bool:
@@ -62,6 +65,7 @@ class WarmupDiagnostics:
             "state": self.state.value,
             "underlying_bars": self.underlying_bars,
             "underlying_source": self.underlying_source,
+            "underlying_known": self.underlying_known,
             "context_bars_required": self.context_bars_required,
             "option_points": dict(self.option_points),
             "option_points_required": self.option_points_required,
@@ -119,6 +123,7 @@ def warmup_diagnostics(
     context_bars: int = 256,
     min_option_points: int = 32,
     underlying_source: str = "live",
+    underlying_known: bool = True,
 ) -> WarmupDiagnostics:
     if context_bars <= 0 or min_option_points <= 0:
         raise ValueError("warmup targets must be positive")
@@ -139,13 +144,15 @@ def warmup_diagnostics(
             earliest_ready_utc_ns=None if state is WarmupState.SESSION_INSUFFICIENT else int(earliest or 0),
             reasons=tuple(reasons),
             underlying_source=underlying_source,
+            underlying_known=underlying_known,
         )
 
     pre_open = session is not None and now_ns < session.open_ns
     if session is None or not (pre_open or session.contains(now_ns)):
         reasons.append("outside the regular session; live option points cannot accrue before close")
         return diagnostics(WarmupState.SESSION_INSUFFICIENT, 0, None)
-    under_short = max(0, context_bars - underlying_bars)
+    # Transient unavailable underlying tails are UNKNOWN/WARMING — never a four-hour terminal shortfall.
+    under_short = 0 if not underlying_known else max(0, context_bars - underlying_bars)
     option_short = max((max(0, min_option_points - count) for _, count in points), default=min_option_points)
     # Option points are same-session live only: never READY before open + min_option_points.
     option_floor = session.open_ns + min_option_points * MINUTE
@@ -161,13 +168,23 @@ def warmup_diagnostics(
         earliest_ready = (
             max(option_floor, next_end + (shortfall - 1) * MINUTE) if shortfall else max(option_floor, now_ns)
         )
-    if shortfall > minutes_left or earliest_ready > session.close_ns:
+    # SESSION_INSUFFICIENT only when known shortfalls cannot complete (and underlying is known).
+    if underlying_known and (shortfall > minutes_left or earliest_ready > session.close_ns):
         reasons.append(
             f"session cannot supply the shortfall before close: underlying {underlying_bars}/{context_bars},"
             f" min option points {min((c for _, c in points), default=0)}/{min_option_points},"
             f" minutes_to_close={minutes_left}"
         )
         return diagnostics(WarmupState.SESSION_INSUFFICIENT, minutes_left, None)
+    if not underlying_known:
+        state = WarmupState.WARMING_UP
+        reasons.append("underlying context temporarily unavailable (UNKNOWN); bounded retry, not terminal")
+        if option_short:
+            short = [item for item, count in points if count < min_option_points]
+            reasons.append(
+                f"{len(short)} contract(s) below {min_option_points} contiguous same-session live M1 option points"
+            )
+        return diagnostics(state, minutes_left, earliest_ready)
     if underlying_bars == 0 and all(count == 0 for _, count in points):
         state = WarmupState.STARTING
         reasons.append("no M1 underlying bars or option points ingested yet")

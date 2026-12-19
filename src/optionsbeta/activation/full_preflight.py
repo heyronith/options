@@ -23,7 +23,7 @@ from optionsbeta.activation.retention import (
 )
 from optionsbeta.activation.review import content_digest
 from optionsbeta.activation.risk_diagnostic import RiskDiagnostic
-from optionsbeta.activation.scope import SHORTLIST_SIZE
+from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, MIN_READY_FOR_ENTRY
 from optionsbeta.config import AppConfig, ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
 from optionsbeta.execution.fixture_pipeline import load_fixture_models, make_workers
@@ -81,7 +81,9 @@ class FullPreflightResult:
             and self.pipeline_ok
             and self.routing_disabled
             and not self.live_routing
-            and self.completed_contracts == SHORTLIST_SIZE
+            and self.completed_contracts >= MIN_READY_FOR_ENTRY
+            and self.completed_contracts == self.shortlist_count
+            and self.shortlist_count <= MAX_MONITORED_CONTRACTS
             and self.abstention_class in {"legitimate_no_trade", "paper_candidate"}
         )
 
@@ -187,7 +189,11 @@ def run_full_load_preflight(
         raise ValueError("fixture fee schedule cannot enter real preflight")
     if config.execution.order_submission_enabled or config.execution.live_trading_enabled:
         raise ValueError("live or broker order submission must remain disabled for preflight")
-    if len(shortlist) != SHORTLIST_SIZE or len(set(shortlist)) != SHORTLIST_SIZE:
+    if (
+        len(shortlist) < MIN_READY_FOR_ENTRY
+        or len(shortlist) > MAX_MONITORED_CONTRACTS
+        or len(set(shortlist)) != len(shortlist)
+    ):
         return FullPreflightResult(
             load_ok=False,
             health_ok=False,
@@ -199,7 +205,8 @@ def run_full_load_preflight(
             decision_kind="ABSTAIN",
             contract_id=None,
             reasons=(
-                f"frozen {SHORTLIST_SIZE}-contract shortlist identity is required for full-load preflight",
+                f"monitored membership must contain {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS}"
+                " unique contracts for full-load preflight",
             ),
             digests={},
             authorization_basis=permissions.authorization_basis,
@@ -282,19 +289,20 @@ def run_full_load_preflight(
         and _contract_complete(item, now_ns=end_utc_ns, now_mono_ns=end_mono_ns, fees=fees)
     ]
     completed_contracts = len({item.contract.instrument_id for item in complete_items})
-    coverage_ok = shortlist_set == observed_set and len(observed_set) == SHORTLIST_SIZE
-    shortlist_complete = completed_contracts == SHORTLIST_SIZE and coverage_ok
+    membership_n = len(shortlist_set)
+    coverage_ok = shortlist_set == observed_set and len(observed_set) == membership_n
+    shortlist_complete = completed_contracts == membership_n and coverage_ok and membership_n >= MIN_READY_FOR_ENTRY
 
     decision_kind = result.decision.kind.value
     reasons = tuple(result.decision.reasons) + model_reasons
     if not coverage_ok:
         reasons = reasons + (
-            f"observed contracts do not match the frozen {SHORTLIST_SIZE}-contract shortlist",
+            "observed contracts do not match the admitted monitored membership for this cycle",
         )
-    if completed_contracts != SHORTLIST_SIZE:
+    if completed_contracts != membership_n:
         reasons = reasons + (
-            f"complete healthy per-contract forecast/pricing required for all {SHORTLIST_SIZE} contracts;"
-            f" completed={completed_contracts}",
+            "complete healthy per-contract forecast/pricing required for all admitted contracts;"
+            f" completed={completed_contracts}/{membership_n}",
         )
 
     if not shortlist_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
@@ -400,7 +408,8 @@ def dump_full_preflight(result: FullPreflightResult) -> dict[str, object]:
     }
 
 
-SUSTAINED_BATCHES_REQUIRED = SHORTLIST_SIZE
+# Distinct valid full-pipeline cycles; independent of monitored membership size.
+SUSTAINED_BATCHES_REQUIRED = 5
 
 
 def _percentile(values: list[int], q: float) -> int | None:

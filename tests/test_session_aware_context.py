@@ -480,24 +480,12 @@ def test_source_warmup_status_reports_historical_bootstrap_aggregates() -> None:
     assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
 
 
-def test_warmup_status_uses_runtime_candle_store_when_last_view_empty() -> None:
-    """Transient empty last_view must not report underlying_bars=0 when store has context."""
+def test_warmup_status_empty_atomic_tail_is_unknown_not_store_peek() -> None:
+    """Off-thread store peeks are forbidden; empty atomic tail is UNKNOWN/WARMING."""
     from optionsbeta.execution.real_source import WebullReadOnlySource
     from optionsbeta.market_data.runtime import SampleView
 
-    # Same pre-open cutoff as the view-based aggregate test so session-aware
-    # counting of prior-session RTH bars is unchanged.
     now = instant(D18, 8, 0)
-    store_obs = tuple(_observation(start) for start in starts(D17, 256))
-
-    class _State:
-        def candles(self, instrument_id: str, *, now_ns: int):
-            assert instrument_id == "AAPL"
-            return tuple(item.candle for item in store_obs if item.available_ns <= now_ns)
-
-    class _Runtime:
-        state = _State()
-
     empty_view = SampleView(
         coverage=SimpleNamespace(cutoff_ns=now),  # type: ignore[arg-type]
         candle_tails=(),
@@ -509,12 +497,36 @@ def test_warmup_status_uses_runtime_candle_store_when_last_view_empty() -> None:
         position=None,
     )
     source = WebullReadOnlySource(shortlist=SHORTLIST)
-    source._runtime = _Runtime()  # type: ignore[assignment]
     source.last_view = empty_view
     status = source.warmup_status(now_ns=now)
-    assert status.underlying_bars == 256
+    assert status.underlying_known is False
+    assert status.underlying_bars == 0
     assert status.state is not WarmupState.SESSION_INSUFFICIENT
     assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
+
+
+def test_warmup_status_uses_atomic_view_candle_tails() -> None:
+    """Coherent SampleView tails remain the only admitted underlying source."""
+    from optionsbeta.execution.real_source import WebullReadOnlySource
+    from optionsbeta.market_data.runtime import SampleView
+
+    now = instant(D18, 8, 0)
+    view = SampleView(
+        coverage=SimpleNamespace(cutoff_ns=now),  # type: ignore[arg-type]
+        candle_tails=(("AAPL", tuple(_observation(start) for start in starts(D17, 256))),),
+        state_generation=1,
+        stream_generation=1,
+        revision=1,
+        stock_generation=1,
+        synthetic=False,
+        position=None,
+    )
+    source = WebullReadOnlySource(shortlist=SHORTLIST)
+    source.last_view = view
+    status = source.warmup_status(now_ns=now)
+    assert status.underlying_bars == 256
+    assert status.underlying_known is True
+    assert status.state is not WarmupState.SESSION_INSUFFICIENT
 
 
 def test_source_bootstrap_runs_on_runtime_loop() -> None:

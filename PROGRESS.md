@@ -1,5 +1,58 @@
 # Project progress
 
+## December 19–20, 2026 — Weekend Monday-readiness correction (PR #25 comment 7874315902)
+
+**Owner instruction:** One cohesive production correction on the PR25 stack for Monday Dec 21 08:00 CT paper readiness. Supersedes expired Dec 18 four-contract activation procedure only; preserve accepted safety. Submit exact SHA + full regression + weighted M4 benchmarks + all blockers. No auth/paper/merge/live without separate owner authorization.
+
+### Friday closeout (item 1) — evidence
+
+- No optionsbeta trading/session PIDs at closeout (only IDE/language-server helpers).
+- Prior Dec 18 continuous session ended NO-GO / SESSION path; paper never started; zero paper fills.
+- Raw `*6927*` / `raw*` diagnostic snapshots absent under `.local/` (aggregates retained).
+- Dated Dec 18 auth expired; orders remain disabled in config.
+- Recorded as preflight NO-GO / no paper — not a model failure or proof of edge.
+
+### Functional correction summary
+
+| Area | Change |
+|---|---|
+| Atomic warmup | `warmup_status` uses owner-loop `SampleView` only; empty/stale tails → `underlying_known=False` (WARMING/UNKNOWN), never floored READY or false SESSION_INSUFFICIENT from store peeks |
+| Continuous entry | `scripts/authorized_continuous_session.py` delegates to `python -m optionsbeta.operator session`; dashboard from STARTING via `OwnerSlot` before auth/models |
+| Rule scope | `aapl_rule_v1_0_14_dte` / `AAPL-RULE-V1-0-14-DTE-20261219`; AAPL CALL/PUT standard American physical ×100; 0–14 calendar DTE; per-expiry `rule_revision_for_expiry` |
+| Screening | `activation/screening.py` — deterministic BBO/IV/freshness/affordability gates; max 5; held/pending reserved; hysteresis |
+| Lifecycle | `activation/contract_lifecycle.py` — DISCOVERED/INELIGIBLE/WARMING/READY/DEGRADED; cold sibling cannot block ready peers |
+| Preflight | `SUSTAINED_BATCHES_REQUIRED = 5` independent of membership; membership 1–5 |
+| Risk/OMS | Unchanged paper 50%/$50, single long, settled cash, no live |
+| Monday ops | [docs/MONDAY_20261221_OPS.md](docs/MONDAY_20261221_OPS.md) |
+
+### Author validation (offline; no Webull authentication this turn)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 643 passed, 14 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
+  tests/test_pricing_integration.py
+# 10 passed (actual local M4 weights; engineering evidence, not trading evidence)
+```
+
+**Exact functional SHA:** (set after commit on this branch). Base: `872718a` (four-contract tip). Branch: `phase-08-four-contract-warmup` / PR #25 stack.
+
+### Blockers for independent review (together)
+
+1. Independent technical review ACCEPT of this SHA (author cannot self-ACCEPT).
+2. Fresh Monday session authorizations (preflight + paper, same session_id, scope `aapl_rule_v1_0_14_dte`) — do not reuse Friday files.
+3. Monday discovery/screening freeze under live Webull (authorized separately) — Friday shortlist/expiry is dead.
+4. Clean git tree + digest-matching preflight marker at paper handoff.
+5. No authenticate / paper start / merge / live orders without respective separate owner authorization.
+6. Dashboard STARTING host is loopback-only; confirm token/security on Monday before any remote exposure (none intended).
+7. Official SDK chain metadata for Mon 0–14 DTE series must be verified in authorized preflight (not claimed from fixtures).
+
 ## December 18, 2026 — Four-contract session correction (for independent review)
 
 **Owner instruction:** Exclude only `1044606927` (illiquid zero bid/size; never accrued option points). Keep four healthy IDs. Set shortlist cardinality / preflight / readiness / report validation to **4/4**. Fix transient underlying warmup diagnostic without inventing readiness. Submit tracked changes for review. No paper activation.

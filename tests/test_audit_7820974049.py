@@ -484,9 +484,14 @@ def test_risk_diagnostic_exercises_positive_and_negative_paths() -> None:
     assert outside.exercised is False and outside.passed is False
 
 
-def test_sustained_preflight_requires_shortlist_size_batches_and_aggregates_only() -> None:
-    from optionsbeta.activation.full_preflight import FullPreflightResult, SustainedPreflight
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+def test_sustained_preflight_requires_five_batches_independent_of_membership() -> None:
+    from optionsbeta.activation.full_preflight import (
+        SUSTAINED_BATCHES_REQUIRED,
+        FullPreflightResult,
+        SustainedPreflight,
+    )
+
+    membership = 3  # membership size must not dictate batch count
 
     def _batch(*, success: bool, latency: int) -> FullPreflightResult:
         return FullPreflightResult(
@@ -495,8 +500,8 @@ def test_sustained_preflight_requires_shortlist_size_batches_and_aggregates_only
             pipeline_ok=success,
             routing_disabled=True,
             context_bars=256,
-            shortlist_count=SHORTLIST_SIZE,
-            completed_contracts=SHORTLIST_SIZE if success else max(1, SHORTLIST_SIZE - 2),
+            shortlist_count=membership,
+            completed_contracts=membership if success else 1,
             decision_kind="NO_TRADE" if success else "ABSTAIN",
             contract_id=GATED_CONTRACT_ID,
             reasons=() if success else ("forecast publication timestamp is missing",),
@@ -507,25 +512,25 @@ def test_sustained_preflight_requires_shortlist_size_batches_and_aggregates_only
             abstention_class="legitimate_no_trade" if success else "missing_evidence",
         )
 
+    assert SUSTAINED_BATCHES_REQUIRED == 5
     passing = SustainedPreflight(
-        batches=tuple(_batch(success=True, latency=100 * (i + 1)) for i in range(SHORTLIST_SIZE))
+        batches=tuple(_batch(success=True, latency=100 * (i + 1)) for i in range(SUSTAINED_BATCHES_REQUIRED))
     )
     assert passing.success
     metrics = passing.metrics()
-    assert metrics["sample_size"] == SHORTLIST_SIZE
-    # 4 latencies 100,200,300,400 → p50=250-ish depends on implementation; check shape only for N=4
-    assert metrics["wall_latency_ns"]["max"] == 100 * SHORTLIST_SIZE
-    assert metrics["decision_kind_counts"] == {"NO_TRADE": SHORTLIST_SIZE}
+    assert metrics["sample_size"] == SUSTAINED_BATCHES_REQUIRED
+    assert metrics["wall_latency_ns"]["max"] == 100 * SUSTAINED_BATCHES_REQUIRED
+    assert metrics["decision_kind_counts"] == {"NO_TRADE": SUSTAINED_BATCHES_REQUIRED}
     incomplete = SustainedPreflight(
         batches=(
-            *(_batch(success=True, latency=1) for _ in range(SHORTLIST_SIZE - 1)),
+            *(_batch(success=True, latency=1) for _ in range(SUSTAINED_BATCHES_REQUIRED - 1)),
             _batch(success=False, latency=1),
         )
     )
     assert not incomplete.success
     assert incomplete.metrics()["reason_category_counts"] == {"missing": 1}
     assert not SustainedPreflight(
-        batches=tuple(_batch(success=True, latency=1) for _ in range(SHORTLIST_SIZE - 1))
+        batches=tuple(_batch(success=True, latency=1) for _ in range(SUSTAINED_BATCHES_REQUIRED - 1))
     ).success
 
 
@@ -535,11 +540,11 @@ def test_sustained_preflight_requires_shortlist_size_batches_and_aggregates_only
 def _report_fields(**overrides: object) -> dict[str, object]:
     fields: dict[str, object] = {
         "git_head": current_git_head(),
-        "scope": "dated_aapl_monthly_20261218",
+        "scope": "aapl_rule_v1_0_14_dte",
         "session_id": "preflight-audit",
         "load_ok": True,
         "health_ok": True,
-        "executed_utc": "2026-12-17T18:00:00Z",
+        "executed_utc": "2026-12-21T18:00:00Z",
         "shortlist_digest": "abc",
         "inputs_digest": "def",
         "attestation_digest": "ghi",
@@ -555,7 +560,7 @@ def _report_fields(**overrides: object) -> dict[str, object]:
     "overrides",
     [
         {"pipeline_ok": False},
-        {"completed_contracts": 3},
+        {"completed_contracts": 0},
         {"abstention_class": "missing_evidence", "decision_kind": "ABSTAIN"},
         {"abstention_class": "legitimate_no_trade", "decision_kind": "RESEARCH_PAPER_CANDIDATE"},
         {"sustained_valid_batches": 3},
@@ -579,7 +584,7 @@ def test_legacy_marker_without_pipeline_ok_is_no_go(tmp_path: Path, monkeypatch:
             [
                 "OPTIONSBETA_PREFLIGHT_REPORT",
                 f"git_head: {head}",
-                "scope: dated_aapl_monthly_20261218",
+                "scope: aapl_rule_v1_0_14_dte",
                 "session_id: preflight-legacy",
                 "load_ok: true",
                 "health_ok: true",
@@ -595,7 +600,7 @@ def test_legacy_marker_without_pipeline_ok_is_no_go(tmp_path: Path, monkeypatch:
         encoding="utf-8",
     )
     with pytest.raises(ReviewRejected, match="pipeline_ok"):
-        parse_preflight_report(path, git_head=head, scope="dated_aapl_monthly_20261218")
+        parse_preflight_report(path, git_head=head, scope="aapl_rule_v1_0_14_dte")
     monkeypatch.setenv("OPTIONSBETA_PREFLIGHT_REPORT_PATH", str(path))
     packet = build_readiness_packet(git_head=head, now_ns=instant(date(2026, 12, 17), 14, 0))
     assert packet.go is False

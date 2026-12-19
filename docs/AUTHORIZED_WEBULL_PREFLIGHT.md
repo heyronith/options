@@ -20,8 +20,8 @@ Optional env overrides: `OPTIONSBETA_OWNER_ATTESTATION_PATH`, `OPTIONSBETA_VERIF
 ## Prerequisites (offline, before authenticated Webull)
 
 1. Exact git SHA under independent activation review ACCEPT (`OPTIONSBETA_ACTIVATION_REVIEW_PATH`).
-2. Dated scope `dated_aapl_monthly_20261218` (AAPL monthly 2026-12-18). If that expiry is past regular close, **stop** — obtain independent G5 review for the next dated monthly. No silent roll.
-3. Frozen five-contract shortlist (`OPTIONSBETA_SHORTLIST_PATH`, default `.local/shortlist.txt`) — discover first if absent.
+2. Rule scope `aapl_rule_v1_0_14_dte` (AAPL CALL/PUT, 0–14 calendar DTE). Do not reuse expired dated monthly `2026-12-18` scope/auth. Rule changes require independent G5 review. No silent DTE/ticker expansion.
+3. Frozen monitored membership of 1–5 contracts (`OPTIONSBETA_SHORTLIST_PATH`, default `.local/shortlist.txt`) — discover/screen first if absent.
 4. Verified inputs (see above).
 5. Owner attestation (see above).
 6. Clean git tree for digest-bound preflight/readiness.
@@ -35,8 +35,8 @@ If no frozen shortlist exists, authorize:
 OPTIONSBETA_SESSION_AUTHORIZATION
 session_id: <unique>
 mode: read_only_discovery
-scope: dated_aapl_monthly_20261218
-expires_utc: <UTC expiry before 2026-12-18 regular close>
+scope: aapl_rule_v1_0_14_dte
+expires_utc: <UTC expiry before that session's 20:50Z deadline>
 owner_statement: read-only discovery aggregates only; no OMS; no market persistence; not readiness GO
 ```
 
@@ -48,14 +48,14 @@ Preserves an existing frozen shortlist identity. Discovery output is **not** rea
 
 ## Step 1 — Authenticated read-only full-load preflight
 
-Requires a preexisting frozen five-contract shortlist. Authorize:
+Requires a preexisting frozen membership of 1–5 contracts. Authorize:
 
 ```text
 OPTIONSBETA_SESSION_AUTHORIZATION
 session_id: <unique>
 mode: read_only_preflight
-scope: dated_aapl_monthly_20261218
-expires_utc: <UTC expiry before 2026-12-18 regular close>
+scope: aapl_rule_v1_0_14_dte
+expires_utc: <UTC expiry before that session's 20:50Z deadline>
 owner_statement: authenticated read-only Webull full-load preflight; routing disabled; no orders; no market persistence
 ```
 

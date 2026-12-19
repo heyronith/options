@@ -9,10 +9,11 @@ broker:
   environment: sandbox
 
 universe:
-  tickers: [SPY, QQQ, NVDA, AAPL, TSLA]
+  # Activation rule scope is AAPL-only 0–14 calendar DTE; multi-ticker remains research-only offline.
+  tickers: [AAPL]
   directions: [CALL, PUT]
   min_dte: 0
-  max_dte: 30
+  max_dte: 14
   allow_short_options: false
   allow_overnight: false
 

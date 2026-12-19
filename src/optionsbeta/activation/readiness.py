@@ -37,15 +37,18 @@ from optionsbeta.activation.review import (
 )
 from optionsbeta.activation.scope import (
     DATED_SCOPE_ID,
-    SHORTLIST_SIZE,
+    MAX_MONITORED_CONTRACTS,
+    MIN_READY_FOR_ENTRY,
+    RULE_SCOPE_ID,
     ScopeRejected,
-    dated_scope_valid,
+    eligible_expiry_window,
     load_frozen_shortlist,
-    require_dated_scope,
+    require_rule_scope,
+    rule_scope_valid,
 )
 from optionsbeta.config import load_config
 from optionsbeta.market_data.sessions import market_date
-from optionsbeta.market_data.webull_contracts import EXPIRY
+from optionsbeta.market_data.webull_contracts import RULE_REVISION
 from optionsbeta.storage.rights import RightsDenied
 from optionsbeta.strategy.fills import CLOCK_LEAD_NS
 
@@ -101,10 +104,12 @@ def build_readiness_packet(
     head = git_head if git_head is not None else current_git_head()
     blockers: list[str] = []
     verified: dict[str, object] = {"git_head": head}
-    if not dated_scope_valid(now_ns=now):
-        blockers.append("dated AAPL monthly scope is expired or changed; G5 review required")
+    if not rule_scope_valid(now_ns=now):
+        blockers.append("AAPL rule scope is outside a regular session; G5 review required")
     else:
+        verified["rule_scope"] = RULE_SCOPE_ID
         verified["dated_scope"] = DATED_SCOPE_ID
+        verified["rule_revision"] = RULE_REVISION
     try:
         retention_mode = retention_mode_from_env()
     except RetentionRejected as exc:
@@ -117,7 +122,15 @@ def build_readiness_packet(
             blockers.append(g1_reason or "persistent collection requires independently accepted G1 evidence")
         else:
             verified["g1_persistence"] = True
-    permissions = evaluate_permissions(retention_mode=retention_mode, g1_ok=g1_ok)
+    try:
+        permissions = evaluate_permissions(retention_mode=retention_mode, g1_ok=g1_ok)
+    except RetentionRejected as exc:
+        blockers.append(str(exc))
+        permissions = evaluate_permissions(
+            retention_mode=RETENTION_NO_MARKET_DATA,
+            g1_ok=g1_ok,
+            attestation_path="",
+        )
     if permissions.attestation is not None:
         verified["owner_attestation"] = {
             "recorded_as": permissions.attestation.recorded_as,
@@ -133,11 +146,18 @@ def build_readiness_packet(
     shortlist = load_frozen_shortlist(shortlist_path)
     scope = None
     try:
-        scope = require_dated_scope(now_ns=now, shortlist=shortlist)
-        if not scope.frozen:
-            blockers.append(f"dated AAPL {SHORTLIST_SIZE}-contract shortlist is not frozen")
+        scope = require_rule_scope(now_ns=now, shortlist=shortlist)
+        if (
+            not scope.frozen
+            or len(shortlist) < MIN_READY_FOR_ENTRY
+            or len(shortlist) > MAX_MONITORED_CONTRACTS
+        ):
+            blockers.append(
+                f"AAPL monitored membership of {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} is not frozen"
+            )
         else:
             verified["shortlist_frozen"] = True
+            verified["membership_count"] = len(shortlist)
     except ScopeRejected as exc:
         blockers.append(str(exc))
     try:
@@ -199,8 +219,15 @@ def build_readiness_packet(
             blockers.append("preflight success artifact is from a different market session (stale)")
         if executed_ns > now + CLOCK_LEAD_NS:
             blockers.append("preflight execution time is ahead of the readiness clock")
-        if preflight.expiry != EXPIRY.isoformat():
-            blockers.append("preflight expiry does not match the reviewed dated scope expiry")
+        window = eligible_expiry_window(now_ns=now)
+        try:
+            from datetime import date as _date
+
+            reported_horizon = _date.fromisoformat(preflight.expiry)
+        except ValueError:
+            reported_horizon = None
+        if reported_horizon is None or reported_horizon != window[1]:
+            blockers.append("preflight expiry horizon does not match the reviewed 0–14 DTE rule window end")
         if paper_auth is not None:
             if paper_auth.scope != preflight.scope:
                 blockers.append("paper session authorization scope does not match the preflight scope")
@@ -257,6 +284,7 @@ def build_readiness_packet(
             "owner_attestation_internal_authorization": True,
             "independent_licensing_verification": False,
             "licensing_entitlement_probe_stopped": True,
+            "dynamic_membership_decision_cycle": True,
             "five_contract_decision_cycle": True,
             "per_contract_forecast_pricing": True,
             "full_load_preflight_strict": True,
@@ -288,8 +316,11 @@ def build_readiness_packet(
             "live_trading_enabled": config.execution.live_trading_enabled,
         },
         scope={
-            "scope_id": DATED_SCOPE_ID,
-            "expiry": "2026-12-18",
+            "scope_id": RULE_SCOPE_ID,
+            "rule_revision": RULE_REVISION,
+            "min_dte": 0,
+            "max_dte": 14,
+            "max_monitored": MAX_MONITORED_CONTRACTS,
             "shortlist_frozen": bool(scope and scope.frozen),
             "shortlist_count": 0 if scope is None else len(scope.shortlist),
             "git_head": head,

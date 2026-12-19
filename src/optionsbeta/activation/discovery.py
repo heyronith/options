@@ -1,4 +1,4 @@
-"""Discovery preflight can freeze a SHORTLIST_SIZE contract shortlist. Scope does not auto-roll."""
+"""Discovery preflight can freeze a 1–MAX_MONITORED membership. Scope does not auto-roll."""
 
 from __future__ import annotations
 
@@ -8,10 +8,16 @@ from pathlib import Path
 
 from typing import TYPE_CHECKING
 
-from optionsbeta.activation.scope import SHORTLIST_SIZE, ScopeRejected, require_dated_scope
+from optionsbeta.activation.scope import (
+    MAX_MONITORED_CONTRACTS,
+    MIN_READY_FOR_ENTRY,
+    RULE_SCOPE_ID,
+    ScopeRejected,
+    require_rule_scope,
+)
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.market_data.sdk import ProviderError
-from optionsbeta.market_data.webull_contracts import EXPIRY
+from optionsbeta.market_data.webull_contracts import MAX_DTE, MIN_DTE, RULE_REVISION
 
 if TYPE_CHECKING:
     from optionsbeta.market_data.runtime import MarketRuntime
@@ -29,14 +35,19 @@ def discover_shortlist(
     *,
     now_ns: int,
     now_mono_ns: int | None = None,
+    capacity: int = MAX_MONITORED_CONTRACTS,
 ) -> DiscoveryResult:
-    """Same nearest-strike ranking as ``MarketRuntime._select``, at one owner cutoff."""
-    require_dated_scope(now_ns=now_ns)
+    """Nearest-strike ranking at one owner cutoff; capacity capped at MAX_MONITORED_CONTRACTS."""
+    require_rule_scope(now_ns=now_ns)
+    if capacity < MIN_READY_FOR_ENTRY or capacity > MAX_MONITORED_CONTRACTS:
+        raise ScopeRejected(
+            f"discovery capacity must be {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS}"
+        )
     universe = runtime.universe
     if universe is None:
         raise ScopeRejected("discovery has not produced a contract universe")
-    if len(universe.contracts) < SHORTLIST_SIZE:
-        raise ScopeRejected("discovery universe does not contain five eligible contracts")
+    if len(universe.contracts) < MIN_READY_FOR_ENTRY:
+        raise ScopeRejected("discovery universe does not contain any eligible contracts")
     policy = runtime.poller.policy
     mono = runtime.clock.monotonic_ns() if now_mono_ns is None else now_mono_ns
     spots: dict[str, Decimal] = {}
@@ -52,11 +63,11 @@ def discover_shortlist(
             raise ScopeRejected("current underlying observation unavailable; shortlist not selected")
         spots[symbol] = bid
     try:
-        selected = universe.shortlist(spots, SHORTLIST_SIZE, runtime.position)
+        selected = universe.shortlist(spots, capacity, runtime.position)
     except (ProviderError, ValueError) as exc:
         raise ScopeRejected("shortlist selection failed against the discovered universe") from exc
-    if len(selected) != SHORTLIST_SIZE:
-        raise ScopeRejected("discovery universe does not contain five eligible contracts")
+    if len(selected) < MIN_READY_FOR_ENTRY:
+        raise ScopeRejected("discovery universe does not contain any eligible contracts")
     if not runtime.state.synthetic:
         identities = runtime._identities
         for contract in selected:
@@ -64,32 +75,42 @@ def discover_shortlist(
             if terms is None or terms.underlying_id != identities.get(contract.underlying):
                 raise ScopeRejected("shortlisted contract underlying identity is unverified")
     shortlist = tuple(item.instrument_id for item in selected)
-    require_dated_scope(now_ns=now_ns, shortlist=shortlist, contracts=selected)
+    require_rule_scope(now_ns=now_ns, shortlist=shortlist, contracts=selected)
     return DiscoveryResult(shortlist=shortlist, contracts=selected, frozen=False)
 
 
 def freeze_shortlist(path: Path, discovery: DiscoveryResult) -> DiscoveryResult:
-    if len(discovery.shortlist) != SHORTLIST_SIZE:
-        raise ScopeRejected("frozen shortlist must contain exactly five contracts")
+    if len(discovery.shortlist) < MIN_READY_FOR_ENTRY or len(discovery.shortlist) > MAX_MONITORED_CONTRACTS:
+        raise ScopeRejected(
+            f"frozen membership must contain {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(discovery.shortlist) + "\n", encoding="utf-8")
     return DiscoveryResult(shortlist=discovery.shortlist, contracts=discovery.contracts, frozen=True)
 
 
-def next_dated_monthly_procedure() -> dict[str, object]:
+def next_rule_scope_procedure() -> dict[str, object]:
     return {
-        "current_scope": "dated_aapl_monthly_20261218",
-        "current_expiry": EXPIRY.isoformat(),
+        "current_scope": RULE_SCOPE_ID,
+        "rule_revision": RULE_REVISION,
+        "min_dte": MIN_DTE,
+        "max_dte": MAX_DTE,
+        "max_monitored": MAX_MONITORED_CONTRACTS,
         "auto_roll": False,
         "parameterization": (
-            "Use activation.scope.parameterized_next_dated_scope(scope_id, expiry, "
-            "rule_revision, shortlist) only after independent G5 review accepts the "
-            "replacement dated AAPL monthly. The active Dec 18 scope stays closed."
+            "Use activation.scope.parameterized_next_rule_scope(scope_id, rule_revision, ...) "
+            "only after independent G5 review accepts a replacement rule. The active "
+            f"{RULE_SCOPE_ID} rule stays closed until then."
         ),
         "procedure": (
-            "After the reviewed AAPL 2026-12-18 monthly expires or terms change, "
-            "stop the session, keep the current scope closed, and submit the next "
-            "eligible dated monthly for independent G5 review before any discovery "
-            "or paper use. Do not expand tickers, expirations, or contract terms automatically."
+            "Eligible contracts are Webull-discovered AAPL CALL/PUT standard American "
+            f"physical ×100 within {MIN_DTE}–{MAX_DTE} calendar DTE. Daily membership is "
+            f"screened and capped at {MAX_MONITORED_CONTRACTS}. Do not expand tickers or "
+            "silently widen DTE. Prior dated monthly revisions must not be reused for new series."
         ),
     }
+
+
+def next_dated_monthly_procedure() -> dict[str, object]:
+    """Compatibility alias; dated monthly procedure is superseded by the rule scope."""
+    return next_rule_scope_procedure()

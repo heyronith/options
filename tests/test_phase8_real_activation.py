@@ -362,7 +362,11 @@ def test_verified_inputs_and_scope_fail_closed() -> None:
         require_session_authorization(None, mode="paper_session")
     require_dated_scope(now_ns=gated_real_frame().request.cutoff_ns)
     with pytest.raises(ScopeRejected):
-        require_dated_scope(now_ns=gated_real_frame().request.cutoff_ns, shortlist=("only-one",))
+        # Membership above max monitored fails closed; a single id is now valid under the rule.
+        require_dated_scope(
+            now_ns=gated_real_frame().request.cutoff_ns,
+            shortlist=("a", "b", "c", "d", "e", "f"),
+        )
 
 
 def test_forecast_reversal_requires_later_complete_evidence() -> None:

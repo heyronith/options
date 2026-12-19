@@ -6,6 +6,7 @@ import os
 import socket
 import threading
 import time
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -42,6 +43,7 @@ from optionsbeta.operator.ipc import OwnerUnavailable, owner_command, owner_snap
 from optionsbeta.risk.types import HealthSample
 from optionsbeta.storage.rights import Provenance
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
+from optionsbeta.market_data.sessions import instant
 from optionsbeta.strategy.engine import LATENCY_V1_NS, _research_contract
 from optionsbeta.strategy.types import DecisionKind, ResearchDecision
 
@@ -463,9 +465,9 @@ def _write_owner_attestation(path: Path) -> Path:
                 "owner_statement: owner confirms applicable Webull licensing/processing/retention permissions for personal no-market-data-retention paper trading; declines document upload",
                 "policy_amendment: 7818703537",
                 "mode: no_market_data_retention",
-                "scope: dated_aapl_monthly_20261218",
+                "scope: aapl_rule_v1_0_14_dte",
                 "authorization_basis: owner_confirmed_webull_licensing_processing_retention",
-                "expires_utc: 2026-12-18T20:00:00Z",
+                "expires_utc: 2026-12-21T20:50:00Z",
             ]
         )
         + "\n",
@@ -671,7 +673,7 @@ def test_discovery_does_not_require_pre_frozen_shortlist(tmp_path: Path) -> None
     now = gated_real_frame().request.cutoff_ns
     discovered = discover_shortlist(runtime, now_ns=now)  # type: ignore[arg-type]
     assert discovered.frozen is False
-    assert len(discovered.shortlist) == 4
+    assert len(discovered.shortlist) == 5
     assert calls == [("AAPL", now, 2_000_000_000, 7)]
     frozen = freeze_shortlist(tmp_path / "shortlist.txt", discovered)
     assert frozen.frozen is True
@@ -690,7 +692,7 @@ def test_discovery_ranks_by_current_spot_not_universe_order() -> None:
     )
     runtime, _ = _discovery_runtime(contracts, spot="100.00")
     discovered = discover_shortlist(runtime, now_ns=gated_real_frame().request.cutoff_ns)  # type: ignore[arg-type]
-    expected = runtime.universe.shortlist({"AAPL": Decimal("100.00")}, 4, None)
+    expected = runtime.universe.shortlist({"AAPL": Decimal("100.00")}, 5, None)
     assert discovered.contracts == expected
     assert "AAPL261218C00150000" not in discovered.shortlist
     assert "AAPL261218C00140000" not in discovered.shortlist
@@ -724,8 +726,8 @@ def test_webull_connect_with_authorization_is_not_an_unconditional_placeholder(t
                 "OPTIONSBETA_SESSION_AUTHORIZATION",
                 "session_id: preflight-1",
                 "mode: read_only_preflight",
-                "scope: dated_aapl_monthly_20261218",
-                "expires_utc: 2026-12-18T20:00:00Z",
+                "scope: aapl_rule_v1_0_14_dte",
+                "expires_utc: 2026-12-21T20:50:00Z",
                 "owner_statement: read-only preflight authorized for this session",
             ]
         )
@@ -1022,13 +1024,16 @@ _PASSING_PREFLIGHT_OUTCOME: dict[str, object] = {
     "completed_contracts": 4,
     "abstention_class": "legitimate_no_trade",
     "decision_kind": "NO_TRADE",
-    "session_date": "2026-12-17",
-    "expiry": "2026-12-18",
+    "session_date": "2026-12-21",
+    "expiry": "2027-01-04",  # session_date + 14 calendar DTE rule window end
     "frame_digest": "frame-digest",
     "decision_digest": "decision-digest",
-    "sustained_valid_batches": 4,
+    "sustained_valid_batches": 5,
     "risk_exercised": True,
 }
+
+# executed_utc must land on session_date for parse_preflight_report
+_PASSING_EXECUTED_UTC = "2026-12-21T18:00:00Z"
 
 
 def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1089,8 +1094,8 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
                 "OPTIONSBETA_SESSION_AUTHORIZATION",
                 "session_id: paper-1",
                 "mode: paper_session",
-                "scope: dated_aapl_monthly_20261218",
-                "expires_utc: 2026-12-18T20:00:00Z",
+                "scope: aapl_rule_v1_0_14_dte",
+                "expires_utc: 2026-12-21T20:50:00Z",
                 "owner_statement: paper session authorized for readiness digest check",
             ]
         )
@@ -1106,7 +1111,7 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
             "session_id": "preflight-1",
             "load_ok": True,
             "health_ok": True,
-            "executed_utc": "2026-12-17T18:00:00Z",
+            "executed_utc": _PASSING_EXECUTED_UTC,
             "shortlist_digest": content_digest(
                 {
                     "shortlist": [
@@ -1130,7 +1135,7 @@ def test_changed_attestation_digest_blocks_readiness(tmp_path: Path, monkeypatch
     monkeypatch.setenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", str(review))
     monkeypatch.setenv("OPTIONSBETA_SESSION_AUTHORIZATION_PATH", str(auth))
     monkeypatch.setenv("OPTIONSBETA_PREFLIGHT_REPORT_PATH", str(preflight))
-    packet = build_readiness_packet(git_head=head, now_ns=gated_real_frame().request.cutoff_ns)
+    packet = build_readiness_packet(git_head=head, now_ns=instant(date(2026, 12, 21), 14, 0))
     assert packet.go is False
     assert any("attestation digest" in item for item in packet.blockers)
 
@@ -1313,11 +1318,11 @@ def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> Non
         path,
         {
             "git_head": head,
-            "scope": "dated_aapl_monthly_20261218",
+            "scope": "aapl_rule_v1_0_14_dte",
             "session_id": "preflight-1",
             "load_ok": True,
             "health_ok": True,
-            "executed_utc": "2026-12-17T18:00:00Z",
+            "executed_utc": _PASSING_EXECUTED_UTC,
             "shortlist_digest": "abc",
             "inputs_digest": "def",
             "attestation_digest": "ghi",
@@ -1328,7 +1333,7 @@ def test_preflight_report_requires_digests_and_clean_tree(tmp_path: Path) -> Non
     )
     assert report.load_ok is True
     with pytest.raises(ReviewRejected):
-        parse_preflight_report(path, git_head="deadbeef", scope="dated_aapl_monthly_20261218")
+        parse_preflight_report(path, git_head="deadbeef", scope="aapl_rule_v1_0_14_dte")
 
 
 @pytest.mark.skipif(not WEIGHTS, reason="set OPTIONSBETA_FORECAST_WEIGHTS=1 after explicit pinned download")
