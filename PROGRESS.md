@@ -32,7 +32,7 @@ OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 # 18 passed (actual local M4 weights; engineering evidence, not trading evidence)
 ```
 
-**Exact functional SHA:** `a64f6ff4d015a5ed1a8243e045cc15d2da84ac9c`. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `68327ff`.
+**Exact functional SHA:** `1b6da4932e36a059bf619571c33cc339cd130a71`. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `68327ff`.
 
 ### Blockers (unchanged intent)
 
