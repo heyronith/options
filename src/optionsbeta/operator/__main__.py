@@ -206,14 +206,18 @@ def _ready_ids(
     min_option_points: int,
     fallback: tuple[str, ...],
     warmup_ready: bool = False,
+    view: object | None = None,
 ) -> tuple[str, ...]:
     """Prefer membership_health ready set; stubs without it use fallback once session warmup is READY.
 
-    Never re-enter ``warmup_status`` here — callers already sampled it once per loop.
+    Pass ``view`` from the same sample capture so ready grading matches the cycle frame.
     """
     health_fn = getattr(source, "membership_health", None)
     if health_fn is not None:
-        health = health_fn(now_ns=now_ns, min_option_points=min_option_points)
+        kwargs: dict[str, object] = {"now_ns": now_ns, "min_option_points": min_option_points}
+        if view is not None:
+            kwargs["view"] = view
+        health = health_fn(**kwargs)
         return tuple(health.ready_ids)
     return fallback if warmup_ready else ()
 
@@ -424,12 +428,14 @@ def _preflight_on_source(
             source.require_authorized_session()
             candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
             # Ready set from the same post-sample capture as this cycle's frame.
+            capture = getattr(source, "last_view", None)
             ready = _ready_ids(
                 source,
                 now_ns=_now_ns(),
                 min_option_points=forecasting.min_context_bars,
                 fallback=shortlist,
                 warmup_ready=True,
+                view=capture,
             )
             observed = (
                 set()
@@ -451,6 +457,7 @@ def _preflight_on_source(
                 min_option_points=forecasting.min_context_bars,
                 fallback=shortlist,
                 warmup_ready=True,
+                view=getattr(source, "last_view", None),
             )
         if not ready:
             sample = None

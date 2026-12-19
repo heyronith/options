@@ -1275,16 +1275,18 @@ class WebullReadOnlySource:
         """
         runtime = self._runtime
         capture_failed = False
-        if view is not None:
-            pass
-        elif runtime is not None and (self._loop is not None or getattr(runtime, "state", None) is not None):
-            try:
-                view = self._capture_view()
-            except SourceRejected:
-                # Do not fall back to a stale READY claim — treat as unknown/warming.
-                capture_failed = True
-                self._last_capture_ok = False
-                view = None
+        if view is None:
+            if runtime is None or (self._loop is None and getattr(runtime, "state", None) is None):
+                # Offline fixtures assign last_view directly; there is no loop to capture from.
+                view = self.last_view
+            else:
+                try:
+                    view = self._capture_view()
+                except SourceRejected:
+                    # Do not fall back to a stale READY claim — treat as unknown/warming.
+                    capture_failed = True
+                    self._last_capture_ok = False
+                    view = None
         if capture_failed or view is None:
             cutoff = now_ns
             bars = ()
@@ -1334,14 +1336,25 @@ class WebullReadOnlySource:
             mid_snap = {key: tuple(rows) for key, rows in self._premium.items()}
         return iv_snap, mid_snap
 
-    def membership_health(self, *, now_ns: int, min_option_points: int = 32):
-        """Per-contract lifecycle from the same atomic capture + locked series snapshot."""
+    def membership_health(
+        self,
+        *,
+        now_ns: int,
+        min_option_points: int = 32,
+        view: SampleView | None = None,
+    ):
+        """Per-contract lifecycle from one atomic capture + locked series snapshot.
+
+        Pass ``view`` (e.g. ``last_view`` right after ``sample``) to grade the exact
+        capture behind a sampled frame; otherwise a fresh capture is taken.
+        """
         from optionsbeta.activation.contract_lifecycle import evaluate_membership
 
-        status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points)
-        # Never grade eligibility from a stale view after a failed atomic capture.
-        # Offline fixtures may assign last_view without a runtime capture.
-        view = self.last_view if (self._last_capture_ok or self._runtime is None) else None
+        status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points, view=view)
+        if view is None:
+            # Never grade eligibility from a stale view after a failed atomic capture.
+            # Offline fixtures may assign last_view without a runtime capture.
+            view = self.last_view if (self._last_capture_ok or self._runtime is None) else None
         generation = self._last_series_generation if view is None else int(view.state_generation)
         cutoff = now_ns if view is None else view.coverage.cutoff_ns
         bars = ()
@@ -1360,7 +1373,7 @@ class WebullReadOnlySource:
         degraded: set[str] = set()
         observational = ()
         if view is not None:
-            observational = tuple(view.coverage.observational)
+            observational = tuple(getattr(view.coverage, "observational", ()) or ())
         by_obs = {snap.contract.instrument_id: snap for snap in observational}
         for contract_id in self.shortlist or ():
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
@@ -1401,7 +1414,7 @@ class WebullReadOnlySource:
             if terms is None:
                 ineligible.add(contract_id)
         global_fault = bool(self._runtime_error) or not self._connected
-        if view is not None and not view.coverage.clock_ok:
+        if view is not None and not getattr(view.coverage, "clock_ok", True):
             global_fault = True
         return evaluate_membership(
             shortlist=self.shortlist or (),
