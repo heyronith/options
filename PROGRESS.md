@@ -29,7 +29,7 @@ OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 # 106 passed (actual local M4 weights; engineering evidence, not trading evidence)
 ```
 
-**Exact functional SHA:** *(set after commit)*. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `1b6da49` / `bda1e2a`.
+**Exact functional SHA:** `ba1aa662f06488336b796f4ff08004d5274c9ef2`. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `1b6da49` / `bda1e2a`.
 
 **Known limitation (non-frozen discovery path only):** runtime screening can only grade contracts already monitored; zero admits empties membership until refresh re-bootstraps nearest strikes. Frozen preflight/paper path is unaffected.
 
