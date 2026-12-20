@@ -974,6 +974,19 @@ def cmd_session(args: argparse.Namespace) -> None:
     STARTUP_STOP["kind"] = None
     slot = OwnerSlot(StartingOwner())
     _dash_thread, dash_server = start_dashboard_thread(slot, config=config)
+    import threading
+
+    heartbeat_stop = threading.Event()
+
+    def _startup_heartbeat() -> None:
+        while not heartbeat_stop.wait(0.5):
+            owner = slot.owner
+            touch = getattr(owner, "touch_heartbeat", None)
+            if isinstance(owner, StartingOwner) and touch is not None:
+                touch()
+
+    heartbeat_thread = threading.Thread(target=_startup_heartbeat, name="optionsbeta-startup-heartbeat", daemon=True)
+    heartbeat_thread.start()
     _ = _dash_thread
     preflight_auth_path = authorization_path_from_env()
     paper_path = (args.paper_authorization or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip() or "")
@@ -1178,6 +1191,10 @@ def cmd_session(args: argparse.Namespace) -> None:
                 break
             time.sleep(0.5)
     finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=2)
+        if heartbeat_thread.is_alive():
+            cleanup_errors.append("startup heartbeat thread did not stop within 2s")
         dash_server.should_exit = True
         if owner is not None:
             exposure = _exposure_status(owner)

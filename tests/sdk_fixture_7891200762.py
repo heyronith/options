@@ -82,7 +82,7 @@ class HTTPClient:
                 )
             )
         if "bars" in name:
-            now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            now = datetime.fromtimestamp(time.time(), timezone.utc).replace(second=0, microsecond=0)
             bars = []
             for index in range(300, 0, -1):
                 stamp = datetime.fromtimestamp(now.timestamp() - index * 60, timezone.utc)

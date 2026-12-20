@@ -83,6 +83,10 @@ class StartingOwner:
             }
         return {"status": "rejected", "reason": f"unknown or unavailable command during STARTING: {kind}"}
 
+    def touch_heartbeat(self) -> None:
+        with self._lock:
+            self.heartbeat_mono_ns = time.monotonic_ns()
+
     def update_phase(self, phase: str, **fields: object) -> None:
         with self._lock:
             self._phase = phase
