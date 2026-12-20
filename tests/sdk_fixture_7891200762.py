@@ -82,10 +82,27 @@ class HTTPClient:
                 )
             )
         if "bars" in name:
-            now = datetime.fromtimestamp(time.time(), timezone.utc).replace(second=0, microsecond=0)
+            from optionsbeta.market_data.sessions import market_date, regular_session
+
+            now_ns = time.time_ns()
+            day = market_date(now_ns)
+            starts: list[int] = []
+            cursor = day
+            from datetime import timedelta
+
+            while len(starts) < 300 and (day - cursor).days < 10:
+                session = regular_session(cursor)
+                if session is not None:
+                    minute = session.open_ns
+                    session_starts = []
+                    while minute + 60 * 1_000_000_000 <= min(session.close_ns, now_ns):
+                        session_starts.append(minute)
+                        minute += 60 * 1_000_000_000
+                    starts = session_starts + starts
+                cursor -= timedelta(days=1)
             bars = []
-            for index in range(300, 0, -1):
-                stamp = datetime.fromtimestamp(now.timestamp() - index * 60, timezone.utc)
+            for start in starts[-300:]:
+                stamp = datetime.fromtimestamp(start / 1_000_000_000, timezone.utc)
                 bars.append(
                     dict(
                         time=stamp.isoformat(),
@@ -99,7 +116,8 @@ class HTTPClient:
             return Response(dict(result=[dict(symbol="AAPL", instrument_id="stock", result=bars)]))
         if name.endswith("/options/snapshots/list"):
             self.quote_step += 1
-            requested = str(getattr(request, "symbols", "") or "")
+            params = request.get_query_params() if hasattr(request, "get_query_params") else {}
+            requested = str((params or {}).get("symbols", "") or "")
             rows = []
             for index, row in enumerate(self.rows, start=1):
                 if requested and row["symbol"] not in requested and row["instrument_id"] not in requested:
