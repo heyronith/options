@@ -32,7 +32,7 @@ OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 # 40 passed (actual local M4 weights on controlled gated inputs; engineering evidence)
 ```
 
-**Exact functional SHA:** *(set after commit)*. Branch: `phase-08-four-contract-warmup` / PR #25.
+**Exact functional SHA:** `69ab8637c176d1dce643d6782235fd15e080319e`. Branch: `phase-08-four-contract-warmup` / PR #25.
 
 Controlled fixtures are labeled as such. No genuine Monday Webull session was run. Independent review, fresh authorizations, paper activation, and merge remain separate owner decisions.
 
