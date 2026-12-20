@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from decimal import Decimal
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -375,11 +376,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         view = getattr(source, "last_view", None)
         if view is None:
             return None
+        membership = (
+            tuple(getattr(view, "membership_ids", ()) or ())
+            if getattr(view, "dynamic_membership", False)
+            else tuple(getattr(view, "membership_ids", ()) or ()) or tuple(getattr(source, "shortlist", ()) or ())
+        )
         return (
-            int(getattr(view, "state_generation", 0)),
             int(getattr(view, "stream_generation", 0)),
             int(getattr(view, "stock_generation", 0)),
-            tuple(getattr(source, "shortlist", ()) or ()),
+            int(getattr(view, "clock_generation", 0)),
+            membership,
         )
 
     def _auto_submit(self, tick, decision) -> dict[str, object]:
@@ -387,6 +393,17 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         current = self._source_epoch()
         scored_epoch = getattr(self, "_scored_source_epoch", None)
         _ = scored
+        runtime = getattr(self.source, "_runtime", None)
+        unresolved = tuple(getattr(runtime, "unresolved_exposure", ()) or ())
+        view = getattr(self.source, "last_view", None)
+        if unresolved or (view is not None and getattr(view, "monitor_error", None)):
+            return {
+                "submitted": False,
+                "order_id": tick.order_id,
+                "approved": False,
+                "reasons": ["unresolved exposure cannot be monitored; entries halted"],
+                "order_state": None,
+            }
         if current is not None and scored_epoch is not None and current != scored_epoch:
             return {
                 "submitted": False,
@@ -657,6 +674,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return instrument_id
         return None
 
+    def _pending_instrument(self) -> str | None:
+        loop = self.loop
+        if loop is None:
+            return None
+        for order in list(loop.runtime.orders.orders.values()):
+            if not order.machine.terminal:
+                # Durable intent remains pinned until terminal, including cancel races.
+                return order.intent.instrument_id
+        return None
+
     @staticmethod
     def _arrival_identity(frame: RealFrame) -> tuple[object, ...]:
         """True source-arrival identity: per-book liquidity identity plus availability."""
@@ -677,6 +704,23 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         """One pump step. Books always flow; at most one decision frame is outstanding."""
         if hasattr(source, "held_instrument_id"):
             source.held_instrument_id = self._held_instrument()
+        pending = self._pending_instrument()
+        source.pending_instrument_id = pending
+        runtime = getattr(source, "_runtime", None)
+        if runtime is not None:
+            runtime.pending_ids = () if pending is None else (pending,)
+        loop = self.loop
+        if runtime is not None and loop is not None:
+            ledger = loop.runtime.ledger
+            if getattr(ledger, "unknown_settlement", False):
+                runtime.screening_cash = None
+            else:
+                available = ledger.settled_cash - ledger.reserved
+                remaining_daily = Decimal("50.00") - Decimal(str(ledger.daily_loss))
+                runtime.screening_cash = max(
+                    Decimal("0"),
+                    min(available, Decimal("50.00"), remaining_daily),
+                )
         clock = self.sample_clock()
         cycle = self._sample_cycle(source, clock)
         if cycle.books:
@@ -703,7 +747,14 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return
         self._coalesced_frame = None
         self._last_arrival = self._arrival_identity(frame)
-        self._submitted_source_epoch = self._source_epoch()
+        recorded = getattr(source, "_frame_epochs", {}).get(id(frame))
+        captured = None
+        if recorded is not None and recorded[0] is frame:
+            captured = recorded[1]
+        if captured is None:
+            self._submitted_source_epoch = self._source_epoch()
+        else:
+            self._submitted_source_epoch = tuple(captured[:5])
         self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:

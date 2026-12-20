@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import time
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from collections.abc import Callable
 from pathlib import Path
@@ -105,6 +106,123 @@ def cmd_warmup(args: argparse.Namespace) -> None:
     print(json.dumps({"status": "connected", "authenticated": source.authenticated, "live_routing": False}, sort_keys=True))
 
 
+def _screening_cash_from_ledger() -> Decimal | None:
+    """Remaining entry budget from the durable paper ledger.
+
+    With no ledger yet, the approved initial paper capital is $100 and the
+    per-trade cap is $50. An existing ledger that cannot be read leaves cash
+    unknown, and dynamic screening abstains.
+    """
+    import sqlite3
+
+    path = Path(".local/real-operator/session.sqlite")
+    initial = min(Decimal("100.00"), Decimal("50.00"))
+    if not path.is_file():
+        return initial
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT payload_json FROM event_journal WHERE kind = 'phase7_snapshot' ORDER BY id DESC"
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return None
+    for (payload_json,) in rows:
+        try:
+            payload = json.loads(str(payload_json))
+        except ValueError:
+            continue
+        ledger = payload.get("ledger") if isinstance(payload, dict) else None
+        if not isinstance(ledger, dict) or "settled_cash" not in ledger:
+            continue
+        if ledger.get("unknown_settlement"):
+            return None
+        settled = Decimal(str(ledger["settled_cash"]))
+        reserved = Decimal(str(ledger.get("reserved") or "0"))
+        daily_loss = Decimal(str(ledger.get("daily_loss") or "0"))
+        return max(
+            Decimal("0"),
+            min(settled - reserved, Decimal("50.00"), Decimal("50.00") - daily_loss),
+        )
+    # Journal exists without a ledger snapshot: cash is not established.
+    return None
+
+
+def _screened_marker_payload(shortlist: tuple[str, ...]) -> dict[str, object]:
+    from optionsbeta.activation.review import content_digest
+    from optionsbeta.activation.scope import RULE_SCOPE_ID
+    from optionsbeta.market_data.sessions import market_date
+    from optionsbeta.market_data.webull_contracts import RULE_REVISION
+
+    session_id = None
+    try:
+        from optionsbeta.activation.authorization import parse_session_authorization
+
+        session_id = parse_session_authorization(authorization_path_from_env() or None).session_id
+    except AuthorizationRejected:
+        session_id = None
+    return {
+        "status": "screened",
+        "session_id": session_id,
+        "session_date": market_date(_now_ns()).isoformat(),
+        "scope": RULE_SCOPE_ID,
+        "rule_revision": RULE_REVISION,
+        "membership_digest": content_digest({"shortlist": list(shortlist)}),
+        "shortlist": list(shortlist),
+    }
+
+
+def _write_screened_marker(path: Path, shortlist: tuple[str, ...]) -> None:
+    path.write_text(json.dumps(_screened_marker_payload(shortlist), sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _screened_marker_matches(path: Path, shortlist: tuple[str, ...]) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload == _screened_marker_payload(shortlist)
+
+
+MONDAY_SESSION_DATE = date(2026, 12, 21)
+MONDAY_HARD_CAP = datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc)
+
+
+def _effective_deadline_ns(*expiries: datetime) -> int:
+    """Minimum of the approved authorization expiries and the Monday hard cap.
+
+    The Monday cap applies to the 2026-12-21 session. An authorization for that
+    session that extends past the cap is rejected. Later sessions use their own
+    approved authorization expiry and are not cut off by a past Monday timestamp.
+    """
+    from optionsbeta.market_data.sessions import market_date
+
+    if not expiries:
+        raise AuthorizationRejected("authorization expiry is required for the session deadline")
+    deadline = min(expiries)
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE:
+        # The effective deadline never extends past the cap. An authorization whose
+        # expiry is later is bounded by the cap for this session.
+        deadline = min(deadline, MONDAY_HARD_CAP)
+    return int(deadline.timestamp() * 1_000_000_000)
+
+
+def _require_deadline_open(*expiries: datetime) -> int:
+    deadline_ns = _effective_deadline_ns(*expiries)
+    if _now_ns() >= deadline_ns:
+        raise AuthorizationRejected("effective session deadline has already passed")
+    return deadline_ns
+
+
+def _startup_stop_kind() -> str | None:
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    return STARTUP_STOP.get("kind")
+
+
 def cmd_discover(args: argparse.Namespace) -> None:
     """Bounded read-only discovery. Freezes shortlist aggregates only. Not GO."""
     if not args.authorize_read_only:
@@ -119,6 +237,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_discovery")
+        _require_deadline_open(auth.expires_utc)
         require_rule_scope(now_ns=_now_ns(), shortlist=())
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
@@ -132,7 +251,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
     if (
         MIN_READY_FOR_ENTRY <= len(existing) <= MAX_MONITORED_CONTRACTS
         and screened_marker.is_file()
-        and screened_marker.read_text(encoding="utf-8").strip() == "screened"
+        and _screened_marker_matches(screened_marker, existing)
     ):
         print(
             json.dumps(
@@ -170,7 +289,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
         if fees is None:
             _refuse("discovery screening requires the verified fee schedule")
         runtime.screening_fees = fees
-        runtime.screening_cash = Decimal("100.00")
+        runtime.screening_cash = _screening_cash_from_ledger()
         while time.monotonic() < deadline:
             if runtime.universe is not None:
                 loop = source._loop
@@ -200,7 +319,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 "unscreened nearest-strike membership is not frozen"
             )
         frozen = freeze_shortlist(shortlist_path, discovery)
-        screened_marker.write_text("screened\n", encoding="utf-8")
+        _write_screened_marker(screened_marker, frozen.shortlist)
         note = (
             "screened discovery aggregates only; not readiness GO and not full-load preflight"
             if frozen.screened
@@ -234,6 +353,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
 
 PREFLIGHT_POLL_S = 0.5
 WARMUP_SETTLE_S = 60.0
+DUPLICATE_ARRIVAL_WAIT_S = 60.0
 SESSION_STATUS_INTERVAL_S = 30.0
 
 
@@ -299,6 +419,7 @@ def _preflight_gates():
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+        _require_deadline_open(auth.expires_utc)
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
@@ -407,7 +528,7 @@ def _preflight_on_source(
     sample = None
     warmup = None
     # Ingest continuously until READY or the authorized deadline; never force GO.
-    deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+    deadline_ns = _effective_deadline_ns(auth.expires_utc)
     ingest_started = time.monotonic()
     from optionsbeta.dashboard.session_host import STARTUP_STOP
 
@@ -468,6 +589,8 @@ def _preflight_on_source(
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
+    duplicate_since: float | None = None
+    duplicate_evaluations = 0
     # Every batch takes its own sample. The warmup-loop sample is never reused because
     # warmup/health captures after it replace last_view; the ready set must be graded
     # from the capture behind the frame being scored.
@@ -493,6 +616,7 @@ def _preflight_on_source(
         except ValueError:
             time.sleep(PREFLIGHT_POLL_S)
             continue
+        epoch_before = getattr(source, "capture_epoch", None)
         batch = run_full_load_preflight(
             cycle_frame,
             forecasting=forecasting,
@@ -512,9 +636,38 @@ def _preflight_on_source(
             models_already_warm=True,
             risk_diagnostic=risk,
         )
-        if batches and batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest"):
-            # Membership changed: earlier batches do not bind the current membership.
+        if batches and (
+            batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest")
+            or batch.digests.get("ready_set_digest") != batches[-1].digests.get("ready_set_digest")
+            or batch.digests.get("epoch_digest") != batches[-1].digests.get("epoch_digest")
+        ):
+            # Membership, ready set, or continuity epoch changed: earlier batches do not bind it.
             batches = []
+        captured_after_epoch = getattr(source, "capture_epoch", None)
+        if epoch_before is not None and captured_after_epoch is not None and tuple(epoch_before) != tuple(captured_after_epoch):
+            # Membership or continuity changed while this batch was computed.
+            batches = []
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        arrival = str(batch.digests.get("arrival_digest") or "")
+        if batch.success and arrival and any(str(item.digests.get("arrival_digest") or "") == arrival for item in batches):
+            # Repeated identical observation: wait boundedly for a genuinely distinct arrival.
+            if duplicate_since is None:
+                duplicate_since = time.monotonic()
+            duplicate_evaluations += 1
+            if (
+                time.monotonic() - duplicate_since >= DUPLICATE_ARRIVAL_WAIT_S
+                or len(batches) + duplicate_evaluations >= SUSTAINED_BATCHES_REQUIRED
+            ):
+                batches.append(batch)
+                break
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        duplicate_since = None
+        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+        if STARTUP_STOP.get("kind"):
+            _fail("startup stop requested during preflight batches")
         batches.append(batch)
         sample = None
         if not batch.success:
@@ -555,7 +708,7 @@ def _preflight_on_source(
         membership_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         membership_path.parent.mkdir(parents=True, exist_ok=True)
         membership_path.write_text("\n".join(current_membership) + "\n", encoding="utf-8")
-        membership_path.with_suffix(membership_path.suffix + ".screened").write_text("screened\n", encoding="utf-8")
+        _write_screened_marker(membership_path.with_suffix(membership_path.suffix + ".screened"), current_membership)
         shortlist = current_membership
     executed_ns = _now_ns()
     report = write_preflight_report(
@@ -616,7 +769,7 @@ def _preflight_on_source(
     }
 
 
-def _warmup_progress(*, slot: object | None = None) -> Callable[[object], None]:
+def _warmup_progress(*, slot: object | None = None, source: object | None = None) -> Callable[[object], None]:
     """Print warmup aggregates and push them to the STARTING dashboard owner."""
     last: dict[str, object] = {"state": None, "mono": None}
 
@@ -631,6 +784,23 @@ def _warmup_progress(*, slot: object | None = None) -> Callable[[object], None]:
         apply = getattr(owner, "apply_warmup", None)
         if apply is not None:
             apply(warmup)
+        health_fn = getattr(source, "membership_health", None)
+        update = getattr(owner, "update_phase", None)
+        if health_fn is not None and update is not None:
+            try:
+                health = health_fn(now_ns=_now_ns(), view=getattr(source, "last_view", None))
+                dumped = health.dump()
+                contracts = list(dumped.get("contracts") or [])
+                update(
+                    str(getattr(owner, "_phase", "WARMUP")),
+                    contracts=contracts,
+                    iv_points={str(item["instrument_id"]): int(item["iv_points"]) for item in contracts},
+                    mid_points={str(item["instrument_id"]): int(item["mid_points"]) for item in contracts},
+                    ready_count=len(dumped.get("ready_ids") or []),
+                    source_health=getattr(source, "health_status", lambda: None)(),
+                )
+            except Exception as exc:
+                update(str(getattr(owner, "_phase", "WARMUP")), warmup_reasons=[f"membership health unavailable: {exc}"])
 
     return _hook
 
@@ -659,7 +829,20 @@ def _paper_authorization(path: str):
         return None
 
 
-def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: float):
+class _MembershipChangedWhileWaiting(SourceRejected):
+    """Membership changed after preflight; the earlier report cannot authorize the new set."""
+
+
+def _await_paper_authorization(
+    source,
+    *,
+    paper_path: str,
+    forecasting,
+    poll_s: float,
+    deadline_ns: int | None = None,
+    preflight_membership: tuple[str, ...] | None = None,
+    on_warmup=None,
+):
     """Keep sampling (series stay contiguous) until a valid paper_session file appears.
 
     Orders stay disabled: no owner or OMS exists in this phase. The bound
@@ -679,6 +862,19 @@ def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: 
 
         if STARTUP_STOP.get("kind"):
             raise SourceRejected("startup stop requested while awaiting paper authorization")
+        if deadline_ns is not None and _now_ns() >= deadline_ns:
+            raise SourceRejected("effective session deadline reached while awaiting paper authorization")
+        source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        view = getattr(source, "last_view", None)
+        if (
+            preflight_membership is not None
+            and view is not None
+            and getattr(view, "dynamic_membership", False)
+            and tuple(getattr(view, "membership_ids", ()) or ()) != tuple(preflight_membership)
+        ):
+            raise _MembershipChangedWhileWaiting(
+                "membership changed while awaiting paper authorization; preflight must be revalidated"
+            )
         if last_poll is None or now - last_poll >= poll_s:
             last_poll = now
             paper = _paper_authorization(paper_path)
@@ -692,11 +888,12 @@ def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: 
             if paper is not None:
                 return paper
             raise
-        source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
         if now - last_status >= SESSION_STATUS_INTERVAL_S:
             last_status = now
             warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
             _emit("preflighted_awaiting_paper", orders_enabled=False, **_warmup_aggregates(warmup))
+            if on_warmup is not None:
+                on_warmup(warmup)
         time.sleep(PREFLIGHT_POLL_S)
 
 
@@ -772,6 +969,9 @@ def cmd_session(args: argparse.Namespace) -> None:
         _refuse("live or broker order submission is disabled")
     from optionsbeta.dashboard.session_host import OwnerSlot, StartingOwner, start_dashboard_thread
 
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    STARTUP_STOP["kind"] = None
     slot = OwnerSlot(StartingOwner())
     _dash_thread, dash_server = start_dashboard_thread(slot, config=config)
     _ = _dash_thread
@@ -793,11 +993,31 @@ def cmd_session(args: argparse.Namespace) -> None:
     auth, inputs, shortlist = _preflight_gates()
     # Recheck authorization/deadline after gates and before source start.
     auth = require_session_authorization(preflight_auth_path or None, mode="read_only_preflight")
+    try:
+        _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        dash_server.should_exit = True
+        _refuse(str(exc))
     if isinstance(starting, StartingOwner):
-        starting.update_phase("MODELS", auth_pending=False, shortlist_count=len(shortlist))
+        starting.update_phase(
+            "MODELS",
+            auth_pending=False,
+            shortlist_count=len(shortlist),
+            config={
+                "tickers": list(config.universe.tickers),
+                "dashboard_bind_host": config.dashboard.bind_host,
+                "dashboard_bind_port": config.dashboard.bind_port,
+                "live_trading_enabled": config.execution.live_trading_enabled,
+            },
+        )
     _emit("STARTING", phase="models", shortlist_count=len(shortlist))
     forecasting = config.forecasting.model_copy(update={"enabled": True})
     kronos, chronos = _warm_models_or_fail(forecasting)
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    if STARTUP_STOP.get("kind"):
+        dash_server.should_exit = True
+        _refuse(f"startup stop requested during model load: {STARTUP_STOP['kind']}")
     if isinstance(starting, StartingOwner):
         starting.update_phase("CONNECTING", models_warm=True)
     source = WebullReadOnlySource(
@@ -806,7 +1026,7 @@ def cmd_session(args: argparse.Namespace) -> None:
         context_bars=256,
         shortlist=shortlist,
         screening_fees=inputs.fees,
-        screening_cash=Decimal("100.00"),
+        screening_cash=_screening_cash_from_ledger(),
     )
     owner = None
     preflighted = False
@@ -817,26 +1037,55 @@ def cmd_session(args: argparse.Namespace) -> None:
         _emit("connected", phase="warmup", authenticated=source.authenticated, models_warm=True)
         if isinstance(starting, StartingOwner):
             starting.update_phase("WARMUP", authenticated=True, models_warm=True)
-        payload = _preflight_on_source(
-            source,
-            auth=auth,
-            inputs=inputs,
-            shortlist=shortlist,
-            config=config,
-            forecasting=forecasting,
-            kronos=kronos,
-            chronos=chronos,
-            on_warmup=_warmup_progress(slot=slot),
-        )
-        preflighted = True
-        print(json.dumps(payload, sort_keys=True), flush=True)
-        if isinstance(starting, StartingOwner):
-            starting.update_phase(
-                "AWAITING_PAPER",
-                preflight_pending=False,
-                paper_authorization_pending=True,
+        while True:
+            payload = _preflight_on_source(
+                source,
+                auth=auth,
+                inputs=inputs,
+                shortlist=tuple(getattr(source, "shortlist", ()) or shortlist),
+                config=config,
+                forecasting=forecasting,
+                kronos=kronos,
+                chronos=chronos,
+                on_warmup=_warmup_progress(slot=slot, source=source),
             )
-        _await_paper_authorization(source, paper_path=paper_path, forecasting=forecasting, poll_s=args.poll_seconds)
+            preflighted = True
+            print(json.dumps(payload, sort_keys=True), flush=True)
+            if isinstance(starting, StartingOwner):
+                starting.update_phase(
+                    "AWAITING_PAPER",
+                    preflight_pending=False,
+                    paper_authorization_pending=True,
+                )
+            preflight_membership = tuple(getattr(source, "shortlist", ()) or shortlist)
+            try:
+                source.require_authorized_session()
+                _await_paper_authorization(
+                    source,
+                    paper_path=paper_path,
+                    forecasting=forecasting,
+                    poll_s=args.poll_seconds,
+                    deadline_ns=_effective_deadline_ns(auth.expires_utc),
+                    preflight_membership=preflight_membership,
+                    on_warmup=_warmup_progress(slot=slot, source=source),
+                )
+                view = getattr(source, "last_view", None)
+                if (
+                    view is not None
+                    and getattr(view, "dynamic_membership", False)
+                    and tuple(getattr(view, "membership_ids", ()) or ()) != preflight_membership
+                ):
+                    raise _MembershipChangedWhileWaiting("membership changed before paper handoff")
+                shortlist = preflight_membership
+                break
+            except _MembershipChangedWhileWaiting as exc:
+                source.require_authorized_session()
+                preflighted = False
+                _emit("preflight_revalidation", reason=str(exc))
+                if isinstance(starting, StartingOwner):
+                    starting.update_phase("PREFLIGHT_REVALIDATION")
+        if STARTUP_STOP.get("kind"):
+            raise SourceRejected(f"startup stop requested before paper handoff: {STARTUP_STOP['kind']}")
         owner = _start_paper_owner(
             source,
             paper_path=paper_path,
@@ -860,17 +1109,20 @@ def cmd_session(args: argparse.Namespace) -> None:
         if owner is None:
             try:
                 source.disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
     # Keep the already-running dashboard; do not restart HTTP/models/data.
     # Stop at the authorization deadline, with exit headroom, and honor startup stop requests.
-    deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
-    from datetime import datetime, timezone
-
-    monday_cap_ns = int(datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
-    deadline_ns = min(deadline_ns, monday_cap_ns)
+    expiries = [auth.expires_utc]
+    paper_auth = _paper_authorization(paper_path)
+    if paper_auth is not None:
+        expiries.append(paper_auth.expires_utc)
+    deadline_ns = _effective_deadline_ns(*expiries)
     headroom_ns = 5 * 60 * 1_000_000_000
     graceful_requested = False
+    stop_attempts = 0
+    stop_acknowledged = False
+    cleanup_errors: list[str] = []
     try:
         while not dash_server.should_exit:
             starting_owner = slot.owner
@@ -879,21 +1131,45 @@ def cmd_session(args: argparse.Namespace) -> None:
             if stop_kind in {"graceful_stop", "emergency_stop"}:
                 _emit("stopping", reason=stop_kind)
                 break
-            if owner is not None and now_ns >= deadline_ns - headroom_ns and not graceful_requested:
+            if owner is not None and now_ns >= deadline_ns - headroom_ns and not stop_acknowledged:
                 graceful_requested = True
+                stop_attempts += 1
+                kind = "graceful_stop" if stop_attempts < 3 else "emergency_stop"
+                command_id = "deadline-graceful-stop" if kind == "graceful_stop" else "deadline-emergency-stop"
                 try:
-                    owner.submit_command(
+                    result = owner.submit_command(
                         {
-                            "command_id": f"deadline-graceful-{now_ns}",
-                            "kind": "graceful_stop",
+                            "command_id": command_id,
+                            "kind": kind,
                             "reason": "authorization deadline exit headroom",
                         }
                     )
-                except Exception:
-                    pass
-                _emit("stopping", reason="authorization deadline exit headroom")
+                    status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
+                    if status == "applied":
+                        stop_acknowledged = True
+                        _emit("stopping", reason="authorization deadline exit headroom", ack=status, kind=kind)
+                    else:
+                        _emit(
+                            "stop_not_applied",
+                            reason="authorization deadline exit headroom",
+                            ack=status,
+                            kind=kind,
+                            attempt=stop_attempts,
+                        )
+                except Exception as exc:
+                    _emit(
+                        "stop_not_applied",
+                        reason=str(exc) or "stop command failed",
+                        kind=kind,
+                        attempt=stop_attempts,
+                    )
             if now_ns >= deadline_ns:
-                _emit("stopping", reason="authorization deadline")
+                _emit(
+                    "stopping",
+                    reason="authorization deadline",
+                    stop_acknowledged=stop_acknowledged,
+                    exposure=_exposure_status(owner),
+                )
                 break
             try:
                 source.require_authorized_session()
@@ -904,14 +1180,55 @@ def cmd_session(args: argparse.Namespace) -> None:
     finally:
         dash_server.should_exit = True
         if owner is not None:
+            exposure = _exposure_status(owner)
+            if exposure.get("unresolved"):
+                _emit("unresolved_exposure", **exposure)
             try:
                 owner.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                cleanup_errors.append(f"owner close failed: {exc}")
         try:
             source.disconnect()
-        except Exception:
-            pass
+        except Exception as exc:
+            cleanup_errors.append(f"source disconnect failed: {exc}")
+        _dash_thread.join(timeout=5)
+        if _dash_thread.is_alive():
+            cleanup_errors.append("dashboard thread did not stop within 5s")
+        if cleanup_errors:
+            _emit("cleanup_failed", errors=cleanup_errors)
+
+
+def _exposure_status(owner: object | None) -> dict[str, object]:
+    """Operational exposure at shutdown. Unresolved positions are reported, never called liquidated."""
+    if owner is None:
+        return {"unresolved": False, "positions": [], "orders": []}
+    snapshot = None
+    copy_snapshot = getattr(owner, "copy_snapshot", None)
+    if copy_snapshot is not None:
+        try:
+            snapshot = copy_snapshot()
+        except Exception as exc:
+            return {"unresolved": True, "reason": f"exposure snapshot unavailable: {exc}"}
+    if not isinstance(snapshot, dict):
+        return {"unresolved": True, "reason": "exposure snapshot unavailable"}
+    positions = [
+        item
+        for item in list(snapshot.get("positions") or [])
+        if isinstance(item, dict) and int(item.get("quantity") or 0) > 0
+    ]
+    orders = [
+        item
+        for item in list(snapshot.get("orders") or [])
+        if isinstance(item, dict) and not bool(item.get("terminal", False))
+    ]
+    ledger = snapshot.get("ledger") if isinstance(snapshot.get("ledger"), dict) else {}
+    return {
+        "unresolved": bool(positions or orders),
+        "positions": positions,
+        "orders": orders,
+        "reserved": ledger.get("reserved"),
+        "settled_cash": ledger.get("settled_cash"),
+    }
 
 
 def cmd_paper(args: argparse.Namespace) -> None:

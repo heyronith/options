@@ -818,6 +818,12 @@ class WebullReadOnlySource:
                     for _ in range(max(1, auth_wait_s // 5)):
                         if not pending:
                             break
+                        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+                        if STARTUP_STOP.get("kind"):
+                            raise SourceRejected(
+                                f"startup stop requested during authentication challenge: {STARTUP_STOP['kind']}"
+                            )
                         await budgets.sleep(5)
                         pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
             except TimeoutError as exc:
@@ -875,6 +881,16 @@ class WebullReadOnlySource:
             from optionsbeta.activation.authorization import require_session_authorization
 
             auth = require_session_authorization(self.authorization_path, mode=mode)
+            from datetime import datetime, timezone
+
+            from optionsbeta.market_data.sessions import market_date
+
+            if (
+                market_date(SystemClock().utc_now_ns()) <= datetime(2026, 12, 21, tzinfo=timezone.utc).date()
+                and SystemClock().utc_now_ns()
+                >= int(datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+            ):
+                raise SourceRejected("effective session deadline 2026-12-21T20:50:00Z has passed")
             if auth.mode != mode:
                 raise SourceRejected("session authorization mode no longer matches the requested connect mode")
             self._authorized_mode = auth.mode
@@ -935,11 +951,15 @@ class WebullReadOnlySource:
             future.cancel()
             raise SourceRejected(str(exc) or "screened membership could not start") from exc
 
-    def sync_membership_from_runtime(self) -> tuple[str, ...]:
+    def sync_membership_from_runtime(self, captured: tuple[str, ...] | None = None) -> tuple[str, ...]:
         runtime = self._runtime
         if runtime is None or not getattr(runtime, "dynamic_membership", False):
             return tuple(self.shortlist or ())
-        current = tuple(getattr(runtime, "membership_ids", ()) or ())
+        if captured is None:
+            # Callers outside a capture may publish the runtime membership.
+            current = tuple(getattr(runtime, "membership_ids", ()) or ())
+        else:
+            current = tuple(captured)
         if current != tuple(self.shortlist or ()):
             removed = set(self.shortlist or ()) - set(current)
             if removed:
@@ -965,7 +985,22 @@ class WebullReadOnlySource:
             runtime.bootstrap_underlying_context(REAL_UNDERLYING, context_bars=self.context_bars), loop
         )
         try:
-            self.bootstrap_coverage = future.result(timeout=timeout_s)
+            import time as _time
+
+            from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+            waited = 0.0
+            while True:
+                if STARTUP_STOP.get("kind"):
+                    future.cancel()
+                    raise SourceRejected(f"startup stop requested during bootstrap: {STARTUP_STOP['kind']}")
+                try:
+                    self.bootstrap_coverage = future.result(timeout=0.25)
+                    break
+                except concurrent.futures.TimeoutError:
+                    waited += 0.25
+                    if waited >= timeout_s:
+                        raise
         except concurrent.futures.TimeoutError:
             future.cancel()
             self.bootstrap_coverage = None
@@ -1120,14 +1155,20 @@ class WebullReadOnlySource:
             (self._last_stream_generation and stream_gen != self._last_stream_generation)
             or (self._last_stock_generation and stock_gen != self._last_stock_generation)
         )
-        if reconnect:
+        clock_gen = int(getattr(view, "clock_generation", 0))
+        clock_changed = bool(
+            getattr(self, "_last_clock_generation", 0) and clock_gen != self._last_clock_generation
+        )
+        self._last_clock_generation = clock_gen
+        if reconnect or clock_changed:
             self._clear_option_series()
         elif self._last_series_generation and state_gen != self._last_series_generation:
             # Membership replacement changes state generation. Keep histories of contracts
             # that remain monitored; drop only contracts that left membership.
-            runtime = self._runtime
-            retained = set(getattr(runtime, "membership_ids", ()) or ())
-            if retained:
+            retained = set(getattr(view, "membership_ids", ()) or ())
+            retained.update(getattr(view, "probe_ids", ()) or ())
+            retained.update(getattr(view, "pinned_ids", ()) or ())
+            if retained or getattr(view, "dynamic_membership", False):
                 with self._series_lock:
                     for instrument_id in list(self._iv):
                         if instrument_id not in retained:
@@ -1271,21 +1312,42 @@ class WebullReadOnlySource:
             raise SourceRejected("Webull runtime is unavailable")
         view = self._capture_view()
         coverage = view.coverage
+        if getattr(view, "dynamic_membership", False):
+            self.sync_membership_from_runtime(tuple(view.membership_ids))
         if not coverage.observational:
             return SampleCycle(frame=None)
-        self.sync_membership_from_runtime()
         by_id = {item.contract.instrument_id: item for item in coverage.observational}
-        runtime = self._runtime
-        probes = set(getattr(runtime, "_probe_ids", ()) or ())
-        if self.shortlist:
-            extras = set(by_id) - set(self.shortlist) - probes
-            if extras:
-                raise SourceRejected(
-                    f"observed contracts are outside the frozen {len(self.shortlist)}-contract shortlist"
+        # Membership and probes come from the same atomic capture.
+        captured_membership = tuple(getattr(view, "membership_ids", ()) or ())
+        probes = set(getattr(view, "probe_ids", ()) or ())
+        dynamic = bool(getattr(view, "dynamic_membership", False))
+        membership = captured_membership if dynamic else (captured_membership or tuple(self.shortlist or ()))
+        pinned = tuple(
+            dict.fromkeys(
+                item
+                for item in (
+                    *tuple(getattr(view, "pinned_ids", ()) or ()),
+                    self.held_instrument_id,
+                    getattr(self, "pending_instrument_id", None),
                 )
-            ordered = [by_id[item] for item in self.shortlist if item in by_id]
+                if item
+            )
+        )
+        if membership or probes or dynamic:
+            allowed = set(membership) | probes | set(pinned)
+            extras = set(by_id) - allowed
+            if extras and membership:
+                raise SourceRejected(
+                    f"observed contracts are outside the frozen {len(membership)}-contract shortlist"
+                )
+            ordered_ids = list(dict.fromkeys((*pinned, *membership)))
+            ordered = [
+                by_id[item]
+                for item in ordered_ids
+                if item in by_id and (item not in probes or item in pinned)
+            ]
         else:
-            ordered = list(coverage.observational)
+            ordered = [item for item in coverage.observational if item.contract.instrument_id not in probes]
         if not ordered:
             return SampleCycle(frame=None)
         held = self.held_instrument_id
@@ -1326,6 +1388,24 @@ class WebullReadOnlySource:
             synthetic=False,
             cycle_candidates=tuple(candidates),
         )
+        epochs = getattr(self, "_frame_epochs", None)
+        if epochs is None:
+            epochs = {}
+            self._frame_epochs = epochs
+        epoch = (
+            int(view.stream_generation),
+            int(view.stock_generation),
+            int(getattr(view, "clock_generation", 0)),
+            tuple(membership),
+        )
+        # Retain the frame objects so a reused object id cannot inherit another epoch.
+        epochs[id(frame)] = (frame, epoch)
+        for candidate in candidates:
+            epochs[id(candidate)] = (candidate, epoch)
+        if len(epochs) > 64:
+            for key in list(epochs)[:-32]:
+                epochs.pop(key, None)
+        self.capture_epoch = epoch
         return SampleCycle(frame=frame, books=deliverable)
 
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
@@ -1449,7 +1529,10 @@ class WebullReadOnlySource:
         if view is not None:
             observational = tuple(getattr(view.coverage, "observational", ()) or ())
         by_obs = {snap.contract.instrument_id: snap for snap in observational}
-        for contract_id in self.shortlist or ():
+        health_membership = tuple(self.shortlist or ())
+        if view is not None and getattr(view, "dynamic_membership", False):
+            health_membership = tuple(view.membership_ids)
+        for contract_id in health_membership:
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
             iv_points[contract_id] = (
@@ -1492,7 +1575,7 @@ class WebullReadOnlySource:
         if view is not None and not getattr(view.coverage, "clock_ok", True):
             global_fault = True
         return evaluate_membership(
-            shortlist=self.shortlist or (),
+            shortlist=health_membership,
             iv_points=iv_points,
             mid_points=mid_points,
             underlying_bars=status.underlying_bars,

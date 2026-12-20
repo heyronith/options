@@ -373,6 +373,17 @@ def run_full_load_preflight(
         "shortlist_digest": content_digest({"shortlist": list(membership)}),
         "ready_set_digest": content_digest({"ready": list(shortlist)}),
         "arrival_digest": arrival_digest,
+        "epoch_digest": content_digest(
+            {
+                "epochs": [
+                    {
+                        "contract_id": item.contract.instrument_id,
+                    }
+                    for item in (frame, *frame.cycle_candidates)
+                ],
+                "membership": list(membership),
+            }
+        ),
         "inputs_digest": file_content_digest(inputs_path),
         "attestation_digest": file_content_digest(attestation_file),
         "config_digest": content_digest(config.model_dump(mode="json")),

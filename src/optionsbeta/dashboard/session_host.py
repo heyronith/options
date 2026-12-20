@@ -110,6 +110,9 @@ class StartingOwner:
             ready_count=ready,
             warming_count=warming,
             warmup_reasons=list(getattr(warmup, "reasons", ()) or ()),
+            contracts=list(getattr(warmup, "contracts", ()) or ()),
+            iv_points=dict(getattr(warmup, "iv_points", {}) or {}),
+            mid_points=dict(getattr(warmup, "mid_points", {}) or {}),
             minutes_to_close=int(getattr(warmup, "minutes_to_close", 0) or 0),
         )
 
@@ -135,10 +138,11 @@ class StartingOwner:
             "orders": [],
             "positions": [],
             "ledger": {
-                "cash": "100.00",
-                "starting_equity": "100.00",
-                "max_risk_per_trade": "50.00",
-                "max_daily_loss": "50.00",
+                "cash": None,
+                "starting_equity": None,
+                "max_risk_per_trade": None,
+                "max_daily_loss": None,
+                "status": "unknown until the authoritative owner attaches",
             },
             "warmup": {
                 "state": extra.get("warmup_state") or phase,
@@ -150,6 +154,21 @@ class StartingOwner:
                 "ready_count": int(extra.get("ready_count") or 0),
                 "warming_count": int(extra.get("warming_count") or 0),
                 "reasons": list(extra.get("warmup_reasons") or []),
+                "contracts": list(extra.get("contracts") or []),
+                "iv_points": dict(extra.get("iv_points") or {}),
+                "mid_points": dict(extra.get("mid_points") or {}),
+            },
+            "config": dict(extra.get("config") or {}),
+            "source_health": extra.get("source_health"),
+            "model_health": {
+                "models_warm": bool(extra.get("models_warm", False)),
+            },
+            "preflight": {
+                "pending": bool(extra.get("preflight_pending", True)),
+            },
+            "authorization": {
+                "pending": bool(extra.get("auth_pending", True)),
+                "paper_pending": bool(extra.get("paper_authorization_pending", True)),
             },
             "latency": self.latency.snapshot(),
             "session": {

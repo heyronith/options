@@ -19,21 +19,66 @@ Target: paper readiness after independently reviewed SHA acceptance. No automati
 - Max **5** monitored contracts; min **1** ready for entry; zero → abstain
 - Preflight: **5** distinct valid full-pipeline cycles (independent of membership size)
 
-## Operator entrypoint
+## Before starting
+
+- Use the independently accepted functional SHA. Confirm `git status --short` is empty and `git rev-parse HEAD` matches that SHA.
+- Use new Monday files. Do not reuse Friday 2026-12-18 authorization, shortlist, screened marker, preflight report, or session output that remains under ignored `.local/`.
+- The activation review must name the exact accepted SHA.
+- Verified inputs must carry the fee, rate, and dividend provenance for this session.
+- Local Webull authentication is a separate owner authorization for each attempt. This runbook does not grant it.
+- One operator process owns the dashboard, source, and paper owner.
+
+## Discovery authorization
+
+Discovery uses its own authorization file with `mode: read_only_discovery`.
+
+```text
+OPTIONSBETA_SESSION_AUTHORIZATION
+session_id: <unique-monday-id>
+mode: read_only_discovery
+scope: aapl_rule_v1_0_14_dte
+expires_utc: 2026-12-21T20:50:00Z
+owner_statement: authenticated read-only Webull discovery; routing disabled; no orders; no market persistence
+```
+
+```bash
+export OPTIONSBETA_SESSION_AUTHORIZATION_PATH=.local/session_discovery_20261221.txt
+export OPTIONSBETA_SHORTLIST_PATH=.local/shortlist_20261221.txt
+export OPTIONSBETA_VERIFIED_INPUTS_PATH=.local/verified_inputs_20261221.txt
+export OPTIONSBETA_ACTIVATION_REVIEW_PATH=.local/activation_review_20261221.txt
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator discover --authorize-read-only
+```
+
+Discovery waits for actual option BBOs and freezes only screened membership. The screened marker is JSON and binds the session id, session date, rule scope, rule revision, and membership digest. A plain `screened` marker or a marker from another date is ignored. Discovery may need the market to be open before eligible quotes exist. Probe quotes are used for screening and are not entry candidates. Bounded probes cover a limited set of strikes and expiries; they do not establish full-chain optimality.
+
+## Continuous session entrypoint
 
 ```bash
 # Distinct auth files; same session_id across preflight→paper handoff
 export OPTIONSBETA_SESSION_AUTHORIZATION_PATH=.local/session_preflight_20261221.txt
 export OPTIONSBETA_PAPER_AUTHORIZATION_PATH=.local/session_paper_20261221.txt
-export OPTIONSBETA_SHORTLIST_PATH=.local/shortlist.txt
-export OPTIONSBETA_OWNER_ATTESTATION_PATH=.local/owner_attestation.txt
-export OPTIONSBETA_VERIFIED_INPUTS_PATH=.local/verified_inputs.txt
-export OPTIONSBETA_ACTIVATION_REVIEW_PATH=.local/activation_review.txt
+export OPTIONSBETA_SHORTLIST_PATH=.local/shortlist_20261221.txt
+export OPTIONSBETA_OWNER_ATTESTATION_PATH=.local/owner_attestation_20261221.txt
+export OPTIONSBETA_VERIFIED_INPUTS_PATH=.local/verified_inputs_20261221.txt
+export OPTIONSBETA_ACTIVATION_REVIEW_PATH=.local/activation_review_20261221.txt
+export OPTIONSBETA_PREFLIGHT_REPORT_PATH=.local/preflight_report_20261221.txt
 
 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
   python -m optionsbeta.operator session --authorize-read-only \
   --paper-authorization "$OPTIONSBETA_PAPER_AUTHORIZATION_PATH"
 ```
+
+The dashboard is served on loopback at `http://127.0.0.1:8787` from the STARTING phase. Check `/api/snapshot` for phase, heartbeat, per-contract IV and mid counts, rejection reasons, source and model health, and preflight and authorization status. Ledger values remain unknown until the authoritative owner attaches.
+
+The continuous session starts under `read_only_preflight`. Paper authorization is read from the separate paper path and must use the same session id. If membership changes after preflight, the session revalidates preflight under the read-only authorization before paper handoff. Paper authorization does not start trading. Entries require an explicit dashboard `trading_start`.
+
+## Deadline and shutdown
+
+The effective deadline is the earlier of the approved read-only and paper authorization expiries and the Monday hard cap `2026-12-21T20:50:00Z` (`14:50 CT`). Graceful stop is requested at least five minutes before that deadline. The stop acknowledgement is checked; a rejected or timed-out stop is retried and then escalated to emergency stop. An open position or nonterminal order at shutdown is reported as unresolved exposure. It is not reported as liquidated.
+
+Later sessions require separately scoped review and authorization. Their deadline follows their own approved authorization expiry.
 
 Do **not** use the deprecated read-only-only runner for the continuous session; it only delegates to the operator.
 
@@ -61,10 +106,13 @@ owner_statement: paper session authorized after accepted real-data preflight; si
 
 1. Independent review ACCEPT of the functional SHA
 2. Fresh discovery/screening freeze (1–5 IDs) under Monday calendar — not Friday shortlist
-3. Read-only preflight to READY + 5/5 sustained batches
-4. Separate owner paper authorization (same session_id)
-5. Explicit dashboard `trading_start` — never automatic on auth file appearance
-6. Graceful stop / reconcile before deadline
+3. Record chain and quote evidence as aggregate counts: discovered contracts, screened membership, probe coverage, and readiness. Do not persist raw quotes.
+4. Read-only preflight to READY + 5/5 distinct sustained batches
+5. Separate owner paper authorization (same session_id), granted independently after accepted preflight
+6. Explicit dashboard `trading_start` — never automatic on auth file appearance
+7. Graceful stop / reconcile before deadline
+
+Earliest option readiness is 09:02 CT only when 32 valid contiguous live same-session IV and observed-mid minutes exist after the 08:30 CT open. Readiness and fills are not promised. Retention remains transient in memory, with only the minimal paper operational ledger.
 
 ## Fail closed / NO-GO
 
