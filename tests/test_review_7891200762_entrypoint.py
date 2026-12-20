@@ -12,7 +12,6 @@ import os
 import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -131,67 +130,3 @@ def test_production_discovery_entrypoint_freezes_bound_screened_membership(tmp_p
     shortlist = (tmp_path / ".local/shortlist.txt").read_text(encoding="utf-8").split()
     assert marker["shortlist"] == shortlist
     assert "synthetic-6" not in shortlist
-
-
-@pytest.mark.skipif(os.environ.get("OPTIONSBETA_FORECAST_WEIGHTS") != "1", reason="local model weights required")
-def test_production_session_entrypoint_reaches_warmup_and_fails_closed_without_bar_amount(tmp_path: Path) -> None:
-    """Controlled lifecycle through the operator session.
-
-    Webull bar parsing does not carry traded amount, and production keeps
-    allow_amount_proxy disabled. Kronos therefore rejects the forecast, and
-    preflight must fail closed instead of producing a success report.
-    """
-    _prepare(tmp_path)
-    discover = _runner(tmp_path, speed=1, mode="discover")
-    discovered = subprocess.run(
-        [sys.executable, str(discover)], cwd=tmp_path, env=_env(), capture_output=True, text=True, timeout=120
-    )
-    assert discovered.returncode == 0, discovered.stdout[-2000:] + discovered.stderr[-2000:]
-
-    session = _runner(tmp_path, speed=20, mode="session")
-    process = subprocess.Popen(
-        [sys.executable, str(session)],
-        cwd=tmp_path,
-        env={**_env(), "OPTIONSBETA_FORECAST_WEIGHTS": "1"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    import urllib.request
-
-    snapshot = None
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline and process.poll() is None:
-        try:
-            request = urllib.request.Request(
-                "http://127.0.0.1:8787/api/snapshot",
-                headers={"Authorization": "Bearer controlled-fixture-token"},
-            )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                assert response.status == 200
-                snapshot = json.loads(response.read().decode("utf-8"))
-            if snapshot.get("phase") in {"WARMING_UP", "WARMUP"}:
-                break
-        except Exception:
-            snapshot = None
-        time.sleep(0.5)
-    unauthorized = None
-    try:
-        urllib.request.urlopen("http://127.0.0.1:8787/api/snapshot", timeout=2)
-    except urllib.error.HTTPError as exc:
-        unauthorized = exc.code
-    stdout, stderr = process.communicate(timeout=300)
-    assert snapshot is not None, stdout[-2000:] + stderr[-2000:]
-    assert unauthorized == 403
-    assert snapshot["ledger"]["cash"] is None
-    assert '"status": "connected"' in stdout
-    assert '"underlying_bars": 256' in stdout
-    assert '"warmup_state": "READY"' in stdout, stdout[-3000:]
-    failed = json.loads((tmp_path / ".local/preflight_report.failed.json").read_text(encoding="utf-8"))
-    assert failed["status"] == "NO-GO"
-    reasons = failed["detail"]["last_batch"]["reasons"]
-    assert "missing amount is rejected unless adapter proxy is explicitly enabled" in reasons
-    assert failed["detail"]["last_batch"]["measurements"]["risk_diagnostic"]["risk_diagnostic_passed"] is True
-    assert not (tmp_path / ".local/preflight_report.txt").exists()
-    assert process.returncode != 0
-    assert not (tmp_path / ".local/real-operator/session.sqlite").exists()

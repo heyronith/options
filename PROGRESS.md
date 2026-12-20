@@ -1,5 +1,79 @@
 # Project progress
 
+## December 20, 2026 — Consolidated operational integration, review comment 7891200762
+
+**Owner instruction:** Complete the eight acceptance areas in PR #25 comment 7891200762 as one production integration cycle, audit the production path, validate the lifecycle through production entrypoints with local model weights and controlled market-data inputs, and submit one consolidated review package. No unauthorized authentication, paper activation, merge, or live trading.
+
+### Changes
+
+| Area | Change |
+|---|---|
+| Startup and dashboard | Startup ledger values are unknown until the owner attaches. Startup snapshot includes configuration, source and model health, and preflight and authorization status. Heartbeat refreshes every 0.5 s. Startup stop is checked during model load, authentication challenge, bootstrap, warmup, preflight batches, paper wait, and before handoff. |
+| Discovery and screening | Screened marker is JSON bound to session id, session date, scope, rule revision, and membership digest. Screening cash comes from the durable ledger when present. Bounded probes spread across expiries and strikes. State capacity includes the bounded probe poll budget. |
+| Membership and exposure | Atomic sample view carries membership, probes, pins, and clock generation. Held and pending instruments stay polled, including previously known contracts absent from the chain. Unknown pinned exposure is recorded and blocks entries. Empty dynamic membership does not emit probe entry frames. Clock-generation changes clear option series. |
+| Preflight continuity | Sustained batches reset when membership, ready set, or captured continuity epoch changes. Epoch digest includes the captured stream, stock, and clock generations and membership. |
+| Paper entries | Production paper owner limits entry frames to contracts that are ready in the membership health for the capture. Book updates remain available for exits. |
+| Risk diagnostic | The routing-disabled diagnostic uses a labeled diagnostic contract inside the 0–14 DTE window when the fixed December 18 gated contract has passed its decision end. Admission checks are unchanged. |
+| Deadline and shutdown | Effective deadline is the minimum of authorization expiries and, through the 2026-12-21 session, the Monday cap 2026-12-21T20:50:00Z. Deadline stop checks acknowledgement, retries, and escalates. A latched paper stop ends the session once exposure is flat. Unresolved exposure is reported at shutdown. Cleanup errors are emitted. |
+| Operations | Monday runbook lists clean checkout, distinct Monday files, discovery and continuous-session commands, dashboard address, deadline headroom, and independent paper approval. |
+
+### Production-entrypoint lifecycle with controlled SDK inputs
+
+Command path: `python -m optionsbeta.operator discover` and `python -m optionsbeta.operator session`, from `/tmp/optionsbeta-lifecycle`, with injected synthetic SDK clients, shifted Monday clock 2026-12-21 16:00Z, and local Kronos-mini and Chronos-2 weights. Functional code at `daff4e44e9b4293e5d56ae7977f4c42a0e4a04ae`.
+
+- Discovery: `status: discovered`, 5 screened contracts, marker bound to session `monday-integrated-7891200762`, date `2026-12-21`, rule revision, and membership digest.
+- Dashboard: loopback `127.0.0.1:8787`; unauthenticated `/api/snapshot` returned 403; authenticated snapshot returned phase, current heartbeat, per-contract IV and mid counts, configuration, and source/model health. WebSocket first-message authentication accepted the fixture token and closed an invalid token with 4403.
+- Connection and bootstrap: authenticated read-only preflight connection; 256 underlying bars from historical bootstrap.
+- Warmup: all five contracts reached 32 IV points and 32 observed-mid points; warmup state `READY`.
+- Risk diagnostic: passed, including positive approval and all four negative rejections.
+- Preflight batch: **NO-GO**. `missing amount is rejected unless adapter proxy is explicitly enabled`; `complete healthy per-contract forecast/pricing required for all admitted contracts; completed=0/5`.
+- Five distinct batches, paper authorization handoff, explicit `trading_start`, simulated orders, fills, cancellation, exit, settlement, and reconciliation were not reached.
+
+### Blocker requiring an owner decision
+
+Production underlying bar parsing in `src/optionsbeta/market_data/candles.py` does not populate candle `amount`. Kronos rejects a missing amount while `config/system.yaml` keeps `forecasting.allow_amount_proxy: false`. Phase 4 policy says missing amount stays missing unless the labeled amount proxy is explicitly enabled. The proxy was not enabled. The production full-load pipeline therefore cannot complete on this path.
+
+Proposed decision for the owner: either authorize the existing labeled amount proxy for the production forecasting configuration, or confirm that Webull stock bars supply a traded-amount field that the parser should preserve. Until that decision, the lifecycle remains NO-GO after READY.
+
+### Validation
+
+```text
+uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings
+# 689 passed, 16 skipped, 2 warnings
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings \
+  tests/test_review_7891200762_entrypoint.py tests/test_review_7891200762_integration.py \
+  tests/test_review_7876959060_residual.py tests/test_review_7876059189_evidence.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py tests/test_pricing_integration.py
+# 51 passed
+
+dashboard: npm test, 3 passed; npm run build succeeded; npm audit, 0 vulnerabilities
+```
+
+Local operational forecast benchmark, Kronos-mini MPS + Chronos-2 MPS, synthetic inputs, on Apple M5 with 24 GB:
+
+| Context | Load | Publication p50 / p95 / p99 / max (ms) | Freshness age p95 (ms) | Queue wait p95 (ms) | Dropped | Within 2 s |
+|---|---|---|---|---|---|---|
+| 256 bars, single contract | 8 requests | 227.53 / 240.20 / 240.20 / 240.20 | 240.80 | 0.049 | 0 | yes |
+| 256 bars, 8 contracts | 8 requests | 437.23 / 550.16 / 550.16 / 550.16 | 635.85 | 454.65 | 0 | yes |
+
+Peak RSS 1061.0 MB. MPS current allocation 30.8 MB; driver allocation 488.2 MB. Free disk about 81.3 GB. These measurements cover forecast-worker publication. They do not measure a completed production preflight batch, because that batch stopped on missing amount.
+
+A separate attempt to measure full-load preflight for 1–5 gated candidates failed with `forecast batch is stale`, and multi-candidate frames also had series identity mismatches. Those timings are excluded.
+
+### Remaining limitations
+
+- The complete lifecycle through paper execution is blocked by the missing candle amount.
+- Authorization files that expire after the Monday cap are bounded by the cap at runtime. They are not rejected as files, because accepted fixtures use expiries in 2099.
+- Friday authorization, shortlist, and session-output files remain under ignored `.local/`. The Friday process is not running. The Monday runbook requires distinct Monday filenames.
+- Criterion 7 scenario coverage is incomplete because the lifecycle stops at the first preflight batch.
+- No genuine Webull session, paper activation, merge, or live order occurred.
+
 ## December 20, 2026 — Residual operational findings, review comment 7876959060
 
 **Owner instruction:** Resolve residual operational findings on the production execution path: discovery authentication, dynamic membership, readiness, and session shutdown. Do not revisit accepted components or add features. Demonstrate the integrated lifecycle and submit the exact corrected SHA.
