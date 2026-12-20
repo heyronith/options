@@ -88,7 +88,7 @@ def _decision(instrument_id: str, *, ask: str, now_ns: int) -> ResearchDecision:
 def run_risk_diagnostic(*, fees: VerifiedFeeSchedule, now_ns: int) -> RiskDiagnostic:
     """Positive and negative admission scenarios. ``now_ns`` must be inside a regular session."""
     from optionsbeta.execution.paper_runtime import PaperRuntime
-    from optionsbeta.execution.real_source import GATED_CONTRACT_ID, gated_aapl_contract
+    from optionsbeta.execution.real_source import gated_aapl_contract
     from optionsbeta.market_data.sessions import in_session
     from optionsbeta.storage.factory import make_fence
     from optionsbeta.storage.sqlite_store import SqliteOperationalStore
@@ -101,7 +101,47 @@ def run_risk_diagnostic(*, fees: VerifiedFeeSchedule, now_ns: int) -> RiskDiagno
     stale = HealthSample(
         utc_ns=now_ns, mono_ns=1, clock_domain_id=DIAGNOSTIC_CLOCK_DOMAIN, ready=False, reasons=("diagnostic stale health",)
     )
-    contract: ResearchContract = _research_contract(gated_aapl_contract(), cutoff_ns=now_ns)
+    base = gated_aapl_contract()
+    from datetime import timedelta
+
+    from optionsbeta.core.schemas import EquityTerms
+    from optionsbeta.market_data.sessions import instant, market_date, regular_session
+    from optionsbeta.market_data.webull_contracts import rule_revision_for_expiry
+
+    if base.equity_terms is not None and now_ns >= base.equity_terms.last_regular_ns:
+        # The fixed gated contract expires before later sessions. Use a labeled
+        # diagnostic contract whose expiry is inside the 0–14 DTE rule window.
+        session_day = market_date(now_ns)
+        expiry = session_day + timedelta(days=3)
+        session = regular_session(expiry)
+        while session is None:
+            expiry += timedelta(days=1)
+            session = regular_session(expiry)
+        decision_end = session.close_ns
+        expiry_ns = instant(expiry, 23, 59)
+        symbol = f"AAPL{expiry:%y%m%d}C00100000"
+        terms = EquityTerms(
+            source_revision=rule_revision_for_expiry(expiry),
+            underlying_id="AAPL",
+            clearing_method="PHYSICAL",
+            effective_ns=instant(session_day, 0),
+            last_regular_ns=decision_end,
+            last_curb_ns=decision_end + 15 * 60 * 1_000_000_000,
+            expiration_ns=expiry_ns,
+            low_tick="0.01",
+            high_tick="0.05",
+            threshold="3",
+        )
+        base = base.model_copy(
+            update={
+                "instrument_id": symbol,
+                "option_symbol": symbol,
+                "expiration_timestamp_ns": expiry_ns,
+                "equity_terms": terms,
+            }
+        )
+    contract: ResearchContract = _research_contract(base, cutoff_ns=now_ns)
+    diagnostic_id = base.instrument_id
     negatives: dict[str, bool] = {}
     reasons: list[str] = []
     with tempfile.TemporaryDirectory(prefix="optionsbeta-risk-diag-") as tmp:
@@ -114,13 +154,13 @@ def run_risk_diagnostic(*, fees: VerifiedFeeSchedule, now_ns: int) -> RiskDiagno
             runtime.reconcile(clock, health=ready)
             runtime.start(clock)
 
-            def attempt(order_id: str, *, ask: str, health: HealthSample, instrument_id: str = GATED_CONTRACT_ID):
+            def attempt(order_id: str, *, ask: str, health: HealthSample, instrument_id: str = diagnostic_id):
                 risk, _order = runtime.try_entry(
                     order_id=order_id,
                     clock=clock,
                     decision=_decision(instrument_id, ask=ask, now_ns=now_ns),
                     contract=contract,
-                    book=_book(GATED_CONTRACT_ID, ask=ask, now_ns=now_ns),
+                    book=_book(diagnostic_id, ask=ask, now_ns=now_ns),
                     health=health,
                     cost_assumption_version=fees.version,
                 )
