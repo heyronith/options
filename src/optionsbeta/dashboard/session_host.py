@@ -15,6 +15,7 @@ from optionsbeta.monitoring.latency_monitor import LatencyMonitor
 from optionsbeta.risk.types import ClockSample
 
 STARTING_CLOCK_DOMAIN = "session-starting"
+STARTUP_STOP: dict[str, str | None] = {"kind": None}
 
 
 class StartingOwner:
@@ -29,6 +30,7 @@ class StartingOwner:
         self._phase = "STARTING"
         self._publish = None
         self._lock = threading.RLock()
+        self.stop_requested: str | None = None
         self._extra: dict[str, object] = {
             "auth_pending": True,
             "models_warm": False,
@@ -63,7 +65,17 @@ class StartingOwner:
 
     def submit_command(self, payload: dict[str, object]) -> dict[str, object]:
         kind = str(payload.get("kind") or "")
-        if kind in {"trading_start", "emergency_stop", "graceful_stop", "session_recover"}:
+        if kind in {"graceful_stop", "emergency_stop"}:
+            with self._lock:
+                self.stop_requested = kind
+                self.heartbeat_mono_ns = time.monotonic_ns()
+            STARTUP_STOP["kind"] = kind
+            return {
+                "status": "applied",
+                "reason": f"{kind} requested during startup; session will stop and clean up",
+                "live_routing": False,
+            }
+        if kind in {"trading_start", "session_recover"}:
             return {
                 "status": "rejected",
                 "reason": "authoritative owner not attached; entries and control remain disabled during STARTING",

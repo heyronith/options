@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import time
+from decimal import Decimal
 from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
@@ -127,7 +128,12 @@ def cmd_discover(args: argparse.Namespace) -> None:
         _refuse(str(exc))
     shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
     existing = load_frozen_shortlist(shortlist_path)
-    if MIN_READY_FOR_ENTRY <= len(existing) <= MAX_MONITORED_CONTRACTS:
+    screened_marker = shortlist_path.with_suffix(shortlist_path.suffix + ".screened")
+    if (
+        MIN_READY_FOR_ENTRY <= len(existing) <= MAX_MONITORED_CONTRACTS
+        and screened_marker.is_file()
+        and screened_marker.read_text(encoding="utf-8").strip() == "screened"
+    ):
         print(
             json.dumps(
                 {
@@ -151,14 +157,50 @@ def cmd_discover(args: argparse.Namespace) -> None:
             _refuse("discovery runtime is unavailable")
         discovery = None
         deadline = time.monotonic() + 30
+        import asyncio
+        import concurrent.futures
+
+        from optionsbeta.activation.inputs import inputs_path_from_env, load_verified_inputs
+
+        fees = None
+        try:
+            fees = load_verified_inputs(inputs_path_from_env() or None).fees
+        except Exception:
+            fees = None
+        if fees is None:
+            _refuse("discovery screening requires the verified fee schedule")
+        runtime.screening_fees = fees
+        runtime.screening_cash = Decimal("100.00")
         while time.monotonic() < deadline:
             if runtime.universe is not None:
-                discovery = discover_shortlist(runtime, now_ns=_now_ns())
+                loop = source._loop
+                if loop is None:
+                    _refuse("discovery runtime loop is unavailable")
+
+                async def _discover_on_loop():
+                    return discover_shortlist(runtime, now_ns=_now_ns(), fees=fees)
+
+                future = asyncio.run_coroutine_threadsafe(_discover_on_loop(), loop)
+                try:
+                    discovery = future.result(timeout=10)
+                except ScopeRejected:
+                    discovery = None
+                    time.sleep(0.5)
+                    continue
+                except concurrent.futures.TimeoutError:
+                    future.cancel()
+                    _refuse("discovery screening timed out on the runtime loop")
                 break
             time.sleep(0.5)
         if discovery is None:
-            _refuse("discovery did not produce a contract universe")
+            _refuse("discovery did not produce a screened contract membership")
+        if not discovery.screened:
+            _refuse(
+                "discovery freeze requires screened membership from option BBOs; "
+                "unscreened nearest-strike membership is not frozen"
+            )
         frozen = freeze_shortlist(shortlist_path, discovery)
+        screened_marker.write_text("screened\n", encoding="utf-8")
         note = (
             "screened discovery aggregates only; not readiness GO and not full-load preflight"
             if frozen.screened
@@ -359,14 +401,19 @@ def _preflight_on_source(
     runtime = source._runtime
     if runtime is None:
         _fail("preflight runtime is unavailable")
-    # Preserve frozen shortlist identity — never overwrite during full-load preflight.
-    source.shortlist = shortlist
+    # Initial membership from discovery; owner-loop screening may replace it afterwards.
+    if not getattr(source, "shortlist", ()):
+        source.shortlist = shortlist
     sample = None
     warmup = None
     # Ingest continuously until READY or the authorized deadline; never force GO.
     deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
     ingest_started = time.monotonic()
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
     while _now_ns() < deadline_ns:
+        if STARTUP_STOP.get("kind"):
+            _fail("startup stop requested during warmup")
         source.require_authorized_session()
         candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
         warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
@@ -454,7 +501,7 @@ def _preflight_on_source(
             clock=clock,
             config=config,
             shortlist=ready,
-            membership_shortlist=shortlist,
+            membership_shortlist=tuple(getattr(source, "shortlist", ()) or shortlist),
             models_root=Path.cwd(),
             load_models=True,
             attestation_path=attestation_path_from_env() or None,
@@ -465,6 +512,9 @@ def _preflight_on_source(
             models_already_warm=True,
             risk_diagnostic=risk,
         )
+        if batches and batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest"):
+            # Membership changed: earlier batches do not bind the current membership.
+            batches = []
         batches.append(batch)
         sample = None
         if not batch.success:
@@ -500,6 +550,13 @@ def _preflight_on_source(
             },
         )
     assert full is not None
+    current_membership = tuple(getattr(source, "shortlist", ()) or shortlist)
+    if current_membership and current_membership != tuple(shortlist):
+        membership_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+        membership_path.parent.mkdir(parents=True, exist_ok=True)
+        membership_path.write_text("\n".join(current_membership) + "\n", encoding="utf-8")
+        membership_path.with_suffix(membership_path.suffix + ".screened").write_text("screened\n", encoding="utf-8")
+        shortlist = current_membership
     executed_ns = _now_ns()
     report = write_preflight_report(
         report_path,
@@ -618,6 +675,10 @@ def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: 
     last_status = time.monotonic()
     while True:
         now = time.monotonic()
+        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+        if STARTUP_STOP.get("kind"):
+            raise SourceRejected("startup stop requested while awaiting paper authorization")
         if last_poll is None or now - last_poll >= poll_s:
             last_poll = now
             paper = _paper_authorization(paper_path)
@@ -744,6 +805,8 @@ def cmd_session(args: argparse.Namespace) -> None:
         clock_domain_id="real-operator",
         context_bars=256,
         shortlist=shortlist,
+        screening_fees=inputs.fees,
+        screening_cash=Decimal("100.00"),
     )
     owner = None
     preflighted = False
@@ -800,8 +863,43 @@ def cmd_session(args: argparse.Namespace) -> None:
             except Exception:
                 pass
     # Keep the already-running dashboard; do not restart HTTP/models/data.
+    # Stop at the authorization deadline, with exit headroom, and honor startup stop requests.
+    deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+    from datetime import datetime, timezone
+
+    monday_cap_ns = int(datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    deadline_ns = min(deadline_ns, monday_cap_ns)
+    headroom_ns = 5 * 60 * 1_000_000_000
+    graceful_requested = False
     try:
         while not dash_server.should_exit:
+            starting_owner = slot.owner
+            stop_kind = getattr(starting_owner, "stop_requested", None)
+            now_ns = _now_ns()
+            if stop_kind in {"graceful_stop", "emergency_stop"}:
+                _emit("stopping", reason=stop_kind)
+                break
+            if owner is not None and now_ns >= deadline_ns - headroom_ns and not graceful_requested:
+                graceful_requested = True
+                try:
+                    owner.submit_command(
+                        {
+                            "command_id": f"deadline-graceful-{now_ns}",
+                            "kind": "graceful_stop",
+                            "reason": "authorization deadline exit headroom",
+                        }
+                    )
+                except Exception:
+                    pass
+                _emit("stopping", reason="authorization deadline exit headroom")
+            if now_ns >= deadline_ns:
+                _emit("stopping", reason="authorization deadline")
+                break
+            try:
+                source.require_authorized_session()
+            except SourceRejected:
+                _emit("stopping", reason="session authorization no longer valid")
+                break
             time.sleep(0.5)
     finally:
         dash_server.should_exit = True

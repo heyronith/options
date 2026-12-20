@@ -1,5 +1,41 @@
 # Project progress
 
+## December 20, 2026 — Residual operational findings, review comment 7876959060
+
+**Owner instruction:** Resolve residual operational findings on the production execution path: discovery authentication, dynamic membership, readiness, and session shutdown. Do not revisit accepted components or add features. Demonstrate the integrated lifecycle and submit the exact corrected SHA.
+
+### Corrections
+
+| Residual | Change |
+|---|---|
+| Discovery authentication | `connect` records the originally validated mode before challenge. Post-challenge recheck uses that mode and rechecks rule scope. Failure disconnects. |
+| Dynamic membership | Initial membership can be replaced by owner-loop screening. Bounded chain probes are polled within one snapshot batch. Verified fees and cash are passed into the runtime. Unscreened discovery is not frozen or preserved. Retained warm peers keep IV/mid history across membership replacement; reconnect still clears series. Membership changes reset sustained batches and update the membership file only after successful preflight. |
+| Readiness | A contract without a current observation is not READY. A global fault removes ready IDs. Arrival digest uses observation liquidity identity and continuity, so a new capture time of unchanged content is not a distinct arrival. Real owner entry rejects a decision whose source generation or membership changed while it was in flight. |
+| Shutdown | Startup graceful/emergency stop requests cancellation. The paper loop stops at the authorization deadline, capped at Monday 2026-12-21 20:50Z, and requests graceful stop during the 5-minute exit headroom. Cleanup stops the dashboard, owner, and source. |
+
+### Author validation (offline; no Webull authentication)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 678 passed, 16 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_review_7876959060_residual.py \
+  tests/test_review_7876059189_evidence.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
+  tests/test_pricing_integration.py
+# 40 passed (actual local M4 weights on controlled gated inputs; engineering evidence)
+```
+
+**Exact functional SHA:** *(set after commit)*. Branch: `phase-08-four-contract-warmup` / PR #25.
+
+Controlled fixtures are labeled as such. No genuine Monday Webull session was run. Independent review, fresh authorizations, paper activation, and merge remain separate owner decisions.
+
 ## December 19, 2026 — Independent review HOLD 7876059189 A–F consolidated correction
 
 **Owner instruction:** Address findings A–F as one cohesive correction. Prioritize end-to-end operational behavior; demonstrate startup→paper lifecycle with actual model weights and controlled market-data inputs before resubmit. No extra features, architectural expansion, unauthorized authentication, or merges.

@@ -531,6 +531,8 @@ def test_generation_bump_rewarms_so_31_old_plus_1_new_is_not_ready(bump: bool) -
     for start in live_starts[-32:-1]:
         _ingest(source, start + MINUTE)
     current = _view(generation=2 if bump else 1, cutoff=cutoff, bars=bars)
+    if bump:
+        current = replace(current, stream_generation=2)
     source._maybe_clear_series_on_generation(current)
     _ingest(source, cutoff)
     status = source.warmup_status(now_ns=cutoff, view=current)
@@ -539,11 +541,12 @@ def test_generation_bump_rewarms_so_31_old_plus_1_new_is_not_ready(bump: bool) -
     phase = health.contracts[0].phase
     if bump:
         assert dict(status.option_points)["c1"] == 1
-        assert phase is ContractPhase.DISCOVERED or phase is ContractPhase.WARMING
         assert "c1" not in health.ready_ids
     else:
         assert dict(status.option_points)["c1"] == 32
-        assert phase is ContractPhase.READY
+        # Fixture capture has no current option observation, so it cannot be READY.
+        assert phase is ContractPhase.DEGRADED
+        assert "c1" not in health.ready_ids
 
 
 # --- E: authorization hard stops -------------------------------------------

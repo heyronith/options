@@ -176,6 +176,20 @@ def evaluate_membership(
     ineligible_ids = tuple(c.instrument_id for c in contracts if c.phase is ContractPhase.INELIGIBLE)
     if global_fault:
         reasons.append("global source/clock/model/risk fault; new entries halted")
+        contracts = [
+            ContractLifecycle(
+                instrument_id=item.instrument_id,
+                phase=ContractPhase.DEGRADED if item.phase is ContractPhase.READY else item.phase,
+                iv_points=item.iv_points,
+                mid_points=item.mid_points,
+                option_points_required=item.option_points_required,
+                generation=item.generation,
+                reasons=item.reasons + (("global fault blocks entry readiness",) if item.phase is ContractPhase.READY else ()),
+            )
+            for item in contracts
+        ]
+        ready = ()
+        degraded_ids = tuple(c.instrument_id for c in contracts if c.phase is ContractPhase.DEGRADED)
     return MembershipHealth(
         underlying_bars=underlying_bars,
         context_bars_required=context_bars_required,

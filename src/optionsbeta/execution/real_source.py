@@ -691,7 +691,11 @@ class WebullReadOnlySource:
         context_bars: int = 256,
         held_instrument_id: str | None = None,
         http_client: object | None = None,
+        screening_fees: object | None = None,
+        screening_cash: object | None = None,
     ) -> None:
+        self.screening_fees = screening_fees
+        self.screening_cash = screening_cash
         self.authorization_path = authorization_path if authorization_path is not None else authorization_path_from_env()
         self._transport = transport
         self._runtime = runtime
@@ -761,7 +765,14 @@ class WebullReadOnlySource:
             raise SourceRejected(permissions.limitation)
         # Discovery may run without a preexisting frozen shortlist. Preflight/paper require it.
         require_frozen = mode in {"read_only_preflight", "paper_session"}
-        self._connect_authenticated(require_frozen_shortlist=require_frozen)
+        # Record the originally validated mode before the challenge so the
+        # post-challenge recheck uses discovery mode rather than preflight.
+        self.connect_mode = mode
+        try:
+            self._connect_authenticated(require_frozen_shortlist=require_frozen, mode=mode)
+        except Exception:
+            self.disconnect()
+            raise
         self._connected = True
         self.authenticated = True
         self.connect_mode = mode
@@ -819,7 +830,7 @@ class WebullReadOnlySource:
         if status not in {"session_verified", "session_verified_no_app_check"}:
             raise SourceRejected(f"webull authentication did not complete: {status}")
 
-    def _connect_authenticated(self, *, require_frozen_shortlist: bool) -> None:
+    def _connect_authenticated(self, *, require_frozen_shortlist: bool, mode: str) -> None:
         import os
 
         from optionsbeta.activation.scope import (
@@ -857,17 +868,25 @@ class WebullReadOnlySource:
         # Probe-style in-app verify before MarketRuntime; official connect previously skipped this
         # and discovery/bind failed closed when the session token still required a challenge.
         self._verify_webull_session(http, budgets)
-        # Auth/deadline must still be valid after challenge before any runtime/thread starts.
-        if self.authorization_path:
-            try:
-                from optionsbeta.activation.authorization import require_session_authorization
+        # Auth/deadline and rule scope must still be valid after challenge before runtime starts.
+        if not self.authorization_path:
+            raise SourceRejected("session authorization path is required after verify")
+        try:
+            from optionsbeta.activation.authorization import require_session_authorization
 
-                mode = self.connect_mode or "read_only_preflight"
-                auth = require_session_authorization(self.authorization_path, mode=mode)
-                self._authorized_mode = auth.mode
-                self._authorized_session_id = auth.session_id
-            except Exception as exc:  # noqa: BLE001 - surface as source rejection
-                raise SourceRejected(f"session authorization invalid after verify: {exc}") from exc
+            auth = require_session_authorization(self.authorization_path, mode=mode)
+            if auth.mode != mode:
+                raise SourceRejected("session authorization mode no longer matches the requested connect mode")
+            self._authorized_mode = auth.mode
+            self._authorized_session_id = auth.session_id
+            require_rule_scope(
+                now_ns=SystemClock().utc_now_ns(),
+                shortlist=shortlist if require_frozen_shortlist else (),
+            )
+        except SourceRejected:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface as source rejection
+            raise SourceRejected(f"session authorization invalid after verify: {exc}") from exc
         runtime = MarketRuntime(
             UniverseConfig(
                 tickers=("AAPL",),
@@ -884,6 +903,8 @@ class WebullReadOnlySource:
             shortlist=MAX_MONITORED_CONTRACTS,
         )
         self._runtime = runtime
+        runtime.screening_fees = self.screening_fees
+        runtime.screening_cash = self.screening_cash
         self._start_runtime(runtime)
         if MIN_READY_FOR_ENTRY <= len(shortlist) <= MAX_MONITORED_CONTRACTS:
             try:
@@ -891,7 +912,43 @@ class WebullReadOnlySource:
             except SourceRejected:
                 self.disconnect()
                 raise
+        # Initial membership may be replaced by owner-loop screening of bounded chain probes.
+        self._enable_dynamic_membership(runtime)
         self._bootstrap_underlying(runtime)
+
+    def _enable_dynamic_membership(self, runtime: MarketRuntime) -> None:
+        import concurrent.futures
+
+        loop = self._loop
+        if loop is None:
+            raise SourceRejected("Webull runtime loop is unavailable for screened membership")
+        runtime.screening_fees = self.screening_fees
+        runtime.screening_cash = self.screening_cash
+
+        async def _enable() -> None:
+            runtime.enable_dynamic_membership()
+
+        future = asyncio.run_coroutine_threadsafe(_enable(), loop)
+        try:
+            future.result(timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            future.cancel()
+            raise SourceRejected(str(exc) or "screened membership could not start") from exc
+
+    def sync_membership_from_runtime(self) -> tuple[str, ...]:
+        runtime = self._runtime
+        if runtime is None or not getattr(runtime, "dynamic_membership", False):
+            return tuple(self.shortlist or ())
+        current = tuple(getattr(runtime, "membership_ids", ()) or ())
+        if current != tuple(self.shortlist or ()):
+            removed = set(self.shortlist or ()) - set(current)
+            if removed:
+                with self._series_lock:
+                    for instrument_id in removed:
+                        self._iv.pop(instrument_id, None)
+                        self._premium.pop(instrument_id, None)
+            self.shortlist = current
+        return tuple(self.shortlist or ())
 
     def _bootstrap_underlying(self, runtime: MarketRuntime, *, timeout_s: float = 60.0) -> None:
         """Seed underlying RTH M1 context on the runtime loop before sampling. Non-fatal.
@@ -1059,13 +1116,27 @@ class WebullReadOnlySource:
         state_gen = int(view.state_generation)
         stream_gen = int(view.stream_generation)
         stock_gen = int(view.stock_generation)
-        changed = (
-            (self._last_series_generation and state_gen != self._last_series_generation)
-            or (self._last_stream_generation and stream_gen != self._last_stream_generation)
+        reconnect = (
+            (self._last_stream_generation and stream_gen != self._last_stream_generation)
             or (self._last_stock_generation and stock_gen != self._last_stock_generation)
         )
-        if changed:
+        if reconnect:
             self._clear_option_series()
+        elif self._last_series_generation and state_gen != self._last_series_generation:
+            # Membership replacement changes state generation. Keep histories of contracts
+            # that remain monitored; drop only contracts that left membership.
+            runtime = self._runtime
+            retained = set(getattr(runtime, "membership_ids", ()) or ())
+            if retained:
+                with self._series_lock:
+                    for instrument_id in list(self._iv):
+                        if instrument_id not in retained:
+                            self._iv.pop(instrument_id, None)
+                    for instrument_id in list(self._premium):
+                        if instrument_id not in retained:
+                            self._premium.pop(instrument_id, None)
+            else:
+                self._clear_option_series()
         self._last_series_generation = state_gen
         self._last_stream_generation = stream_gen
         self._last_stock_generation = stock_gen
@@ -1202,9 +1273,12 @@ class WebullReadOnlySource:
         coverage = view.coverage
         if not coverage.observational:
             return SampleCycle(frame=None)
+        self.sync_membership_from_runtime()
         by_id = {item.contract.instrument_id: item for item in coverage.observational}
+        runtime = self._runtime
+        probes = set(getattr(runtime, "_probe_ids", ()) or ())
         if self.shortlist:
-            extras = set(by_id) - set(self.shortlist)
+            extras = set(by_id) - set(self.shortlist) - probes
             if extras:
                 raise SourceRejected(
                     f"observed contracts are outside the frozen {len(self.shortlist)}-contract shortlist"
@@ -1386,7 +1460,8 @@ class WebullReadOnlySource:
             )
             snap = by_obs.get(contract_id)
             if snap is None:
-                # Absent from this capture: stay WARMING via point counts (held remains monitored).
+                # No current observation: historical points cannot make this contract READY.
+                degraded.add(contract_id)
                 continue
             quote = snap.option.quote
             bid = getattr(quote, "bid", None)

@@ -368,7 +368,37 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             self.recovery_required = True
             self.entry_invalid = True
 
+    def _source_epoch(self) -> tuple[object, ...] | None:
+        source = self.source
+        if source is None:
+            return None
+        view = getattr(source, "last_view", None)
+        if view is None:
+            return None
+        return (
+            int(getattr(view, "state_generation", 0)),
+            int(getattr(view, "stream_generation", 0)),
+            int(getattr(view, "stock_generation", 0)),
+            tuple(getattr(source, "shortlist", ()) or ()),
+        )
+
+    def _auto_submit(self, tick, decision) -> dict[str, object]:
+        scored = getattr(self, "_last_scored_frame", None)
+        current = self._source_epoch()
+        scored_epoch = getattr(self, "_scored_source_epoch", None)
+        _ = scored
+        if current is not None and scored_epoch is not None and current != scored_epoch:
+            return {
+                "submitted": False,
+                "order_id": tick.order_id,
+                "approved": False,
+                "reasons": ["stale in-flight decision after generation or membership change"],
+                "order_state": None,
+            }
+        return super()._auto_submit(tick, decision)
+
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
+        self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
         loop = self.loop
         if loop is None:
             return
@@ -673,6 +703,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return
         self._coalesced_frame = None
         self._last_arrival = self._arrival_identity(frame)
+        self._submitted_source_epoch = self._source_epoch()
         self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:

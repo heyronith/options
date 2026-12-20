@@ -343,11 +343,27 @@ def run_full_load_preflight(
 
     attestation_file = permissions.attestation.path if permissions.attestation else (attestation_path or "")
     membership = membership_shortlist if membership_shortlist is not None else shortlist
+    def _book_identity(book) -> dict[str, object]:
+        # Content identity: a new HTTP retrieval of unchanged BBO + quote_time is a reobservation.
+        return {
+            "instrument_id": book.instrument_id,
+            "liquidity_identity": list(book.liquidity_identity()),
+        }
+
+    arrival_parts = []
+    for item in (frame, *frame.cycle_candidates):
+        arrival_parts.append(
+            {
+                "contract_id": item.contract.instrument_id,
+                "option": _book_identity(item.option_book),
+                "underlying": _book_identity(item.underlying_book),
+                "generation": item.request.generation,
+                "health_epoch": item.request.health_epoch,
+            }
+        )
     arrival_digest = content_digest(
         {
-            "request_id": frame.request.request_id,
-            "cutoff_ns": frame.request.cutoff_ns,
-            "mono_ns": frame.request.mono_ns,
+            "observations": arrival_parts,
             "contract_ids": list(observed_ids),
         }
     )
