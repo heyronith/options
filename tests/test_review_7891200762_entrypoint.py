@@ -14,8 +14,6 @@ import sys
 import textwrap
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -60,8 +58,18 @@ def _runner(root: Path, *, speed: int, mode: str) -> Path:
             write("review.txt", "OPTIONSBETA_ACTIVATION_REVIEW\\n"
                   f"git_head: {{current_git_head()}}\\nstatus: ACCEPT\\nreviewer: controlled-fixture\\n"
                   "reviewed_utc: 2026-12-20T00:00:00Z\\n")
-            write("verified_inputs.txt", (repo / ".local/verified_inputs.txt").read_text(encoding="utf-8"))
-            write("attestation.txt", (repo / ".local/owner_attestation.txt").read_text(encoding="utf-8"))
+            write("verified_inputs.txt", "# Controlled fixture copy of the verified fee, rate, and dividend inputs.\\n"
+                  "fee_version: webull-paper-fee-v1\\n"
+                  "fee_per_contract_open: 0.55\\nfee_per_contract_close: 0.55\\n"
+                  "rate_assumption_version: verified-rate-v1\\nrisk_free_rate: 0.05\\n"
+                  "dividend_assumption_version: verified-dividend-v1\\n"
+                  "dividend_schedule_kind: continuous_yield\\ndividend_yield: 0\\n")
+            write("attestation.txt", "OPTIONSBETA_OWNER_ATTESTATION\\n"
+                  "owner_statement: synthetic test attestation; no Webull access\\n"
+                  "policy_amendment: 7818703537\\nmode: no_market_data_retention\\n"
+                  "scope: aapl_rule_v1_0_14_dte\\n"
+                  "authorization_basis: owner_confirmed_webull_licensing_processing_retention\\n"
+                  "expires_utc: 2026-12-21T20:50:00Z\\n")
             os.environ.update({{
                 "OPTIONSBETA_ACTIVATION_REVIEW_PATH": str(local / "review.txt"),
                 "OPTIONSBETA_VERIFIED_INPUTS_PATH": str(local / "verified_inputs.txt"),
@@ -91,8 +99,6 @@ def _runner(root: Path, *, speed: int, mode: str) -> Path:
 
 
 def _prepare(tmp_path: Path) -> None:
-    if not (ROOT / ".local/verified_inputs.txt").is_file() or not (ROOT / ".local/owner_attestation.txt").is_file():
-        pytest.skip("local verified inputs and attestation fixtures are unavailable")
     for name in ("config", "dashboard", "models"):
         source = ROOT / name
         if source.exists():

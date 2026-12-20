@@ -41,6 +41,8 @@ Proposed decision for the owner: either authorize the existing labeled amount pr
 uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings
 # 689 passed, 16 skipped, 2 warnings
 
+Push CI run 50675001317 at `7601fa3f93947a632224022e5e0e8232f781a18b` failed: 1 failed, 687 passed, 17 skipped. `test_production_source_connects_through_injected_sdk_and_screens` depended on the ignored local owner attestation, which is absent in CI. The integration tests now write controlled attestation and verified-input fixtures.
+
 OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings \
   tests/test_review_7891200762_entrypoint.py tests/test_review_7891200762_integration.py \

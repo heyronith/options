@@ -229,6 +229,42 @@ def test_production_source_connects_through_injected_sdk_and_screens(
         encoding="utf-8",
     )
     monkeypatch.setenv("OPTIONSBETA_ACTIVATION_REVIEW_PATH", str(review))
+    attestation = tmp_path / "attestation.txt"
+    attestation.write_text(
+        "\n".join(
+            [
+                "OPTIONSBETA_OWNER_ATTESTATION",
+                "owner_statement: synthetic test attestation; no Webull access",
+                "policy_amendment: 7818703537",
+                "mode: no_market_data_retention",
+                f"scope: {DATED_SCOPE_ID}",
+                "authorization_basis: owner_confirmed_webull_licensing_processing_retention",
+                "expires_utc: 2026-12-21T20:50:00Z",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPTIONSBETA_OWNER_ATTESTATION_PATH", str(attestation))
+    inputs = tmp_path / "verified_inputs.txt"
+    inputs.write_text(
+        "\n".join(
+            [
+                "# Controlled fixture copy of the verified fee, rate, and dividend inputs.",
+                "fee_version: webull-paper-fee-v1",
+                "fee_per_contract_open: 0.55",
+                "fee_per_contract_close: 0.55",
+                "rate_assumption_version: verified-rate-v1",
+                "risk_free_rate: 0.05",
+                "dividend_assumption_version: verified-dividend-v1",
+                "dividend_schedule_kind: continuous_yield",
+                "dividend_yield: 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPTIONSBETA_VERIFIED_INPUTS_PATH", str(inputs))
     monkeypatch.setattr("optionsbeta.market_data.probe._clients", lambda *args, **kwargs: fixture.clients())
     source = WebullReadOnlySource(
         authorization_path=str(auth),
