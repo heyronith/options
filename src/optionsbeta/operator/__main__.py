@@ -217,6 +217,11 @@ def _require_deadline_open(*expiries: datetime) -> int:
     return deadline_ns
 
 
+def captured_after_epoch_changed(source: object, epoch_before: object) -> bool:
+    captured_after = getattr(source, "capture_epoch", None)
+    return captured_after is not None and tuple(epoch_before) != tuple(captured_after)  # type: ignore[arg-type]
+
+
 def _startup_stop_kind() -> str | None:
     from optionsbeta.dashboard.session_host import STARTUP_STOP
 
@@ -589,6 +594,7 @@ def _preflight_on_source(
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
+    batch_epochs: list[tuple[object, ...] | None] = []
     duplicate_since: float | None = None
     duplicate_evaluations = 0
     # Every batch takes its own sample. The warmup-loop sample is never reused because
@@ -598,8 +604,16 @@ def _preflight_on_source(
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
         if _now_ns() >= deadline_ns:
             break
+        if _startup_stop_kind():
+            _fail(f"startup stop requested during preflight batches: {_startup_stop_kind()}")
         source.require_authorized_session()
         sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        recorded_epoch = getattr(source, "_frame_epochs", {}).get(id(sample)) if sample is not None else None
+        sample_epoch = None
+        if recorded_epoch is not None and recorded_epoch[0] is sample:
+            sample_epoch = tuple(recorded_epoch[1])
+        elif getattr(source, "capture_epoch", None) is not None:
+            sample_epoch = tuple(source.capture_epoch)
         ready = _ready_ids(
             source,
             now_ns=_now_ns(),
@@ -636,17 +650,27 @@ def _preflight_on_source(
             models_already_warm=True,
             risk_diagnostic=risk,
         )
+        if sample_epoch is not None:
+            from optionsbeta.activation.review import content_digest
+
+            batch.digests["epoch_digest"] = content_digest(
+                {
+                    "contract_epoch": batch.digests.get("epoch_digest"),
+                    "capture_epoch": [list(item) if isinstance(item, tuple) else item for item in sample_epoch],
+                }
+            )
         if batches and (
             batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest")
             or batch.digests.get("ready_set_digest") != batches[-1].digests.get("ready_set_digest")
             or batch.digests.get("epoch_digest") != batches[-1].digests.get("epoch_digest")
+            or (batch_epochs and sample_epoch != batch_epochs[-1])
         ):
             # Membership, ready set, or continuity epoch changed: earlier batches do not bind it.
             batches = []
-        captured_after_epoch = getattr(source, "capture_epoch", None)
-        if epoch_before is not None and captured_after_epoch is not None and tuple(epoch_before) != tuple(captured_after_epoch):
-            # Membership or continuity changed while this batch was computed.
+            batch_epochs = []
+        if epoch_before is not None and captured_after_epoch_changed(source, epoch_before):
             batches = []
+            batch_epochs = []
             time.sleep(PREFLIGHT_POLL_S)
             continue
         arrival = str(batch.digests.get("arrival_digest") or "")
@@ -660,6 +684,7 @@ def _preflight_on_source(
                 or len(batches) + duplicate_evaluations >= SUSTAINED_BATCHES_REQUIRED
             ):
                 batches.append(batch)
+                batch_epochs.append(sample_epoch)
                 break
             time.sleep(PREFLIGHT_POLL_S)
             continue
@@ -669,6 +694,7 @@ def _preflight_on_source(
         if STARTUP_STOP.get("kind"):
             _fail("startup stop requested during preflight batches")
         batches.append(batch)
+        batch_epochs.append(sample_epoch)
         sample = None
         if not batch.success:
             break
@@ -1144,6 +1170,11 @@ def cmd_session(args: argparse.Namespace) -> None:
             if stop_kind in {"graceful_stop", "emergency_stop"}:
                 _emit("stopping", reason=stop_kind)
                 break
+            if owner is not None:
+                latched = _paper_stop_latched(owner)
+                if latched is not None and not _exposure_status(owner).get("unresolved"):
+                    _emit("stopping", reason=latched, exposure=_exposure_status(owner))
+                    break
             if owner is not None and now_ns >= deadline_ns - headroom_ns and not stop_acknowledged:
                 graceful_requested = True
                 stop_attempts += 1
@@ -1213,6 +1244,24 @@ def cmd_session(args: argparse.Namespace) -> None:
             cleanup_errors.append("dashboard thread did not stop within 5s")
         if cleanup_errors:
             _emit("cleanup_failed", errors=cleanup_errors)
+
+
+def _paper_stop_latched(owner: object) -> str | None:
+    copy_snapshot = getattr(owner, "copy_snapshot", None)
+    if copy_snapshot is None:
+        return None
+    try:
+        snapshot = copy_snapshot()
+    except Exception:
+        return None
+    session = snapshot.get("session") if isinstance(snapshot, dict) else None
+    if not isinstance(session, dict):
+        return None
+    if session.get("emergency_latched"):
+        return "emergency_stop"
+    if session.get("graceful_latched"):
+        return "graceful_stop"
+    return None
 
 
 def _exposure_status(owner: object | None) -> dict[str, object]:

@@ -700,6 +700,46 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         frame = source.sample(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
         return SampleCycle(frame=frame, books=book_updates_from_frame(frame))
 
+    def _entry_frame_for_ready_set(self, source: ObservationSource, frame):
+        """Keep paper entry frames to the ready set of the capture that produced the frame.
+
+        Newly admitted contracts stay out of entry computation until they have
+        warmed. Book updates, including held and pending books, are delivered
+        separately and are not filtered here.
+        """
+        if self.provenance_mode != REAL_SOURCE:
+            return frame
+        health_fn = getattr(source, "membership_health", None)
+        if health_fn is None:
+            return frame
+        from optionsbeta.activation.full_preflight import filter_frame_to_ready
+
+        view = getattr(source, "last_view", None)
+        try:
+            forecasting = self._forecasting_config()
+            health = health_fn(
+                now_ns=self.sample_clock().utc_ns,
+                min_option_points=forecasting.min_context_bars,
+                view=view,
+            )
+            ready = tuple(health.ready_ids)
+            observed = {
+                frame.contract.instrument_id,
+                *(item.contract.instrument_id for item in frame.cycle_candidates),
+            }
+            eligible = tuple(item for item in ready if item in observed)
+            if not eligible:
+                return None
+            filtered = filter_frame_to_ready(frame, eligible)
+        except Exception:
+            return None
+        epochs = getattr(source, "_frame_epochs", None)
+        if isinstance(epochs, dict):
+            recorded = epochs.get(id(frame))
+            if recorded is not None and recorded[0] is frame:
+                epochs[id(filtered)] = (filtered, recorded[1])
+        return filtered
+
     def _pump_once(self, source: ObservationSource) -> None:
         """One pump step. Books always flow; at most one decision frame is outstanding."""
         if hasattr(source, "held_instrument_id"):
@@ -730,6 +770,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return
         frame = cycle.frame
         if frame is not None:
+            frame = self._entry_frame_for_ready_set(source, frame)
+        if frame is not None:
             self.source_disconnected = False
             identity = self._arrival_identity(frame)
             if identity == self._last_arrival:
@@ -743,6 +785,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             if self._decision_future is not None and not self._decision_future.done():
                 return
             frame, self._coalesced_frame = self._coalesced_frame, None
+            if frame is not None:
+                frame = self._entry_frame_for_ready_set(source, frame)
             if frame is None:
                 return
         self._coalesced_frame = None
