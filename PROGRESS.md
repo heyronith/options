@@ -1,5 +1,49 @@
 # Project progress
 
+## December 21, 2026 — Discovery polling and initialization, review comment 7921291692
+
+**Review finding:** The genuine read-only discovery at accepted `626e89a63c5aad30161c06b310c16e38ef271ef5` ended `NO-GO`. The first command reported `denied` because the Webull credentials were absent from the process environment. The rerun with credentials loaded stopped after its first unscreened `discover_shortlist` result and refused to freeze nearest-strike membership. `cmd_discover` constructed the source without `screening_fees` and `screening_cash`, then assigned runtime screening attributes outside the runtime loop. The owner-loop `discover_shortlist` call passed fees and omitted cash, so cash defaulted to $100 instead of the $50 remaining risk budget.
+
+### Correction
+
+- Discovery checks disabled submission, live trading, and market-data persistence, then checks credential presence before constructing the source. Credentials already in the process environment are used. Otherwise the ignored private `.env` is read through `local_values`, and the two credential values are placed in the process environment without being printed. Missing or unreadable credentials refuse as `credential failure`.
+- Verified inputs and the ledger screening budget are loaded before connection. Missing inputs or an unknown budget refuse before source construction.
+- `WebullReadOnlySource` is constructed with the authorization path, the verified fees, and `screening_cash` from `_screening_cash_from_ledger()`. The owner-loop `discover_shortlist` call passes the same fees and cash and the runtime monotonic clock for the paired observation cutoff.
+- The discovery loop continues after an unscreened result, a missing underlying observation, or screening that admits zero contracts. It freezes only when membership is screened and contains at least one contract. It stops at the 30-second discovery window, the effective session deadline, insufficient remaining warmup time, a runtime source fault, an authorization fault, an unavailable runtime loop, or a screening timeout on the runtime loop.
+- Before connection, discovery rejects a Monday authorization expiry later than `2026-12-21T20:50:00Z`, an expired deadline, a day without a regular session, and remaining regular-session time shorter than 32 contiguous option minutes plus 5 minutes of shutdown headroom. The remaining warmup time is checked again on each discovery iteration.
+- Connection failures are reported as `source, authentication, or transport fault during discovery connection`. The source is disconnected in `finally`.
+- Discovery output includes aggregate attempts, elapsed time, chain contract count, probe coverage, current probe count, option poll count, probe polls matching the current probe set, option rows received, option quote count, rejection categories, last outcome, universe failure, and screening abstention. Rejection categories use the screening fault names, including missing IV, spread, size, terms, stale or skewed observations, and affordability. Output does not include raw quotes.
+- With dynamic membership, `_apply_membership` defers replacing the poll set while an option snapshot request is in flight, and marks selection for a later pass. Replacing the poll set during that request changes the poller revision, and the poller discards the response as obsolete.
+- The bounded probe window stays selected until every held probe has a stored option quote, or until 30 seconds have elapsed. After that interval the window can rotate.
+- The approved Monday input file `.local/verified_inputs_20261221.txt` is unchanged. Its SHA-256 remains `db2a9d9ff6a4d59b63b5e6a0f864203573b2d0732eed75cdf41dae4fb9f7f99d`.
+
+### Validation
+
+Controlled offline fixtures only. No Webull authentication was performed.
+
+```text
+Targeted discovery, production entrypoint, and diagnostic tests:
+tests/test_review_7921291692_discovery.py
+tests/test_review_7891200762_entrypoint.py
+tests/test_review_7919708033_diagnostic.py
+tests/test_review_7919176660_diagnostic.py
+tests/test_review_7891200762_integration.py
+36 passed in 131.91s
+
+Full locked suite via pytest -q, with GIT_DIR and GIT_WORK_TREE removed:
+714 passed, 16 skipped, 2 warnings in 188.42s
+
+Dependency lock check passed.
+Offline mock defaults and risk limits are safe.
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+```
+
+The targeted discovery tests cover continuation from a first unscreened result to a valid screened quote, a bounded `NO-GO` when quotes remain ineligible, missing option observations through the deadline, source construction with the $50 budget and the Monday fee version, refusal before source construction when credentials, verified inputs, the budget, or remaining session time are unavailable, loading credentials from the local `.env` without printing them, source-fault shutdown, and holding the probe window until option quotes are stored.
+
+No lengthy synthetic benchmark was run. No Monday shortlist or screened marker exists. Genuine warmup and capacity measurements for one through five contracts remain unavailable. Another authenticated run requires fresh owner authorization after review. Paper trading remains disabled.
+
+Hardware: MacBook Air, model Mac17,4, Apple M5, 24 GB. M5 results do not establish M4 capacity.
+
 ## December 21, 2026 — Diagnostic screening-budget wiring, review comment 7919708033
 
 **Review finding:** `cmd_diagnose` constructed `WebullReadOnlySource` with `screening_fees=inputs.fees` and omitted `screening_cash`. The source default is `None`. With dynamic membership enabled, `MarketRuntime._screened_or_nearest` returns empty membership when fees or cash are `None`, even when valid BBOs exist. That can leave warmup unable to reach readiness.

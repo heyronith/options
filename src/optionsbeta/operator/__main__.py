@@ -228,6 +228,113 @@ def _startup_stop_kind() -> str | None:
     return STARTUP_STOP.get("kind")
 
 
+DISCOVERY_WINDOW_S = 30.0
+
+
+def _discovery_refuse(message: str, **extra: object) -> NoReturn:
+    payload = {"connected": False, "phase": "discovery", "shortlist_frozen": False}
+    payload.update(extra)
+    _refuse(message, extra=payload)
+
+
+def _load_discovery_credentials() -> str:
+    """Make local Webull credentials available to the source without logging their values."""
+    names = ("WEBULL_APP_KEY", "WEBULL_APP_SECRET")
+    if all(os.environ.get(name) for name in names):
+        return "process_environment"
+    path = Path(".env")
+    if not path.is_file():
+        _discovery_refuse("credential failure: Webull credentials are missing from the process environment and local .env")
+    from optionsbeta.market_data.local_config import local_values
+    from optionsbeta.market_data.sdk import ProviderError
+
+    try:
+        values = local_values(path)
+    except ProviderError:
+        _discovery_refuse(
+            "credential failure: local .env could not be read as a private credential file containing the Webull credential names"
+        )
+    for name in names:
+        if not os.environ.get(name):
+            os.environ[name] = values[name]
+    if not all(os.environ.get(name) for name in names):
+        _discovery_refuse("credential failure: Webull credentials are incomplete")
+    return "local_env_file"
+
+
+def _discovery_time_check(auth, *, option_points_required: int) -> int:
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE and auth.expires_utc > MONDAY_HARD_CAP:
+        _discovery_refuse("discovery authorization expiry must be no later than 2026-12-21T20:50:00Z")
+    try:
+        deadline_ns = _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        _discovery_refuse(str(exc))
+    session = regular_session(session_day)
+    if session is None:
+        _discovery_refuse("discovery requires a regular market session")
+    now_ns = _now_ns()
+    usable_start = max(now_ns, session.open_ns)
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    if usable_end - usable_start < required_ns:
+        _discovery_refuse(
+            "insufficient regular-session time remains before the effective deadline for "
+            f"{option_points_required} contiguous option minutes and the 5-minute shutdown headroom"
+        )
+    return deadline_ns
+
+
+def _discovery_warmup_time_remains(deadline_ns: int, *, option_points_required: int) -> bool:
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    session = regular_session(market_date(_now_ns()))
+    if session is None:
+        return False
+    now_ns = _now_ns()
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    return usable_end - max(now_ns, session.open_ns) >= required_ns
+
+
+def _discovery_aggregates(runtime, *, attempts: int, elapsed_s: float, last: dict[str, object]) -> dict[str, object]:
+    universe = getattr(runtime, "universe", None) if runtime is not None else None
+    coverage = dict(getattr(runtime, "probe_coverage", {}) or {}) if runtime is not None else {}
+    failure = getattr(runtime, "discovery_failure", None) if runtime is not None else None
+    poller = getattr(runtime, "poller", None) if runtime is not None else None
+    history = tuple(getattr(poller, "history", ()) or ())
+    probe_ids = set(getattr(runtime, "_probe_ids", ()) or ()) if runtime is not None else set()
+    probe_symbols = set()
+    if poller is not None:
+        probe_symbols = {
+            contract.option_symbol
+            for contract in getattr(poller, "contracts", {}).values()
+            if contract.instrument_id in probe_ids
+        }
+    probe_polls = sum(
+        1 for report in history if probe_symbols.intersection(getattr(report, "requested", ()) or ())
+    )
+    transport_failure = getattr(poller, "transport_failure", None)
+    return {
+        "attempts": attempts,
+        "elapsed_s": round(elapsed_s, 1),
+        "chain_contracts": 0 if universe is None else len(universe.contracts),
+        "probe_coverage": coverage,
+        "probe_count": len(probe_ids),
+        "option_poll_count": len(history),
+        "probe_polls": probe_polls,
+        "option_rows_received": sum(len(getattr(report, "received", ()) or ()) for report in history),
+        "poll_transport_failure": None if transport_failure is None else str(getattr(transport_failure, "value", transport_failure)),
+        "option_quote_count": last.get("option_quote_count", 0),
+        "rejection_categories": last.get("rejection_categories", {}),
+        "last_outcome": last.get("outcome", "not_started"),
+        "universe_failure": None if failure is None else str(getattr(failure, "value", failure)),
+        "screening_abstention": None if runtime is None else getattr(runtime, "screening_abstention", None),
+    }
+
+
 def cmd_discover(args: argparse.Namespace) -> None:
     """Bounded read-only discovery. Freezes shortlist aggregates only. Not GO."""
     if not args.authorize_read_only:
@@ -273,66 +380,175 @@ def cmd_discover(args: argparse.Namespace) -> None:
             )
         )
         return
-    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256)
+    import asyncio
+    import concurrent.futures
+
+    from optionsbeta.activation.inputs import InputsRejected, inputs_path_from_env, load_verified_inputs
+
+    config = load_config("config/system.yaml")
+    if (
+        config.execution.live_trading_enabled
+        or config.execution.order_submission_enabled
+        or config.execution.paper_submission_enabled
+        or config.storage.allow_real_market_persistence
+    ):
+        _discovery_refuse("discovery requires order submission, live trading, and market-data persistence to stay disabled")
+    credential_source = _load_discovery_credentials()
     try:
-        source.connect(mode="read_only_discovery")
+        inputs = load_verified_inputs(inputs_path_from_env() or None)
+    except InputsRejected as exc:
+        _discovery_refuse(f"verified inputs unavailable before discovery connection: {exc}")
+    fees = inputs.fees
+    cash = _screening_cash_from_ledger()
+    if cash is None:
+        _discovery_refuse("screening budget is unknown or unavailable; discovery will not connect")
+    effective_deadline_ns = _discovery_time_check(auth, option_points_required=config.forecasting.min_context_bars)
+
+    source = WebullReadOnlySource(
+        authorization_path=authorization_path_from_env() or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        screening_fees=fees,
+        screening_cash=cash,
+    )
+    started = time.monotonic()
+    attempts = 0
+    last: dict[str, object] = {"outcome": "not_started"}
+    runtime = None
+    connected = False
+    last_progress: float | None = None
+    try:
+        try:
+            source.connect(mode="read_only_discovery")
+            connected = True
+        except Exception as exc:
+            _refuse(
+                f"source, authentication, or transport fault during discovery connection: {exc}",
+                extra={
+                    "phase": "discovery",
+                    "connected": False,
+                    "shortlist_frozen": False,
+                    "credential_source": credential_source,
+                },
+            )
         runtime = source._runtime
         if runtime is None:
             _refuse("discovery runtime is unavailable")
         discovery = None
-        deadline = time.monotonic() + 30
-        import asyncio
-        import concurrent.futures
-
-        from optionsbeta.activation.inputs import inputs_path_from_env, load_verified_inputs
-
-        fees = None
-        try:
-            fees = load_verified_inputs(inputs_path_from_env() or None).fees
-        except Exception:
-            fees = None
-        if fees is None:
-            _refuse("discovery screening requires the verified fee schedule")
-        runtime.screening_fees = fees
-        runtime.screening_cash = _screening_cash_from_ledger()
+        deadline = time.monotonic() + DISCOVERY_WINDOW_S
+        stop_reason = "discovery deadline expired before screened membership was available"
         while time.monotonic() < deadline:
-            if runtime.universe is not None:
-                loop = source._loop
-                if loop is None:
-                    _refuse("discovery runtime loop is unavailable")
+            if _now_ns() >= effective_deadline_ns:
+                stop_reason = "effective session deadline reached during discovery"
+                break
+            if not _discovery_warmup_time_remains(
+                effective_deadline_ns, option_points_required=config.forecasting.min_context_bars
+            ):
+                stop_reason = (
+                    "insufficient regular-session time remains during discovery for "
+                    f"{config.forecasting.min_context_bars} contiguous option minutes and the 5-minute shutdown headroom"
+                )
+                break
+            if getattr(source, "_runtime_error", None):
+                stop_reason = f"source fault during discovery: {source._runtime_error}"
+                break
+            try:
+                source.require_authorized_session()
+            except Exception as exc:
+                stop_reason = f"authorization fault during discovery: {exc}"
+                break
+            now = time.monotonic()
+            if last_progress is None or now - last_progress >= 5:
+                last_progress = now
+                _emit(
+                    "discovery_progress",
+                    **_discovery_aggregates(runtime, attempts=attempts, elapsed_s=now - started, last=last),
+                    entries_enabled=False,
+                )
+            if runtime.universe is None:
+                last = {"outcome": "waiting_for_contract_universe"}
+                time.sleep(0.5)
+                continue
+            loop = source._loop
+            if loop is None:
+                stop_reason = "discovery runtime loop is unavailable"
+                break
 
-                async def _discover_on_loop():
-                    return discover_shortlist(runtime, now_ns=_now_ns(), fees=fees)
+            async def _discover_on_loop():
+                return discover_shortlist(
+                    runtime,
+                    now_ns=_now_ns(),
+                    now_mono_ns=runtime.clock.monotonic_ns(),
+                    fees=fees,
+                    cash=cash,
+                )
 
-                future = asyncio.run_coroutine_threadsafe(_discover_on_loop(), loop)
-                try:
-                    discovery = future.result(timeout=10)
-                except ScopeRejected:
-                    discovery = None
-                    time.sleep(0.5)
-                    continue
-                except concurrent.futures.TimeoutError:
-                    future.cancel()
-                    _refuse("discovery screening timed out on the runtime loop")
+            attempts += 1
+            future = asyncio.run_coroutine_threadsafe(_discover_on_loop(), loop)
+            try:
+                candidate = future.result(timeout=10)
+            except ScopeRejected as exc:
+                message = str(exc)
+                if "underlying observation unavailable" in message:
+                    outcome = "missing_underlying_observation"
+                elif "admitted zero" in message:
+                    outcome = "no_eligible_contracts"
+                elif "identity" in message:
+                    outcome = "unverified_contract_identity"
+                else:
+                    outcome = "screening_rejected"
+                last = {
+                    "outcome": outcome,
+                    "detail": message,
+                    "option_quote_count": last.get("option_quote_count", 0),
+                    "rejection_categories": last.get("rejection_categories", {}),
+                }
+                if "rejection categories:" in message:
+                    categories: dict[str, int] = {}
+                    for item in message.split("rejection categories:", 1)[1].split(","):
+                        name, _, count = item.strip().partition("=")
+                        if name and count.isdigit():
+                            categories[name] = int(count)
+                    last["rejection_categories"] = categories
+                if "option quotes=" in message:
+                    count_text = message.split("option quotes=", 1)[1].split(";", 1)[0].strip()
+                    if count_text.isdigit():
+                        last["option_quote_count"] = int(count_text)
+                time.sleep(0.5)
+                continue
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                stop_reason = "discovery screening timed out on the runtime loop"
+                break
+            last = {
+                "outcome": candidate.outcome,
+                "option_quote_count": candidate.option_quote_count,
+                "rejection_categories": dict(candidate.rejection_categories),
+            }
+            if candidate.screened and len(candidate.shortlist) >= MIN_READY_FOR_ENTRY:
+                discovery = candidate
                 break
             time.sleep(0.5)
+        aggregates = _discovery_aggregates(runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last)
         if discovery is None:
-            _refuse("discovery did not produce a screened contract membership")
-        if not discovery.screened:
+            detail = last.get("detail")
             _refuse(
-                "discovery freeze requires screened membership from option BBOs; "
-                "unscreened nearest-strike membership is not frozen"
+                stop_reason
+                + "; discovery freeze requires screened membership from option BBOs; "
+                "unscreened nearest-strike membership is not frozen",
+                extra={
+                    "phase": "discovery",
+                    "shortlist_frozen": False,
+                    "discovery": aggregates,
+                    "last_detail": detail,
+                    "screening_fee_version": fees.version,
+                    "screening_budget": str(cash),
+                    "credential_source": credential_source,
+                    "go": False,
+                },
             )
         frozen = freeze_shortlist(shortlist_path, discovery)
         _write_screened_marker(screened_marker, frozen.shortlist)
-        note = (
-            "screened discovery aggregates only; not readiness GO and not full-load preflight"
-            if frozen.screened
-            else (
-                "nearest-strike freeze without option BBOs (screened=false); "
-                "not readiness GO — re-discover when quotes exist"
-            )
-        )
         print(
             json.dumps(
                 {
@@ -345,15 +561,33 @@ def cmd_discover(args: argparse.Namespace) -> None:
                     "session_id": auth.session_id,
                     "go": False,
                     "live_routing": False,
-                    "note": note,
+                    "discovery": aggregates,
+                    "screening_fee_version": fees.version,
+                    "screening_budget": str(cash),
+                    "credential_source": credential_source,
+                    "note": "screened discovery aggregates only; not readiness GO and not full-load preflight",
                 },
                 sort_keys=True,
             )
         )
+    except SystemExit:
+        raise
     except Exception as exc:
-        _refuse(str(exc))
+        _refuse(
+            str(exc),
+            extra={
+                "phase": "discovery",
+                "shortlist_frozen": False,
+                "discovery": _discovery_aggregates(
+                    runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last
+                ),
+            },
+        )
     finally:
-        source.disconnect()
+        try:
+            source.disconnect()
+        except Exception as exc:
+            _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
 
 
 PREFLIGHT_POLL_S = 0.5

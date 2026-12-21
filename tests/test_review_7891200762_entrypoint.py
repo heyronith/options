@@ -110,6 +110,9 @@ def _env() -> dict[str, str]:
     env["GIT_DIR"] = str(ROOT / ".git")
     env["GIT_WORK_TREE"] = str(ROOT)
     env.pop("OPTIONSBETA_SESSION_AUTHORIZATION_PATH", None)
+    # Controlled fixture credentials. The SDK clients are replaced by the fixture.
+    env["WEBULL_APP_KEY"] = "controlled-fixture-key"
+    env["WEBULL_APP_SECRET"] = "controlled-fixture-secret"
     return env
 
 

@@ -32,6 +32,10 @@ class DiscoveryResult:
     frozen: bool
     screened: bool = False
     rejected_count: int = 0
+    chain_contracts: int = 0
+    option_quote_count: int = 0
+    rejection_categories: tuple[tuple[str, int], ...] = ()
+    outcome: str = ""
 
 
 def discover_shortlist(
@@ -99,6 +103,9 @@ def discover_shortlist(
 
     screened = False
     rejected_count = 0
+    rejection_categories: tuple[tuple[str, int], ...] = ()
+    outcome = "missing_option_observations"
+    chain_contracts = len(universe.contracts)
     if len(quotes) >= MIN_READY_FOR_ENTRY:
         result = screen_membership(
             universe.contracts,
@@ -113,9 +120,16 @@ def discover_shortlist(
         selected = tuple(item.contract for item in result.admitted)
         screened = True
         rejected_count = len(result.rejected)
+        counts: dict[str, int] = {}
+        for _instrument_id, fault, _detail in result.rejected:
+            counts[fault.value] = counts.get(fault.value, 0) + 1
+        rejection_categories = tuple(sorted(counts.items()))
+        outcome = "screened" if selected else "no_eligible_contracts"
         if len(selected) < MIN_READY_FOR_ENTRY:
+            categories = ", ".join(f"{name}={count}" for name, count in rejection_categories) or "none"
             raise ScopeRejected(
-                "deterministic screening admitted zero trade-ready contracts; abstain (no force)"
+                "deterministic screening admitted zero trade-ready contracts; abstain (no force); "
+                f"option quotes={len(quotes)}; rejection categories: {categories}"
             )
     else:
         # Bounded discovery without option BBOs: nearest-strike only; not a fabricated screen pass.
@@ -140,6 +154,10 @@ def discover_shortlist(
         frozen=False,
         screened=screened,
         rejected_count=rejected_count,
+        chain_contracts=chain_contracts,
+        option_quote_count=len(quotes),
+        rejection_categories=rejection_categories,
+        outcome=outcome if screened else "missing_option_observations",
     )
 
 

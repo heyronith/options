@@ -651,6 +651,11 @@ class MarketRuntime:
     def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> None:
         generation = self.state.generation
         membership = tuple(contracts)
+        if self.dynamic_membership and getattr(self.poller, "_busy", False) and self.poller.contracts:
+            # An option snapshot request is in flight. Replacing the poll set now
+            # changes the poller revision and discards that response as obsolete.
+            self._needs_selection = True
+            return
         self.membership_ids = tuple(c.instrument_id for c in membership)
         polled = membership
         if self.dynamic_membership and self.universe is not None:
@@ -741,10 +746,24 @@ class MarketRuntime:
                 break
         now = self.clock.utc_now_ns()
         previous_rotation = getattr(self, "_probe_rotated_ns", 0)
-        if now - previous_rotation >= 30 * 1_000_000_000:
-            self._probe_round += 1
-            self._probe_rotated_ns = now
-        chosen = tuple(ordered[:limit])
+        held = tuple(getattr(self, "_held_probes", ()) or ())
+        held_ids = {contract.instrument_id for contract in held}
+        candidate_ids = {contract.instrument_id for contract in candidates}
+        held_still_listed = bool(held) and held_ids <= candidate_ids and len(held) <= limit
+        received = held_still_listed and all(
+            bool(self.state._quotes.get(contract.instrument_id)) for contract in held
+        )
+        interval_elapsed = now - previous_rotation >= 30 * 1_000_000_000
+        if held_still_listed and not received and not interval_elapsed:
+            # Keep the current probe window until its option quotes arrive, so a
+            # rotation does not replace contracts before their snapshots are stored.
+            chosen = held
+        else:
+            if interval_elapsed:
+                self._probe_round += 1
+                self._probe_rotated_ns = now
+            chosen = tuple(ordered[:limit])
+        self._held_probes = chosen
         self.probe_coverage = {
             "candidates": len(candidates),
             "probed": len(chosen),
