@@ -39,24 +39,50 @@ class ContractRequest:
 # Deliverable clearing codes are separate from the contract's PHYSICAL/CASH field.
 # Only documented equity codes for the single standard equity leg are handled.
 EQUITY_CLEARING = ("BTOB", "PHYSICAL", "CCC", "PHYS")
-RULE_REVISION = "AAPL-20261218-OCC-I-ISE3-C1-20261214"
+# Rule revision (not a single-series OCC amendment id). Per-expiry stamp via rule_revision_for_expiry.
+RULE_REVISION = "AAPL-RULE-V1-0-14-DTE-20261219"
+MIN_DTE = 0
+MAX_DTE = 14
+# Legacy constant retained for fixture/probe helpers that still name a concrete series day.
 EXPIRY = date(2026, 12, 18)
 
 
+def dte_calendar_days(*, session_day: date, expiry: date) -> int:
+    return (expiry - session_day).days
+
+
+def rule_revision_for_expiry(expiry: date) -> str:
+    """Per-series terms stamp under the reviewed rule; never reuse a prior dated monthly id blindly."""
+    return f"{RULE_REVISION}:{expiry.isoformat()}"
+
+
 def resolve_equity(row: dict, now_ns: int) -> EquityTerms:
-    """Narrow dated product coverage. See PROGRESS.md for the source register."""
-    session = regular_session(EXPIRY)
-    effective = instant(date(2026, 12, 14), 0)
+    """Rule-based AAPL coverage: standard CALL/PUT, 0–14 calendar DTE inclusive.
+
+    Rule identity is separate from contract identity. Expiry/strike come from the
+    official Webull row; unknown/nonstandard terms fail closed.
+    """
+    from .sessions import market_date
+
+    session_day = market_date(now_ns)
+    try:
+        expiry = date.fromisoformat(str(row["expiration_date"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("outside reviewed equity scope") from exc
+    dte = dte_calendar_days(session_day=session_day, expiry=expiry)
+    expiry_session = regular_session(expiry)
+    # Decision/trade horizon uses the expiry's last regular session, not an arbitrary guess.
     if (
-        not session
-        or not effective <= now_ns < session.close_ns
-        or row["underlying_symbol"] != "AAPL"
-        or row["expiration_date"] != EXPIRY.isoformat()
-        or row["expired_cycle"] != "MONTHLY"
-        or row["ppind"] is not True
-        or row["underlying_type"] not in ("EQUITY_CALL_OPTION", "EQUITY_PUT_OPTION")
+        expiry_session is None
+        or now_ns >= expiry_session.close_ns
+        or row.get("underlying_symbol") != "AAPL"
+        or dte < MIN_DTE
+        or dte > MAX_DTE
+        or row.get("ppind") is not True
+        or row.get("underlying_type") not in ("EQUITY_CALL_OPTION", "EQUITY_PUT_OPTION")
     ):
         raise ValueError("outside reviewed equity scope")
+    # WEEKLY and MONTHLY (and other listed cycles) are admitted when DTE/terms match.
     legs = row["deliverables"]
     if (
         not isinstance(legs, list)
@@ -65,14 +91,16 @@ def resolve_equity(row: dict, now_ns: int) -> EquityTerms:
         or legs[0].get("settlement_method") not in EQUITY_CLEARING
     ):
         raise ValueError("unsupported equity clearing")
+    # Terms effective at the start of the current session day (rule stamp date is independent).
+    effective = instant(session_day, 0)
     return EquityTerms(
         clearing_method=legs[0]["settlement_method"],
-        source_revision=RULE_REVISION,
+        source_revision=rule_revision_for_expiry(expiry),
         underlying_id=row["underlying_instrument_id"],
         effective_ns=effective,
-        last_regular_ns=session.close_ns,
-        last_curb_ns=session.close_ns + 15 * 60 * 10**9,
-        expiration_ns=instant(EXPIRY, 23, 59),
+        last_regular_ns=expiry_session.close_ns,
+        last_curb_ns=expiry_session.close_ns + 15 * 60 * 10**9,
+        expiration_ns=instant(expiry, 23, 59),
         low_tick="0.01",
         high_tick="0.05",
         threshold="3",

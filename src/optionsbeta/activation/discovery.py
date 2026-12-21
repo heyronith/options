@@ -1,4 +1,4 @@
-"""Discovery preflight can freeze a five-contract shortlist. Scope does not auto-roll."""
+"""Discovery preflight can freeze a 1–MAX_MONITORED membership. Scope does not auto-roll."""
 
 from __future__ import annotations
 
@@ -8,13 +8,21 @@ from pathlib import Path
 
 from typing import TYPE_CHECKING
 
-from optionsbeta.activation.scope import SHORTLIST_SIZE, ScopeRejected, require_dated_scope
+from optionsbeta.activation.scope import (
+    MAX_MONITORED_CONTRACTS,
+    MIN_READY_FOR_ENTRY,
+    RULE_SCOPE_ID,
+    ScopeRejected,
+    require_rule_scope,
+)
+from optionsbeta.activation.screening import ScreeningThresholds, observational_screen_quote, screen_membership
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.market_data.sdk import ProviderError
-from optionsbeta.market_data.webull_contracts import EXPIRY
+from optionsbeta.market_data.webull_contracts import MAX_DTE, MIN_DTE, RULE_REVISION
 
 if TYPE_CHECKING:
     from optionsbeta.market_data.runtime import MarketRuntime
+    from optionsbeta.strategy.costs import VerifiedFeeSchedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +30,12 @@ class DiscoveryResult:
     shortlist: tuple[str, ...]
     contracts: tuple[OptionContract, ...]
     frozen: bool
+    screened: bool = False
+    rejected_count: int = 0
+    chain_contracts: int = 0
+    option_quote_count: int = 0
+    rejection_categories: tuple[tuple[str, int], ...] = ()
+    outcome: str = ""
 
 
 def discover_shortlist(
@@ -29,17 +43,26 @@ def discover_shortlist(
     *,
     now_ns: int,
     now_mono_ns: int | None = None,
+    capacity: int = MAX_MONITORED_CONTRACTS,
+    cash: Decimal = Decimal("100.00"),
+    prior_monitored: tuple[str, ...] = (),
+    fees: "VerifiedFeeSchedule | None" = None,
 ) -> DiscoveryResult:
-    """Same nearest-strike ranking as ``MarketRuntime._select``, at one owner cutoff."""
-    require_dated_scope(now_ns=now_ns)
+    """Screened membership when option BBOs are present; else nearest-strike fallback."""
+    require_rule_scope(now_ns=now_ns)
+    if capacity < MIN_READY_FOR_ENTRY or capacity > MAX_MONITORED_CONTRACTS:
+        raise ScopeRejected(
+            f"discovery capacity must be {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS}"
+        )
     universe = runtime.universe
     if universe is None:
         raise ScopeRejected("discovery has not produced a contract universe")
-    if len(universe.contracts) < SHORTLIST_SIZE:
-        raise ScopeRejected("discovery universe does not contain five eligible contracts")
+    if len(universe.contracts) < MIN_READY_FOR_ENTRY:
+        raise ScopeRejected("discovery universe does not contain any eligible contracts")
     policy = runtime.poller.policy
     mono = runtime.clock.monotonic_ns() if now_mono_ns is None else now_mono_ns
     spots: dict[str, Decimal] = {}
+    underlying_obs: dict[str, int] = {}
     for symbol in runtime.config.tickers:
         item = runtime.state.latest(
             symbol,
@@ -51,12 +74,72 @@ def discover_shortlist(
         if bid is None or bid <= 0:
             raise ScopeRejected("current underlying observation unavailable; shortlist not selected")
         spots[symbol] = bid
-    try:
-        selected = universe.shortlist(spots, SHORTLIST_SIZE, runtime.position)
-    except (ProviderError, ValueError) as exc:
-        raise ScopeRejected("shortlist selection failed against the discovered universe") from exc
-    if len(selected) != SHORTLIST_SIZE:
-        raise ScopeRejected("discovery universe does not contain five eligible contracts")
+        available = getattr(item, "available_ns", None)
+        received = getattr(item, "received_ns", None)
+        obs = available if available is not None else received
+        if obs is not None:
+            underlying_obs[symbol] = int(obs)
+
+    held = runtime.position
+    held_ids = () if held is None else (held,)
+    quotes: dict[str, object] = {}
+    for contract in universe.contracts:
+        item = runtime.state.latest(
+            contract.instrument_id,
+            now_ns,
+            policy.max_observation_age_ns,
+            now_mono_ns=mono,
+        )
+        if item is None:
+            continue
+        built = observational_screen_quote(
+            item,
+            spot=spots.get(contract.underlying),
+            now_ns=now_ns,
+            underlying_obs_ns=underlying_obs.get(contract.underlying),
+        )
+        if built is not None:
+            quotes[contract.instrument_id] = built
+
+    screened = False
+    rejected_count = 0
+    rejection_categories: tuple[tuple[str, int], ...] = ()
+    outcome = "missing_option_observations"
+    chain_contracts = len(universe.contracts)
+    if len(quotes) >= MIN_READY_FOR_ENTRY:
+        result = screen_membership(
+            universe.contracts,
+            quotes,  # type: ignore[arg-type]
+            now_ns=now_ns,
+            cash=cash,
+            thresholds=ScreeningThresholds(max_monitored=capacity),
+            held_ids=held_ids,
+            prior_monitored=prior_monitored,
+            fees=fees if fees is not None else getattr(runtime, "screening_fees", None),
+        )
+        selected = tuple(item.contract for item in result.admitted)
+        screened = True
+        rejected_count = len(result.rejected)
+        counts: dict[str, int] = {}
+        for _instrument_id, fault, _detail in result.rejected:
+            counts[fault.value] = counts.get(fault.value, 0) + 1
+        rejection_categories = tuple(sorted(counts.items()))
+        outcome = "screened" if selected else "no_eligible_contracts"
+        if len(selected) < MIN_READY_FOR_ENTRY:
+            categories = ", ".join(f"{name}={count}" for name, count in rejection_categories) or "none"
+            raise ScopeRejected(
+                "deterministic screening admitted zero trade-ready contracts; abstain (no force); "
+                f"option quotes={len(quotes)}; rejection categories: {categories}"
+            )
+    else:
+        # Bounded discovery without option BBOs: nearest-strike only; not a fabricated screen pass.
+        try:
+            selected = universe.shortlist(spots, capacity, runtime.position)
+        except (ProviderError, ValueError) as exc:
+            raise ScopeRejected("shortlist selection failed against the discovered universe") from exc
+        if len(selected) < MIN_READY_FOR_ENTRY:
+            raise ScopeRejected("discovery universe does not contain any eligible contracts")
+
     if not runtime.state.synthetic:
         identities = runtime._identities
         for contract in selected:
@@ -64,32 +147,59 @@ def discover_shortlist(
             if terms is None or terms.underlying_id != identities.get(contract.underlying):
                 raise ScopeRejected("shortlisted contract underlying identity is unverified")
     shortlist = tuple(item.instrument_id for item in selected)
-    require_dated_scope(now_ns=now_ns, shortlist=shortlist, contracts=selected)
-    return DiscoveryResult(shortlist=shortlist, contracts=selected, frozen=False)
+    require_rule_scope(now_ns=now_ns, shortlist=shortlist, contracts=selected)
+    return DiscoveryResult(
+        shortlist=shortlist,
+        contracts=selected,
+        frozen=False,
+        screened=screened,
+        rejected_count=rejected_count,
+        chain_contracts=chain_contracts,
+        option_quote_count=len(quotes),
+        rejection_categories=rejection_categories,
+        outcome=outcome if screened else "missing_option_observations",
+    )
 
 
 def freeze_shortlist(path: Path, discovery: DiscoveryResult) -> DiscoveryResult:
-    if len(discovery.shortlist) != SHORTLIST_SIZE:
-        raise ScopeRejected("frozen shortlist must contain exactly five contracts")
+    if len(discovery.shortlist) < MIN_READY_FOR_ENTRY or len(discovery.shortlist) > MAX_MONITORED_CONTRACTS:
+        raise ScopeRejected(
+            f"frozen membership must contain {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(discovery.shortlist) + "\n", encoding="utf-8")
-    return DiscoveryResult(shortlist=discovery.shortlist, contracts=discovery.contracts, frozen=True)
+    return DiscoveryResult(
+        shortlist=discovery.shortlist,
+        contracts=discovery.contracts,
+        frozen=True,
+        screened=discovery.screened,
+        rejected_count=discovery.rejected_count,
+    )
+
+
+def next_rule_scope_procedure() -> dict[str, object]:
+    return {
+        "current_scope": RULE_SCOPE_ID,
+        "rule_revision": RULE_REVISION,
+        "min_dte": MIN_DTE,
+        "max_dte": MAX_DTE,
+        "max_monitored": MAX_MONITORED_CONTRACTS,
+        "auto_roll": False,
+        "parameterization": (
+            "Use activation.scope.parameterized_next_rule_scope(scope_id, rule_revision, ...) "
+            "only after independent G5 review accepts a replacement rule. The active "
+            f"{RULE_SCOPE_ID} rule stays closed until then."
+        ),
+        "procedure": (
+            "Eligible contracts are Webull-discovered AAPL CALL/PUT standard American "
+            f"physical ×100 within {MIN_DTE}–{MAX_DTE} calendar DTE. Daily membership is "
+            f"screened when BBOs exist and capped at {MAX_MONITORED_CONTRACTS}. Do not expand "
+            "tickers or silently widen DTE. Prior dated monthly revisions must not be reused. "
+            "Standard equity_terms must come from provider metadata (no fabricated tick/expiry)."
+        ),
+    }
 
 
 def next_dated_monthly_procedure() -> dict[str, object]:
-    return {
-        "current_scope": "dated_aapl_monthly_20261218",
-        "current_expiry": EXPIRY.isoformat(),
-        "auto_roll": False,
-        "parameterization": (
-            "Use activation.scope.parameterized_next_dated_scope(scope_id, expiry, "
-            "rule_revision, shortlist) only after independent G5 review accepts the "
-            "replacement dated AAPL monthly. The active Dec 18 scope stays closed."
-        ),
-        "procedure": (
-            "After the reviewed AAPL 2026-12-18 monthly expires or terms change, "
-            "stop the session, keep the current scope closed, and submit the next "
-            "eligible dated monthly for independent G5 review before any discovery "
-            "or paper use. Do not expand tickers, expirations, or contract terms automatically."
-        ),
-    }
+    """Compatibility alias; dated monthly procedure is superseded by the rule scope."""
+    return next_rule_scope_procedure()

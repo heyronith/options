@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from decimal import Decimal
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -368,7 +369,53 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             self.recovery_required = True
             self.entry_invalid = True
 
+    def _source_epoch(self) -> tuple[object, ...] | None:
+        source = self.source
+        if source is None:
+            return None
+        view = getattr(source, "last_view", None)
+        if view is None:
+            return None
+        membership = (
+            tuple(getattr(view, "membership_ids", ()) or ())
+            if getattr(view, "dynamic_membership", False)
+            else tuple(getattr(view, "membership_ids", ()) or ()) or tuple(getattr(source, "shortlist", ()) or ())
+        )
+        return (
+            int(getattr(view, "stream_generation", 0)),
+            int(getattr(view, "stock_generation", 0)),
+            int(getattr(view, "clock_generation", 0)),
+            membership,
+        )
+
+    def _auto_submit(self, tick, decision) -> dict[str, object]:
+        scored = getattr(self, "_last_scored_frame", None)
+        current = self._source_epoch()
+        scored_epoch = getattr(self, "_scored_source_epoch", None)
+        _ = scored
+        runtime = getattr(self.source, "_runtime", None)
+        unresolved = tuple(getattr(runtime, "unresolved_exposure", ()) or ())
+        view = getattr(self.source, "last_view", None)
+        if unresolved or (view is not None and getattr(view, "monitor_error", None)):
+            return {
+                "submitted": False,
+                "order_id": tick.order_id,
+                "approved": False,
+                "reasons": ["unresolved exposure cannot be monitored; entries halted"],
+                "order_state": None,
+            }
+        if current is not None and scored_epoch is not None and current != scored_epoch:
+            return {
+                "submitted": False,
+                "order_id": tick.order_id,
+                "approved": False,
+                "reasons": ["stale in-flight decision after generation or membership change"],
+                "order_state": None,
+            }
+        return super()._auto_submit(tick, decision)
+
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
+        self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
         loop = self.loop
         if loop is None:
             return
@@ -627,6 +674,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 return instrument_id
         return None
 
+    def _pending_instrument(self) -> str | None:
+        loop = self.loop
+        if loop is None:
+            return None
+        for order in list(loop.runtime.orders.orders.values()):
+            if not order.machine.terminal:
+                # Durable intent remains pinned until terminal, including cancel races.
+                return order.intent.instrument_id
+        return None
+
     @staticmethod
     def _arrival_identity(frame: RealFrame) -> tuple[object, ...]:
         """True source-arrival identity: per-book liquidity identity plus availability."""
@@ -643,10 +700,67 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         frame = source.sample(now_ns=clock.utc_ns, now_mono_ns=clock.mono_ns)
         return SampleCycle(frame=frame, books=book_updates_from_frame(frame))
 
+    def _entry_frame_for_ready_set(self, source: ObservationSource, frame):
+        """Keep paper entry frames to the ready set of the capture that produced the frame.
+
+        Newly admitted contracts stay out of entry computation until they have
+        warmed. Book updates, including held and pending books, are delivered
+        separately and are not filtered here.
+        """
+        if self.provenance_mode != REAL_SOURCE:
+            return frame
+        health_fn = getattr(source, "membership_health", None)
+        if health_fn is None:
+            return frame
+        from optionsbeta.activation.full_preflight import filter_frame_to_ready
+
+        view = getattr(source, "last_view", None)
+        try:
+            forecasting = self._forecasting_config()
+            health = health_fn(
+                now_ns=self.sample_clock().utc_ns,
+                min_option_points=forecasting.min_context_bars,
+                view=view,
+            )
+            ready = tuple(health.ready_ids)
+            observed = {
+                frame.contract.instrument_id,
+                *(item.contract.instrument_id for item in frame.cycle_candidates),
+            }
+            eligible = tuple(item for item in ready if item in observed)
+            if not eligible:
+                return None
+            filtered = filter_frame_to_ready(frame, eligible)
+        except Exception:
+            return None
+        epochs = getattr(source, "_frame_epochs", None)
+        if isinstance(epochs, dict):
+            recorded = epochs.get(id(frame))
+            if recorded is not None and recorded[0] is frame:
+                epochs[id(filtered)] = (filtered, recorded[1])
+        return filtered
+
     def _pump_once(self, source: ObservationSource) -> None:
         """One pump step. Books always flow; at most one decision frame is outstanding."""
         if hasattr(source, "held_instrument_id"):
             source.held_instrument_id = self._held_instrument()
+        pending = self._pending_instrument()
+        source.pending_instrument_id = pending
+        runtime = getattr(source, "_runtime", None)
+        if runtime is not None:
+            runtime.pending_ids = () if pending is None else (pending,)
+        loop = self.loop
+        if runtime is not None and loop is not None:
+            ledger = loop.runtime.ledger
+            if getattr(ledger, "unknown_settlement", False):
+                runtime.screening_cash = None
+            else:
+                available = ledger.settled_cash - ledger.reserved
+                remaining_daily = Decimal("50.00") - Decimal(str(ledger.daily_loss))
+                runtime.screening_cash = max(
+                    Decimal("0"),
+                    min(available, Decimal("50.00"), remaining_daily),
+                )
         clock = self.sample_clock()
         cycle = self._sample_cycle(source, clock)
         if cycle.books:
@@ -655,6 +769,8 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 self._signal_source_fault("source pump book-update overflow")
                 return
         frame = cycle.frame
+        if frame is not None:
+            frame = self._entry_frame_for_ready_set(source, frame)
         if frame is not None:
             self.source_disconnected = False
             identity = self._arrival_identity(frame)
@@ -669,10 +785,20 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             if self._decision_future is not None and not self._decision_future.done():
                 return
             frame, self._coalesced_frame = self._coalesced_frame, None
+            if frame is not None:
+                frame = self._entry_frame_for_ready_set(source, frame)
             if frame is None:
                 return
         self._coalesced_frame = None
         self._last_arrival = self._arrival_identity(frame)
+        recorded = getattr(source, "_frame_epochs", {}).get(id(frame))
+        captured = None
+        if recorded is not None and recorded[0] is frame:
+            captured = recorded[1]
+        if captured is None:
+            self._submitted_source_epoch = self._source_epoch()
+        else:
+            self._submitted_source_epoch = tuple(captured[:5])
         self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:

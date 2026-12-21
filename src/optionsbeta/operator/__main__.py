@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import time
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
@@ -59,13 +61,17 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
 
 
 def _discovery_or_scope(*, require_frozen: bool) -> None:
+    from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, MIN_READY_FOR_ENTRY, require_rule_scope
+
     shortlist = load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
     if require_frozen:
-        require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
-        if len(shortlist) != 5:
-            raise ScopeRejected("dated AAPL five-contract shortlist is not frozen")
+        require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
+        if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
+            raise ScopeRejected(
+                f"AAPL monitored membership of {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} is not frozen"
+            )
         return
-    require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
+    require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
 
 
 def cmd_entitlement(args: argparse.Namespace) -> None:
@@ -100,17 +106,251 @@ def cmd_warmup(args: argparse.Namespace) -> None:
     print(json.dumps({"status": "connected", "authenticated": source.authenticated, "live_routing": False}, sort_keys=True))
 
 
+def _screening_cash_from_ledger() -> Decimal | None:
+    """Remaining entry budget from the durable paper ledger.
+
+    With no ledger yet, the approved initial paper capital is $100 and the
+    per-trade cap is $50. An existing ledger that cannot be read leaves cash
+    unknown, and dynamic screening abstains.
+    """
+    import sqlite3
+
+    path = Path(".local/real-operator/session.sqlite")
+    initial = min(Decimal("100.00"), Decimal("50.00"))
+    if not path.is_file():
+        return initial
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT payload_json FROM event_journal WHERE kind = 'phase7_snapshot' ORDER BY id DESC"
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return None
+    for (payload_json,) in rows:
+        try:
+            payload = json.loads(str(payload_json))
+        except ValueError:
+            continue
+        ledger = payload.get("ledger") if isinstance(payload, dict) else None
+        if not isinstance(ledger, dict) or "settled_cash" not in ledger:
+            continue
+        if ledger.get("unknown_settlement"):
+            return None
+        settled = Decimal(str(ledger["settled_cash"]))
+        reserved = Decimal(str(ledger.get("reserved") or "0"))
+        daily_loss = Decimal(str(ledger.get("daily_loss") or "0"))
+        return max(
+            Decimal("0"),
+            min(settled - reserved, Decimal("50.00"), Decimal("50.00") - daily_loss),
+        )
+    # Journal exists without a ledger snapshot: cash is not established.
+    return None
+
+
+def _screened_marker_payload(shortlist: tuple[str, ...]) -> dict[str, object]:
+    from optionsbeta.activation.review import content_digest
+    from optionsbeta.activation.scope import RULE_SCOPE_ID
+    from optionsbeta.market_data.sessions import market_date
+    from optionsbeta.market_data.webull_contracts import RULE_REVISION
+
+    session_id = None
+    try:
+        from optionsbeta.activation.authorization import parse_session_authorization
+
+        session_id = parse_session_authorization(authorization_path_from_env() or None).session_id
+    except AuthorizationRejected:
+        session_id = None
+    return {
+        "status": "screened",
+        "session_id": session_id,
+        "session_date": market_date(_now_ns()).isoformat(),
+        "scope": RULE_SCOPE_ID,
+        "rule_revision": RULE_REVISION,
+        "membership_digest": content_digest({"shortlist": list(shortlist)}),
+        "shortlist": list(shortlist),
+    }
+
+
+def _write_screened_marker(path: Path, shortlist: tuple[str, ...]) -> None:
+    path.write_text(json.dumps(_screened_marker_payload(shortlist), sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _screened_marker_matches(path: Path, shortlist: tuple[str, ...]) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload == _screened_marker_payload(shortlist)
+
+
+MONDAY_SESSION_DATE = date(2026, 12, 21)
+MONDAY_HARD_CAP = datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc)
+
+
+def _effective_deadline_ns(*expiries: datetime) -> int:
+    """Minimum of the approved authorization expiries and the Monday hard cap.
+
+    The Monday cap applies to the 2026-12-21 session. An authorization for that
+    session that extends past the cap is rejected. Later sessions use their own
+    approved authorization expiry and are not cut off by a past Monday timestamp.
+    """
+    from optionsbeta.market_data.sessions import market_date
+
+    if not expiries:
+        raise AuthorizationRejected("authorization expiry is required for the session deadline")
+    deadline = min(expiries)
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE:
+        # The effective deadline never extends past the cap. An authorization whose
+        # expiry is later is bounded by the cap for this session.
+        deadline = min(deadline, MONDAY_HARD_CAP)
+    return int(deadline.timestamp() * 1_000_000_000)
+
+
+def _require_deadline_open(*expiries: datetime) -> int:
+    deadline_ns = _effective_deadline_ns(*expiries)
+    if _now_ns() >= deadline_ns:
+        raise AuthorizationRejected("effective session deadline has already passed")
+    return deadline_ns
+
+
+def captured_after_epoch_changed(source: object, epoch_before: object) -> bool:
+    captured_after = getattr(source, "capture_epoch", None)
+    return captured_after is not None and tuple(epoch_before) != tuple(captured_after)  # type: ignore[arg-type]
+
+
+def _startup_stop_kind() -> str | None:
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    return STARTUP_STOP.get("kind")
+
+
+DISCOVERY_WINDOW_S = 30.0
+
+
+def _discovery_refuse(message: str, **extra: object) -> NoReturn:
+    payload = {"connected": False, "phase": "discovery", "shortlist_frozen": False}
+    payload.update(extra)
+    _refuse(message, extra=payload)
+
+
+def _load_discovery_credentials() -> str:
+    """Make local Webull credentials available to the source without logging their values."""
+    names = ("WEBULL_APP_KEY", "WEBULL_APP_SECRET")
+    if all(os.environ.get(name) for name in names):
+        return "process_environment"
+    path = Path(".env")
+    if not path.is_file():
+        _discovery_refuse("credential failure: Webull credentials are missing from the process environment and local .env")
+    from optionsbeta.market_data.local_config import local_values
+    from optionsbeta.market_data.sdk import ProviderError
+
+    try:
+        values = local_values(path)
+    except ProviderError:
+        _discovery_refuse(
+            "credential failure: local .env could not be read as a private credential file containing the Webull credential names"
+        )
+    for name in names:
+        if not os.environ.get(name):
+            os.environ[name] = values[name]
+    if not all(os.environ.get(name) for name in names):
+        _discovery_refuse("credential failure: Webull credentials are incomplete")
+    return "local_env_file"
+
+
+def _discovery_time_check(auth, *, option_points_required: int) -> int:
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE and auth.expires_utc > MONDAY_HARD_CAP:
+        _discovery_refuse("discovery authorization expiry must be no later than 2026-12-21T20:50:00Z")
+    try:
+        deadline_ns = _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        _discovery_refuse(str(exc))
+    session = regular_session(session_day)
+    if session is None:
+        _discovery_refuse("discovery requires a regular market session")
+    now_ns = _now_ns()
+    usable_start = max(now_ns, session.open_ns)
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    if usable_end - usable_start < required_ns:
+        _discovery_refuse(
+            "insufficient regular-session time remains before the effective deadline for "
+            f"{option_points_required} contiguous option minutes and the 5-minute shutdown headroom"
+        )
+    return deadline_ns
+
+
+def _discovery_warmup_time_remains(deadline_ns: int, *, option_points_required: int) -> bool:
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    session = regular_session(market_date(_now_ns()))
+    if session is None:
+        return False
+    now_ns = _now_ns()
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    return usable_end - max(now_ns, session.open_ns) >= required_ns
+
+
+def _discovery_aggregates(runtime, *, attempts: int, elapsed_s: float, last: dict[str, object]) -> dict[str, object]:
+    universe = getattr(runtime, "universe", None) if runtime is not None else None
+    coverage = dict(getattr(runtime, "probe_coverage", {}) or {}) if runtime is not None else {}
+    failure = getattr(runtime, "discovery_failure", None) if runtime is not None else None
+    poller = getattr(runtime, "poller", None) if runtime is not None else None
+    history = tuple(getattr(poller, "history", ()) or ())
+    probe_ids = set(getattr(runtime, "_probe_ids", ()) or ()) if runtime is not None else set()
+    probe_symbols = set()
+    if poller is not None:
+        probe_symbols = {
+            contract.option_symbol
+            for contract in getattr(poller, "contracts", {}).values()
+            if contract.instrument_id in probe_ids
+        }
+    probe_polls = sum(
+        1 for report in history if probe_symbols.intersection(getattr(report, "requested", ()) or ())
+    )
+    transport_failure = getattr(poller, "transport_failure", None)
+    return {
+        "attempts": attempts,
+        "elapsed_s": round(elapsed_s, 1),
+        "chain_contracts": 0 if universe is None else len(universe.contracts),
+        "probe_coverage": coverage,
+        "probe_count": len(probe_ids),
+        "option_poll_count": len(history),
+        "probe_polls": probe_polls,
+        "option_rows_received": sum(len(getattr(report, "received", ()) or ()) for report in history),
+        "poll_transport_failure": None if transport_failure is None else str(getattr(transport_failure, "value", transport_failure)),
+        "option_quote_count": last.get("option_quote_count", 0),
+        "rejection_categories": last.get("rejection_categories", {}),
+        "last_outcome": last.get("outcome", "not_started"),
+        "universe_failure": None if failure is None else str(getattr(failure, "value", failure)),
+        "screening_abstention": None if runtime is None else getattr(runtime, "screening_abstention", None),
+    }
+
+
 def cmd_discover(args: argparse.Namespace) -> None:
     """Bounded read-only discovery. Freezes shortlist aggregates only. Not GO."""
     if not args.authorize_read_only:
         _refuse("discovery requires --authorize-read-only and mode=read_only_discovery session auth")
     from optionsbeta.activation.discovery import discover_shortlist, freeze_shortlist
     from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.scope import (
+        MAX_MONITORED_CONTRACTS,
+        MIN_READY_FOR_ENTRY,
+        require_rule_scope,
+    )
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_discovery")
-        require_dated_scope(now_ns=_now_ns(), shortlist=())
+        _require_deadline_open(auth.expires_utc)
+        require_rule_scope(now_ns=_now_ns(), shortlist=())
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
@@ -119,7 +359,12 @@ def cmd_discover(args: argparse.Namespace) -> None:
         _refuse(str(exc))
     shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
     existing = load_frozen_shortlist(shortlist_path)
-    if len(existing) == SHORTLIST_SIZE:
+    screened_marker = shortlist_path.with_suffix(shortlist_path.suffix + ".screened")
+    if (
+        MIN_READY_FOR_ENTRY <= len(existing) <= MAX_MONITORED_CONTRACTS
+        and screened_marker.is_file()
+        and _screened_marker_matches(screened_marker, existing)
+    ):
         print(
             json.dumps(
                 {
@@ -135,50 +380,247 @@ def cmd_discover(args: argparse.Namespace) -> None:
             )
         )
         return
-    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256)
+    import asyncio
+    import concurrent.futures
+
+    from optionsbeta.activation.inputs import InputsRejected, inputs_path_from_env, load_verified_inputs
+
+    config = load_config("config/system.yaml")
+    if (
+        config.execution.live_trading_enabled
+        or config.execution.order_submission_enabled
+        or config.execution.paper_submission_enabled
+        or config.storage.allow_real_market_persistence
+    ):
+        _discovery_refuse("discovery requires order submission, live trading, and market-data persistence to stay disabled")
+    credential_source = _load_discovery_credentials()
     try:
-        source.connect(mode="read_only_discovery")
+        inputs = load_verified_inputs(inputs_path_from_env() or None)
+    except InputsRejected as exc:
+        _discovery_refuse(f"verified inputs unavailable before discovery connection: {exc}")
+    fees = inputs.fees
+    cash = _screening_cash_from_ledger()
+    if cash is None:
+        _discovery_refuse("screening budget is unknown or unavailable; discovery will not connect")
+    effective_deadline_ns = _discovery_time_check(auth, option_points_required=config.forecasting.min_context_bars)
+
+    source = WebullReadOnlySource(
+        authorization_path=authorization_path_from_env() or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        screening_fees=fees,
+        screening_cash=cash,
+    )
+    started = time.monotonic()
+    attempts = 0
+    last: dict[str, object] = {"outcome": "not_started"}
+    runtime = None
+    connected = False
+    last_progress: float | None = None
+    try:
+        try:
+            source.connect(mode="read_only_discovery")
+            connected = True
+        except Exception as exc:
+            _refuse(
+                f"source, authentication, or transport fault during discovery connection: {exc}",
+                extra={
+                    "phase": "discovery",
+                    "connected": False,
+                    "shortlist_frozen": False,
+                    "credential_source": credential_source,
+                },
+            )
         runtime = source._runtime
         if runtime is None:
             _refuse("discovery runtime is unavailable")
         discovery = None
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + DISCOVERY_WINDOW_S
+        stop_reason = "discovery deadline expired before screened membership was available"
         while time.monotonic() < deadline:
-            if runtime.universe is not None:
-                discovery = discover_shortlist(runtime, now_ns=_now_ns())
+            if _now_ns() >= effective_deadline_ns:
+                stop_reason = "effective session deadline reached during discovery"
+                break
+            if not _discovery_warmup_time_remains(
+                effective_deadline_ns, option_points_required=config.forecasting.min_context_bars
+            ):
+                stop_reason = (
+                    "insufficient regular-session time remains during discovery for "
+                    f"{config.forecasting.min_context_bars} contiguous option minutes and the 5-minute shutdown headroom"
+                )
+                break
+            if getattr(source, "_runtime_error", None):
+                stop_reason = f"source fault during discovery: {source._runtime_error}"
+                break
+            try:
+                source.require_authorized_session()
+            except Exception as exc:
+                stop_reason = f"authorization fault during discovery: {exc}"
+                break
+            now = time.monotonic()
+            if last_progress is None or now - last_progress >= 5:
+                last_progress = now
+                _emit(
+                    "discovery_progress",
+                    **_discovery_aggregates(runtime, attempts=attempts, elapsed_s=now - started, last=last),
+                    entries_enabled=False,
+                )
+            if runtime.universe is None:
+                last = {"outcome": "waiting_for_contract_universe"}
+                time.sleep(0.5)
+                continue
+            loop = source._loop
+            if loop is None:
+                stop_reason = "discovery runtime loop is unavailable"
+                break
+
+            async def _discover_on_loop():
+                return discover_shortlist(
+                    runtime,
+                    now_ns=_now_ns(),
+                    now_mono_ns=runtime.clock.monotonic_ns(),
+                    fees=fees,
+                    cash=cash,
+                )
+
+            attempts += 1
+            future = asyncio.run_coroutine_threadsafe(_discover_on_loop(), loop)
+            try:
+                candidate = future.result(timeout=10)
+            except ScopeRejected as exc:
+                message = str(exc)
+                if "underlying observation unavailable" in message:
+                    outcome = "missing_underlying_observation"
+                elif "admitted zero" in message:
+                    outcome = "no_eligible_contracts"
+                elif "identity" in message:
+                    outcome = "unverified_contract_identity"
+                else:
+                    outcome = "screening_rejected"
+                last = {
+                    "outcome": outcome,
+                    "detail": message,
+                    "option_quote_count": last.get("option_quote_count", 0),
+                    "rejection_categories": last.get("rejection_categories", {}),
+                }
+                if "rejection categories:" in message:
+                    categories: dict[str, int] = {}
+                    for item in message.split("rejection categories:", 1)[1].split(","):
+                        name, _, count = item.strip().partition("=")
+                        if name and count.isdigit():
+                            categories[name] = int(count)
+                    last["rejection_categories"] = categories
+                if "option quotes=" in message:
+                    count_text = message.split("option quotes=", 1)[1].split(";", 1)[0].strip()
+                    if count_text.isdigit():
+                        last["option_quote_count"] = int(count_text)
+                time.sleep(0.5)
+                continue
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                stop_reason = "discovery screening timed out on the runtime loop"
+                break
+            last = {
+                "outcome": candidate.outcome,
+                "option_quote_count": candidate.option_quote_count,
+                "rejection_categories": dict(candidate.rejection_categories),
+            }
+            if candidate.screened and len(candidate.shortlist) >= MIN_READY_FOR_ENTRY:
+                discovery = candidate
                 break
             time.sleep(0.5)
+        aggregates = _discovery_aggregates(runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last)
         if discovery is None:
-            _refuse("discovery did not produce a contract universe")
+            detail = last.get("detail")
+            _refuse(
+                stop_reason
+                + "; discovery freeze requires screened membership from option BBOs; "
+                "unscreened nearest-strike membership is not frozen",
+                extra={
+                    "phase": "discovery",
+                    "shortlist_frozen": False,
+                    "discovery": aggregates,
+                    "last_detail": detail,
+                    "screening_fee_version": fees.version,
+                    "screening_budget": str(cash),
+                    "credential_source": credential_source,
+                    "go": False,
+                },
+            )
         frozen = freeze_shortlist(shortlist_path, discovery)
+        _write_screened_marker(screened_marker, frozen.shortlist)
         print(
             json.dumps(
                 {
                     "status": "discovered",
                     "shortlist_frozen": frozen.frozen,
+                    "shortlist_screened": frozen.screened,
+                    "rejected_count": frozen.rejected_count,
                     "shortlist_count": len(frozen.shortlist),
                     "shortlist_path": str(shortlist_path),
                     "session_id": auth.session_id,
                     "go": False,
                     "live_routing": False,
-                    "note": "discovery aggregates only; not readiness GO and not full-load preflight",
+                    "discovery": aggregates,
+                    "screening_fee_version": fees.version,
+                    "screening_budget": str(cash),
+                    "credential_source": credential_source,
+                    "note": "screened discovery aggregates only; not readiness GO and not full-load preflight",
                 },
                 sort_keys=True,
             )
         )
+    except SystemExit:
+        raise
     except Exception as exc:
-        _refuse(str(exc))
+        _refuse(
+            str(exc),
+            extra={
+                "phase": "discovery",
+                "shortlist_frozen": False,
+                "discovery": _discovery_aggregates(
+                    runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last
+                ),
+            },
+        )
     finally:
-        source.disconnect()
+        try:
+            source.disconnect()
+        except Exception as exc:
+            _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
 
 
 PREFLIGHT_POLL_S = 0.5
 WARMUP_SETTLE_S = 60.0
+DUPLICATE_ARRIVAL_WAIT_S = 60.0
 SESSION_STATUS_INTERVAL_S = 30.0
 
 
 def _emit(status: str, **fields: object) -> None:
     print(json.dumps({"status": status, **fields, "live_routing": False}, sort_keys=True), flush=True)
+
+
+def _ready_ids(
+    source: object,
+    *,
+    now_ns: int,
+    min_option_points: int,
+    fallback: tuple[str, ...],
+    warmup_ready: bool = False,
+    view: object | None = None,
+) -> tuple[str, ...]:
+    """Prefer membership_health ready set; stubs without it use fallback once session warmup is READY.
+
+    Pass ``view`` from the same sample capture so ready grading matches the cycle frame.
+    """
+    health_fn = getattr(source, "membership_health", None)
+    if health_fn is not None:
+        kwargs: dict[str, object] = {"now_ns": now_ns, "min_option_points": min_option_points}
+        if view is not None:
+            kwargs["view"] = view
+        health = health_fn(**kwargs)
+        return tuple(health.ready_ids)
+    return fallback if warmup_ready else ()
 
 
 def _preflight_paths() -> tuple[Path, Path, Path]:
@@ -204,41 +646,63 @@ def _preflight_fail(message: str, *, detail: dict[str, object] | None = None) ->
     raise SystemExit(2)
 
 
-def _preflight_gates():
+def _preflight_gates(*, write_failure: bool = True):
     """read_only_preflight auth, review, attestation, verified inputs, frozen shortlist, clean tree."""
+
+    def fail(message: str) -> NoReturn:
+        if write_failure:
+            _preflight_fail(message)
+        _refuse(message, extra={"phase": "diagnostic", "entries_enabled": False, "preflight_report_written": False})
+
     from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
     from optionsbeta.activation.review import git_tree_clean
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.scope import (
+        MAX_MONITORED_CONTRACTS,
+        MIN_READY_FOR_ENTRY,
+        require_rule_scope,
+    )
 
     try:
         auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+        _require_deadline_open(auth.expires_utc)
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
-            _preflight_fail(permissions.limitation)
+            fail(permissions.limitation)
         inputs = load_verified_inputs(inputs_path_from_env() or None)
         shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         shortlist = load_frozen_shortlist(shortlist_path)
-        require_dated_scope(now_ns=_now_ns(), shortlist=shortlist)
-        if len(shortlist) != SHORTLIST_SIZE:
-            _preflight_fail(
-                "full-load preflight requires a preexisting frozen five-contract shortlist; "
+        require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
+        if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
+            fail(
+                f"full-load preflight requires a frozen membership of "
+                f"{MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts; "
                 "run operator discover --authorize-read-only under mode=read_only_discovery first"
             )
         if not git_tree_clean():
-            _preflight_fail("preflight requires a clean git tree for digest-bound SHA binding")
+            fail("preflight requires a clean git tree for digest-bound SHA binding")
     except SystemExit:
         raise
     except (AuthorizationRejected, ScopeRejected, ReviewRejected, InputsRejected, Exception) as exc:
-        _preflight_fail(str(exc))
+        fail(str(exc))
     return auth, inputs, shortlist
 
 
-def _warm_models_or_fail(forecasting):
+def _warm_models_or_fail(forecasting, *, write_failure: bool = True):
     from optionsbeta.activation.full_preflight import warm_models
 
     kronos, chronos, model_reasons = warm_models(forecasting, models_root=Path.cwd(), load_models=True)
     if model_reasons or kronos is None or chronos is None:
+        if not write_failure:
+            _refuse(
+                "both Kronos and Chronos must load before sampling current frames",
+                extra={
+                    "phase": "diagnostic",
+                    "reasons": list(model_reasons),
+                    "entries_enabled": False,
+                    "preflight_report_written": False,
+                },
+            )
         _preflight_fail(
             "both Kronos and Chronos must load before sampling current frames",
             detail={"reasons": list(model_reasons)},
@@ -280,6 +744,147 @@ def cmd_preflight(args: argparse.Namespace) -> None:
         source.disconnect()
 
 
+DIAGNOSTIC_SHUTDOWN_HEADROOM_NS = 5 * 60 * 1_000_000_000
+
+
+def _diagnostic_refuse(message: str) -> NoReturn:
+    _refuse(
+        message,
+        extra={
+            "phase": "diagnostic",
+            "entries_enabled": False,
+            "preflight_report_written": False,
+            "connected": False,
+        },
+    )
+
+
+def _require_diagnostic_preconditions(auth, shortlist: tuple[str, ...], *, option_points_required: int) -> Decimal:
+    """Check marker, authorization window, remaining warmup time, and screening budget before connection."""
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+    marker = shortlist_path.with_suffix(shortlist_path.suffix + ".screened")
+    if not marker.is_file():
+        _diagnostic_refuse("diagnostic requires the screened membership marker written by Monday discovery")
+    if not _screened_marker_matches(marker, shortlist):
+        _diagnostic_refuse(
+            "screened membership marker does not match the current session id, session date, rule scope, "
+            "rule revision, and membership digest"
+        )
+
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE and auth.expires_utc > MONDAY_HARD_CAP:
+        _diagnostic_refuse("diagnostic authorization expiry must be no later than 2026-12-21T20:50:00Z")
+    try:
+        deadline_ns = _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        _diagnostic_refuse(str(exc))
+
+    session = regular_session(session_day)
+    now_ns = _now_ns()
+    if session is None:
+        _diagnostic_refuse("diagnostic requires a regular market session")
+    usable_start = max(now_ns, session.open_ns)
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    if usable_end - usable_start < required_ns:
+        _diagnostic_refuse(
+            "insufficient regular-session time remains before the effective deadline for "
+            f"{option_points_required} contiguous option minutes and the 5-minute shutdown headroom"
+        )
+
+    cash = _screening_cash_from_ledger()
+    if cash is None:
+        _diagnostic_refuse("screening budget is unknown or unavailable; diagnostic will not connect")
+    return cash
+
+
+def cmd_diagnose(args: argparse.Namespace) -> None:
+    """Routing-disabled capacity diagnostic on the production source and pipeline.
+
+    Failed batches are recorded and sampling continues. No preflight success
+    report is written, and no paper owner is started.
+    """
+    if not args.authorize_read_only:
+        _refuse("diagnose requires --authorize-read-only and a read_only_preflight session authorization file")
+    if not 1 <= args.rounds <= 20:
+        _refuse("diagnose rounds must be between 1 and 20")
+    auth, inputs, shortlist = _preflight_gates(write_failure=False)
+    config = load_config("config/system.yaml")
+    if (
+        config.execution.live_trading_enabled
+        or config.execution.order_submission_enabled
+        or config.execution.paper_submission_enabled
+    ):
+        _refuse("live, broker, or paper order submission is disabled for the diagnostic")
+    if config.storage.allow_real_market_persistence:
+        _refuse("real market-data persistence must remain disabled for the diagnostic")
+    forecasting = config.forecasting.model_copy(update={"enabled": True})
+    screening_cash = _require_diagnostic_preconditions(
+        auth, shortlist, option_points_required=forecasting.min_context_bars
+    )
+    kronos, chronos = _warm_models_or_fail(forecasting, write_failure=False)
+    from optionsbeta.activation.retention import attestation_path_from_env
+    from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
+    from optionsbeta.operator.diagnostic import run_capacity_diagnostic
+
+    # Recheck after model loading, immediately before constructing and connecting the source.
+    try:
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+    except AuthorizationRejected as exc:
+        _diagnostic_refuse(str(exc))
+    screening_cash = _require_diagnostic_preconditions(
+        auth, shortlist, option_points_required=forecasting.min_context_bars
+    )
+    source = WebullReadOnlySource(
+        authorization_path=authorization_path_from_env() or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        shortlist=shortlist,
+        screening_fees=inputs.fees,
+        screening_cash=screening_cash,
+    )
+    try:
+        source.connect(mode="read_only_preflight")
+        source.require_authorized_session()
+        _emit("diagnostic_connected", authenticated=source.authenticated, entries_enabled=False)
+        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+        payload = run_capacity_diagnostic(
+            source,
+            forecasting=forecasting,
+            pricing=inputs.pricing,
+            fees=inputs.fees,
+            config=config,
+            clock=SystemClock(),
+            shortlist=shortlist,
+            kronos=kronos,
+            chronos=chronos,
+            git_head=current_git_head(),
+            inputs_path=str(inputs.source_path),
+            attestation_path=attestation_path_from_env() or None,
+            deadline_ns=_effective_deadline_ns(auth.expires_utc),
+            rounds=args.rounds,
+            emit=_emit,
+            risk_diagnostic=risk,
+        )
+        payload["session_id"] = auth.session_id
+        payload["git_head"] = current_git_head()
+        payload["risk_diagnostic_passed"] = risk.passed
+        payload["screening_budget"] = str(screening_cash)
+        payload["screening_fee_version"] = inputs.fees.version
+        print(json.dumps(payload, sort_keys=True), flush=True)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _refuse(str(exc), extra={"phase": "diagnostic", "entries_enabled": False})
+    finally:
+        try:
+            source.disconnect()
+        except Exception as exc:
+            _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
+
+
 def _preflight_on_source(
     source,
     *,
@@ -292,20 +897,20 @@ def _preflight_on_source(
     chronos,
     on_warmup: Callable[[object], None] | None = None,
 ) -> dict[str, object]:
-    """Warmup to READY then 5/5 strict full-load batches on a connected source. Never disconnects."""
+    """Warmup to READY then SUSTAINED_BATCHES_REQUIRED strict full-load batches. Never disconnects."""
     from optionsbeta.activation.full_preflight import (
         SUSTAINED_BATCHES_REQUIRED,
         SustainedPreflight,
+        filter_frame_to_ready,
         run_full_load_preflight,
         write_full_preflight_json,
     )
     from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
     from optionsbeta.activation.retention import attestation_path_from_env
     from optionsbeta.activation.review import git_tree_clean, write_preflight_report
-    from optionsbeta.activation.scope import DATED_SCOPE_ID
+    from optionsbeta.activation.scope import RULE_SCOPE_ID, eligible_expiry_window
     from optionsbeta.activation.warmup import WarmupState
     from optionsbeta.market_data.sessions import market_date
-    from optionsbeta.market_data.webull_contracts import EXPIRY
     from datetime import datetime, timezone
 
     report_path, detail_path, failed_path = _preflight_paths()
@@ -313,26 +918,31 @@ def _preflight_on_source(
     runtime = source._runtime
     if runtime is None:
         _fail("preflight runtime is unavailable")
-    # Preserve frozen shortlist identity — never overwrite during full-load preflight.
-    source.shortlist = shortlist
+    # Initial membership from discovery; owner-loop screening may replace it afterwards.
+    if not getattr(source, "shortlist", ()):
+        source.shortlist = shortlist
     sample = None
     warmup = None
     # Ingest continuously until READY or the authorized deadline; never force GO.
-    deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+    deadline_ns = _effective_deadline_ns(auth.expires_utc)
     ingest_started = time.monotonic()
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
     while _now_ns() < deadline_ns:
+        if STARTUP_STOP.get("kind"):
+            _fail("startup stop requested during warmup")
         source.require_authorized_session()
         candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
         warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
         if on_warmup is not None:
             on_warmup(warmup)
-        # Initial candle loading can lag the first sample; zero bars are not yet a session verdict.
+        # Initial candle loading can lag; UNKNOWN/unavailable tails are not terminal shortfall.
         settled = (
-            warmup.underlying_bars > 0
+            (warmup.underlying_known and warmup.underlying_bars > 0)
             or warmup.minutes_to_close == 0
             or time.monotonic() - ingest_started >= WARMUP_SETTLE_S
         )
-        if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled:
+        if warmup.state is WarmupState.SESSION_INSUFFICIENT and settled and warmup.underlying_known:
             _fail(
                 "SESSION_INSUFFICIENT: M1 warmup (same-session live option points) cannot complete before close",
                 detail={
@@ -340,15 +950,31 @@ def _preflight_on_source(
                     "field_presence": getattr(source, "field_presence_report", lambda: {})(),
                 },
             )
-        if warmup.ready and candidate is not None and len(candidate.request.candles) >= forecasting.context_bars:
-            observed = {candidate.contract.instrument_id, *(c.contract.instrument_id for c in candidate.cycle_candidates)}
-            if observed == set(shortlist):
+        ready = _ready_ids(
+            source,
+            now_ns=_now_ns(),
+            min_option_points=forecasting.min_context_bars,
+            fallback=shortlist,
+            warmup_ready=bool(warmup.ready),
+        )
+        if (
+            warmup.ready
+            and ready
+            and candidate is not None
+            and len(candidate.request.candles) >= forecasting.context_bars
+        ):
+            observed = {
+                candidate.contract.instrument_id,
+                *(c.contract.instrument_id for c in candidate.cycle_candidates),
+            }
+            # Nonempty ready set must be covered; cold siblings may remain outside this cycle.
+            if set(ready).issubset(observed):
                 sample = candidate
                 break
         time.sleep(PREFLIGHT_POLL_S)
     if sample is None:
         _fail(
-            "preflight warmup did not reach READY covering the frozen five-contract shortlist before the authorized deadline",
+            "preflight warmup did not reach READY with a nonempty ready set before the authorized deadline",
             detail={
                 "warmup": None if warmup is None else warmup.dump(),
                 "field_presence": getattr(source, "field_presence_report", lambda: {})(),
@@ -359,28 +985,52 @@ def _preflight_on_source(
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
+    batch_epochs: list[tuple[object, ...] | None] = []
+    duplicate_since: float | None = None
+    duplicate_evaluations = 0
+    # Every batch takes its own sample. The warmup-loop sample is never reused because
+    # warmup/health captures after it replace last_view; the ready set must be graded
+    # from the capture behind the frame being scored.
+    sample = None
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
-        if sample is None:
-            if _now_ns() >= deadline_ns:
-                break
-            source.require_authorized_session()
-            candidate = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-            if candidate is not None and {
-                candidate.contract.instrument_id,
-                *(c.contract.instrument_id for c in candidate.cycle_candidates),
-            } == set(shortlist):
-                sample = candidate
-            else:
-                time.sleep(PREFLIGHT_POLL_S)
-                continue
+        if _now_ns() >= deadline_ns:
+            break
+        if _startup_stop_kind():
+            _fail(f"startup stop requested during preflight batches: {_startup_stop_kind()}")
+        source.require_authorized_session()
+        sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        recorded_epoch = getattr(source, "_frame_epochs", {}).get(id(sample)) if sample is not None else None
+        sample_epoch = None
+        if recorded_epoch is not None and recorded_epoch[0] is sample:
+            sample_epoch = tuple(recorded_epoch[1])
+        elif getattr(source, "capture_epoch", None) is not None:
+            sample_epoch = tuple(source.capture_epoch)
+        ready = _ready_ids(
+            source,
+            now_ns=_now_ns(),
+            min_option_points=forecasting.min_context_bars,
+            fallback=shortlist,
+            warmup_ready=True,
+            view=getattr(source, "last_view", None),
+        )
+        if sample is None or not ready:
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        try:
+            cycle_frame = filter_frame_to_ready(sample, ready)
+        except ValueError:
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        epoch_before = getattr(source, "capture_epoch", None)
         batch = run_full_load_preflight(
-            sample,
+            cycle_frame,
             forecasting=forecasting,
             pricing=inputs.pricing,
             fees=inputs.fees,
             clock=clock,
             config=config,
-            shortlist=shortlist,
+            shortlist=ready,
+            membership_shortlist=tuple(getattr(source, "shortlist", ()) or shortlist),
             models_root=Path.cwd(),
             load_models=True,
             attestation_path=attestation_path_from_env() or None,
@@ -391,7 +1041,51 @@ def _preflight_on_source(
             models_already_warm=True,
             risk_diagnostic=risk,
         )
+        if sample_epoch is not None:
+            from optionsbeta.activation.review import content_digest
+
+            batch.digests["epoch_digest"] = content_digest(
+                {
+                    "contract_epoch": batch.digests.get("epoch_digest"),
+                    "capture_epoch": [list(item) if isinstance(item, tuple) else item for item in sample_epoch],
+                }
+            )
+        if batches and (
+            batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest")
+            or batch.digests.get("ready_set_digest") != batches[-1].digests.get("ready_set_digest")
+            or batch.digests.get("epoch_digest") != batches[-1].digests.get("epoch_digest")
+            or (batch_epochs and sample_epoch != batch_epochs[-1])
+        ):
+            # Membership, ready set, or continuity epoch changed: earlier batches do not bind it.
+            batches = []
+            batch_epochs = []
+        if epoch_before is not None and captured_after_epoch_changed(source, epoch_before):
+            batches = []
+            batch_epochs = []
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        arrival = str(batch.digests.get("arrival_digest") or "")
+        if batch.success and arrival and any(str(item.digests.get("arrival_digest") or "") == arrival for item in batches):
+            # Repeated identical observation: wait boundedly for a genuinely distinct arrival.
+            if duplicate_since is None:
+                duplicate_since = time.monotonic()
+            duplicate_evaluations += 1
+            if (
+                time.monotonic() - duplicate_since >= DUPLICATE_ARRIVAL_WAIT_S
+                or len(batches) + duplicate_evaluations >= SUSTAINED_BATCHES_REQUIRED
+            ):
+                batches.append(batch)
+                batch_epochs.append(sample_epoch)
+                break
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        duplicate_since = None
+        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+        if STARTUP_STOP.get("kind"):
+            _fail("startup stop requested during preflight batches")
         batches.append(batch)
+        batch_epochs.append(sample_epoch)
         sample = None
         if not batch.success:
             break
@@ -406,7 +1100,7 @@ def _preflight_on_source(
         if detail_path.is_file():
             detail_path.unlink()
         _fail(
-            "strict full-load preflight did not complete 5/5 valid batches",
+            f"strict full-load preflight did not complete {SUSTAINED_BATCHES_REQUIRED}/{SUSTAINED_BATCHES_REQUIRED} valid batches",
             detail={
                 "sustained": sustained.metrics(),
                 "warmup": None if warmup is None else warmup.dump(),
@@ -426,12 +1120,19 @@ def _preflight_on_source(
             },
         )
     assert full is not None
+    current_membership = tuple(getattr(source, "shortlist", ()) or shortlist)
+    if current_membership and current_membership != tuple(shortlist):
+        membership_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+        membership_path.parent.mkdir(parents=True, exist_ok=True)
+        membership_path.write_text("\n".join(current_membership) + "\n", encoding="utf-8")
+        _write_screened_marker(membership_path.with_suffix(membership_path.suffix + ".screened"), current_membership)
+        shortlist = current_membership
     executed_ns = _now_ns()
     report = write_preflight_report(
         report_path,
         {
             "git_head": current_git_head(),
-            "scope": DATED_SCOPE_ID,
+            "scope": RULE_SCOPE_ID,
             "session_id": auth.session_id,
             "load_ok": True,
             "health_ok": True,
@@ -448,7 +1149,7 @@ def _preflight_on_source(
             "abstention_class": full.abstention_class,
             "decision_kind": full.decision_kind,
             "session_date": market_date(executed_ns).isoformat(),
-            "expiry": EXPIRY.isoformat(),
+            "expiry": eligible_expiry_window(now_ns=executed_ns)[1].isoformat(),
             "frame_digest": full.digests["frame_digest"],
             "decision_digest": full.digests["decision_digest"],
             "sustained_valid_batches": sustained.complete_valid_batches,
@@ -485,8 +1186,8 @@ def _preflight_on_source(
     }
 
 
-def _warmup_progress() -> Callable[[object], None]:
-    """Print warmup aggregates on every state change and at most every 30 s otherwise."""
+def _warmup_progress(*, slot: object | None = None, source: object | None = None) -> Callable[[object], None]:
+    """Print warmup aggregates and push them to the STARTING dashboard owner."""
     last: dict[str, object] = {"state": None, "mono": None}
 
     def _hook(warmup) -> None:
@@ -496,6 +1197,27 @@ def _warmup_progress() -> Callable[[object], None]:
             return
         last.update(state=state, mono=now)
         _emit("warming", **_warmup_aggregates(warmup))
+        owner = getattr(slot, "owner", None) if slot is not None else None
+        apply = getattr(owner, "apply_warmup", None)
+        if apply is not None:
+            apply(warmup)
+        health_fn = getattr(source, "membership_health", None)
+        update = getattr(owner, "update_phase", None)
+        if health_fn is not None and update is not None:
+            try:
+                health = health_fn(now_ns=_now_ns(), view=getattr(source, "last_view", None))
+                dumped = health.dump()
+                contracts = list(dumped.get("contracts") or [])
+                update(
+                    str(getattr(owner, "_phase", "WARMUP")),
+                    contracts=contracts,
+                    iv_points={str(item["instrument_id"]): int(item["iv_points"]) for item in contracts},
+                    mid_points={str(item["instrument_id"]): int(item["mid_points"]) for item in contracts},
+                    ready_count=len(dumped.get("ready_ids") or []),
+                    source_health=getattr(source, "health_status", lambda: None)(),
+                )
+            except Exception as exc:
+                update(str(getattr(owner, "_phase", "WARMUP")), warmup_reasons=[f"membership health unavailable: {exc}"])
 
     return _hook
 
@@ -524,7 +1246,20 @@ def _paper_authorization(path: str):
         return None
 
 
-def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: float):
+class _MembershipChangedWhileWaiting(SourceRejected):
+    """Membership changed after preflight; the earlier report cannot authorize the new set."""
+
+
+def _await_paper_authorization(
+    source,
+    *,
+    paper_path: str,
+    forecasting,
+    poll_s: float,
+    deadline_ns: int | None = None,
+    preflight_membership: tuple[str, ...] | None = None,
+    on_warmup=None,
+):
     """Keep sampling (series stay contiguous) until a valid paper_session file appears.
 
     Orders stay disabled: no owner or OMS exists in this phase. The bound
@@ -540,6 +1275,23 @@ def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: 
     last_status = time.monotonic()
     while True:
         now = time.monotonic()
+        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+        if STARTUP_STOP.get("kind"):
+            raise SourceRejected("startup stop requested while awaiting paper authorization")
+        if deadline_ns is not None and _now_ns() >= deadline_ns:
+            raise SourceRejected("effective session deadline reached while awaiting paper authorization")
+        source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+        view = getattr(source, "last_view", None)
+        if (
+            preflight_membership is not None
+            and view is not None
+            and getattr(view, "dynamic_membership", False)
+            and tuple(getattr(view, "membership_ids", ()) or ()) != tuple(preflight_membership)
+        ):
+            raise _MembershipChangedWhileWaiting(
+                "membership changed while awaiting paper authorization; preflight must be revalidated"
+            )
         if last_poll is None or now - last_poll >= poll_s:
             last_poll = now
             paper = _paper_authorization(paper_path)
@@ -553,11 +1305,12 @@ def _await_paper_authorization(source, *, paper_path: str, forecasting, poll_s: 
             if paper is not None:
                 return paper
             raise
-        source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
         if now - last_status >= SESSION_STATUS_INTERVAL_S:
             last_status = now
             warmup = source.warmup_status(now_ns=_now_ns(), min_option_points=forecasting.min_context_bars)
             _emit("preflighted_awaiting_paper", orders_enabled=False, **_warmup_aggregates(warmup))
+            if on_warmup is not None:
+                on_warmup(warmup)
         time.sleep(PREFLIGHT_POLL_S)
 
 
@@ -619,7 +1372,11 @@ def _start_paper_owner(source, *, paper_path: str, config, inputs, shortlist, fo
 
 
 def cmd_session(args: argparse.Namespace) -> None:
-    """One process: preflight warmup -> 5/5 full-load preflight -> await paper auth -> paper owner."""
+    """One process: dashboard from STARTING -> models -> preflight -> paper auth -> paper owner.
+
+    Dashboard HTTP starts before Webull authentication/models so the operator has a
+    live STARTING view. Auth files remain separate; no automatic trading on startup.
+    """
     if not args.authorize_read_only:
         _refuse("session requires --authorize-read-only and a read_only_preflight session authorization file")
     config = load_config("config/system.yaml")
@@ -627,36 +1384,138 @@ def cmd_session(args: argparse.Namespace) -> None:
         _refuse("dashboard bind host must be loopback")
     if config.execution.live_trading_enabled or config.execution.order_submission_enabled:
         _refuse("live or broker order submission is disabled")
-    preflight_path = authorization_path_from_env()
-    paper_path = (
-        args.paper_authorization
-        or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip()
-        or preflight_path
-    )
+    from optionsbeta.dashboard.session_host import OwnerSlot, StartingOwner, start_dashboard_thread
+
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    STARTUP_STOP["kind"] = None
+    slot = OwnerSlot(StartingOwner())
+    _dash_thread, dash_server = start_dashboard_thread(slot, config=config)
+    import threading
+
+    heartbeat_stop = threading.Event()
+
+    def _startup_heartbeat() -> None:
+        while not heartbeat_stop.wait(0.5):
+            owner = slot.owner
+            touch = getattr(owner, "touch_heartbeat", None)
+            if isinstance(owner, StartingOwner) and touch is not None:
+                touch()
+
+    heartbeat_thread = threading.Thread(target=_startup_heartbeat, name="optionsbeta-startup-heartbeat", daemon=True)
+    heartbeat_thread.start()
+    _ = _dash_thread
+    preflight_auth_path = authorization_path_from_env()
+    paper_path = (args.paper_authorization or os.environ.get("OPTIONSBETA_PAPER_AUTHORIZATION_PATH", "").strip() or "")
+    if not paper_path or not preflight_auth_path:
+        dash_server.should_exit = True
+        _refuse(
+            "session requires distinct OPTIONSBETA_SESSION_AUTHORIZATION_PATH and "
+            "--paper-authorization / OPTIONSBETA_PAPER_AUTHORIZATION_PATH"
+        )
+    if Path(paper_path).resolve() == Path(preflight_auth_path).resolve():
+        dash_server.should_exit = True
+        _refuse("paper authorization path must be distinct from the read-only preflight authorization path")
+    starting = slot.owner
+    if isinstance(starting, StartingOwner):
+        starting.update_phase("STARTING", auth_pending=True, models_warm=False)
+    _emit("STARTING", phase="gates", dashboard=True)
     auth, inputs, shortlist = _preflight_gates()
+    # Recheck authorization/deadline after gates and before source start.
+    auth = require_session_authorization(preflight_auth_path or None, mode="read_only_preflight")
+    try:
+        _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        dash_server.should_exit = True
+        _refuse(str(exc))
+    if isinstance(starting, StartingOwner):
+        starting.update_phase(
+            "MODELS",
+            auth_pending=False,
+            shortlist_count=len(shortlist),
+            config={
+                "tickers": list(config.universe.tickers),
+                "dashboard_bind_host": config.dashboard.bind_host,
+                "dashboard_bind_port": config.dashboard.bind_port,
+                "live_trading_enabled": config.execution.live_trading_enabled,
+            },
+        )
     _emit("STARTING", phase="models", shortlist_count=len(shortlist))
     forecasting = config.forecasting.model_copy(update={"enabled": True})
     kronos, chronos = _warm_models_or_fail(forecasting)
-    source = WebullReadOnlySource(clock_domain_id="real-operator", context_bars=256, shortlist=shortlist)
+    from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+    if STARTUP_STOP.get("kind"):
+        dash_server.should_exit = True
+        _refuse(f"startup stop requested during model load: {STARTUP_STOP['kind']}")
+    if isinstance(starting, StartingOwner):
+        starting.update_phase("CONNECTING", models_warm=True)
+    source = WebullReadOnlySource(
+        authorization_path=preflight_auth_path or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        shortlist=shortlist,
+        screening_fees=inputs.fees,
+        screening_cash=_screening_cash_from_ledger(),
+    )
     owner = None
     preflighted = False
     try:
         source.connect(mode="read_only_preflight")
+        # Auth must remain valid after in-app challenge and before sampling.
+        source.require_authorized_session()
         _emit("connected", phase="warmup", authenticated=source.authenticated, models_warm=True)
-        payload = _preflight_on_source(
-            source,
-            auth=auth,
-            inputs=inputs,
-            shortlist=shortlist,
-            config=config,
-            forecasting=forecasting,
-            kronos=kronos,
-            chronos=chronos,
-            on_warmup=_warmup_progress(),
-        )
-        preflighted = True
-        print(json.dumps(payload, sort_keys=True), flush=True)
-        _await_paper_authorization(source, paper_path=paper_path, forecasting=forecasting, poll_s=args.poll_seconds)
+        if isinstance(starting, StartingOwner):
+            starting.update_phase("WARMUP", authenticated=True, models_warm=True)
+        while True:
+            payload = _preflight_on_source(
+                source,
+                auth=auth,
+                inputs=inputs,
+                shortlist=tuple(getattr(source, "shortlist", ()) or shortlist),
+                config=config,
+                forecasting=forecasting,
+                kronos=kronos,
+                chronos=chronos,
+                on_warmup=_warmup_progress(slot=slot, source=source),
+            )
+            preflighted = True
+            print(json.dumps(payload, sort_keys=True), flush=True)
+            if isinstance(starting, StartingOwner):
+                starting.update_phase(
+                    "AWAITING_PAPER",
+                    preflight_pending=False,
+                    paper_authorization_pending=True,
+                )
+            preflight_membership = tuple(getattr(source, "shortlist", ()) or shortlist)
+            try:
+                source.require_authorized_session()
+                _await_paper_authorization(
+                    source,
+                    paper_path=paper_path,
+                    forecasting=forecasting,
+                    poll_s=args.poll_seconds,
+                    deadline_ns=_effective_deadline_ns(auth.expires_utc),
+                    preflight_membership=preflight_membership,
+                    on_warmup=_warmup_progress(slot=slot, source=source),
+                )
+                view = getattr(source, "last_view", None)
+                if (
+                    view is not None
+                    and getattr(view, "dynamic_membership", False)
+                    and tuple(getattr(view, "membership_ids", ()) or ()) != preflight_membership
+                ):
+                    raise _MembershipChangedWhileWaiting("membership changed before paper handoff")
+                shortlist = preflight_membership
+                break
+            except _MembershipChangedWhileWaiting as exc:
+                source.require_authorized_session()
+                preflighted = False
+                _emit("preflight_revalidation", reason=str(exc))
+                if isinstance(starting, StartingOwner):
+                    starting.update_phase("PREFLIGHT_REVALIDATION")
+        if STARTUP_STOP.get("kind"):
+            raise SourceRejected(f"startup stop requested before paper handoff: {STARTUP_STOP['kind']}")
         owner = _start_paper_owner(
             source,
             paper_path=paper_path,
@@ -667,18 +1526,166 @@ def cmd_session(args: argparse.Namespace) -> None:
             kronos=kronos,
             chronos=chronos,
         )
+        slot.attach(owner)
     except SystemExit:
+        dash_server.should_exit = True
         raise
     except Exception as exc:
+        dash_server.should_exit = True
         if not preflighted:
             _preflight_fail(str(exc))
         _refuse(str(exc), extra={"phase": "awaiting_paper" if owner is None else "paper_session"})
     finally:
         if owner is None:
+            try:
+                source.disconnect()
+            except Exception as exc:
+                _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
+    # Keep the already-running dashboard; do not restart HTTP/models/data.
+    # Stop at the authorization deadline, with exit headroom, and honor startup stop requests.
+    expiries = [auth.expires_utc]
+    paper_auth = _paper_authorization(paper_path)
+    if paper_auth is not None:
+        expiries.append(paper_auth.expires_utc)
+    deadline_ns = _effective_deadline_ns(*expiries)
+    headroom_ns = 5 * 60 * 1_000_000_000
+    graceful_requested = False
+    stop_attempts = 0
+    stop_acknowledged = False
+    cleanup_errors: list[str] = []
+    try:
+        while not dash_server.should_exit:
+            starting_owner = slot.owner
+            stop_kind = getattr(starting_owner, "stop_requested", None)
+            now_ns = _now_ns()
+            if stop_kind in {"graceful_stop", "emergency_stop"}:
+                _emit("stopping", reason=stop_kind)
+                break
+            if owner is not None:
+                latched = _paper_stop_latched(owner)
+                if latched is not None and not _exposure_status(owner).get("unresolved"):
+                    _emit("stopping", reason=latched, exposure=_exposure_status(owner))
+                    break
+            if owner is not None and now_ns >= deadline_ns - headroom_ns and not stop_acknowledged:
+                graceful_requested = True
+                stop_attempts += 1
+                kind = "graceful_stop" if stop_attempts < 3 else "emergency_stop"
+                command_id = "deadline-graceful-stop" if kind == "graceful_stop" else "deadline-emergency-stop"
+                try:
+                    result = owner.submit_command(
+                        {
+                            "command_id": command_id,
+                            "kind": kind,
+                            "reason": "authorization deadline exit headroom",
+                        }
+                    )
+                    status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
+                    if status == "applied":
+                        stop_acknowledged = True
+                        _emit("stopping", reason="authorization deadline exit headroom", ack=status, kind=kind)
+                    else:
+                        _emit(
+                            "stop_not_applied",
+                            reason="authorization deadline exit headroom",
+                            ack=status,
+                            kind=kind,
+                            attempt=stop_attempts,
+                        )
+                except Exception as exc:
+                    _emit(
+                        "stop_not_applied",
+                        reason=str(exc) or "stop command failed",
+                        kind=kind,
+                        attempt=stop_attempts,
+                    )
+            if now_ns >= deadline_ns:
+                _emit(
+                    "stopping",
+                    reason="authorization deadline",
+                    stop_acknowledged=stop_acknowledged,
+                    exposure=_exposure_status(owner),
+                )
+                break
+            try:
+                source.require_authorized_session()
+            except SourceRejected:
+                _emit("stopping", reason="session authorization no longer valid")
+                break
+            time.sleep(0.5)
+    finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=2)
+        if heartbeat_thread.is_alive():
+            cleanup_errors.append("startup heartbeat thread did not stop within 2s")
+        dash_server.should_exit = True
+        if owner is not None:
+            exposure = _exposure_status(owner)
+            if exposure.get("unresolved"):
+                _emit("unresolved_exposure", **exposure)
+            try:
+                owner.close()
+            except Exception as exc:
+                cleanup_errors.append(f"owner close failed: {exc}")
+        try:
             source.disconnect()
-    from optionsbeta.dashboard.__main__ import serve_owner
+        except Exception as exc:
+            cleanup_errors.append(f"source disconnect failed: {exc}")
+        _dash_thread.join(timeout=5)
+        if _dash_thread.is_alive():
+            cleanup_errors.append("dashboard thread did not stop within 5s")
+        if cleanup_errors:
+            _emit("cleanup_failed", errors=cleanup_errors)
 
-    serve_owner(owner, config=config)
+
+def _paper_stop_latched(owner: object) -> str | None:
+    copy_snapshot = getattr(owner, "copy_snapshot", None)
+    if copy_snapshot is None:
+        return None
+    try:
+        snapshot = copy_snapshot()
+    except Exception:
+        return None
+    session = snapshot.get("session") if isinstance(snapshot, dict) else None
+    if not isinstance(session, dict):
+        return None
+    if session.get("emergency_latched"):
+        return "emergency_stop"
+    if session.get("graceful_latched"):
+        return "graceful_stop"
+    return None
+
+
+def _exposure_status(owner: object | None) -> dict[str, object]:
+    """Operational exposure at shutdown. Unresolved positions are reported, never called liquidated."""
+    if owner is None:
+        return {"unresolved": False, "positions": [], "orders": []}
+    snapshot = None
+    copy_snapshot = getattr(owner, "copy_snapshot", None)
+    if copy_snapshot is not None:
+        try:
+            snapshot = copy_snapshot()
+        except Exception as exc:
+            return {"unresolved": True, "reason": f"exposure snapshot unavailable: {exc}"}
+    if not isinstance(snapshot, dict):
+        return {"unresolved": True, "reason": "exposure snapshot unavailable"}
+    positions = [
+        item
+        for item in list(snapshot.get("positions") or [])
+        if isinstance(item, dict) and int(item.get("quantity") or 0) > 0
+    ]
+    orders = [
+        item
+        for item in list(snapshot.get("orders") or [])
+        if isinstance(item, dict) and not bool(item.get("terminal", False))
+    ]
+    ledger = snapshot.get("ledger") if isinstance(snapshot.get("ledger"), dict) else {}
+    return {
+        "unresolved": bool(positions or orders),
+        "positions": positions,
+        "orders": orders,
+        "reserved": ledger.get("reserved"),
+        "settled_cash": ledger.get("settled_cash"),
+    }
 
 
 def cmd_paper(args: argparse.Namespace) -> None:
@@ -849,6 +1856,9 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--authorize-read-only", action="store_true")
     preflight = sub.add_parser("preflight")
     preflight.add_argument("--authorize-read-only", action="store_true")
+    diagnose = sub.add_parser("diagnose")
+    diagnose.add_argument("--authorize-read-only", action="store_true")
+    diagnose.add_argument("--rounds", type=int, default=5)
     session = sub.add_parser("session")
     session.add_argument("--authorize-read-only", action="store_true")
     session.add_argument(
@@ -877,6 +1887,7 @@ def main(argv: list[str] | None = None) -> None:
         "warmup": cmd_warmup,
         "discover": cmd_discover,
         "preflight": cmd_preflight,
+        "diagnose": cmd_diagnose,
         "session": cmd_session,
         "paper": cmd_paper,
         "stop": cmd_stop,

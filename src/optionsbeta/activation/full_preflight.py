@@ -1,7 +1,7 @@
 """Strict full-load preflight: both models, five complete contracts, measured clocks.
 
 Success requires healthy Kronos and Chronos, actual complete per-contract
-forecast/pricing for the frozen five-contract shortlist, scoring at a paired
+forecast/pricing for the frozen shortlist (SHORTLIST_SIZE), scoring at a paired
 end clock with routing disabled, and digests of actual file content. ABSTAIN
 from missing evidence is not readiness success. Legitimate NO_TRADE after
 complete marks is allowed. Does not authorize live orders.
@@ -23,7 +23,7 @@ from optionsbeta.activation.retention import (
 )
 from optionsbeta.activation.review import content_digest
 from optionsbeta.activation.risk_diagnostic import RiskDiagnostic
-from optionsbeta.activation.scope import SHORTLIST_SIZE
+from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, MIN_READY_FOR_ENTRY
 from optionsbeta.config import AppConfig, ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
 from optionsbeta.execution.fixture_pipeline import load_fixture_models, make_workers
@@ -81,7 +81,9 @@ class FullPreflightResult:
             and self.pipeline_ok
             and self.routing_disabled
             and not self.live_routing
-            and self.completed_contracts == SHORTLIST_SIZE
+            and self.completed_contracts >= MIN_READY_FOR_ENTRY
+            and self.completed_contracts == self.shortlist_count
+            and self.shortlist_count <= MAX_MONITORED_CONTRACTS
             and self.abstention_class in {"legitimate_no_trade", "paper_candidate"}
         )
 
@@ -138,6 +140,28 @@ def warm_models(
     return kronos, chronos, tuple(reasons)
 
 
+def filter_frame_to_ready(frame: RealFrame, ready_ids: tuple[str, ...]) -> RealFrame:
+    """Rebuild frame so primary + cycle_candidates are exactly ``ready_ids`` in order."""
+    from dataclasses import replace
+
+    if not ready_ids or len(set(ready_ids)) != len(ready_ids):
+        raise ValueError("ready set must be nonempty unique identities")
+    by_id = {
+        item.contract.instrument_id: item
+        for item in (frame, *frame.cycle_candidates)
+    }
+    missing = [item for item in ready_ids if item not in by_id]
+    if missing:
+        raise ValueError(f"frame missing ready contracts: {missing}")
+    extras = set(by_id) - set(ready_ids)
+    if extras:
+        # Allowed in the raw sample; filtered out of the cycle frame.
+        pass
+    ordered = [by_id[item] for item in ready_ids]
+    primary = ordered[0]
+    return replace(primary, cycle_candidates=tuple(ordered[1:]))
+
+
 def run_full_load_preflight(
     frame: RealFrame,
     *,
@@ -147,6 +171,7 @@ def run_full_load_preflight(
     clock: Clock,
     config: AppConfig,
     shortlist: tuple[str, ...],
+    membership_shortlist: tuple[str, ...] | None = None,
     models_root: Path | None = None,
     load_models: bool = True,
     cash: Decimal = Decimal("100.00"),
@@ -187,7 +212,11 @@ def run_full_load_preflight(
         raise ValueError("fixture fee schedule cannot enter real preflight")
     if config.execution.order_submission_enabled or config.execution.live_trading_enabled:
         raise ValueError("live or broker order submission must remain disabled for preflight")
-    if len(shortlist) != SHORTLIST_SIZE or len(set(shortlist)) != SHORTLIST_SIZE:
+    if (
+        len(shortlist) < MIN_READY_FOR_ENTRY
+        or len(shortlist) > MAX_MONITORED_CONTRACTS
+        or len(set(shortlist)) != len(shortlist)
+    ):
         return FullPreflightResult(
             load_ok=False,
             health_ok=False,
@@ -198,7 +227,10 @@ def run_full_load_preflight(
             completed_contracts=0,
             decision_kind="ABSTAIN",
             contract_id=None,
-            reasons=("frozen five-contract shortlist identity is required for full-load preflight",),
+            reasons=(
+                f"monitored membership must contain {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS}"
+                " unique contracts for full-load preflight",
+            ),
             digests={},
             authorization_basis=permissions.authorization_basis,
             policy_amendment=POLICY_AMENDMENT_ID,
@@ -280,20 +312,23 @@ def run_full_load_preflight(
         and _contract_complete(item, now_ns=end_utc_ns, now_mono_ns=end_mono_ns, fees=fees)
     ]
     completed_contracts = len({item.contract.instrument_id for item in complete_items})
-    coverage_ok = shortlist_set == observed_set and len(observed_set) == SHORTLIST_SIZE
-    five_complete = completed_contracts == SHORTLIST_SIZE and coverage_ok
+    membership_n = len(shortlist_set)
+    coverage_ok = shortlist_set == observed_set and len(observed_set) == membership_n
+    shortlist_complete = completed_contracts == membership_n and coverage_ok and membership_n >= MIN_READY_FOR_ENTRY
 
     decision_kind = result.decision.kind.value
     reasons = tuple(result.decision.reasons) + model_reasons
     if not coverage_ok:
-        reasons = reasons + ("observed contracts do not match the frozen five-contract shortlist",)
-    if completed_contracts != SHORTLIST_SIZE:
         reasons = reasons + (
-            f"complete healthy per-contract forecast/pricing required for all {SHORTLIST_SIZE} contracts;"
-            f" completed={completed_contracts}",
+            "observed contracts do not match the admitted monitored membership for this cycle",
+        )
+    if completed_contracts != membership_n:
+        reasons = reasons + (
+            "complete healthy per-contract forecast/pricing required for all admitted contracts;"
+            f" completed={completed_contracts}/{membership_n}",
         )
 
-    if not five_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
+    if not shortlist_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
         abstention_class = "missing_evidence"
         pipeline_ok = False
     elif decision_kind == DecisionKind.RESEARCH_PAPER_CANDIDATE.value:
@@ -307,9 +342,48 @@ def run_full_load_preflight(
         pipeline_ok = False
 
     attestation_file = permissions.attestation.path if permissions.attestation else (attestation_path or "")
+    membership = membership_shortlist if membership_shortlist is not None else shortlist
+    def _book_identity(book) -> dict[str, object]:
+        # Content identity: a new HTTP retrieval of unchanged BBO + quote_time is a reobservation.
+        return {
+            "instrument_id": book.instrument_id,
+            "liquidity_identity": list(book.liquidity_identity()),
+        }
+
+    arrival_parts = []
+    for item in (frame, *frame.cycle_candidates):
+        arrival_parts.append(
+            {
+                "contract_id": item.contract.instrument_id,
+                "option": _book_identity(item.option_book),
+                "underlying": _book_identity(item.underlying_book),
+                "generation": item.request.generation,
+                "health_epoch": item.request.health_epoch,
+            }
+        )
+    arrival_digest = content_digest(
+        {
+            "observations": arrival_parts,
+            "contract_ids": list(observed_ids),
+        }
+    )
     digests = {
         "git_head": git_head,
-        "shortlist_digest": content_digest({"shortlist": list(shortlist)}),
+        # Handoff digest binds the FULL frozen membership, not the cycle ready subset.
+        "shortlist_digest": content_digest({"shortlist": list(membership)}),
+        "ready_set_digest": content_digest({"ready": list(shortlist)}),
+        "arrival_digest": arrival_digest,
+        "epoch_digest": content_digest(
+            {
+                "epochs": [
+                    {
+                        "contract_id": item.contract.instrument_id,
+                    }
+                    for item in (frame, *frame.cycle_candidates)
+                ],
+                "membership": list(membership),
+            }
+        ),
         "inputs_digest": file_content_digest(inputs_path),
         "attestation_digest": file_content_digest(attestation_file),
         "config_digest": content_digest(config.model_dump(mode="json")),
@@ -344,6 +418,9 @@ def run_full_load_preflight(
         "stages_ns": {key: list(value) for key, value in result.stages_ns.items()},
         "observed_contract_ids": list(observed_ids),
         "completed_contract_ids": [item.contract.instrument_id for item in complete_items],
+        "membership_shortlist": list(membership),
+        "ready_set": list(shortlist),
+        "arrival_digest": arrival_digest,
         "routing_disabled": True,
         "live_routing": False,
         # Scoring assumes a flat book; that is not an exercise of risk/OMS gates.
@@ -396,7 +473,8 @@ def dump_full_preflight(result: FullPreflightResult) -> dict[str, object]:
     }
 
 
-SUSTAINED_BATCHES_REQUIRED = SHORTLIST_SIZE
+# Distinct valid full-pipeline cycles; independent of monitored membership size.
+SUSTAINED_BATCHES_REQUIRED = 5
 
 
 def _percentile(values: list[int], q: float) -> int | None:
@@ -428,10 +506,22 @@ class SustainedPreflight:
         return sum(1 for item in self.batches if item.success)
 
     @property
+    def distinct_arrival_digests(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for item in self.batches:
+            if not item.success:
+                continue
+            digest = str(item.digests.get("arrival_digest") or item.measurements.get("arrival_digest") or "")
+            if digest and digest not in seen:
+                seen.append(digest)
+        return tuple(seen)
+
+    @property
     def success(self) -> bool:
         return (
             len(self.batches) == self.required_batches
             and self.complete_valid_batches == self.required_batches
+            and len(self.distinct_arrival_digests) == self.required_batches
             and self.max_backlog <= 1
         )
 
@@ -454,6 +544,7 @@ class SustainedPreflight:
             "sample_size": len(self.batches),
             "required_batches": self.required_batches,
             "complete_valid_batches": self.complete_valid_batches,
+            "distinct_arrival_digests": len(self.distinct_arrival_digests),
             "wall_latency_ns": {
                 "p50": _percentile(latencies, 0.50),
                 "p95": _percentile(latencies, 0.95),

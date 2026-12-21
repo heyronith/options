@@ -209,7 +209,8 @@ def write_preflight_report(path: Path, fields: Mapping[str, object]) -> Prefligh
 def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str) -> PreflightReport:
     if path is None or str(path).strip() == "":
         raise ReviewRejected("authenticated read-only preflight report path is missing")
-    from optionsbeta.activation.scope import SHORTLIST_SIZE
+    from optionsbeta.activation.full_preflight import SUSTAINED_BATCHES_REQUIRED
+    from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS, MIN_READY_FOR_ENTRY
     from optionsbeta.market_data.sessions import market_date
 
     fields = _parse_fields(Path(path), PREFLIGHT_MARKER)
@@ -236,10 +237,14 @@ def parse_preflight_report(path: str | Path | None, *, git_head: str, scope: str
         sustained = int(fields["sustained_valid_batches"])
     except ValueError:
         raise ReviewRejected("preflight contract or batch counts are malformed") from None
-    if completed != SHORTLIST_SIZE:
-        raise ReviewRejected(f"preflight completed_contracts must equal {SHORTLIST_SIZE}")
-    if sustained != SHORTLIST_SIZE:
-        raise ReviewRejected(f"preflight requires {SHORTLIST_SIZE}/{SHORTLIST_SIZE} complete valid batches")
+    if completed < MIN_READY_FOR_ENTRY or completed > MAX_MONITORED_CONTRACTS:
+        raise ReviewRejected(
+            f"preflight completed_contracts must be {MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS}"
+        )
+    if sustained != SUSTAINED_BATCHES_REQUIRED:
+        raise ReviewRejected(
+            f"preflight requires {SUSTAINED_BATCHES_REQUIRED}/{SUSTAINED_BATCHES_REQUIRED} complete valid batches"
+        )
     expected_kind = PREFLIGHT_ALLOWED_OUTCOMES.get(fields["abstention_class"])
     if expected_kind is None or fields["decision_kind"] != expected_kind:
         raise ReviewRejected("preflight decision/abstention class is not an allowed outcome")

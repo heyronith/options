@@ -46,7 +46,7 @@ from optionsbeta.market_data.state import CandleObservation, MarketState
 
 D16, D17, D18 = date(2026, 12, 16), date(2026, 12, 17), date(2026, 12, 18)
 D21, D23, D24, D28 = date(2026, 12, 21), date(2026, 12, 23), date(2026, 12, 24), date(2026, 12, 28)
-SHORTLIST = ("C1", "C2", "C3", "C4", "C5")
+SHORTLIST = ("C1", "C2", "C3", "C4")
 
 
 def _session(day: date):
@@ -478,6 +478,55 @@ def test_source_warmup_status_reports_historical_bootstrap_aggregates() -> None:
     assert status.underlying_bars == 256 and status.underlying_source == HISTORICAL_BOOTSTRAP
     assert status.state is WarmupState.WARMING_UP
     assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
+
+
+def test_warmup_status_empty_atomic_tail_is_unknown_not_store_peek() -> None:
+    """Off-thread store peeks are forbidden; empty atomic tail is UNKNOWN/WARMING."""
+    from optionsbeta.execution.real_source import WebullReadOnlySource
+    from optionsbeta.market_data.runtime import SampleView
+
+    now = instant(D18, 8, 0)
+    empty_view = SampleView(
+        coverage=SimpleNamespace(cutoff_ns=now),  # type: ignore[arg-type]
+        candle_tails=(),
+        state_generation=1,
+        stream_generation=1,
+        revision=1,
+        stock_generation=1,
+        synthetic=False,
+        position=None,
+    )
+    source = WebullReadOnlySource(shortlist=SHORTLIST)
+    source.last_view = empty_view
+    status = source.warmup_status(now_ns=now)
+    assert status.underlying_known is False
+    assert status.underlying_bars == 0
+    assert status.state is not WarmupState.SESSION_INSUFFICIENT
+    assert dict(status.option_points) == {item: 0 for item in SHORTLIST}
+
+
+def test_warmup_status_uses_atomic_view_candle_tails() -> None:
+    """Coherent SampleView tails remain the only admitted underlying source."""
+    from optionsbeta.execution.real_source import WebullReadOnlySource
+    from optionsbeta.market_data.runtime import SampleView
+
+    now = instant(D18, 8, 0)
+    view = SampleView(
+        coverage=SimpleNamespace(cutoff_ns=now),  # type: ignore[arg-type]
+        candle_tails=(("AAPL", tuple(_observation(start) for start in starts(D17, 256))),),
+        state_generation=1,
+        stream_generation=1,
+        revision=1,
+        stock_generation=1,
+        synthetic=False,
+        position=None,
+    )
+    source = WebullReadOnlySource(shortlist=SHORTLIST)
+    source.last_view = view
+    status = source.warmup_status(now_ns=now)
+    assert status.underlying_bars == 256
+    assert status.underlying_known is True
+    assert status.state is not WarmupState.SESSION_INSUFFICIENT
 
 
 def test_source_bootstrap_runs_on_runtime_loop() -> None:

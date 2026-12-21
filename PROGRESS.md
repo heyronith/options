@@ -1,5 +1,383 @@
 # Project progress
 
+## December 21, 2026 — Discovery polling and initialization, review comment 7921291692
+
+**Review finding:** The genuine read-only discovery at accepted `626e89a63c5aad30161c06b310c16e38ef271ef5` ended `NO-GO`. The first command reported `denied` because the Webull credentials were absent from the process environment. The rerun with credentials loaded stopped after its first unscreened `discover_shortlist` result and refused to freeze nearest-strike membership. `cmd_discover` constructed the source without `screening_fees` and `screening_cash`, then assigned runtime screening attributes outside the runtime loop. The owner-loop `discover_shortlist` call passed fees and omitted cash, so cash defaulted to $100 instead of the $50 remaining risk budget.
+
+### Correction
+
+- Discovery checks disabled submission, live trading, and market-data persistence, then checks credential presence before constructing the source. Credentials already in the process environment are used. Otherwise the ignored private `.env` is read through `local_values`, and the two credential values are placed in the process environment without being printed. Missing or unreadable credentials refuse as `credential failure`.
+- Verified inputs and the ledger screening budget are loaded before connection. Missing inputs or an unknown budget refuse before source construction.
+- `WebullReadOnlySource` is constructed with the authorization path, the verified fees, and `screening_cash` from `_screening_cash_from_ledger()`. The owner-loop `discover_shortlist` call passes the same fees and cash and the runtime monotonic clock for the paired observation cutoff.
+- The discovery loop continues after an unscreened result, a missing underlying observation, or screening that admits zero contracts. It freezes only when membership is screened and contains at least one contract. It stops at the 30-second discovery window, the effective session deadline, insufficient remaining warmup time, a runtime source fault, an authorization fault, an unavailable runtime loop, or a screening timeout on the runtime loop.
+- Before connection, discovery rejects a Monday authorization expiry later than `2026-12-21T20:50:00Z`, an expired deadline, a day without a regular session, and remaining regular-session time shorter than 32 contiguous option minutes plus 5 minutes of shutdown headroom. The remaining warmup time is checked again on each discovery iteration.
+- Connection failures are reported as `source, authentication, or transport fault during discovery connection`. The source is disconnected in `finally`.
+- Discovery output includes aggregate attempts, elapsed time, chain contract count, probe coverage, current probe count, option poll count, probe polls matching the current probe set, option rows received, option quote count, rejection categories, last outcome, universe failure, and screening abstention. Rejection categories use the screening fault names, including missing IV, spread, size, terms, stale or skewed observations, and affordability. Output does not include raw quotes.
+- With dynamic membership, `_apply_membership` defers replacing the poll set while an option snapshot request is in flight, and marks selection for a later pass. Replacing the poll set during that request changes the poller revision, and the poller discards the response as obsolete.
+- The bounded probe window stays selected until every held probe has a stored option quote, or until 30 seconds have elapsed. After that interval the window can rotate.
+- The approved Monday input file `.local/verified_inputs_20261221.txt` is unchanged. Its SHA-256 remains `db2a9d9ff6a4d59b63b5e6a0f864203573b2d0732eed75cdf41dae4fb9f7f99d`.
+
+### Validation
+
+Controlled offline fixtures only. No Webull authentication was performed.
+
+```text
+Targeted discovery, production entrypoint, and diagnostic tests:
+tests/test_review_7921291692_discovery.py
+tests/test_review_7891200762_entrypoint.py
+tests/test_review_7919708033_diagnostic.py
+tests/test_review_7919176660_diagnostic.py
+tests/test_review_7891200762_integration.py
+36 passed in 131.91s
+
+Full locked suite via pytest -q, with GIT_DIR and GIT_WORK_TREE removed:
+714 passed, 16 skipped, 2 warnings in 188.42s
+
+Dependency lock check passed.
+Offline mock defaults and risk limits are safe.
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+```
+
+The targeted discovery tests cover continuation from a first unscreened result to a valid screened quote, a bounded `NO-GO` when quotes remain ineligible, missing option observations through the deadline, source construction with the $50 budget and the Monday fee version, refusal before source construction when credentials, verified inputs, the budget, or remaining session time are unavailable, loading credentials from the local `.env` without printing them, source-fault shutdown, and holding the probe window until option quotes are stored.
+
+No lengthy synthetic benchmark was run. No Monday shortlist or screened marker exists. Genuine warmup and capacity measurements for one through five contracts remain unavailable. Another authenticated run requires fresh owner authorization after review. Paper trading remains disabled.
+
+Hardware: MacBook Air, model Mac17,4, Apple M5, 24 GB. M5 results do not establish M4 capacity.
+
+## December 21, 2026 — Diagnostic screening-budget wiring, review comment 7919708033
+
+**Review finding:** `cmd_diagnose` constructed `WebullReadOnlySource` with `screening_fees=inputs.fees` and omitted `screening_cash`. The source default is `None`. With dynamic membership enabled, `MarketRuntime._screened_or_nearest` returns empty membership when fees or cash are `None`, even when valid BBOs exist. That can leave warmup unable to reach readiness.
+
+### Correction
+
+- `cmd_diagnose` passes `screening_cash` from `_screening_cash_from_ledger()`, the same helper used by discovery and the continuous session. The budget is not hardcoded in the diagnostic command, and screening is not bypassed.
+- If the ledger budget is unknown or unavailable, the diagnostic refuses before constructing or connecting the source.
+- Before connection, the diagnostic requires the screened membership marker beside the configured shortlist. The marker must match the current authorization session id, session date, rule scope, rule revision, and membership digest.
+- On the Monday session, an authorization expiry later than `2026-12-21T20:50:00Z` is refused.
+- The diagnostic refuses before connection when the remaining regular-session time before the effective deadline is shorter than 32 contiguous option minutes plus the 5-minute shutdown headroom.
+- These checks run before model loading and again after model loading, immediately before source construction.
+- A connection failure still reaches source disconnection.
+- The result records the screening budget and fee version. Diagnostic output remains aggregate counts, identities, ages, latencies, and reasons.
+
+### Input provenance
+
+`.local/verified_inputs_20261221.txt` and `.local/verified_inputs.txt` have the same SHA-256, `ea4f3482cc051f035c62fce887d5f45e5287194a71635d325a8a281f6c8a4000`. The Monday copy's header refers to dated AAPL monthly 2026-12-18. Values were left unchanged.
+
+- Fee: local `webull-paper-fee-v1` is 0.55 per contract on open and 0.55 on close. The public Webull US pricing page, checked December 21, 2026, states no commission for U.S.-listed options. It lists an Options Regulatory Fee of $0.02 per contract, OCC clearing fee of $0, CAT fee of $0.0003 per contract, FINRA Trading Activity Fee of $0.00279 per contract on sales, and SEC fee of $0.0000206 of notional value on sales. The local 0.55 does not match that schedule and has no cited source. **Not established.**
+- Rate: local `verified-rate-v1` is 0.05. The U.S. Treasury daily par yield curve lists the 1-month rate as 4.31% on December 18, 2026. The local version identifies no source or observation date. **Not established.**
+- Dividend: local `verified-dividend-v1` uses continuous yield 0. Apple's dividend history lists the latest dividend with record date November 12, 2026, payable November 16, 2026, at $0.27, and no later declared dividend. Contracts expiring within 14 calendar days of December 21, 2026 expire by January 4, 2027. That history is consistent with no dividend during their remaining life. The continuous-yield form remains an assumption.
+
+Fee and rate provenance blocks authentication for the genuine read-only session.
+
+### Validation
+
+```text
+Targeted diagnostic tests, including review 7919708033 wiring and pre-connection checks: 16 passed in 6.02s
+Full locked suite via python -m pytest: 705 passed, 16 skipped, 2 warnings in 198.86s
+```
+
+CI run 50853656992 at `89ea0d08753b1a09c876daf8b1378286081907fc` failed during collection. `tests/test_review_7919708033_diagnostic.py` imported `tests.test_review_7876059189_evidence`, and the CI command `pytest -q` does not put the repository root on the import path. The import now uses `test_review_7876059189_evidence`, matching the other test modules.
+
+Rerun with the CI invocation `pytest -q`:
+
+```text
+Targeted diagnostic tests: 16 passed in 4.33s
+Full locked suite: 705 passed, 16 skipped, 2 warnings in 190.66s
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+```
+
+CI run 50854703529 at `e0cae95f9ea35cd8158962f4f6f6f6d2cd4ecf9b` failed: 9 failed, 696 passed, 16 skipped. All nine failures were in `tests/test_review_7919708033_diagnostic.py`, with refusal reason `OPTIONSBETA_ACTIVATION_REVIEW field is empty`. Those tests change into a temporary directory. The local shell had `GIT_DIR` and `GIT_WORK_TREE` set to this repository, so `git rev-parse HEAD` still returned the commit and the review fixture contained that SHA. CI has no such variables, so the SHA was empty. The tests now set `GIT_DIR` and `GIT_WORK_TREE` to this repository themselves.
+
+Rerun with `GIT_DIR` and `GIT_WORK_TREE` removed from the environment, using the CI invocation `pytest -q`:
+
+```text
+Targeted diagnostic tests: 16 passed in 3.16s
+Full locked suite: 705 passed, 16 skipped, 2 warnings in 178.49s
+```
+
+No lengthy synthetic benchmark was run. No Webull authentication, paper activation, merge, or order submission occurred.
+
+Hardware: MacBook Air, model Mac17,4, Apple M5, 24 GB. The intended deployment host has not been separately identified, and M5 results do not establish M4 capacity.
+
+## December 21, 2026 — Amount proxy and read-only diagnostic preparation, review comment 7919176660
+
+**Owner instruction:** Push the approved amount-proxy change, run regression tests, fix diagnostic progress and timeout reporting and candidate identity and clock issues, prepare the genuine Monday read-only session configuration, and submit the exact SHA for scoped read-only session approval. Do not authenticate Webull or activate paper trading. Preserve the 2-second freshness gate and risk safeguards.
+
+### Changes
+
+- `config/system.yaml`: `forecasting.allow_amount_proxy: true`, approved in comment 7915537689 for paper forecasting and routing-disabled preflight of that configuration. `session.config_version: 2`.
+- Configuration file SHA-256: `199ea3d61394eb95f9ad64dce77c1432e201d276718dc29027c2de40abd3c9dc`.
+- Loaded configuration digest: `11a1ee0c3450a6aadab1ef1ee5484e0ef5bf401061a18aba76940c8ce627b977`.
+- The missing-amount rejection test disables the proxy explicitly, so rejection without the proxy remains tested.
+- `python -m optionsbeta.operator diagnose --authorize-read-only --rounds 5` is a routing-disabled diagnostic. It uses `WebullReadOnlySource` and `run_full_load_preflight`. It prints warmup progress, including per-contract option-point counts and reasons. It measures deterministic prefixes of the ready eligible set for candidate counts 1–5. It records series identity checks, request age before compute and at the end, book request ages, stage latency, and wall latency. Failed batches are recorded and sampling continues. A warmup that reaches the deadline reports the last warmup state. The diagnostic writes no preflight success report and starts no paper owner.
+- Diagnostic gate or model-load refusal reports the reason without writing or deleting preflight report files.
+- Diagnostic rows record paired UTC and monotonic sample clocks, request age, book request and receipt ages, and option quote-change age labeled diagnostic only. Timestamps are not restamped.
+- The production read-only source does not expose a backlog counter. The diagnostic reports backlog as not exposed.
+- The 2-second freshness limits remain 2000 ms for forecasting and pricing.
+- Live trading, broker submission, and real market-data persistence remain disabled.
+
+### Observed results
+
+Production operator session with injected synthetic SDK inputs, shifted Monday clock at real-time speed, and local Kronos-mini and Chronos-2 weights, at `fc7dc74eaa5ffa66d54c5753d8eb48d296d8d0b7`:
+
+- Discovery returned `discovered` with five screened contracts.
+- Warmup reached `READY`, with 32 option points on all five contracts. The risk diagnostic passed.
+- The first five-contract preflight batch was NO-GO: `forecast request exceeded the 2 s freshness gate`, `current books are not observationally fresh`, `forecast batch is stale`, and `completed=0/5`.
+- Wall latency was 2272.9 ms. Forecast stage 976.5 ms, pricing stage 1290.8 ms, scoring 0.03 ms.
+- The missing-amount rejection did not occur.
+
+A later synthetic candidate-count benchmark ran for about 51 minutes and ended with `warmup_ready: false` and no candidate measurements. It did not record why warmup did not become ready. No further long synthetic warmup benchmark was run.
+
+The earlier gated 1–5 candidate benchmark failed with `forecast batch is stale`; counts 2–5 also reported `series instrument identity mismatch`. That script copied candidate series while changing only `contract_id`, leaving `instrument_id` as the original contract. Its replay clock started monotonic time at 0, while restamped requests used monotonic values of 60 seconds or more, producing a negative age. The diagnostic records identity checks and request ages from production-source frames without restamping them.
+
+### Validation
+
+```text
+Diagnostic tests, including the check that a diagnostic gate refusal leaves preflight reports unchanged: 6 passed
+Full locked suite after the diagnostic changes: 695 passed, 16 skipped, 2 warnings in 180.10s
+Weighted local-model and production-entrypoint selection: 17 passed in 130.85s
+Weighted amount-proxy tests together with diagnostic tests: 11 passed in 10.28s
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+Dependency lock: uv lock --check --python 3.12.13 resolved 107 packages
+```
+
+Hardware: MacBook Air, Apple M5, 24 GB. This is not an M4 measurement.
+
+### Remaining limitations
+
+- The five-contract controlled batch exceeded the 2-second freshness gate. No safe compute capacity has been established. The monitoring limit remains five contracts, and no compute cap was changed.
+- Genuine Webull capacity measurements have not been collected. Authentication has not been authorized.
+- `.local/verified_inputs_20261221.txt` is a copy whose header refers to dated AAPL monthly 2026-12-18. Monday applicability of its fee, rate, and dividend inputs is unconfirmed.
+- Monday authorization files and the Monday activation review have not been created.
+- Integrated paper-execution lifecycle evidence remains incomplete.
+- No paper activation, merge, or live order occurred.
+
+## December 20, 2026 — Consolidated operational integration, review comment 7891200762
+
+**Owner instruction:** Complete the eight acceptance areas in PR #25 comment 7891200762 as one production integration cycle, audit the production path, validate the lifecycle through production entrypoints with local model weights and controlled market-data inputs, and submit one consolidated review package. No unauthorized authentication, paper activation, merge, or live trading.
+
+### Changes
+
+| Area | Change |
+|---|---|
+| Startup and dashboard | Startup ledger values are unknown until the owner attaches. Startup snapshot includes configuration, source and model health, and preflight and authorization status. Heartbeat refreshes every 0.5 s. Startup stop is checked during model load, authentication challenge, bootstrap, warmup, preflight batches, paper wait, and before handoff. |
+| Discovery and screening | Screened marker is JSON bound to session id, session date, scope, rule revision, and membership digest. Screening cash comes from the durable ledger when present. Bounded probes spread across expiries and strikes. State capacity includes the bounded probe poll budget. |
+| Membership and exposure | Atomic sample view carries membership, probes, pins, and clock generation. Held and pending instruments stay polled, including previously known contracts absent from the chain. Unknown pinned exposure is recorded and blocks entries. Empty dynamic membership does not emit probe entry frames. Clock-generation changes clear option series. |
+| Preflight continuity | Sustained batches reset when membership, ready set, or captured continuity epoch changes. Epoch digest includes the captured stream, stock, and clock generations and membership. |
+| Paper entries | Production paper owner limits entry frames to contracts that are ready in the membership health for the capture. Book updates remain available for exits. |
+| Risk diagnostic | The routing-disabled diagnostic uses a labeled diagnostic contract inside the 0–14 DTE window when the fixed December 18 gated contract has passed its decision end. Admission checks are unchanged. |
+| Deadline and shutdown | Effective deadline is the minimum of authorization expiries and, through the 2026-12-21 session, the Monday cap 2026-12-21T20:50:00Z. Deadline stop checks acknowledgement, retries, and escalates. A latched paper stop ends the session once exposure is flat. Unresolved exposure is reported at shutdown. Cleanup errors are emitted. |
+| Operations | Monday runbook lists clean checkout, distinct Monday files, discovery and continuous-session commands, dashboard address, deadline headroom, and independent paper approval. |
+
+### Production-entrypoint lifecycle with controlled SDK inputs
+
+Command path: `python -m optionsbeta.operator discover` and `python -m optionsbeta.operator session`, from `/tmp/optionsbeta-lifecycle`, with injected synthetic SDK clients, shifted Monday clock 2026-12-21 16:00Z, and local Kronos-mini and Chronos-2 weights. Functional code at `daff4e44e9b4293e5d56ae7977f4c42a0e4a04ae`.
+
+- Discovery: `status: discovered`, 5 screened contracts, marker bound to session `monday-integrated-7891200762`, date `2026-12-21`, rule revision, and membership digest.
+- Dashboard: loopback `127.0.0.1:8787`; unauthenticated `/api/snapshot` returned 403; authenticated snapshot returned phase, current heartbeat, per-contract IV and mid counts, configuration, and source/model health. WebSocket first-message authentication accepted the fixture token and closed an invalid token with 4403.
+- Connection and bootstrap: authenticated read-only preflight connection; 256 underlying bars from historical bootstrap.
+- Warmup: all five contracts reached 32 IV points and 32 observed-mid points; warmup state `READY`.
+- Risk diagnostic: passed, including positive approval and all four negative rejections.
+- Preflight batch: **NO-GO**. `missing amount is rejected unless adapter proxy is explicitly enabled`; `complete healthy per-contract forecast/pricing required for all admitted contracts; completed=0/5`.
+- Five distinct batches, paper authorization handoff, explicit `trading_start`, simulated orders, fills, cancellation, exit, settlement, and reconciliation were not reached.
+
+### Blocker requiring an owner decision
+
+Production underlying bar parsing in `src/optionsbeta/market_data/candles.py` does not populate candle `amount`. Kronos rejects a missing amount while `config/system.yaml` keeps `forecasting.allow_amount_proxy: false`. Phase 4 policy says missing amount stays missing unless the labeled amount proxy is explicitly enabled. The proxy was not enabled. The production full-load pipeline therefore cannot complete on this path.
+
+Proposed decision for the owner: either authorize the existing labeled amount proxy for the production forecasting configuration, or confirm that Webull stock bars supply a traded-amount field that the parser should preserve. Until that decision, the lifecycle remains NO-GO after READY.
+
+### Validation
+
+```text
+uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings
+# 689 passed, 16 skipped, 2 warnings
+
+Push CI run 50675001317 at `7601fa3f93947a632224022e5e0e8232f781a18b` failed: 1 failed, 687 passed, 17 skipped. `test_production_source_connects_through_injected_sdk_and_screens` depended on the ignored local owner attestation, which is absent in CI. The integration tests now write controlled attestation and verified-input fixtures.
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard python -m pytest -q --disable-warnings \
+  tests/test_review_7891200762_entrypoint.py tests/test_review_7891200762_integration.py \
+  tests/test_review_7876959060_residual.py tests/test_review_7876059189_evidence.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py tests/test_pricing_integration.py
+# 51 passed
+
+dashboard: npm test, 3 passed; npm run build succeeded; npm audit, 0 vulnerabilities
+```
+
+Local operational forecast benchmark, Kronos-mini MPS + Chronos-2 MPS, synthetic inputs, on Apple M5 with 24 GB:
+
+| Context | Load | Publication p50 / p95 / p99 / max (ms) | Freshness age p95 (ms) | Queue wait p95 (ms) | Dropped | Within 2 s |
+|---|---|---|---|---|---|---|
+| 256 bars, single contract | 8 requests | 227.53 / 240.20 / 240.20 / 240.20 | 240.80 | 0.049 | 0 | yes |
+| 256 bars, 8 contracts | 8 requests | 437.23 / 550.16 / 550.16 / 550.16 | 635.85 | 454.65 | 0 | yes |
+
+Peak RSS 1061.0 MB. MPS current allocation 30.8 MB; driver allocation 488.2 MB. Free disk about 81.3 GB. These measurements cover forecast-worker publication. They do not measure a completed production preflight batch, because that batch stopped on missing amount.
+
+A separate attempt to measure full-load preflight for 1–5 gated candidates failed with `forecast batch is stale`, and multi-candidate frames also had series identity mismatches. Those timings are excluded.
+
+### Remaining limitations
+
+- The complete lifecycle through paper execution is blocked by the missing candle amount.
+- Authorization files that expire after the Monday cap are bounded by the cap at runtime. They are not rejected as files, because accepted fixtures use expiries in 2099.
+- Friday authorization, shortlist, and session-output files remain under ignored `.local/`. The Friday process is not running. The Monday runbook requires distinct Monday filenames.
+- Criterion 7 scenario coverage is incomplete because the lifecycle stops at the first preflight batch.
+- No genuine Webull session, paper activation, merge, or live order occurred.
+
+## December 20, 2026 — Residual operational findings, review comment 7876959060
+
+**Owner instruction:** Resolve residual operational findings on the production execution path: discovery authentication, dynamic membership, readiness, and session shutdown. Do not revisit accepted components or add features. Demonstrate the integrated lifecycle and submit the exact corrected SHA.
+
+### Corrections
+
+| Residual | Change |
+|---|---|
+| Discovery authentication | `connect` records the originally validated mode before challenge. Post-challenge recheck uses that mode and rechecks rule scope. Failure disconnects. |
+| Dynamic membership | Initial membership can be replaced by owner-loop screening. Bounded chain probes are polled within one snapshot batch. Verified fees and cash are passed into the runtime. Unscreened discovery is not frozen or preserved. Retained warm peers keep IV/mid history across membership replacement; reconnect still clears series. Membership changes reset sustained batches and update the membership file only after successful preflight. |
+| Readiness | A contract without a current observation is not READY. A global fault removes ready IDs. Arrival digest uses observation liquidity identity and continuity, so a new capture time of unchanged content is not a distinct arrival. Real owner entry rejects a decision whose source generation or membership changed while it was in flight. |
+| Shutdown | Startup graceful/emergency stop requests cancellation. The paper loop stops at the authorization deadline, capped at Monday 2026-12-21 20:50Z, and requests graceful stop during the 5-minute exit headroom. Cleanup stops the dashboard, owner, and source. |
+
+### Author validation (offline; no Webull authentication)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 678 passed, 16 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_review_7876959060_residual.py \
+  tests/test_review_7876059189_evidence.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
+  tests/test_pricing_integration.py
+# 40 passed (actual local M4 weights on controlled gated inputs; engineering evidence)
+```
+
+**Exact functional SHA:** `69ab8637c176d1dce643d6782235fd15e080319e`. Branch: `phase-08-four-contract-warmup` / PR #25.
+
+Controlled fixtures are labeled as such. No genuine Monday Webull session was run. Independent review, fresh authorizations, paper activation, and merge remain separate owner decisions.
+
+## December 19, 2026 — Independent review HOLD 7876059189 A–F consolidated correction
+
+**Owner instruction:** Address findings A–F as one cohesive correction. Prioritize end-to-end operational behavior; demonstrate startup→paper lifecycle with actual model weights and controlled market-data inputs before resubmit. No extra features, architectural expansion, unauthorized authentication, or merges.
+
+### Corrections
+
+| Finding | Change |
+|---|---|
+| A | `StartingOwner` uses `RLock`; `update_phase` releases before `copy_snapshot`; truthful heartbeat; `apply_warmup` + `_warmup_progress(slot=…)`; `sample_clock` returns paired `ClockSample` (STARTING `/api/snapshot` no longer 500); live `OwnerSlot.heartbeat_mono_ns`; latency snapshot copies deque under race |
+| B | `filter_frame_to_ready`; membership vs ready/arrival digests; every preflight batch takes its own sample and grades ready from that capture; `SustainedPreflight` requires 5 distinct `arrival_digest`s |
+| C | Observational age/skew helper (not quote_time); fees in all-in affordability; `runtime._select` screens AAPL when BBOs exist (no nearest-strike force on zero admits); discover emits `screened` |
+| D | Generation/stream/stock change clears IV/mid series; capture failure never claims READY from stale `last_view`; membership_health sets degraded/ineligible/global_fault; `health_epoch` from view generation |
+| E | Distinct paper vs RO auth paths required; paper `session_id` must match preflight; post-challenge auth recheck before runtime; RO→paper rebind same session_id + distinct paths; session cleanup disconnects source |
+| F | `tests/test_review_7876059189_lifecycle.py` + `tests/test_review_7876059189_evidence.py` (production `_preflight_on_source` 1-ready+4-cold) + weighted gated path with actual local weights |
+
+### Author validation (offline; no Webull authentication this turn)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 671 passed, 16 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_review_7876059189_evidence.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_phase8_real_runtime.py tests/test_phase8_loop.py
+# 106 passed (actual local M4 weights; engineering evidence, not trading evidence)
+```
+
+**Exact functional SHA:** `ba1aa662f06488336b796f4ff08004d5274c9ef2`. Branch: `phase-08-four-contract-warmup` / PR #25. Prior tip: `1b6da49` / `bda1e2a`.
+
+**Known limitation (non-frozen discovery path only):** runtime screening can only grade contracts already monitored; zero admits empties membership until refresh re-bootstraps nearest strikes. Frozen preflight/paper path is unaffected.
+
+### Blockers (unchanged intent)
+
+1. Independent ACCEPT of this SHA (author cannot self-ACCEPT).
+2. Fresh Monday session authorizations (distinct RO + paper paths, **same session_id**, scope `aapl_rule_v1_0_14_dte`).
+3. Monday discovery/screening under live Webull — authorized separately.
+4. No authenticate / paper start / merge / live orders without respective separate owner authorization.
+5. Monday readiness still conditional on live Webull terms/quotes/5 distinct cycles and independent approval.
+
+## December 19–20, 2026 — Weekend Monday-readiness correction (PR #25 comment 7874315902)
+
+**Owner instruction:** One cohesive production correction on the PR25 stack for Monday Dec 21 08:00 CT paper readiness. Supersedes expired Dec 18 four-contract activation procedure only; preserve accepted safety. Submit exact SHA + full regression + weighted M4 benchmarks + all blockers. No auth/paper/merge/live without separate owner authorization.
+
+### Friday closeout (item 1) — evidence
+
+- No optionsbeta trading/session PIDs at closeout (only IDE/language-server helpers).
+- Prior Dec 18 continuous session ended NO-GO / SESSION path; paper never started; zero paper fills.
+- Raw `*6927*` / `raw*` diagnostic snapshots absent under `.local/` (aggregates retained).
+- Dated Dec 18 auth expired; orders remain disabled in config.
+- Recorded as preflight NO-GO / no paper — not a model failure or proof of edge.
+
+### Functional correction summary
+
+| Area | Change |
+|---|---|
+| Atomic warmup | `warmup_status` uses owner-loop `SampleView` only; empty/stale tails → `underlying_known=False` (WARMING/UNKNOWN), never floored READY or false SESSION_INSUFFICIENT from store peeks |
+| Continuous entry | `scripts/authorized_continuous_session.py` delegates to `python -m optionsbeta.operator session`; dashboard from STARTING via `OwnerSlot` before auth/models |
+| Rule scope | `aapl_rule_v1_0_14_dte` / `AAPL-RULE-V1-0-14-DTE-20261219`; AAPL CALL/PUT standard American physical ×100; 0–14 calendar DTE; per-expiry `rule_revision_for_expiry` |
+| Screening | `activation/screening.py` — deterministic BBO/IV/freshness/affordability gates; max 5; held/pending reserved; hysteresis |
+| Lifecycle | `activation/contract_lifecycle.py` — DISCOVERED/INELIGIBLE/WARMING/READY/DEGRADED; cold sibling cannot block ready peers |
+| Preflight | `SUSTAINED_BATCHES_REQUIRED = 5` independent of membership; membership 1–5 |
+| Risk/OMS | Unchanged paper 50%/$50, single long, settled cash, no live |
+| Monday ops | [docs/MONDAY_20261221_OPS.md](docs/MONDAY_20261221_OPS.md) |
+
+### Author validation (offline; no Webull authentication this turn)
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+# 643 passed, 14 skipped
+
+OPTIONSBETA_FORECAST_WEIGHTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --locked --extra storage --extra forecast --extra pricing pytest -q \
+  tests/test_phase8_loop.py::test_weighted_owner_can_auto_enter_exit_and_liquidate \
+  tests/test_phase8_loop.py::test_weighted_delayed_worker_safety_exit_without_stale_buy \
+  tests/test_phase8_real_runtime.py::test_weighted_positive_paper_roundtrip \
+  tests/test_forecast_weights_local.py tests/test_forecast_benchmark_local.py \
+  tests/test_pricing_integration.py
+# 10 passed (actual local M4 weights; engineering evidence, not trading evidence)
+```
+
+**Exact functional SHA:** `a4faec3381ffc6beec27c49bf0d39c213eb71b03`. Prior stack: `2cd9a53`. Base: `872718a`. Branch: `phase-08-four-contract-warmup` / PR #25.
+
+**Gap closure (explore 8caa96e9):** wired discovery screening when BBOs exist; session READY on ≥1 ready sibling; preflight cycles use ready-set coverage; locked IV/mid series snapshots; StartingOwner exposes `owner_epoch`/`latency`/`submit_command` for `/api/snapshot`.
+
+### Blockers for independent review (together)
+
+1. Independent technical review ACCEPT of this SHA (author cannot self-ACCEPT).
+2. Fresh Monday session authorizations (preflight + paper, same session_id, scope `aapl_rule_v1_0_14_dte`) — do not reuse Friday files.
+3. Monday discovery/screening freeze under live Webull (authorized separately) — Friday shortlist/expiry is dead.
+4. Clean git tree + digest-matching preflight marker at paper handoff.
+5. No authenticate / paper start / merge / live orders without respective separate owner authorization.
+6. Dashboard STARTING host is loopback-only; confirm token/security on Monday before any remote exposure (none intended).
+7. Official SDK chain metadata for Mon 0–14 DTE series must be verified in authorized preflight (not claimed from fixtures).
+
+## December 18, 2026 — Four-contract session correction (for independent review)
+
+**Owner instruction:** Exclude only `1044606927` (illiquid zero bid/size; never accrued option points). Keep four healthy IDs. Set shortlist cardinality / preflight / readiness / report validation to **4/4**. Fix transient underlying warmup diagnostic without inventing readiness. Submit tracked changes for review. No paper activation.
+
+**Measured root cause for `1044606927`:** OCC `AAPL261218C00350000`; snapshot had IV and ask, but `bid=0` / `bid_size=0` → `put_quote` `Update.INCOMPLETE` → suppress; frozen `quote_time` prevented recovery. Evidence: `.local/session_20261218_contract_6927_diag.json`.
+
+**Functional changes (branch `phase-08-four-contract-warmup`):**
+- `activation/scope.py`: `SHORTLIST_SIZE = 4`
+- Gates/messages in discovery, full_preflight, review, readiness, operator, `real_source` bind use `SHORTLIST_SIZE`
+- `real_source._verify_webull_session`: in-app verify before MarketRuntime (no outside-git monkey patch)
+- `real_source.warmup_status`: prefer runtime candle **store** over briefly empty `last_view` (no invented bars/option points)
+- Tracked runner: `scripts/authorized_continuous_session.py`; `.local/run_dec18_continuous_session.py` is a thin delegate only
+- Frozen shortlist (outside git): drop `1044606927` — keep `1044604142`, `1044605620`, `1044605958`, `1044606052`
+
+**Unchanged:** forecasting, pricing, risk caps, execution/OMS, observational 2s/1s policy, no live orders, no market-data persistence. Paper still requires separate authorization after ACCEPT.
+
+**Live process note:** Prior PID on `02dfe28` was left running during authoring; applying this SHA requires a reviewed restart (cannot hot-load). Accumulated IV/mid for the four healthy contracts cannot transfer across process boundary under no-market-data-retention.
+
 ## December 17, 2026 — Final paper-trading preparation for December 18 (uncommitted → submit)
 
 **Owner instruction:** Prepare the architecture for a full-session autonomous paper test on 2026-12-18: historical underlying bootstrap, 50% paper risk, continuous lifecycle, dashboard surfaces, integrated validation. Preserve `60757ca` A–G. No fabricated data, no live orders, no unauthorized merge.

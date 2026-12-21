@@ -85,6 +85,11 @@ class SampleView:
     synthetic: bool
     position: str | None
     monitor_error: str | None = None
+    membership_ids: tuple[str, ...] = ()
+    probe_ids: tuple[str, ...] = ()
+    dynamic_membership: bool = False
+    pinned_ids: tuple[str, ...] = ()
+    clock_generation: int = 0
 
     def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
         for name, rows in self.candle_tails:
@@ -121,6 +126,23 @@ def capture_sample_view(runtime: object, held_id: str | None, *, symbols: Sequen
         synthetic=bool(getattr(state, "synthetic", False)),
         position=getattr(runtime, "position", None),
         monitor_error=monitor_error,
+        membership_ids=tuple(getattr(runtime, "membership_ids", ()) or ()),
+        probe_ids=tuple(sorted(getattr(runtime, "_probe_ids", ()) or ())),
+        dynamic_membership=bool(getattr(runtime, "dynamic_membership", False)),
+        pinned_ids=tuple(
+            dict.fromkeys(
+                item
+                for item in (
+                    held_id,
+                    getattr(runtime, "position", None),
+                    *tuple(getattr(runtime, "pending_ids", ()) or ()),
+                )
+                if item
+            )
+        ),
+        clock_generation=int(
+            getattr(getattr(getattr(runtime, "poller", None), "continuity", None), "breaks", 0) or 0
+        ),
     )
 
 
@@ -155,7 +177,9 @@ class MarketRuntime:
         self.budgets, self.queries, self.clock = budgets, queries, budgets.clock
         self.shortlist, self.refresh_seconds = shortlist, refresh_seconds
         self.state = MarketState(
-            max_instruments=len(categories) + shortlist,
+            # Forecasting membership stays at most five. Bounded screening probes
+            # share one snapshot batch, so state capacity includes that poll budget.
+            max_instruments=len(categories) + max(shortlist, min(20, int(policy.batch))),
             candles_per_instrument=256,
             synthetic=synthetic,
         )
@@ -204,6 +228,17 @@ class MarketRuntime:
         self._by_symbol: dict[str, str] = {}
         self._frozen_bound = False
         self._frozen: tuple[OptionContract, ...] = ()
+        # Optional owner-loop screening inputs (verified fees + remaining cash).
+        self.screening_fees = None
+        self.screening_cash = None
+        self._probe_ids: set[str] = set()
+        self.membership_ids: tuple[str, ...] = ()
+        self.screening_abstention: str | None = None
+        self.dynamic_membership = False
+        self.pending_ids: tuple[str, ...] = ()
+        self._probe_round = 0
+        self.probe_coverage: dict[str, int] = {}
+        self.unresolved_exposure: tuple[str, ...] = ()
 
     @classmethod
     def webull(
@@ -562,14 +597,16 @@ class MarketRuntime:
 
     def monitor(self, position: str | None) -> None:
         """One existing position by instrument ID. Never create an order."""
-        if position is not None and (
+        if position is not None and position not in self._known and (
             not self.universe
             or not any(c.instrument_id == position for c in self.universe.contracts)
         ):
+            self.unresolved_exposure = tuple(dict.fromkeys((*self.unresolved_exposure, position)))
             raise ValueError("unknown position")
         if (
             position is not None
             and self._frozen_bound
+            and not self.dynamic_membership
             and not any(c.instrument_id == position for c in self._frozen)
         ):
             raise ValueError("position outside the frozen shortlist")
@@ -583,8 +620,17 @@ class MarketRuntime:
         if self.universe is None:
             raise ProviderError(Failure.UNSUPPORTED)
         current = {c.instrument_id: c for c in self.universe.contracts}
+        pinned = {item for item in (self.position, *self.pending_ids) if item}
         for c in self._frozen:
-            if current.get(c.instrument_id) != c or self._known.get(c.instrument_id) != c:
+            listed = current.get(c.instrument_id)
+            if (
+                listed is None
+                and self.dynamic_membership
+                and c.instrument_id in pinned
+                and self._known.get(c.instrument_id) == c
+            ):
+                listed = c
+            if listed != c or self._known.get(c.instrument_id) != c:
                 raise ProviderError(Failure.UNSUPPORTED)
             if not standard(c) or c.underlying not in self.config.tickers:
                 raise ProviderError(Failure.MALFORMED)
@@ -593,8 +639,10 @@ class MarketRuntime:
                 or c.equity_terms.underlying_id != self._identities.get(c.underlying)
             ):
                 raise ProviderError(Failure.MALFORMED)
-        if self.position is not None and not any(
-            c.instrument_id == self.position for c in self._frozen
+        if (
+            self.position is not None
+            and not self.dynamic_membership
+            and not any(c.instrument_id == self.position for c in self._frozen)
         ):
             raise ProviderError(Failure.UNSUPPORTED)
         held = tuple(c for c in self._frozen if c.instrument_id == self.position)
@@ -602,18 +650,144 @@ class MarketRuntime:
 
     def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> None:
         generation = self.state.generation
-        self.state.replace(self.config.tickers, contracts)
-        self.poller.replace(contracts, self.position)
+        membership = tuple(contracts)
+        if self.dynamic_membership and getattr(self.poller, "_busy", False) and self.poller.contracts:
+            # An option snapshot request is in flight. Replacing the poll set now
+            # changes the poller revision and discards that response as obsolete.
+            self._needs_selection = True
+            return
+        self.membership_ids = tuple(c.instrument_id for c in membership)
+        polled = membership
+        if self.dynamic_membership and self.universe is not None:
+            probes = self._bounded_probe_contracts(membership)
+            self._probe_ids = {c.instrument_id for c in probes}
+            polled = tuple(dict.fromkeys((*membership, *probes)))
+            # Held and pending instruments remain in the poll set, including when
+            # the current chain listing no longer contains a previously known contract.
+            pinned = tuple(
+                dict.fromkeys(item for item in (self.position, *self.pending_ids) if item)
+            )
+            missing_pinned = []
+            for instrument_id in reversed(pinned):
+                if any(c.instrument_id == instrument_id for c in polled):
+                    continue
+                known = self._known.get(instrument_id)
+                if known is None:
+                    missing_pinned.append(instrument_id)
+                    continue
+                polled = (known, *polled)
+            self.unresolved_exposure = tuple(missing_pinned)
+            # Bound poll load to one snapshot batch.
+            batch = max(1, min(20, int(self.poller.policy.batch), self.state.capacity - len(self.config.tickers)))
+            if len(polled) > batch:
+                keep = set(pinned) | set(self.membership_ids)
+                polled = tuple(
+                    [c for c in polled if c.instrument_id in keep]
+                    + [c for c in polled if c.instrument_id not in keep]
+                )[:batch]
+        else:
+            self._probe_ids = set()
+        self.state.replace(self.config.tickers, polled)
+        self.poller.replace(polled, self.position)
         self._needs_selection = False
         if generation != self.state.generation:
             self._admitted_ns = now
+
+    def _bounded_probe_contracts(self, membership: tuple[OptionContract, ...]) -> tuple[OptionContract, ...]:
+        """Bounded chain names outside membership so screening can see farther strikes.
+
+        Polling stays within one snapshot batch (policy.batch, at most 20).
+        """
+        if self.universe is None:
+            return ()
+        member_ids = {c.instrument_id for c in membership}
+        limit = max(0, min(20, int(self.poller.policy.batch)) - len(membership))
+        if self.position:
+            limit = max(0, limit)
+        candidates = [
+            c
+            for c in self.universe.contracts
+            if c.instrument_id not in member_ids and c.underlying == "AAPL"
+        ]
+        if limit <= 0 or not candidates:
+            self.probe_coverage = {"candidates": len(candidates), "probed": 0, "expiries": 0}
+            return ()
+        # Spread probes across expiries and across the strike range of each expiry.
+        # Rotate the window on later selections so bounded probes cover more of the chain.
+        by_expiry: dict[int, list[OptionContract]] = {}
+        for contract in candidates:
+            by_expiry.setdefault(contract.expiration_timestamp_ns, []).append(contract)
+        for group in by_expiry.values():
+            group.sort(key=lambda c: (c.strike, c.instrument_id))
+        expiries = sorted(by_expiry)
+        ordered: list[OptionContract] = []
+        depth = 0
+        while len(ordered) < len(candidates):
+            added = False
+            for expiry in expiries:
+                group = by_expiry[expiry]
+                if not group:
+                    continue
+                # Evenly spaced strike index for this depth.
+                slots = max(1, min(len(group), limit))
+                index = (depth * max(1, len(group) // slots) + self._probe_round) % len(group)
+                candidate = group[index]
+                if candidate not in ordered:
+                    ordered.append(candidate)
+                    added = True
+            if not added:
+                for expiry in expiries:
+                    for candidate in by_expiry[expiry]:
+                        if candidate not in ordered:
+                            ordered.append(candidate)
+                break
+            depth += 1
+            if depth > len(candidates):
+                break
+        now = self.clock.utc_now_ns()
+        previous_rotation = getattr(self, "_probe_rotated_ns", 0)
+        held = tuple(getattr(self, "_held_probes", ()) or ())
+        held_ids = {contract.instrument_id for contract in held}
+        candidate_ids = {contract.instrument_id for contract in candidates}
+        held_still_listed = bool(held) and held_ids <= candidate_ids and len(held) <= limit
+        received = held_still_listed and all(
+            bool(self.state._quotes.get(contract.instrument_id)) for contract in held
+        )
+        interval_elapsed = now - previous_rotation >= 30 * 1_000_000_000
+        if held_still_listed and not received and not interval_elapsed:
+            # Keep the current probe window until its option quotes arrive, so a
+            # rotation does not replace contracts before their snapshots are stored.
+            chosen = held
+        else:
+            if interval_elapsed:
+                self._probe_round += 1
+                self._probe_rotated_ns = now
+            chosen = tuple(ordered[:limit])
+        self._held_probes = chosen
+        self.probe_coverage = {
+            "candidates": len(candidates),
+            "probed": len(chosen),
+            "expiries": len({c.expiration_timestamp_ns for c in chosen}),
+            "poll_budget": min(20, int(self.poller.policy.batch)),
+        }
+        return chosen
+
+    def enable_dynamic_membership(self) -> None:
+        """Allow screened replacement of the initial membership on the owner loop."""
+        self.dynamic_membership = True
+        self._needs_selection = True
+        self._select()
 
     def bind_frozen_shortlist(self, contracts: tuple[OptionContract, ...]) -> None:
         """Pin polling/state membership to exactly the frozen contracts. Never widened."""
         ids = tuple(c.instrument_id for c in contracts)
         if not contracts or len(set(ids)) != len(ids) or len(contracts) > self.shortlist:
             raise ValueError("invalid frozen shortlist")
-        if self._frozen_bound and ids != tuple(c.instrument_id for c in self._frozen):
+        if (
+            self._frozen_bound
+            and not self.dynamic_membership
+            and ids != tuple(c.instrument_id for c in self._frozen)
+        ):
             raise ValueError("frozen shortlist is already bound to different contracts")
         previous = (self._frozen_bound, self._frozen)
         self._frozen_bound, self._frozen = True, tuple(contracts)
@@ -637,7 +811,7 @@ class MarketRuntime:
     def _select(self) -> None:
         if not self.universe or not self._complete_books(self.clock.utc_now_ns()):
             return
-        if self._frozen_bound:
+        if self._frozen_bound and not self.dynamic_membership:
             contracts = self._frozen_membership()
             self.admission = self._frozen_admission(len(contracts))
             self.excluded_capacity = 0
@@ -646,6 +820,7 @@ class MarketRuntime:
         now = self.clock.utc_now_ns()
         mono = self.clock.monotonic_ns()
         spots = {}
+        underlying_obs: dict[str, int] = {}
         for s in self.config.tickers:
             item = self.state.latest(
                 s,
@@ -655,11 +830,16 @@ class MarketRuntime:
             )
             if item:
                 spots[s] = item.quote.bid
+                obs = item.available_ns if item.available_ns is not None else item.received_ns
+                underlying_obs[s] = int(obs)
         if len(spots) != len(self.config.tickers):
             return
         self.admission = self.poller.admission(self.shortlist, self.position is not None)
-        contracts = self.universe.shortlist(spots, self.admission.limit, self.position)
-        self.excluded_capacity = len(self.universe.contracts) - len(contracts)
+        if self._frozen_bound:
+            from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS
+
+            self.admission = replace(self.admission, limit=min(self.admission.limit, MAX_MONITORED_CONTRACTS))
+        contracts = self._screened_or_nearest(spots, underlying_obs, now=now, mono=mono)
         if not self.state.synthetic:
             for c in contracts:
                 if (
@@ -667,12 +847,117 @@ class MarketRuntime:
                     or c.equity_terms.underlying_id != self._identities[c.underlying]
                 ):
                     raise ProviderError(Failure.MALFORMED)
-        generation = self.state.generation
-        self.state.replace(self.config.tickers, contracts)
-        self.poller.replace(contracts, self.position)
-        self._needs_selection = False
-        if generation != self.state.generation:
-            self._admitted_ns = now
+        if self.dynamic_membership:
+            pinned_ids = tuple(dict.fromkeys(item for item in (self.position, *self.pending_ids) if item))
+            pinned_contracts = tuple(
+                self._known[item]
+                for item in pinned_ids
+                if item in self._known and not any(c.instrument_id == item for c in contracts)
+            )
+            contracts = (*pinned_contracts, *contracts)
+            from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS
+
+            contracts = contracts[:MAX_MONITORED_CONTRACTS]
+        self.excluded_capacity = len(self.universe.contracts) - len(contracts)
+        if self.dynamic_membership and contracts:
+            self._frozen = tuple(contracts)
+        self._apply_membership(contracts, now)
+
+    def _screened_or_nearest(
+        self,
+        spots: Mapping[str, object],
+        underlying_obs: Mapping[str, int],
+        *,
+        now: int,
+        mono: int,
+    ) -> tuple[OptionContract, ...]:
+        """Prefer deterministic screening when option BBOs exist; never force nearest on zero admits."""
+        from decimal import Decimal
+
+        from optionsbeta.activation.scope import MIN_READY_FOR_ENTRY
+        from optionsbeta.activation.screening import (
+            ScreeningThresholds,
+            observational_screen_quote,
+            screen_membership,
+        )
+
+        assert self.universe is not None
+        from optionsbeta.activation.scope import UNDERLYING
+
+        # Screening is AAPL-rule scoped. Synthetic multi-ticker sims keep nearest-strike.
+        if not any(c.underlying == UNDERLYING for c in self.universe.contracts):
+            return self.universe.shortlist(spots, self.admission.limit, self.position)
+        policy = self.poller.policy
+        quotes = {}
+        for contract in self.universe.contracts:
+            item = self.state.latest(
+                contract.instrument_id,
+                now,
+                policy.max_observation_age_ns,
+                now_mono_ns=mono,
+            )
+            if item is None:
+                continue
+            built = observational_screen_quote(
+                item,
+                spot=Decimal(str(spots[contract.underlying])) if contract.underlying in spots else None,
+                now_ns=now,
+                underlying_obs_ns=underlying_obs.get(contract.underlying),
+            )
+            if built is not None:
+                quotes[contract.instrument_id] = built
+        held_ids = () if self.position is None else (self.position,)
+        pending_ids = tuple(
+            item for item in tuple(getattr(self, "pending_ids", ()) or ()) if item not in held_ids
+        )
+        probes = set(getattr(self, "_probe_ids", ()) or ())
+        prior = tuple(getattr(self, "membership_ids", ()) or ()) or tuple(
+            item for item in self.poller.contracts if item not in probes
+        )
+        from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS
+
+        capacity = min(self.admission.limit, MAX_MONITORED_CONTRACTS)
+        if len(quotes) >= MIN_READY_FOR_ENTRY:
+            cash = getattr(self, "screening_cash", None)
+            fees = getattr(self, "screening_fees", None)
+            if getattr(self, "dynamic_membership", False) and (fees is None or cash is None):
+                self.screening_abstention = "verified fees or remaining cash unavailable; screening abstains"
+                pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
+                if pinned:
+                    return tuple(self._known[i] for i in pinned if i in self._known)
+                return ()
+            if cash is None:
+                cash = Decimal("100.00")
+            result = screen_membership(
+                self.universe.contracts,
+                quotes,
+                now_ns=now,
+                cash=Decimal(str(cash)),
+                thresholds=ScreeningThresholds(max_monitored=capacity),
+                held_ids=held_ids,
+                pending_ids=pending_ids,
+                prior_monitored=prior,
+                fees=fees,
+            )
+            selected = tuple(item.contract for item in result.admitted)
+            if selected:
+                self.screening_abstention = None
+                return selected
+            self.screening_abstention = "deterministic screening admitted zero trade-ready contracts; abstain"
+            # Quotes were present but none admitted: keep held/pending only — no nearest-strike force.
+            pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
+            if pinned:
+                held = tuple(self._known[i] for i in pinned if i in self._known)
+                if held:
+                    return held
+            return ()
+        if getattr(self, "dynamic_membership", False):
+            # No eligible option BBO yet: keep waiting with bounded probes. Do not
+            # substitute nearest strikes, and do not turn probes into members.
+            self.screening_abstention = "waiting for eligible option BBOs; uninitialized screening"
+            pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
+            return tuple(self._known[i] for i in pinned if i in self._known)
+        return self.universe.shortlist(spots, self.admission.limit, self.position)
 
     async def _discover(self) -> None:
         while True:
@@ -690,9 +975,14 @@ class MarketRuntime:
                 for c in result.contracts:
                     self._known[c.instrument_id] = c
                     self._by_symbol[c.option_symbol] = c.instrument_id
-                if self.position and not any(
-                    c.instrument_id == self.position for c in result.contracts
+                if (
+                    self.position
+                    and not any(c.instrument_id == self.position for c in result.contracts)
+                    and self.position not in self._known
                 ):
+                    self.unresolved_exposure = tuple(
+                        dict.fromkeys((*self.unresolved_exposure, self.position))
+                    )
                     raise ProviderError(Failure.UNSUPPORTED)
                 self.universe = result
                 self._needs_selection = True
@@ -740,6 +1030,9 @@ class MarketRuntime:
                 await self._poll.wait()
                 continue
             report = await self.poller.step()
+            if report and self.dynamic_membership:
+                # Re-screen after new observations, including bounded chain probes.
+                self._needs_selection = True
             if report:
                 plan = (
                     self._frozen_admission(len(self._frozen))

@@ -9,10 +9,11 @@ broker:
   environment: sandbox
 
 universe:
-  tickers: [SPY, QQQ, NVDA, AAPL, TSLA]
+  # Activation rule scope is AAPL-only 0–14 calendar DTE; multi-ticker remains research-only offline.
+  tickers: [AAPL]
   directions: [CALL, PUT]
   min_dte: 0
-  max_dte: 30
+  max_dte: 14
   allow_short_options: false
   allow_overnight: false
 
@@ -37,7 +38,11 @@ forecasting:
   queue_max_bytes: 8388608
   max_request_bytes: 1048576
   models_root: models
-  allow_amount_proxy: false
+  # Owner-approved for paper forecasting, including routing-disabled preflight
+  # of that paper configuration (PR #25 comment 7915537689). A supplied candle
+  # amount is preserved. A missing amount uses OHLC4 × volume and is labeled
+  # adapter_proxy_volume_times_mean_ohlc on the forecast. Live trading remains disabled.
+  allow_amount_proxy: true
 
 pricing:
   enabled: false
@@ -77,7 +82,7 @@ execution:
   live_trading_enabled: false
 
 session:
-  config_version: 1
+  config_version: 2
   allocated_capital: "100.00"
   max_risk_per_trade: "50.00"
   max_daily_loss: "50.00"

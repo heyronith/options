@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from typing import Protocol
 
 from optionsbeta.activation.authorization import (
@@ -66,7 +67,7 @@ from optionsbeta.market_data.sdk import ProviderError
 from optionsbeta.market_data.sessions import MINUTE, instant
 from optionsbeta.market_data.field_presence import FieldPresenceAggregate
 from optionsbeta.market_data.state import IV_PRESENT, classify_iv
-from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION
+from optionsbeta.market_data.webull_contracts import EXPIRY, RULE_REVISION, rule_revision_for_expiry
 from optionsbeta.strategy.types import ResearchBook
 
 GATED_SESSION = date(2026, 12, 14)
@@ -97,7 +98,7 @@ class ObservationSource(Protocol):
 
 def gated_aapl_contract() -> OptionContract:
     terms = EquityTerms(
-        source_revision=RULE_REVISION,
+        source_revision=rule_revision_for_expiry(EXPIRY),
         underlying_id="AAPL",
         clearing_method="PHYSICAL",
         effective_ns=instant(date(2026, 12, 14), 0),
@@ -690,7 +691,11 @@ class WebullReadOnlySource:
         context_bars: int = 256,
         held_instrument_id: str | None = None,
         http_client: object | None = None,
+        screening_fees: object | None = None,
+        screening_cash: object | None = None,
     ) -> None:
+        self.screening_fees = screening_fees
+        self.screening_cash = screening_cash
         self.authorization_path = authorization_path if authorization_path is not None else authorization_path_from_env()
         self._transport = transport
         self._runtime = runtime
@@ -711,9 +716,14 @@ class WebullReadOnlySource:
         self.source_kind = GATED_SOURCE if self.gated else REAL_SOURCE
         self._iv: dict[str, list[RawPoint]] = {}
         self._premium: dict[str, list[RawPoint]] = {}
+        self._series_lock = threading.Lock()
         self._authorized_mode: str | None = None
         self._authorized_session_id: str | None = None
         self.last_view: SampleView | None = None
+        self._last_series_generation: int = 0
+        self._last_stream_generation: int = 0
+        self._last_stock_generation: int = 0
+        self._last_capture_ok: bool = False
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
 
@@ -755,7 +765,14 @@ class WebullReadOnlySource:
             raise SourceRejected(permissions.limitation)
         # Discovery may run without a preexisting frozen shortlist. Preflight/paper require it.
         require_frozen = mode in {"read_only_preflight", "paper_session"}
-        self._connect_authenticated(require_frozen_shortlist=require_frozen)
+        # Record the originally validated mode before the challenge so the
+        # post-challenge recheck uses discovery mode rather than preflight.
+        self.connect_mode = mode
+        try:
+            self._connect_authenticated(require_frozen_shortlist=require_frozen, mode=mode)
+        except Exception:
+            self.disconnect()
+            raise
         self._connected = True
         self.authenticated = True
         self.connect_mode = mode
@@ -781,10 +798,55 @@ class WebullReadOnlySource:
         self._http_client = http
         # Metadata-only: no MarketRuntime, no quote sampling, no OMS.
 
-    def _connect_authenticated(self, *, require_frozen_shortlist: bool) -> None:
+    def _verify_webull_session(self, http, budgets) -> None:
+        """Probe-style config check + in-app verify_session before runtime start."""
+        import asyncio
+        from functools import partial
+
+        from optionsbeta.market_data.rate_limit import Endpoint
+
+        auth_wait_s = 480
+
+        async def _run() -> str:
+            await budgets.warmup()
+            needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
+            if not needs_app:
+                return "session_verified_no_app_check"
+            pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
+            try:
+                async with asyncio.timeout(auth_wait_s):
+                    for _ in range(max(1, auth_wait_s // 5)):
+                        if not pending:
+                            break
+                        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+                        if STARTUP_STOP.get("kind"):
+                            raise SourceRejected(
+                                f"startup stop requested during authentication challenge: {STARTUP_STOP['kind']}"
+                            )
+                        await budgets.sleep(5)
+                        pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
+            except TimeoutError as exc:
+                raise SourceRejected("webull in-app session verification timed out") from exc
+            if pending:
+                raise SourceRejected("webull in-app session verification timed out")
+            return "session_verified"
+
+        status = asyncio.run(_run())
+        if status not in {"session_verified", "session_verified_no_app_check"}:
+            raise SourceRejected(f"webull authentication did not complete: {status}")
+
+    def _connect_authenticated(self, *, require_frozen_shortlist: bool, mode: str) -> None:
         import os
 
-        from optionsbeta.activation.scope import SHORTLIST_SIZE, load_frozen_shortlist, require_dated_scope
+        from optionsbeta.activation.scope import (
+            MAX_DTE,
+            MAX_MONITORED_CONTRACTS,
+            MIN_DTE,
+            MIN_READY_FOR_ENTRY,
+            load_frozen_shortlist,
+            require_rule_scope,
+        )
         from optionsbeta.broker.webull_read_only import WebullReadOnlyAdapter
         from optionsbeta.config import UniverseConfig
         from optionsbeta.core.clock import SystemClock
@@ -794,36 +856,119 @@ class WebullReadOnlySource:
         if self.environment not in HOSTS:
             raise SourceRejected("unknown Webull environment")
         shortlist = self.shortlist or load_frozen_shortlist(os.environ.get("OPTIONSBETA_SHORTLIST_PATH"))
+        now_ns = SystemClock().utc_now_ns()
         if require_frozen_shortlist:
-            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=shortlist)
-            if len(shortlist) != SHORTLIST_SIZE:
-                raise SourceRejected("preflight/paper require a frozen five-contract shortlist")
+            require_rule_scope(now_ns=now_ns, shortlist=shortlist)
+            if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
+                raise SourceRejected(
+                    f"preflight/paper require a frozen membership of "
+                    f"{MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts"
+                )
         else:
-            # Discovery-only: dated scope must still be valid; shortlist may be empty until freeze.
-            require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=())
+            # Discovery-only: rule scope must still be valid; membership may be empty until freeze.
+            require_rule_scope(now_ns=now_ns, shortlist=())
         self.shortlist = shortlist
         budgets = Budgets(SystemClock(), environment=self.environment)
         http, stream = _clients(self.environment, "AAPL", "US_STOCK", budgets, os.getenv)
         self._http_client = http
+        # Probe-style in-app verify before MarketRuntime; official connect previously skipped this
+        # and discovery/bind failed closed when the session token still required a challenge.
+        self._verify_webull_session(http, budgets)
+        # Auth/deadline and rule scope must still be valid after challenge before runtime starts.
+        if not self.authorization_path:
+            raise SourceRejected("session authorization path is required after verify")
+        try:
+            from optionsbeta.activation.authorization import require_session_authorization
+
+            auth = require_session_authorization(self.authorization_path, mode=mode)
+            from datetime import datetime, timezone
+
+            from optionsbeta.market_data.sessions import market_date
+
+            if (
+                market_date(SystemClock().utc_now_ns()) <= datetime(2026, 12, 21, tzinfo=timezone.utc).date()
+                and SystemClock().utc_now_ns()
+                >= int(datetime(2026, 12, 21, 20, 50, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+            ):
+                raise SourceRejected("effective session deadline 2026-12-21T20:50:00Z has passed")
+            if auth.mode != mode:
+                raise SourceRejected("session authorization mode no longer matches the requested connect mode")
+            self._authorized_mode = auth.mode
+            self._authorized_session_id = auth.session_id
+            require_rule_scope(
+                now_ns=SystemClock().utc_now_ns(),
+                shortlist=shortlist if require_frozen_shortlist else (),
+            )
+        except SourceRejected:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface as source rejection
+            raise SourceRejected(f"session authorization invalid after verify: {exc}") from exc
         runtime = MarketRuntime(
-            UniverseConfig(tickers=("AAPL",), directions=("CALL", "PUT"), min_dte=0, max_dte=1),
+            UniverseConfig(
+                tickers=("AAPL",),
+                directions=("CALL", "PUT"),
+                min_dte=MIN_DTE,
+                max_dte=MAX_DTE,
+            ),
             {"AAPL": "US_STOCK"},
             budgets,
             http,
             stream,
             WebullReadOnlyAdapter(http),
             synthetic=False,
-            shortlist=5,
+            shortlist=MAX_MONITORED_CONTRACTS,
         )
         self._runtime = runtime
+        runtime.screening_fees = self.screening_fees
+        runtime.screening_cash = self.screening_cash
         self._start_runtime(runtime)
-        if len(shortlist) == SHORTLIST_SIZE:
+        if MIN_READY_FOR_ENTRY <= len(shortlist) <= MAX_MONITORED_CONTRACTS:
             try:
                 self._bind_frozen_shortlist(runtime, shortlist)
             except SourceRejected:
                 self.disconnect()
                 raise
+        # Initial membership may be replaced by owner-loop screening of bounded chain probes.
+        self._enable_dynamic_membership(runtime)
         self._bootstrap_underlying(runtime)
+
+    def _enable_dynamic_membership(self, runtime: MarketRuntime) -> None:
+        import concurrent.futures
+
+        loop = self._loop
+        if loop is None:
+            raise SourceRejected("Webull runtime loop is unavailable for screened membership")
+        runtime.screening_fees = self.screening_fees
+        runtime.screening_cash = self.screening_cash
+
+        async def _enable() -> None:
+            runtime.enable_dynamic_membership()
+
+        future = asyncio.run_coroutine_threadsafe(_enable(), loop)
+        try:
+            future.result(timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            future.cancel()
+            raise SourceRejected(str(exc) or "screened membership could not start") from exc
+
+    def sync_membership_from_runtime(self, captured: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        runtime = self._runtime
+        if runtime is None or not getattr(runtime, "dynamic_membership", False):
+            return tuple(self.shortlist or ())
+        if captured is None:
+            # Callers outside a capture may publish the runtime membership.
+            current = tuple(getattr(runtime, "membership_ids", ()) or ())
+        else:
+            current = tuple(captured)
+        if current != tuple(self.shortlist or ()):
+            removed = set(self.shortlist or ()) - set(current)
+            if removed:
+                with self._series_lock:
+                    for instrument_id in removed:
+                        self._iv.pop(instrument_id, None)
+                        self._premium.pop(instrument_id, None)
+            self.shortlist = current
+        return tuple(self.shortlist or ())
 
     def _bootstrap_underlying(self, runtime: MarketRuntime, *, timeout_s: float = 60.0) -> None:
         """Seed underlying RTH M1 context on the runtime loop before sampling. Non-fatal.
@@ -840,7 +985,22 @@ class WebullReadOnlySource:
             runtime.bootstrap_underlying_context(REAL_UNDERLYING, context_bars=self.context_bars), loop
         )
         try:
-            self.bootstrap_coverage = future.result(timeout=timeout_s)
+            import time as _time
+
+            from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+            waited = 0.0
+            while True:
+                if STARTUP_STOP.get("kind"):
+                    future.cancel()
+                    raise SourceRejected(f"startup stop requested during bootstrap: {STARTUP_STOP['kind']}")
+                try:
+                    self.bootstrap_coverage = future.result(timeout=0.25)
+                    break
+                except concurrent.futures.TimeoutError:
+                    waited += 0.25
+                    if waited >= timeout_s:
+                        raise
         except concurrent.futures.TimeoutError:
             future.cancel()
             self.bootstrap_coverage = None
@@ -973,9 +1133,54 @@ class WebullReadOnlySource:
             tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
             view = capture_sample_view(runtime, held, symbols=tickers)
         if view.monitor_error:
+            self._last_capture_ok = False
             raise SourceRejected(view.monitor_error)
+        self._maybe_clear_series_on_generation(view)
         self.last_view = view
+        self._last_capture_ok = True
         return view
+
+    def _clear_option_series(self) -> None:
+        """Drop IV/mid histories so a reconnect cannot inherit prior-session points."""
+        with self._series_lock:
+            self._iv.clear()
+            self._premium.clear()
+
+    def _maybe_clear_series_on_generation(self, view: SampleView) -> None:
+        """On state/stream/stock generation change, require a full rewarm from empty series."""
+        state_gen = int(view.state_generation)
+        stream_gen = int(view.stream_generation)
+        stock_gen = int(view.stock_generation)
+        reconnect = (
+            (self._last_stream_generation and stream_gen != self._last_stream_generation)
+            or (self._last_stock_generation and stock_gen != self._last_stock_generation)
+        )
+        clock_gen = int(getattr(view, "clock_generation", 0))
+        clock_changed = bool(
+            getattr(self, "_last_clock_generation", 0) and clock_gen != self._last_clock_generation
+        )
+        self._last_clock_generation = clock_gen
+        if reconnect or clock_changed:
+            self._clear_option_series()
+        elif self._last_series_generation and state_gen != self._last_series_generation:
+            # Membership replacement changes state generation. Keep histories of contracts
+            # that remain monitored; drop only contracts that left membership.
+            retained = set(getattr(view, "membership_ids", ()) or ())
+            retained.update(getattr(view, "probe_ids", ()) or ())
+            retained.update(getattr(view, "pinned_ids", ()) or ())
+            if retained or getattr(view, "dynamic_membership", False):
+                with self._series_lock:
+                    for instrument_id in list(self._iv):
+                        if instrument_id not in retained:
+                            self._iv.pop(instrument_id, None)
+                    for instrument_id in list(self._premium):
+                        if instrument_id not in retained:
+                            self._premium.pop(instrument_id, None)
+            else:
+                self._clear_option_series()
+        self._last_series_generation = state_gen
+        self._last_stream_generation = stream_gen
+        self._last_stock_generation = stock_gen
 
     def _ingest_snapshot(self, snapshot) -> Decimal | None:
         """Append causal raw IV/premium points for one contract. Returns admitted IV."""
@@ -990,23 +1195,26 @@ class WebullReadOnlySource:
         quote_time = int(quote.timestamp_ns)
         available = int(observation.available_ns or snapshot.cutoff_ns)
         receipt_ns = int(observation.received_ns)
+        with self._series_lock:
+            if iv is not None:
+                self._iv[contract_id] = _ingest_raw(
+                    self._iv.setdefault(contract_id, []),
+                    available_ns=available,
+                    receipt_ns=receipt_ns,
+                    quote_time_ns=quote_time,
+                    value=iv,
+                )
+            if premium is not None:
+                self._premium[contract_id] = _ingest_raw(
+                    self._premium.setdefault(contract_id, []),
+                    available_ns=available,
+                    receipt_ns=receipt_ns,
+                    quote_time_ns=quote_time,
+                    value=premium,
+                )
         if iv is not None:
-            self._iv[contract_id] = _ingest_raw(
-                self._iv.setdefault(contract_id, []),
-                available_ns=available,
-                receipt_ns=receipt_ns,
-                quote_time_ns=quote_time,
-                value=iv,
-            )
             self.field_presence.note_consumed(implied_volatility=True)
         if premium is not None:
-            self._premium[contract_id] = _ingest_raw(
-                self._premium.setdefault(contract_id, []),
-                available_ns=available,
-                receipt_ns=receipt_ns,
-                quote_time_ns=quote_time,
-                value=premium,
-            )
             self.field_presence.note_consumed(premium=True)
         return iv
 
@@ -1068,7 +1276,7 @@ class WebullReadOnlySource:
                 clock_domain=self.clock_domain_id,
                 symbol=snapshot.contract.underlying,
                 context_bars=self.context_bars,
-                health_epoch=1,
+                health_epoch=int(view.state_generation),
                 contract_id=contract_id,
                 iv_series=self._series_for(self._iv, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
                 premium_series=self._series_for(self._premium, contract_id, candles, cutoff_ns=coverage.cutoff_ns),
@@ -1104,16 +1312,42 @@ class WebullReadOnlySource:
             raise SourceRejected("Webull runtime is unavailable")
         view = self._capture_view()
         coverage = view.coverage
+        if getattr(view, "dynamic_membership", False):
+            self.sync_membership_from_runtime(tuple(view.membership_ids))
         if not coverage.observational:
             return SampleCycle(frame=None)
         by_id = {item.contract.instrument_id: item for item in coverage.observational}
-        if self.shortlist:
-            extras = set(by_id) - set(self.shortlist)
-            if extras:
-                raise SourceRejected("observed contracts are outside the frozen five-contract shortlist")
-            ordered = [by_id[item] for item in self.shortlist if item in by_id]
+        # Membership and probes come from the same atomic capture.
+        captured_membership = tuple(getattr(view, "membership_ids", ()) or ())
+        probes = set(getattr(view, "probe_ids", ()) or ())
+        dynamic = bool(getattr(view, "dynamic_membership", False))
+        membership = captured_membership if dynamic else (captured_membership or tuple(self.shortlist or ()))
+        pinned = tuple(
+            dict.fromkeys(
+                item
+                for item in (
+                    *tuple(getattr(view, "pinned_ids", ()) or ()),
+                    self.held_instrument_id,
+                    getattr(self, "pending_instrument_id", None),
+                )
+                if item
+            )
+        )
+        if membership or probes or dynamic:
+            allowed = set(membership) | probes | set(pinned)
+            extras = set(by_id) - allowed
+            if extras and membership:
+                raise SourceRejected(
+                    f"observed contracts are outside the frozen {len(membership)}-contract shortlist"
+                )
+            ordered_ids = list(dict.fromkeys((*pinned, *membership)))
+            ordered = [
+                by_id[item]
+                for item in ordered_ids
+                if item in by_id and (item not in probes or item in pinned)
+            ]
         else:
-            ordered = list(coverage.observational)
+            ordered = [item for item in coverage.observational if item.contract.instrument_id not in probes]
         if not ordered:
             return SampleCycle(frame=None)
         held = self.held_instrument_id
@@ -1154,40 +1388,204 @@ class WebullReadOnlySource:
             synthetic=False,
             cycle_candidates=tuple(candidates),
         )
+        epochs = getattr(self, "_frame_epochs", None)
+        if epochs is None:
+            epochs = {}
+            self._frame_epochs = epochs
+        epoch = (
+            int(view.stream_generation),
+            int(view.stock_generation),
+            int(getattr(view, "clock_generation", 0)),
+            tuple(membership),
+        )
+        # Retain the frame objects so a reused object id cannot inherit another epoch.
+        epochs[id(frame)] = (frame, epoch)
+        for candidate in candidates:
+            epochs[id(candidate)] = (candidate, epoch)
+        if len(epochs) > 64:
+            for key in list(epochs)[:-32]:
+                epochs.pop(key, None)
+        self.capture_epoch = epoch
         return SampleCycle(frame=frame, books=deliverable)
 
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
-    def warmup_status(self, *, now_ns: int, min_option_points: int = 32) -> WarmupDiagnostics:
-        """Counts from the last atomic view and causal raw series.
+    def warmup_status(
+        self,
+        *,
+        now_ns: int,
+        min_option_points: int = 32,
+        view: SampleView | None = None,
+    ) -> WarmupDiagnostics:
+        """Counts from an immutable atomic owner-loop SampleView only.
 
-        Underlying bars are session-aware (historical bootstrap may span the
-        overnight gap). Option points stay same-session live only.
+        Never reads ``runtime.state.candles`` off-thread. Transient empty/unavailable
+        tails report ``underlying_known=False`` (WARMING/UNKNOWN), never a floored
+        peak or false READY. Option points stay same-session live IV∩mid and are
+        never invented. Capture failure must not claim READY from a stale last_view.
+        A caller-supplied ``view`` (the capture behind a sampled frame) is graded
+        as-is without a second capture.
         """
-        view = self.last_view
-        candles = () if view is None else tuple(item.candle for item in view.candles(REAL_UNDERLYING))
-        cutoff = now_ns if view is None else view.coverage.cutoff_ns
-        bars = tuple(item for item in candles if item.end_ns <= cutoff and item.end_ns - item.start_ns == MINUTE)
+        runtime = self._runtime
+        capture_failed = False
+        if view is None:
+            if runtime is None or (self._loop is None and getattr(runtime, "state", None) is None):
+                # Offline fixtures assign last_view directly; there is no loop to capture from.
+                view = self.last_view
+            else:
+                try:
+                    view = self._capture_view()
+                except SourceRejected:
+                    # Do not fall back to a stale READY claim — treat as unknown/warming.
+                    capture_failed = True
+                    self._last_capture_ok = False
+                    view = None
+        if capture_failed or view is None:
+            cutoff = now_ns
+            bars = ()
+            generation = 0
+            underlying_known = False
+        else:
+            cutoff = view.coverage.cutoff_ns
+            generation = int(view.state_generation)
+            bars = tuple(
+                item.candle
+                for item in view.candles(REAL_UNDERLYING)
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            )
+            # Empty or stale atomic tails are UNKNOWN — never a proven 256-bar terminal shortfall.
+            underlying_known = bool(bars)
         ends = [item.end_ns for item in bars]
-        underlying = session_aware_bar_count(ends, now_ns=cutoff)
-        live = same_session_bar_count(ends, now_ns=cutoff)
+        underlying = session_aware_bar_count(ends, now_ns=cutoff) if underlying_known else 0
+        live = same_session_bar_count(ends, now_ns=cutoff) if underlying_known else 0
+        if underlying_known and underlying == 0:
+            underlying_known = False
         session_bars = bars[-live:] if live else ()
+        iv_snap, mid_snap = self._series_snapshot()
+        if not capture_failed and view is not None:
+            self._last_series_generation = generation
         points: dict[str, int] = {}
-        for contract_id in self.shortlist:
-            counts = []
-            for store in (self._iv, self._premium):
-                rows = [row for row in store.get(contract_id, ()) if row[0] <= cutoff]
-                counts.append(len(_m1_series_from_raw(rows, session_bars, min_bars=1)) if session_bars else 0)
-            points[contract_id] = min(counts)
+        for contract_id in self.shortlist or ():
+            iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
+            mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
+            iv_n = len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
+            mid_n = len(_m1_series_from_raw(mid_rows, session_bars, min_bars=1)) if session_bars else 0
+            points[contract_id] = min(iv_n, mid_n)
         return warmup_diagnostics(
             now_ns=now_ns,
             underlying_bars=underlying,
             option_points=points,
-            shortlist=self.shortlist,
+            shortlist=self.shortlist or (),
             context_bars=self.context_bars,
             min_option_points=min_option_points,
             underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,
+            underlying_known=underlying_known,
+        )
+
+    def _series_snapshot(self) -> tuple[dict[str, tuple], dict[str, tuple]]:
+        """Immutable IV/mid copies under lock — never walk mutable deques off the writer."""
+        with self._series_lock:
+            iv_snap = {key: tuple(rows) for key, rows in self._iv.items()}
+            mid_snap = {key: tuple(rows) for key, rows in self._premium.items()}
+        return iv_snap, mid_snap
+
+    def membership_health(
+        self,
+        *,
+        now_ns: int,
+        min_option_points: int = 32,
+        view: SampleView | None = None,
+    ):
+        """Per-contract lifecycle from one atomic capture + locked series snapshot.
+
+        Pass ``view`` (e.g. ``last_view`` right after ``sample``) to grade the exact
+        capture behind a sampled frame; otherwise a fresh capture is taken.
+        """
+        from optionsbeta.activation.contract_lifecycle import evaluate_membership
+
+        status = self.warmup_status(now_ns=now_ns, min_option_points=min_option_points, view=view)
+        if view is None:
+            # Never grade eligibility from a stale view after a failed atomic capture.
+            # Offline fixtures may assign last_view without a runtime capture.
+            view = self.last_view if (self._last_capture_ok or self._runtime is None) else None
+        generation = self._last_series_generation if view is None else int(view.state_generation)
+        cutoff = now_ns if view is None else view.coverage.cutoff_ns
+        bars = ()
+        if view is not None:
+            bars = tuple(
+                item.candle
+                for item in view.candles(REAL_UNDERLYING)
+                if item.candle.end_ns <= cutoff and item.candle.end_ns - item.candle.start_ns == MINUTE
+            )
+        live = same_session_bar_count([item.end_ns for item in bars], now_ns=cutoff)
+        session_bars = bars[-live:] if live else ()
+        iv_snap, mid_snap = self._series_snapshot()
+        iv_points: dict[str, int] = {}
+        mid_points: dict[str, int] = {}
+        ineligible: set[str] = set()
+        degraded: set[str] = set()
+        observational = ()
+        if view is not None:
+            observational = tuple(getattr(view.coverage, "observational", ()) or ())
+        by_obs = {snap.contract.instrument_id: snap for snap in observational}
+        health_membership = tuple(self.shortlist or ())
+        if view is not None and getattr(view, "dynamic_membership", False):
+            health_membership = tuple(view.membership_ids)
+        for contract_id in health_membership:
+            iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
+            mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
+            iv_points[contract_id] = (
+                len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
+            )
+            mid_points[contract_id] = (
+                len(_m1_series_from_raw(mid_rows, session_bars, min_bars=1)) if session_bars else 0
+            )
+            snap = by_obs.get(contract_id)
+            if snap is None:
+                # No current observation: historical points cannot make this contract READY.
+                degraded.add(contract_id)
+                continue
+            quote = snap.option.quote
+            bid = getattr(quote, "bid", None)
+            ask = getattr(quote, "ask", None)
+            bid_size = getattr(quote, "bid_size", None)
+            ask_size = getattr(quote, "ask_size", None)
+            iv = self._observed_iv(snap.option)
+            hard_bbo = (
+                bid is None
+                or ask is None
+                or bid_size is None
+                or ask_size is None
+                or Decimal(str(bid)) <= 0
+                or Decimal(str(ask)) <= 0
+                or int(bid_size) <= 0
+                or int(ask_size) <= 0
+                or Decimal(str(bid)) >= Decimal(str(ask))
+            )
+            if hard_bbo:
+                degraded.add(contract_id)
+            elif iv is None or Decimal(str(iv)) <= 0:
+                # Missing IV blocks READY via point counts; treat as degraded for eligibility.
+                degraded.add(contract_id)
+            terms = snap.contract.equity_terms
+            if terms is None:
+                ineligible.add(contract_id)
+        global_fault = bool(self._runtime_error) or not self._connected
+        if view is not None and not getattr(view.coverage, "clock_ok", True):
+            global_fault = True
+        return evaluate_membership(
+            shortlist=health_membership,
+            iv_points=iv_points,
+            mid_points=mid_points,
+            underlying_bars=status.underlying_bars,
+            context_bars_required=status.context_bars_required,
+            underlying_known=status.underlying_known,
+            ineligible=ineligible,
+            degraded=degraded,
+            generation=generation,
+            min_option_points=min_option_points,
+            global_fault=global_fault,
         )
 
     def field_presence_report(self) -> dict[str, object]:
@@ -1247,12 +1645,22 @@ class WebullReadOnlySource:
             raise SourceRejected(str(exc)) from exc
         if mode == current and self._authorized_session_id is not None and auth.session_id != self._authorized_session_id:
             raise SourceRejected("same-mode rebind must keep the bound session identity")
+        if (
+            current == "read_only_preflight"
+            and mode == "paper_session"
+            and self._authorized_session_id is not None
+            and auth.session_id != self._authorized_session_id
+        ):
+            raise SourceRejected("paper rebind must keep the same session_id as the read-only preflight")
+        if path is not None and self.authorization_path and Path(path).resolve() == Path(self.authorization_path).resolve():
+            if mode != current:
+                raise SourceRejected("paper authorization path must be distinct from the read-only preflight path")
         if self.authenticated and not self.gated:
-            from optionsbeta.activation.scope import ScopeRejected, require_dated_scope
+            from optionsbeta.activation.scope import ScopeRejected, require_rule_scope
             from optionsbeta.core.clock import SystemClock
 
             try:
-                require_dated_scope(now_ns=SystemClock().utc_now_ns(), shortlist=self.shortlist)
+                require_rule_scope(now_ns=SystemClock().utc_now_ns(), shortlist=self.shortlist or ())
                 parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
             except (ScopeRejected, ReviewRejected) as exc:
                 raise SourceRejected(str(exc)) from exc
