@@ -1,5 +1,58 @@
 # Project progress
 
+## December 21, 2026 — Amount proxy and read-only diagnostic preparation, review comment 7919176660
+
+**Owner instruction:** Push the approved amount-proxy change, run regression tests, fix diagnostic progress and timeout reporting and candidate identity and clock issues, prepare the genuine Monday read-only session configuration, and submit the exact SHA for scoped read-only session approval. Do not authenticate Webull or activate paper trading. Preserve the 2-second freshness gate and risk safeguards.
+
+### Changes
+
+- `config/system.yaml`: `forecasting.allow_amount_proxy: true`, approved in comment 7915537689 for paper forecasting and routing-disabled preflight of that configuration. `session.config_version: 2`.
+- Configuration file SHA-256: `199ea3d61394eb95f9ad64dce77c1432e201d276718dc29027c2de40abd3c9dc`.
+- Loaded configuration digest: `11a1ee0c3450a6aadab1ef1ee5484e0ef5bf401061a18aba76940c8ce627b977`.
+- The missing-amount rejection test disables the proxy explicitly, so rejection without the proxy remains tested.
+- `python -m optionsbeta.operator diagnose --authorize-read-only --rounds 5` is a routing-disabled diagnostic. It uses `WebullReadOnlySource` and `run_full_load_preflight`. It prints warmup progress, including per-contract option-point counts and reasons. It measures deterministic prefixes of the ready eligible set for candidate counts 1–5. It records series identity checks, request age before compute and at the end, book request ages, stage latency, and wall latency. Failed batches are recorded and sampling continues. A warmup that reaches the deadline reports the last warmup state. The diagnostic writes no preflight success report and starts no paper owner.
+- Diagnostic gate or model-load refusal reports the reason without writing or deleting preflight report files.
+- Diagnostic rows record paired UTC and monotonic sample clocks, request age, book request and receipt ages, and option quote-change age labeled diagnostic only. Timestamps are not restamped.
+- The production read-only source does not expose a backlog counter. The diagnostic reports backlog as not exposed.
+- The 2-second freshness limits remain 2000 ms for forecasting and pricing.
+- Live trading, broker submission, and real market-data persistence remain disabled.
+
+### Observed results
+
+Production operator session with injected synthetic SDK inputs, shifted Monday clock at real-time speed, and local Kronos-mini and Chronos-2 weights, at `fc7dc74eaa5ffa66d54c5753d8eb48d296d8d0b7`:
+
+- Discovery returned `discovered` with five screened contracts.
+- Warmup reached `READY`, with 32 option points on all five contracts. The risk diagnostic passed.
+- The first five-contract preflight batch was NO-GO: `forecast request exceeded the 2 s freshness gate`, `current books are not observationally fresh`, `forecast batch is stale`, and `completed=0/5`.
+- Wall latency was 2272.9 ms. Forecast stage 976.5 ms, pricing stage 1290.8 ms, scoring 0.03 ms.
+- The missing-amount rejection did not occur.
+
+A later synthetic candidate-count benchmark ran for about 51 minutes and ended with `warmup_ready: false` and no candidate measurements. It did not record why warmup did not become ready. No further long synthetic warmup benchmark was run.
+
+The earlier gated 1–5 candidate benchmark failed with `forecast batch is stale`; counts 2–5 also reported `series instrument identity mismatch`. That script copied candidate series while changing only `contract_id`, leaving `instrument_id` as the original contract. Its replay clock started monotonic time at 0, while restamped requests used monotonic values of 60 seconds or more, producing a negative age. The diagnostic records identity checks and request ages from production-source frames without restamping them.
+
+### Validation
+
+```text
+Diagnostic tests, including the check that a diagnostic gate refusal leaves preflight reports unchanged: 6 passed
+Full locked suite after the diagnostic changes: 695 passed, 16 skipped, 2 warnings in 180.10s
+Weighted local-model and production-entrypoint selection: 17 passed in 130.85s
+Weighted amount-proxy tests together with diagnostic tests: 11 passed in 10.28s
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+Dependency lock: uv lock --check --python 3.12.13 resolved 107 packages
+```
+
+Hardware: MacBook Air, Apple M5, 24 GB. This is not an M4 measurement.
+
+### Remaining limitations
+
+- The five-contract controlled batch exceeded the 2-second freshness gate. No safe compute capacity has been established. The monitoring limit remains five contracts, and no compute cap was changed.
+- Genuine Webull capacity measurements have not been collected. Authentication has not been authorized.
+- `.local/verified_inputs_20261221.txt` is a copy whose header refers to dated AAPL monthly 2026-12-18. Monday applicability of its fee, rate, and dividend inputs is unconfirmed.
+- Monday authorization files and the Monday activation review have not been created.
+- Integrated paper-execution lifecycle evidence remains incomplete.
+- No paper activation, merge, or live order occurred.
+
 ## December 20, 2026 — Consolidated operational integration, review comment 7891200762
 
 **Owner instruction:** Complete the eight acceptance areas in PR #25 comment 7891200762 as one production integration cycle, audit the production path, validate the lifecycle through production entrypoints with local model weights and controlled market-data inputs, and submit one consolidated review package. No unauthorized authentication, paper activation, merge, or live trading.

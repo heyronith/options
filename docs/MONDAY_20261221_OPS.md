@@ -74,6 +74,29 @@ The dashboard is served on loopback at `http://127.0.0.1:8787` from the STARTING
 
 The continuous session starts under `read_only_preflight`. Paper authorization is read from the separate paper path and must use the same session id. If membership changes after preflight, the session revalidates preflight under the read-only authorization before paper handoff. Paper authorization does not start trading. Entries require an explicit dashboard `trading_start`.
 
+## Routing-disabled capacity diagnostic
+
+After discovery has frozen Monday membership, the diagnostic uses the same read-only preflight authorization, production source, and production full-load computation. It measures deterministic prefixes of the ready eligible contracts for candidate counts 1 through 5. It records failed and slow batches and continues sampling. It does not write a preflight success report, start paper trading, or submit orders. Its result is diagnostic evidence and is not a preflight GO.
+
+```bash
+export OPTIONSBETA_SESSION_AUTHORIZATION_PATH=.local/session_preflight_20261221.txt
+export OPTIONSBETA_SHORTLIST_PATH=.local/shortlist_20261221.txt
+export OPTIONSBETA_OWNER_ATTESTATION_PATH=.local/owner_attestation_20261221.txt
+export OPTIONSBETA_VERIFIED_INPUTS_PATH=.local/verified_inputs_20261221.txt
+export OPTIONSBETA_ACTIVATION_REVIEW_PATH=.local/activation_review_20261221.txt
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard \
+  python -m optionsbeta.operator diagnose --authorize-read-only --rounds 5
+```
+
+Warmup progress is printed as `diagnostic_warmup`, including warmup state, underlying bar count, per-contract option-point counts, and reasons. Each measured batch is printed as `diagnostic_batch`, with candidate count, selected contract IDs, stage latency, wall latency, request age, book request age, series identity checks, and rejection reasons. If warmup reaches the deadline, the final result includes the last warmup state and the reason `session deadline reached during warmup`.
+
+The amount proxy is enabled in `config/system.yaml`, configuration version 2. A supplied candle amount is preserved. A missing amount uses OHLC4 × volume and is labeled `adapter_proxy_volume_times_mean_ohlc`.
+
+The copied verified-input file `.local/verified_inputs_20261221.txt` has a header that refers to dated AAPL monthly 2026-12-18. That header does not establish that the fee, rate, and dividend inputs apply to Monday. Confirm their applicability before the read-only session.
+
+This diagnostic requires separate owner authorization before Webull authentication.
+
 ## Deadline and shutdown
 
 The effective deadline is the earlier of the approved read-only and paper authorization expiries and the Monday hard cap `2026-12-21T20:50:00Z` (`14:50 CT`). Graceful stop is requested at least five minutes before that deadline. The stop acknowledgement is checked; a rejected or timed-out stop is retried and then escalated to emergency stop. An open position or nonterminal order at shutdown is reported as unresolved exposure. It is not reported as liquidated.

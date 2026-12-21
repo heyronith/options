@@ -412,8 +412,14 @@ def _preflight_fail(message: str, *, detail: dict[str, object] | None = None) ->
     raise SystemExit(2)
 
 
-def _preflight_gates():
+def _preflight_gates(*, write_failure: bool = True):
     """read_only_preflight auth, review, attestation, verified inputs, frozen shortlist, clean tree."""
+
+    def fail(message: str) -> NoReturn:
+        if write_failure:
+            _preflight_fail(message)
+        _refuse(message, extra={"phase": "diagnostic", "entries_enabled": False, "preflight_report_written": False})
+
     from optionsbeta.activation.retention import evaluate_permissions, genuine_execution_permitted
     from optionsbeta.activation.review import git_tree_clean
     from optionsbeta.activation.scope import (
@@ -428,31 +434,41 @@ def _preflight_gates():
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions()
         if not genuine_execution_permitted(permissions):
-            _preflight_fail(permissions.limitation)
+            fail(permissions.limitation)
         inputs = load_verified_inputs(inputs_path_from_env() or None)
         shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
         shortlist = load_frozen_shortlist(shortlist_path)
         require_rule_scope(now_ns=_now_ns(), shortlist=shortlist)
         if len(shortlist) < MIN_READY_FOR_ENTRY or len(shortlist) > MAX_MONITORED_CONTRACTS:
-            _preflight_fail(
+            fail(
                 f"full-load preflight requires a frozen membership of "
                 f"{MIN_READY_FOR_ENTRY}–{MAX_MONITORED_CONTRACTS} contracts; "
                 "run operator discover --authorize-read-only under mode=read_only_discovery first"
             )
         if not git_tree_clean():
-            _preflight_fail("preflight requires a clean git tree for digest-bound SHA binding")
+            fail("preflight requires a clean git tree for digest-bound SHA binding")
     except SystemExit:
         raise
     except (AuthorizationRejected, ScopeRejected, ReviewRejected, InputsRejected, Exception) as exc:
-        _preflight_fail(str(exc))
+        fail(str(exc))
     return auth, inputs, shortlist
 
 
-def _warm_models_or_fail(forecasting):
+def _warm_models_or_fail(forecasting, *, write_failure: bool = True):
     from optionsbeta.activation.full_preflight import warm_models
 
     kronos, chronos, model_reasons = warm_models(forecasting, models_root=Path.cwd(), load_models=True)
     if model_reasons or kronos is None or chronos is None:
+        if not write_failure:
+            _refuse(
+                "both Kronos and Chronos must load before sampling current frames",
+                extra={
+                    "phase": "diagnostic",
+                    "reasons": list(model_reasons),
+                    "entries_enabled": False,
+                    "preflight_report_written": False,
+                },
+            )
         _preflight_fail(
             "both Kronos and Chronos must load before sampling current frames",
             detail={"reasons": list(model_reasons)},
@@ -492,6 +508,77 @@ def cmd_preflight(args: argparse.Namespace) -> None:
         _preflight_fail(str(exc))
     finally:
         source.disconnect()
+
+
+def cmd_diagnose(args: argparse.Namespace) -> None:
+    """Routing-disabled capacity diagnostic on the production source and pipeline.
+
+    Failed batches are recorded and sampling continues. No preflight success
+    report is written, and no paper owner is started.
+    """
+    if not args.authorize_read_only:
+        _refuse("diagnose requires --authorize-read-only and a read_only_preflight session authorization file")
+    if not 1 <= args.rounds <= 20:
+        _refuse("diagnose rounds must be between 1 and 20")
+    auth, inputs, shortlist = _preflight_gates(write_failure=False)
+    config = load_config("config/system.yaml")
+    if (
+        config.execution.live_trading_enabled
+        or config.execution.order_submission_enabled
+        or config.execution.paper_submission_enabled
+    ):
+        _refuse("live, broker, or paper order submission is disabled for the diagnostic")
+    if config.storage.allow_real_market_persistence:
+        _refuse("real market-data persistence must remain disabled for the diagnostic")
+    forecasting = config.forecasting.model_copy(update={"enabled": True})
+    kronos, chronos = _warm_models_or_fail(forecasting, write_failure=False)
+    from optionsbeta.activation.retention import attestation_path_from_env
+    from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
+    from optionsbeta.operator.diagnostic import run_capacity_diagnostic
+
+    source = WebullReadOnlySource(
+        authorization_path=authorization_path_from_env() or None,
+        clock_domain_id="real-operator",
+        context_bars=256,
+        shortlist=shortlist,
+        screening_fees=inputs.fees,
+    )
+    try:
+        source.connect(mode="read_only_preflight")
+        source.require_authorized_session()
+        _emit("diagnostic_connected", authenticated=source.authenticated, entries_enabled=False)
+        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+        payload = run_capacity_diagnostic(
+            source,
+            forecasting=forecasting,
+            pricing=inputs.pricing,
+            fees=inputs.fees,
+            config=config,
+            clock=SystemClock(),
+            shortlist=shortlist,
+            kronos=kronos,
+            chronos=chronos,
+            git_head=current_git_head(),
+            inputs_path=str(inputs.source_path),
+            attestation_path=attestation_path_from_env() or None,
+            deadline_ns=_effective_deadline_ns(auth.expires_utc),
+            rounds=args.rounds,
+            emit=_emit,
+            risk_diagnostic=risk,
+        )
+        payload["session_id"] = auth.session_id
+        payload["git_head"] = current_git_head()
+        payload["risk_diagnostic_passed"] = risk.passed
+        print(json.dumps(payload, sort_keys=True), flush=True)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _refuse(str(exc), extra={"phase": "diagnostic", "entries_enabled": False})
+    finally:
+        try:
+            source.disconnect()
+        except Exception as exc:
+            _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
 
 
 def _preflight_on_source(
@@ -1465,6 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--authorize-read-only", action="store_true")
     preflight = sub.add_parser("preflight")
     preflight.add_argument("--authorize-read-only", action="store_true")
+    diagnose = sub.add_parser("diagnose")
+    diagnose.add_argument("--authorize-read-only", action="store_true")
+    diagnose.add_argument("--rounds", type=int, default=5)
     session = sub.add_parser("session")
     session.add_argument("--authorize-read-only", action="store_true")
     session.add_argument(
@@ -1493,6 +1583,7 @@ def main(argv: list[str] | None = None) -> None:
         "warmup": cmd_warmup,
         "discover": cmd_discover,
         "preflight": cmd_preflight,
+        "diagnose": cmd_diagnose,
         "session": cmd_session,
         "paper": cmd_paper,
         "stop": cmd_stop,
