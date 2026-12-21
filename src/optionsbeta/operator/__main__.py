@@ -885,13 +885,23 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
             _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
 
 
-def _postcompute_refresh(source, ready: tuple[str, ...], min_option_points: int):
+def _postcompute_refresh(
+    source,
+    ready: tuple[str, ...],
+    min_option_points: int,
+    *,
+    admitted_epoch: tuple[object, ...] | None = None,
+):
     """Capture a new source observation after computation for the same ready set."""
-    from optionsbeta.activation.full_preflight import filter_frame_to_ready
+    from optionsbeta.activation.full_preflight import filter_frame_to_ready, frame_capture_epoch
 
     source.require_authorized_session()
     sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
     if sample is None:
+        return None
+    refreshed_epoch = frame_capture_epoch(source, sample)
+    if admitted_epoch is not None and refreshed_epoch != admitted_epoch:
+        # Full membership or continuity changed, including contracts outside the ready subset.
         return None
     current_ready = _ready_ids(
         source,
@@ -1042,6 +1052,10 @@ def _preflight_on_source(
         except ValueError:
             time.sleep(PREFLIGHT_POLL_S)
             continue
+        from optionsbeta.activation.full_preflight import frame_capture_epoch, remember_filtered_epoch
+
+        remember_filtered_epoch(source, sample, cycle_frame)
+        admitted_epoch = frame_capture_epoch(source, cycle_frame)
         epoch_before = getattr(source, "capture_epoch", None)
         batch = run_full_load_preflight(
             cycle_frame,
@@ -1061,7 +1075,12 @@ def _preflight_on_source(
             chronos=chronos,
             models_already_warm=True,
             risk_diagnostic=risk,
-            refresh_frame=lambda: _postcompute_refresh(source, ready, forecasting.min_context_bars),
+            refresh_frame=lambda admitted_epoch=admitted_epoch: _postcompute_refresh(
+                source,
+                ready,
+                forecasting.min_context_bars,
+                admitted_epoch=admitted_epoch,
+            ),
         )
         if sample_epoch is not None:
             from optionsbeta.activation.review import content_digest

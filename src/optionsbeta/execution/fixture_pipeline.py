@@ -107,6 +107,11 @@ class PipelineResult:
     decision_option_book: ResearchBook | None = None
     decision_underlying_book: ResearchBook | None = None
     decision_request: ForecastRequest | None = None
+    # Implied volatility bound to the post-compute observation used for the decision.
+    decision_observed_iv: Decimal | None = None
+    decision_iv_known: bool = False
+    # One post-compute validation record for each admitted contract.
+    postcompute_contract_results: tuple[dict[str, object], ...] = ()
 
 
 def fixture_forecasting(base: ForecastingConfig) -> ForecastingConfig:

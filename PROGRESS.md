@@ -1,5 +1,73 @@
 # Project progress
 
+## December 21, 2026 — Corrections for independent review comment 7928858279
+
+Independent review of amendment `eba83ec01a8f2dc915dc129c01c7c50725c839c0` accepted the scoped version 3 timing design and held preflight and paper readiness on three defects. This correction addresses those defects on `phase-08-compute-budget-amendment`.
+
+The 5000 ms end-to-end computation budget, the 2000 ms observation and execution freshness limits, the 1000 ms skew limit, the 150 ms clock-uncertainty bound, and the existing risk limits are unchanged.
+
+### Per-contract preflight evidence
+
+- Post-compute scoring records one validation result for every admitted contract: whether a refreshed observation was captured, whether the contract was valid, whether a valid input-change veto occurred, the policy decision kind, and the reasons.
+- Preflight requires a captured post-compute observation for each admitted contract. It counts a contract complete only when its original computation and its refreshed validation are both valid.
+- A material input-change veto with otherwise usable fresh evidence is a valid evaluated outcome and can be a legitimate no-trade. Missing, stale, or unusable refreshed evidence, including unavailable implied volatility, remains missing evidence.
+- The refreshed capture must contain exactly the admitted contract membership, without duplicates or omissions.
+- The continuous session and the routing-disabled diagnostic compare the full source capture epoch, including membership outside the ready subset and continuity generations, between the admitted capture and the post-compute capture. A change makes the refresh unavailable and the batch fails.
+
+### Submission-time implied volatility
+
+- The implied volatility used by post-compute validation is bound to the chosen decision result.
+- Immediately before simulated submission, the owner requires that validation implied volatility and the current observed implied volatility to be available. The current implied volatility must be tied to the latest quote observation, must be within the 2000 ms freshness limit, and must equal the validated implied volatility. Any change after validation vetoes submission, including when the bid and ask are unchanged.
+- A later observation without implied volatility clears the previously known value under version 3.
+- The submission tick is rebuilt from the current clock, current option book, and current underlying book after durable admission. The presubmission check validates that tick, including option and underlying identity.
+
+### Paired clocks and publication budget
+
+- Version 3 preflight and the owner use the actual UTC clock readings. They no longer replace a backward UTC reading with the cutoff or an earlier UTC reading.
+- Version 3 forecast publication keeps the actual post-compute clock readings.
+- An immutable cutoff more than 150 ms after actual admission is rejected.
+- The 5000 ms budget is checked through publication for every decision, including no-trade. Preflight checks it when the result is published. The owner checks it after durable admission and again after effect persistence and snapshot publication, and records a publication-budget event when that final check fails.
+- Preflight records final UTC and monotonic clocks, publication clocks, per-contract validation results, and post-compute quote age at the final clock.
+
+### Validation
+
+Observations in these tests are labeled gated test doubles. This is synthetic engineering evidence.
+
+```text
+Targeted correction tests:
+tests/test_review_7928858279_corrections.py
+10 passed
+
+Full locked suite:
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q
+759 passed, 2 skipped, 2 warnings in 246.92s
+
+Full suite with OPTIONSBETA_FORECAST_WEIGHTS=1:
+759 passed, 2 skipped, 2 warnings in 246.21s
+
+uv lock --check --python 3.12.13: passed
+Offline mock defaults and risk limits: safe
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+```
+
+The new targeted tests cover:
+
+- Two admitted contracts where the first has valid fresh evidence and the second has missing refreshed implied volatility, a stale refreshed quote, or is omitted from the refresh. Each batch is missing evidence and is not certified.
+- Two admitted contracts with complete fresh validation, which remains a healthy batch.
+- Preflight UTC rollback.
+- Late preflight publication beyond 5000 ms without a candidate.
+- Unchanged bid and ask with an implied-volatility change after scoring, and with missing implied volatility after scoring. Both veto simulated submission.
+- Owner UTC rollback during computation.
+- Late owner publication of a no-trade decision beyond 5000 ms.
+
+### Fallback and authorization
+
+- Fallback checkout `/Users/ronny/Desktop/Fun Projects/optionsbeta` remains at `62151ff6b5b2cbf3dc17a7db1748775569508973`, and branch `phase-08-compute-budget-fallback` remains at that SHA.
+- PR #25 remains open with head `62151ff6b5b2cbf3dc17a7db1748775569508973`.
+- Tuesday authorization remains bound to the fallback SHA.
+- No Webull authentication, paper activation, live order, or merge was performed.
+- Genuine candidate capacity evidence, five genuine healthy distinct complete preflight cycles, and explicit paper authorization remain outstanding.
+
 ## December 21, 2026 — Compute budget separated from freshness, review comment 7926666770
 
 **Owner-approved amendment:** Separate the provisional 5000 ms end-to-end decision compute budget from the 2000 ms market-data and execution freshness requirements. Complete integrated paper-execution lifecycle validation with accelerated controlled fixtures. Preserve accepted SHA `62151ff6b5b2cbf3dc17a7db1748775569508973` as the Tuesday read-only fallback.

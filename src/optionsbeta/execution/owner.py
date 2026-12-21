@@ -11,7 +11,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -480,10 +480,14 @@ class FixtureRuntimeOwner:
         return True
 
     def _remember_iv(self, instrument_id: str, iv, *, known: bool, available_ns: int) -> None:
-        if not known:
-            return
         prior = self._iv_by_instrument.get(instrument_id)
         if prior is not None and prior[1] > available_ns:
+            return
+        if not known or iv is None:
+            if self._separated_compute():
+                # A later observation without implied volatility must not reuse
+                # an earlier known value.
+                self._iv_by_instrument[instrument_id] = (None, available_ns)
             return
         self._iv_by_instrument[instrument_id] = (iv, available_ns)
 
@@ -518,7 +522,7 @@ class FixtureRuntimeOwner:
                 option_book=option,
                 underlying_book=underlying,
                 observed_iv=None if iv_record is None else iv_record[0],
-                observed_iv_known=iv_record is not None,
+                observed_iv_known=iv_record is not None and iv_record[0] is not None,
             )
         return observations
 
@@ -1485,7 +1489,10 @@ class FixtureRuntimeOwner:
             if frame.request.cutoff_ns > replay.utc_now_ns():
                 replay.advance_to(frame.request.cutoff_ns)
         clock = self.sample_clock()
-        now_ns = max(clock.utc_ns, frame.request.cutoff_ns)
+        if self._separated_compute():
+            now_ns = clock.utc_ns
+        else:
+            now_ns = max(clock.utc_ns, frame.request.cutoff_ns)
         now_mono_ns = clock.mono_ns
         # The freeze/sample mono stays on the request; queue wait counts against request age.
         admitted = self._clone_frame(
@@ -1515,7 +1522,10 @@ class FixtureRuntimeOwner:
         self._drain_priority_before_decision()
         refresh_started = self._clock.monotonic_ns()
         current = self.sample_clock()
-        score_now = max(current.utc_ns, admitted.request.cutoff_ns)
+        if self._separated_compute():
+            score_now = current.utc_ns
+        else:
+            score_now = max(current.utc_ns, admitted.request.cutoff_ns)
         score_mono = current.mono_ns
         timing_reasons = self._decision_timing_reasons(item, current)
         result = self._score_pipeline(
@@ -1555,6 +1565,9 @@ class FixtureRuntimeOwner:
                 decision_option_book=result.decision_option_book,
                 decision_underlying_book=result.decision_underlying_book,
                 decision_request=result.decision_request,
+                decision_observed_iv=result.decision_observed_iv,
+                decision_iv_known=result.decision_iv_known,
+                postcompute_contract_results=result.postcompute_contract_results,
             )
         decision_option = (
             result.decision_option_book
@@ -1644,7 +1657,10 @@ class FixtureRuntimeOwner:
             )
             loop.last_book = option
         admit_clock = self.sample_clock()
-        admit_now = max(admit_clock.utc_ns, admitted.request.cutoff_ns)
+        if self._separated_compute():
+            admit_now = admit_clock.utc_ns
+        else:
+            admit_now = max(admit_clock.utc_ns, admitted.request.cutoff_ns)
         admit_sample = ClockSample(
             utc_ns=admit_now,
             mono_ns=admit_clock.mono_ns,
@@ -1709,7 +1725,47 @@ class FixtureRuntimeOwner:
             "reasons": list(result.decision.reasons),
             "order_state": None,
         }
+        if self._separated_compute():
+            # The aggregate budget includes publication of every decision, including no-trade.
+            publication_clock = self.sample_clock()
+            publication_reasons = [
+                reason
+                for reason in self._decision_timing_reasons(item, publication_clock)
+                if "compute" in reason or "computation" in reason or "admission clock" in reason
+            ]
+            if publication_reasons:
+                result = replace(
+                    result,
+                    decision=ResearchDecision(
+                        kind="ABSTAIN",
+                        reasons=tuple(publication_reasons),
+                        clock_domain_id=result.decision.clock_domain_id,
+                        policy_id=result.decision.policy_id,
+                        fill_model=result.decision.fill_model,
+                    ),
+                )
+                stale = True
+                outcome["reasons"] = publication_reasons
         if not stale and self._separated_compute() and result.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE:
+            # Build the submission tick from the current clock and books, then
+            # validate that same tick before passing it to submit_candidate.
+            self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
+            submission_clock = self.sample_clock()
+            instrument_id = result.decision.instrument_id or result.contract.instrument_id
+            submission_option = self.books_by_instrument.get(instrument_id, tick.book)
+            submission_underlying = self._underlying_by_instrument.get(instrument_id, tick.underlying_book)
+            if submission_option is not None and submission_underlying is not None:
+                submission_option, submission_underlying = recompute_books(
+                    submission_option, submission_underlying, now_ns=submission_clock.utc_ns
+                )
+            tick = replace(
+                tick,
+                clock=submission_clock,
+                health=self.health_for_sample(submission_clock, entry=True),
+                book=submission_option,
+                underlying_book=submission_underlying,
+                order_id=f"entry-{submission_clock.utc_ns}",
+            )
             submit_veto = self._presubmission_veto(item, result, tick)
             if submit_veto is not None:
                 stale = True
@@ -1742,6 +1798,50 @@ class FixtureRuntimeOwner:
         self.latency.record("pipeline_total", start_ns=started, end_ns=time.monotonic_ns())
         self.latency.record("ingest", start_ns=pipeline_start, end_ns=self._clock.monotonic_ns())
         self._publish_snapshot(heartbeat=False)
+        if self._separated_compute():
+            published_clock = self.sample_clock()
+            published_reasons = [
+                reason
+                for reason in self._decision_timing_reasons(item, published_clock)
+                if "compute" in reason
+                or "computation" in reason
+                or "admission clock" in reason
+                or "configuration changed" in reason
+            ]
+            if self.decision_timing:
+                admission_mono = item.admission_mono_ns
+                if admission_mono is not None:
+                    self.decision_timing[-1]["total_decision_age_ms"] = (
+                        published_clock.mono_ns - admission_mono
+                    ) / 1_000_000
+                self.decision_timing[-1]["publication_utc_ns"] = published_clock.utc_ns
+                self.decision_timing[-1]["publication_mono_ns"] = published_clock.mono_ns
+            if published_reasons and result.decision.kind is not DecisionKind.ABSTAIN:
+                result = replace(
+                    result,
+                    decision=ResearchDecision(
+                        kind="ABSTAIN",
+                        reasons=tuple(published_reasons),
+                        clock_domain_id=result.decision.clock_domain_id,
+                        policy_id=result.decision.policy_id,
+                        fill_model=result.decision.fill_model,
+                    ),
+                )
+                self.last_pipeline = result
+                self._journal(
+                    event_key=f"phase8-publication-budget-{item.frame_ref}",
+                    kind="phase8_publication_budget",
+                    payload={
+                        "frame_ref": item.frame_ref,
+                        "digest": item.digest,
+                        "generation": generation,
+                        "utc_ns": published_clock.utc_ns,
+                        "mono_ns": published_clock.mono_ns,
+                        "decision_kind": result.decision.kind.value,
+                        "submitted": bool(outcome.get("submitted")),
+                        "reasons": published_reasons,
+                    },
+                )
         return result
 
     def _compute_off_owner(self, frame: FixtureFrame, now_ns: int, now_mono_ns: int) -> PipelineCompute:
@@ -1798,12 +1898,15 @@ class FixtureRuntimeOwner:
             request_age = admission_mono - frame.request.mono_ns
             if request_age < 0:
                 reasons.append(f"{frame.contract.instrument_id}: request timestamp is after decision admission")
+            if frame.request.cutoff_ns > admission_utc + 150_000_000:
+                reasons.append(f"{frame.contract.instrument_id}: immutable decision cutoff is after admission beyond clock uncertainty")
         return list(dict.fromkeys(reasons))
 
     def _presubmission_veto(self, item: _ComputeItem, result: PipelineResult, tick: LoopTick) -> str | None:
         """Revalidate immediately before simulated submission on the owner loop."""
         self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
-        clock = self.sample_clock()
+        # Validate the clock carried by the tick that submission receives.
+        clock = tick.clock
         timing = self._decision_timing_reasons(item, clock)
         # Input age was checked at admission. Submission checks the current executable quote.
         timing = [
@@ -1858,6 +1961,19 @@ class FixtureRuntimeOwner:
                 return "a working order vetoes a new entry before submission"
         if self.entry_invalid or self.recovery_required or self.command_unresolved:
             return "entry is halted pending recovery"
+        if not result.decision_iv_known or result.decision_observed_iv is None:
+            return "post-compute validation implied volatility is unavailable before submission"
+        iv_record = self._iv_by_instrument.get(instrument_id)
+        if iv_record is None or iv_record[0] is None:
+            return "current implied volatility is unavailable before submission"
+        if iv_record[1] < current.available_ns:
+            return "current implied volatility is not tied to the latest quote observation"
+        if iv_record[1] > clock.utc_ns + 150_000_000:
+            return "current implied volatility timestamp is in the future"
+        if clock.utc_ns - iv_record[1] > 2_000_000_000:
+            return "current implied volatility is older than 2 s at submission"
+        if Decimal(str(iv_record[0])) != Decimal(str(result.decision_observed_iv)):
+            return "implied volatility changed after post-compute validation"
         self._validated_submission = {
             "instrument_id": instrument_id,
             "submit_utc_ns": clock.utc_ns,
@@ -1865,8 +1981,21 @@ class FixtureRuntimeOwner:
             "underlying_age_ns": clock.utc_ns - book_observation_ns(underlying),
         }
         tick_book = tick.book
-        if tick_book is not None and tick_book.instrument_id == instrument_id and tick_book.ask != current.ask:
+        if (
+            tick_book is None
+            or tick_book.instrument_id != instrument_id
+            or tick_book.liquidity_identity() != current.liquidity_identity()
+            or tick_book.ask != current.ask
+        ):
             return "submission tick quote differs from the current executable quote"
+        if (
+            tick.underlying_book is None
+            or tick.underlying_book.instrument_id != underlying.instrument_id
+            or tick.underlying_book.liquidity_identity() != underlying.liquidity_identity()
+        ):
+            return "submission tick underlying differs from the current underlying quote"
+        if tick.contract is None or tick.contract.instrument_id != instrument_id:
+            return "submission tick contract differs from the validated contract"
         return None
 
     def _record_decision_timing(
@@ -1912,7 +2041,7 @@ class FixtureRuntimeOwner:
         item = self._active_compute_item
         if not self._separated_compute() or item is None or item.admission_utc_ns is None:
             return None
-        return max(item.admission_utc_ns, item.frame.request.cutoff_ns)
+        return item.admission_utc_ns
 
     def _drain_priority_before_decision(self) -> None:
         self._drain_emergency()

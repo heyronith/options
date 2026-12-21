@@ -148,6 +148,8 @@ def score_with_fresh_observations(
     now_ns: int,
     now_mono_ns: int,
     research_mode: str,
+    require_captured_observation: bool = False,
+    contract_results: list[dict[str, object]] | None = None,
 ) -> tuple[ResearchDecision, object | None, FreshObservation | None, list[str]]:
     chosen: ResearchDecision | None = None
     chosen_key = None
@@ -158,7 +160,8 @@ def score_with_fresh_observations(
     for item in items:
         instrument_id = item.contract.instrument_id
         observation = fresh.get(instrument_id)
-        if observation is None:
+        captured = observation is not None
+        if observation is None and not require_captured_observation:
             # No later owner-loop observation exists for this admitted frame.
             # Its own books are used only if they are still fresh at validation.
             observation = FreshObservation(
@@ -170,7 +173,34 @@ def score_with_fresh_observations(
             )
         reasons = _computation_reasons(item, now_ns=now_ns, forecasting=forecasting, fees=fees)
         reasons.extend(fresh_observation_reasons(item, observation, validation_ns=now_ns))
+        if require_captured_observation and not captured:
+            reasons.append("fresh post-compute quote capture is unavailable for this admitted contract")
+        record: dict[str, object] = {
+            "contract_id": instrument_id,
+            "captured": captured,
+            "valid": False,
+            "input_change_veto": False,
+            "reasons": list(reasons),
+            "decision_kind": None,
+        }
+        if contract_results is not None:
+            contract_results.append(record)
         if item.pricing_batch is None or reasons or observation is None:
+            # A material input change is a valid veto of a prediction whose fresh
+            # evidence was otherwise usable. Missing or unusable refreshed evidence
+            # remains missing evidence.
+            other_reasons = [
+                reason
+                for reason in reasons
+                if "invalidates the input-dependent prediction" not in reason
+            ]
+            record["input_change_veto"] = (
+                any("invalidates the input-dependent prediction" in reason for reason in reasons)
+                and not other_reasons
+                and item.pricing_batch is not None
+                and observation is not None
+            )
+            record["valid"] = bool(record["input_change_veto"])
             logs.extend(f"{instrument_id}:{reason}" for reason in (reasons or ["consumable CRR pricing batch required"]))
             continue
         option, underlying = recompute_books(observation.option_book, observation.underlying_book, now_ns=now_ns)
@@ -200,6 +230,9 @@ def score_with_fresh_observations(
             valid_until_by_contract={instrument_id: _valid_until(item, observation)},
         )
         logs.extend(decision.candidate_log or decision.reasons)
+        record["decision_kind"] = decision.kind.value
+        record["reasons"] = list(decision.reasons)
+        record["valid"] = decision.kind.value in {"RESEARCH_PAPER_CANDIDATE", "NO_TRADE"}
         if decision.kind.value != "RESEARCH_PAPER_CANDIDATE" or decision.horizon_seconds is None:
             continue
         key = research_tie_break_key(
@@ -237,7 +270,7 @@ def score_with_fresh_observations(
     return chosen.model_copy(update={"candidate_log": tuple(logs)}), chosen_item, chosen_fresh, logs
 
 
-def score_real_postcompute(computed, *, fresh, forecasting, pricing, registry, fence, clock, fees, cash, settled_cash, daily_loss, open_positions, now_ns, now_mono_ns, published=None) -> PipelineResult:
+def score_real_postcompute(computed, *, fresh, forecasting, pricing, registry, fence, clock, fees, cash, settled_cash, daily_loss, open_positions, now_ns, now_mono_ns, published=None, require_captured_observation=False) -> PipelineResult:
     _ = published
     from optionsbeta.execution.real_pipeline import ContractCompute
 
@@ -257,9 +290,12 @@ def score_real_postcompute(computed, *, fresh, forecasting, pricing, registry, f
         ),
     )
     started = clock.monotonic_ns()
+    contract_results: list[dict[str, object]] = []
     decision, item, observation, _logs = score_with_fresh_observations(
         tuple(items),
         fresh=fresh,
+        require_captured_observation=require_captured_observation,
+        contract_results=contract_results,
         forecasting=forecasting,
         pricing=pricing,
         registry=registry,
@@ -289,6 +325,7 @@ def score_real_postcompute(computed, *, fresh, forecasting, pricing, registry, f
             decision_option_book=computed.frame.option_book,
             decision_underlying_book=computed.frame.underlying_book,
             decision_request=computed.request,
+            postcompute_contract_results=tuple(contract_results),
         )
     return PipelineResult(
         forecasts=item.forecasts,
@@ -303,6 +340,9 @@ def score_real_postcompute(computed, *, fresh, forecasting, pricing, registry, f
         decision_option_book=observation.option_book,
         decision_underlying_book=observation.underlying_book,
         decision_request=item.request,
+        decision_observed_iv=observation.observed_iv,
+        decision_iv_known=observation.observed_iv_known and observation.observed_iv is not None,
+        postcompute_contract_results=tuple(contract_results),
     )
 
 
@@ -342,6 +382,10 @@ def score_fixture_postcompute(computed: PipelineCompute, *, fresh, forecasting, 
         decision_option_book=option,
         decision_underlying_book=underlying,
         decision_request=computed.request,
+        decision_observed_iv=None if observation is None else observation.observed_iv,
+        decision_iv_known=observation is not None
+        and observation.observed_iv_known
+        and observation.observed_iv is not None,
     )
 
 

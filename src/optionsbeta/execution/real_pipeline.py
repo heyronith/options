@@ -16,6 +16,7 @@ from decimal import Decimal
 
 from optionsbeta.config import ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock
+from optionsbeta.core.decision_timing import separated_compute
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.execution.fixture_pipeline import (
     CLOCK_LEAD_NS,
@@ -204,8 +205,15 @@ def _cycle_frames(frame: RealFrame) -> tuple[RealFrame, ...]:
     return tuple(ordered)
 
 
-def _post_clock(clock: Clock, *, floor_ns: int, floor_mono_ns: int) -> tuple[int, int]:
-    """Paired wall/mono read taken after a compute step; never earlier than the step start."""
+def _post_clock(
+    clock: Clock, *, floor_ns: int, floor_mono_ns: int, preserve_actual: bool = False
+) -> tuple[int, int]:
+    """Paired wall/mono read taken after a compute step.
+
+    Version 3 keeps the actual clock readings so a backwards clock remains visible.
+    """
+    if preserve_actual:
+        return clock.utc_now_ns(), clock.monotonic_ns()
     return max(clock.utc_now_ns(), floor_ns), max(clock.monotonic_ns(), floor_mono_ns)
 
 
@@ -308,7 +316,12 @@ def _forecast_one_contract(
         return _replace_step(step, failure=tuple(missing) or ("observed IV is missing",))
     try:
         forecasts = worker.process_request(request)
-        post_ns, post_mono = _post_clock(clock, floor_ns=now_ns, floor_mono_ns=now_mono_ns)
+        post_ns, post_mono = _post_clock(
+            clock,
+            floor_ns=now_ns,
+            floor_mono_ns=now_mono_ns,
+            preserve_actual=separated_compute(forecasting),
+        )
         registry.publish_batch(
             forecasts,
             health=health,

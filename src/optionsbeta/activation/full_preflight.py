@@ -171,6 +171,24 @@ def filter_frame_to_ready(frame: RealFrame, ready_ids: tuple[str, ...]) -> RealF
     return replace(primary, cycle_candidates=tuple(ordered[1:]))
 
 
+def frame_capture_epoch(source: object, frame: object) -> tuple[object, ...] | None:
+    """Return the full membership and continuity epoch recorded for this capture."""
+    epochs = getattr(source, "_frame_epochs", None)
+    if not isinstance(epochs, dict) or frame is None:
+        return None
+    recorded = epochs.get(id(frame))
+    if recorded is None or recorded[0] is not frame:
+        return None
+    return tuple(recorded[1])
+
+
+def remember_filtered_epoch(source: object, original: object, filtered: object) -> None:
+    epoch = frame_capture_epoch(source, original)
+    epochs = getattr(source, "_frame_epochs", None)
+    if epoch is not None and isinstance(epochs, dict) and filtered is not None:
+        epochs[id(filtered)] = (filtered, epoch)
+
+
 def run_full_load_preflight(
     frame: RealFrame,
     *,
@@ -275,7 +293,12 @@ def run_full_load_preflight(
         chronos=chronos,  # type: ignore[arg-type]
     )
 
-    sample_utc_ns = max(clock.utc_now_ns(), frame.request.cutoff_ns)
+    if separated:
+        # Actual admission clock. A cutoff ahead of admission is checked below
+        # against the clock-uncertainty bound, and is not used to restamp the clock.
+        sample_utc_ns = clock.utc_now_ns()
+    else:
+        sample_utc_ns = max(clock.utc_now_ns(), frame.request.cutoff_ns)
     sample_mono_ns = clock.monotonic_ns()
     admission_mono_ns = sample_mono_ns
     admission_utc_ns = sample_utc_ns
@@ -296,7 +319,10 @@ def run_full_load_preflight(
     )
     compute_ended = time.perf_counter_ns()
     # Paired end clock after compute, before score — observational freshness at decision time.
-    end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
+    if separated:
+        end_utc_ns = clock.utc_now_ns()
+    else:
+        end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
     end_mono_ns = clock.monotonic_ns()
     score_started = time.perf_counter_ns()
     refresh_reasons: list[str] = []
@@ -315,10 +341,17 @@ def run_full_load_preflight(
                 refresh_reasons.append(f"fresh post-compute quote capture failed: {type(exc).__name__}")
         fresh: dict[str, FreshObservation] = {}
         if fresh_frame is not None:
-            original_ids = {item.contract.instrument_id for item in (frame, *frame.cycle_candidates)}
+            original_members = [item.contract.instrument_id for item in (frame, *frame.cycle_candidates)]
+            original_ids = set(original_members)
             refreshed_ids = {item.contract.instrument_id for item in (fresh_frame, *fresh_frame.cycle_candidates)}
-            if not original_ids <= refreshed_ids:
-                refresh_reasons.append("post-compute capture does not contain every admitted contract")
+            if (
+                refreshed_ids != original_ids
+                or len(original_ids) != len(original_members)
+                or len(refreshed_ids) != len((fresh_frame, *fresh_frame.cycle_candidates))
+            ):
+                refresh_reasons.append(
+                    "post-compute capture membership does not match the full admitted membership"
+                )
             for original in (frame, *frame.cycle_candidates):
                 refreshed = next(
                     (
@@ -347,9 +380,13 @@ def run_full_load_preflight(
                     observed_iv=item.observed_iv,
                     observed_iv_known=True,
                 )
-        end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
+        end_utc_ns = clock.utc_now_ns()
         end_mono_ns = clock.monotonic_ns()
+        from optionsbeta.core.decision_timing import CLOCK_UNCERTAINTY_MS
+
         for item in (frame, *frame.cycle_candidates):
+            if item.request.cutoff_ns > admission_utc_ns + CLOCK_UNCERTAINTY_MS * 1_000_000:
+                refresh_reasons.append("immutable decision cutoff is after admission beyond clock uncertainty")
             for book in (item.option_book, item.underlying_book):
                 reason = input_age_reason(book, capture_ns=admission_utc_ns)
                 if reason is not None:
@@ -377,8 +414,9 @@ def run_full_load_preflight(
             open_positions=0,
             now_ns=end_utc_ns,
             now_mono_ns=end_mono_ns,
+            require_captured_observation=True,
         )
-        final_clock_utc = max(clock.utc_now_ns(), end_utc_ns)
+        final_clock_utc = clock.utc_now_ns()
         final_clock_mono = clock.monotonic_ns()
         budget_reason = paired_budget_exceeded(
             admission_mono_ns=admission_mono_ns,
@@ -390,6 +428,8 @@ def run_full_load_preflight(
             refresh_reasons.append(budget_reason)
         refresh_ended_mono = final_clock_mono
     else:
+        final_clock_utc = end_utc_ns
+        final_clock_mono = end_mono_ns
         result = score_real_pipeline(
             computed,
             forecasting=forecasting,
@@ -433,13 +473,35 @@ def run_full_load_preflight(
         if item.contract.instrument_id in shortlist_set
         and _contract_complete(
             item,
-            now_ns=end_utc_ns,
-            now_mono_ns=end_mono_ns,
+            now_ns=final_clock_utc if separated else end_utc_ns,
+            now_mono_ns=final_clock_mono if separated else end_mono_ns,
             fees=fees,
             compute_age_limit_ns=computation_age_limit_ms(forecasting) * 1_000_000,
         )
     ]
+    postcompute_results = {
+        str(record["contract_id"]): record for record in result.postcompute_contract_results
+    }
+    if separated:
+        complete_items = [
+            item
+            for item in complete_items
+            if bool(postcompute_results.get(item.contract.instrument_id, {}).get("valid"))
+        ]
     completed_contracts = len({item.contract.instrument_id for item in complete_items})
+    input_change_only = (
+        separated
+        and bool(shortlist_set)
+        and all(
+            bool(postcompute_results.get(contract_id, {}).get("input_change_veto"))
+            or postcompute_results.get(contract_id, {}).get("decision_kind") == DecisionKind.NO_TRADE.value
+            for contract_id in shortlist_set
+        )
+        and any(
+            bool(postcompute_results.get(contract_id, {}).get("input_change_veto"))
+            for contract_id in shortlist_set
+        )
+    )
     membership_n = len(shortlist_set)
     coverage_ok = shortlist_set == observed_set and len(observed_set) == membership_n
     shortlist_complete = completed_contracts == membership_n and coverage_ok and membership_n >= MIN_READY_FOR_ENTRY
@@ -456,7 +518,21 @@ def run_full_load_preflight(
             f" completed={completed_contracts}/{membership_n}",
         )
 
-    if not shortlist_complete or _missing_evidence(reasons) or decision_kind == DecisionKind.ABSTAIN.value:
+    per_contract_missing = separated and any(
+        not bool(postcompute_results.get(contract_id, {}).get("valid")) for contract_id in shortlist_set
+    )
+    if separated and refresh_reasons:
+        per_contract_missing = True
+    if input_change_only and shortlist_complete and not refresh_reasons and decision_kind == DecisionKind.ABSTAIN.value:
+        abstention_class = "legitimate_no_trade"
+        pipeline_ok = True
+        decision_kind = DecisionKind.NO_TRADE.value
+    elif (
+        not shortlist_complete
+        or per_contract_missing
+        or _missing_evidence(reasons)
+        or decision_kind == DecisionKind.ABSTAIN.value
+    ):
         abstention_class = "missing_evidence"
         pipeline_ok = False
     elif decision_kind == DecisionKind.RESEARCH_PAPER_CANDIDATE.value:
@@ -569,7 +645,10 @@ def run_full_load_preflight(
             for item in (frame, *frame.cycle_candidates)
         ],
         "compute_and_queue_ms": (compute_ended - compute_started) / 1_000_000,
-        "admission_to_validation_mono_ms": (end_mono_ns - admission_mono_ns) / 1_000_000,
+        "admission_to_validation_mono_ms": (final_clock_mono - admission_mono_ns) / 1_000_000,
+        "final_utc_ns": final_clock_utc,
+        "final_mono_ns": final_clock_mono,
+        "postcompute_contract_results": [dict(record) for record in result.postcompute_contract_results],
         "postcompute_refresh_revalidation_ms": (
             (refresh_ended_mono - refresh_started_mono) / 1_000_000 if separated else None
         ),
@@ -577,7 +656,7 @@ def run_full_load_preflight(
             None
             if not separated or result.decision_option_book is None
             else (
-                end_utc_ns
+                final_clock_utc
                 - (
                     result.decision_option_book.request_ns
                     if result.decision_option_book.request_ns is not None
@@ -590,7 +669,7 @@ def run_full_load_preflight(
         "submission": "preflight is routing-disabled; submission-time age is measured by the paper owner",
         "postcompute_refresh_reasons": refresh_reasons,
     }
-    return FullPreflightResult(
+    publication = FullPreflightResult(
         load_ok=load_ok,
         health_ok=health_ok,
         pipeline_ok=pipeline_ok,
@@ -608,6 +687,38 @@ def run_full_load_preflight(
         abstention_class=abstention_class,
         live_routing=False,
     )
+    if separated:
+        from optionsbeta.core.decision_timing import paired_budget_exceeded
+
+        publication_utc_ns = clock.utc_now_ns()
+        publication_mono_ns = clock.monotonic_ns()
+        measurements["publication_utc_ns"] = publication_utc_ns
+        measurements["publication_mono_ns"] = publication_mono_ns
+        measurements["admission_to_publication_mono_ms"] = (
+            publication_mono_ns - admission_mono_ns
+        ) / 1_000_000
+        if result.decision_option_book is not None:
+            option_book = result.decision_option_book
+            measurements["postcompute_quote_age_ms"] = (
+                publication_utc_ns
+                - (option_book.request_ns if option_book.request_ns is not None else option_book.receipt_ns)
+            ) / 1_000_000
+        publication_budget = paired_budget_exceeded(
+            admission_mono_ns=admission_mono_ns,
+            admission_utc_ns=admission_utc_ns,
+            now_mono_ns=publication_mono_ns,
+            now_utc_ns=publication_utc_ns,
+        )
+        if publication_budget is not None:
+            measurements["postcompute_refresh_reasons"] = [*refresh_reasons, publication_budget]
+            publication = replace(
+                publication,
+                pipeline_ok=False,
+                decision_kind=DecisionKind.ABSTAIN.value,
+                abstention_class="missing_evidence",
+                reasons=tuple(dict.fromkeys((*publication.reasons, publication_budget))),
+            )
+    return publication
 
 
 def dump_full_preflight(result: FullPreflightResult) -> dict[str, object]:

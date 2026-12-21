@@ -83,11 +83,21 @@ def _age_ms(stamp: Any, now_ns: int) -> float | None:
     return round((now_ns - int(stamp)) / 1_000_000, 3)
 
 
-def _diagnostic_refresh(source, subset: tuple[str, ...], min_option_points: int):
+def _diagnostic_refresh(
+    source,
+    subset: tuple[str, ...],
+    min_option_points: int,
+    *,
+    admitted_epoch: tuple[object, ...] | None = None,
+):
     """New post-compute capture. The measured subset must still be ready."""
+    from optionsbeta.activation.full_preflight import frame_capture_epoch
+
     source.require_authorized_session()
     sample = source.sample(now_ns=time.time_ns(), now_mono_ns=time.monotonic_ns())
     if sample is None:
+        return None
+    if admitted_epoch is not None and frame_capture_epoch(source, sample) != admitted_epoch:
         return None
     health = source.membership_health(
         now_ns=time.time_ns(),
@@ -246,6 +256,10 @@ def run_capacity_diagnostic(
                 continue
             try:
                 cycle = filter_frame_to_ready(frame, subset)
+                from optionsbeta.activation.full_preflight import frame_capture_epoch, remember_filtered_epoch
+
+                remember_filtered_epoch(source, frame, cycle)
+                admitted_epoch = frame_capture_epoch(source, cycle)
             except ValueError as exc:
                 row = {**base, "measured": False, "reason": str(exc), "subset": list(subset)}
                 rows.append(row)
@@ -291,8 +305,11 @@ def run_capacity_diagnostic(
                 chronos=chronos,
                 models_already_warm=True,
                 risk_diagnostic=risk_diagnostic,
-                refresh_frame=lambda subset=subset: _diagnostic_refresh(
-                    source, subset, forecasting.min_context_bars
+                refresh_frame=lambda subset=subset, admitted_epoch=admitted_epoch: _diagnostic_refresh(
+                    source,
+                    subset,
+                    forecasting.min_context_bars,
+                    admitted_epoch=admitted_epoch,
                 ),
             )
             wall_ms = round((time.perf_counter_ns() - wall_started) / 1_000_000, 3)
