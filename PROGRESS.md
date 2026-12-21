@@ -42,6 +42,15 @@ Full locked suite: 705 passed, 16 skipped, 2 warnings in 190.66s
 Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
 ```
 
+CI run 50854703529 at `e0cae95f9ea35cd8158962f4f6f6f6d2cd4ecf9b` failed: 9 failed, 696 passed, 16 skipped. All nine failures were in `tests/test_review_7919708033_diagnostic.py`, with refusal reason `OPTIONSBETA_ACTIVATION_REVIEW field is empty`. Those tests change into a temporary directory. The local shell had `GIT_DIR` and `GIT_WORK_TREE` set to this repository, so `git rev-parse HEAD` still returned the commit and the review fixture contained that SHA. CI has no such variables, so the SHA was empty. The tests now set `GIT_DIR` and `GIT_WORK_TREE` to this repository themselves.
+
+Rerun with `GIT_DIR` and `GIT_WORK_TREE` removed from the environment, using the CI invocation `pytest -q`:
+
+```text
+Targeted diagnostic tests: 16 passed in 3.16s
+Full locked suite: 705 passed, 16 skipped, 2 warnings in 178.49s
+```
+
 No lengthy synthetic benchmark was run. No Webull authentication, paper activation, merge, or order submission occurred.
 
 Hardware: MacBook Air, model Mac17,4, Apple M5, 24 GB. The intended deployment host has not been separately identified, and M5 results do not establish M4 capacity.

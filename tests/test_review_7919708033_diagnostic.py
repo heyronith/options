@@ -34,8 +34,13 @@ def _write(path: Path, lines: list[str]) -> Path:
 
 
 def _prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, expiry: str = "2026-12-21T20:50:00Z") -> Path:
+    repo = Path(__file__).resolve().parents[1]
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "config").symlink_to(Path(__file__).resolve().parents[1] / "config", target_is_directory=True)
+    # The command runs outside the checkout directory. Bind git lookups to this
+    # repository so the review SHA check does not depend on ambient GIT_DIR.
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    (tmp_path / "config").symlink_to(repo / "config", target_is_directory=True)
     monkeypatch.setattr(operator_module, "_now_ns", lambda: int(MONDAY_OPEN.timestamp() * 1_000_000_000))
     monkeypatch.setattr("optionsbeta.activation.review.git_tree_clean", lambda: True)
 
