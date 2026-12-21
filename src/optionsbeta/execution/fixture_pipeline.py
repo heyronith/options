@@ -11,6 +11,7 @@ from datetime import date
 from decimal import Decimal
 
 from optionsbeta.config import ForecastingConfig, PricingConfig
+from optionsbeta.core.decision_timing import computation_age_limit_ms, separated_compute
 from optionsbeta.core.clock import Clock
 from optionsbeta.core.schemas import (
     Candle,
@@ -422,13 +423,17 @@ def compute_forecast_pricing(
     now_ns: int,
     now_mono_ns: int,
     clock_domain_id: str,
+    input_clock_ns: int | None = None,
 ) -> PipelineCompute:
     checked = require_synthetic_frame(frame)
+    # Fixture requests carry a synthetic monotonic stamp that is not on the owner
+    # clock domain. Align it to the computation clock as before. Observation
+    # timestamps on the books are not changed.
     request = checked.request.model_copy(update={"mono_ns": now_mono_ns})
     option_book, underlying_book = recompute_books(
         checked.option_book,
         checked.underlying_book,
-        now_ns=now_ns,
+        now_ns=input_clock_ns if input_clock_ns is not None else now_ns,
     )
     stages: dict[str, tuple[int, int]] = {}
     clock_ok = clock_is_ok(
@@ -718,7 +723,7 @@ def make_workers(
     published = PricingRegistry(
         health=fence,
         max_items=max(pricing.cache_max_items, 1),
-        request_max_age_ms=pricing.request_max_age_ms,
+        request_max_age_ms=computation_age_limit_ms(pricing),
         clock=clock,
     )
     pricing_worker = PricingWorker(

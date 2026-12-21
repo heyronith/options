@@ -38,7 +38,10 @@ def _abstain(*reasons: str) -> ResearchDecision:
     return ResearchDecision(kind=DecisionKind.ABSTAIN, reasons=reasons)
 
 
-def observational_fresh_at_cutoff(book: ResearchBook, *, cutoff_ns: int) -> bool:
+def observational_fresh_at_cutoff(book: ResearchBook, *, cutoff_ns: int, validation_ns: int | None = None) -> bool:
+    # Post-compute validation uses a separate clock. The forecast cutoff stays unchanged.
+    if validation_ns is not None:
+        cutoff_ns = validation_ns
     if book.available_ns > cutoff_ns:
         return False
     if book.source_ns > cutoff_ns + CLOCK_LEAD_NS:
@@ -59,6 +62,7 @@ def _gate_reasons(
     marks: ComparisonMarks,
     horizon_seconds: int,
     fees: VerifiedFeeSchedule,
+    validation_ns: int | None = None,
 ) -> list[str]:
     reasons: list[str] = []
     if not gates.forecast_batch_complete or not gates.forecast_unexpired:
@@ -75,9 +79,10 @@ def _gate_reasons(
         reasons.append("standard long call/put right required")
     if contract.multiplier != STANDARD_MULTIPLIER:
         reasons.append("standard 100 multiplier required")
-    if book.available_ns > cutoff_ns:
-        reasons.append("book availability is after the decision cutoff")
-    if not observational_fresh_at_cutoff(book, cutoff_ns=cutoff_ns):
+    availability_clock = cutoff_ns if validation_ns is None else validation_ns
+    if book.available_ns > availability_clock:
+        reasons.append("book availability is after the decision cutoff" if validation_ns is None else "book availability is after the validation clock")
+    if not observational_fresh_at_cutoff(book, cutoff_ns=cutoff_ns, validation_ns=validation_ns):
         reasons.append("observational freshness exceeds 2 s")
     if book.ask < book.bid or book.bid_size <= 0 or book.ask_size <= 0:
         reasons.append("two-sided contemporaneous book and sizes required")
@@ -145,8 +150,15 @@ def evaluate_research_paper_v1(
     gates: ResearchGates,
     marks_by_horizon: tuple[ComparisonMarks, ...],
     fees: VerifiedFeeSchedule | None,
+    validation_ns: int | None = None,
+    valid_until_ns: int | None = None,
 ) -> ResearchDecision:
-    """Evaluate the frozen rule. An empty candidate set is valid."""
+    """Evaluate the frozen rule. An empty candidate set is valid.
+
+    ``validation_ns`` is the post-compute validation clock. It checks the fresh
+    executable book without moving ``cutoff_ns``, which remains the forecast origin.
+    ``valid_until_ns`` optionally binds validity to the fresh quote and forecast expiry.
+    """
     eligible: list[tuple[tuple[int, object, str], ResearchDecision]] = []
     rejection_log: list[str] = []
     if fees is None:
@@ -161,6 +173,7 @@ def evaluate_research_paper_v1(
             marks=marks,
             horizon_seconds=horizon,
             fees=fees,
+            validation_ns=validation_ns,
         )
         target_end = cutoff_ns + horizon * 1_000_000_000
         if marks.target_timestamp_ns is not None and marks.target_timestamp_ns != target_end:
@@ -168,6 +181,8 @@ def evaluate_research_paper_v1(
             # the recorded target is not after the cutoff.
             if marks.target_timestamp_ns <= cutoff_ns:
                 reasons.append("target timestamp is not after the decision cutoff")
+        if validation_ns is not None and marks.target_timestamp_ns is not None and marks.target_timestamp_ns <= validation_ns:
+            reasons.append("original forecast target has been reached at the validation clock")
         session_end = min(contract.decision_end_ns, contract.session_decision_end_ns)
         if target_end > session_end or horizon > MAX_HOLD_SECONDS:
             reasons.append("horizon extends past session close or max hold")
@@ -196,6 +211,11 @@ def evaluate_research_paper_v1(
             )
             continue
         valid_until = min(cutoff_ns + VALID_UNTIL_MS * 1_000_000, session_end)
+        if valid_until_ns is not None:
+            valid_until = min(valid_until_ns, session_end)
+        if validation_ns is not None and validation_ns >= valid_until:
+            rejection_log.append(f"{marks.instrument_id}:{horizon}:decision validity expired at the validation clock")
+            continue
         decision = ResearchDecision(
             kind=DecisionKind.RESEARCH_PAPER_CANDIDATE,
             instrument_id=contract.instrument_id,

@@ -178,6 +178,9 @@ class ForecastingConfig(StrictConfig):
     seed: int = Field(default=7, ge=0)
     inference_timeout_ms: int = Field(default=120_000, gt=0)
     request_max_age_ms: int = Field(default=2_000, gt=0)
+    # End-to-end decision computation budget. None keeps the earlier behavior in
+    # which request age and computation time share request_max_age_ms.
+    decision_compute_budget_ms: int | None = Field(default=None, gt=0)
     queue_max_items: int = Field(default=32, gt=0)
     queue_max_bytes: int = Field(default=8_388_608, gt=0)
     max_request_bytes: int = Field(default=1_048_576, gt=0)
@@ -205,6 +208,10 @@ class ForecastingConfig(StrictConfig):
             raise ValueError("unsupported Kronos candidate")
         if self.chronos_model not in ALLOWED_CHRONOS_MODELS:
             raise ValueError("unsupported Chronos candidate")
+        if self.request_max_age_ms != 2000:
+            raise ValueError("forecasting request_max_age_ms remains the 2000 ms observation freshness limit")
+        if self.decision_compute_budget_ms not in {None, 5000}:
+            raise ValueError("decision_compute_budget_ms is either unset or the approved 5000 ms")
         return self
 
     def kronos_inference_device(self) -> InferenceDevice:
@@ -233,6 +240,7 @@ class PricingConfig(StrictConfig):
     cache_max_items: int = Field(default=32, ge=0)
     max_scenarios_per_contract_horizon: int = Field(default=9, ge=1, le=9)
     request_max_age_ms: int = Field(default=2_000, gt=0)
+    decision_compute_budget_ms: int | None = Field(default=None, gt=0)
     max_consecutive_failures: int = Field(default=3, ge=1, le=16)
     admission_max_contracts: int = Field(default=8, ge=1, le=32)
 
@@ -258,6 +266,10 @@ class PricingConfig(StrictConfig):
             raise ValueError("dividend assumption version required when a yield is supplied")
         if self.dividend_schedule_kind != "unknown" and not self.dividend_assumption_version:
             raise ValueError("dividend assumption version required when a schedule kind is known")
+        if self.request_max_age_ms != 2000:
+            raise ValueError("pricing request_max_age_ms remains the 2000 ms observation freshness limit")
+        if self.decision_compute_budget_ms not in {None, 5000}:
+            raise ValueError("decision_compute_budget_ms is either unset or the approved 5000 ms")
         return self
 
 
@@ -301,9 +313,16 @@ class SessionConfig(StrictConfig):
     trading_start_ns: int | None = Field(default=None, strict=True, gt=0)
     graceful_stop: bool = False
     emergency_stop: bool = False
+    decision_compute_budget_ms: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def session_limits_cannot_weaken_hard_caps(self) -> SessionConfig:
+        if self.config_version >= 3 and self.decision_compute_budget_ms != 5000:
+            raise ValueError("configuration version 3 requires the 5000 ms decision compute budget")
+        if self.config_version < 3 and self.decision_compute_budget_ms is not None:
+            raise ValueError("decision_compute_budget_ms requires configuration version 3")
+        if self.decision_compute_budget_ms not in {None, 5000}:
+            raise ValueError("decision_compute_budget_ms is either unset or the approved 5000 ms")
         if self.allocated_capital <= 0 or self.allocated_capital > STARTING_EQUITY:
             raise ValueError("allocated capital must be positive and at most simulated starting equity")
         alloc_cap = (self.allocated_capital * HARD_RISK_PCT) / Decimal("100")
@@ -455,6 +474,17 @@ class AppConfig(StrictConfig):
     def offline_replay_uses_mock(self) -> AppConfig:
         if self.system.mode is OperatingMode.OFFLINE_REPLAY and self.broker.provider is not BrokerProvider.MOCK:
             raise ValueError("offline_replay requires the mock broker")
+        budget = self.session.decision_compute_budget_ms
+        for section in (self.forecasting, self.pricing):
+            if section.decision_compute_budget_ms is not None and section.decision_compute_budget_ms != budget:
+                raise ValueError("forecasting and pricing compute budgets must match the session compute budget")
+        if budget is not None:
+            object.__setattr__(
+                self, "forecasting", self.forecasting.model_copy(update={"decision_compute_budget_ms": budget})
+            )
+            object.__setattr__(
+                self, "pricing", self.pricing.model_copy(update={"decision_compute_budget_ms": budget})
+            )
         return self
 
 

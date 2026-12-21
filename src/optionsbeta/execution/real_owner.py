@@ -166,7 +166,12 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
 
     def _score_pipeline(self, computed, **kwargs):
         self._last_contract_computes = getattr(computed, "contract_computes", ()) or ()
-        result = score_real_pipeline(computed, **kwargs)
+        if self._separated_compute():
+            from optionsbeta.execution.postcompute import score_real_postcompute
+
+            result = score_real_postcompute(computed, fresh=self._fresh_observations(), **kwargs)
+        else:
+            result = score_real_pipeline(computed, **kwargs)
         # Bind exit/OMS follow-up to the cycle winner, not an automatic primary.
         if result.decision_request is not None:
             self._last_scored_request = result.decision_request
@@ -336,6 +341,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             now_ns=now_ns,
             now_mono_ns=now_mono_ns,
             clock_domain_id=self.clock_domain_id,
+            input_clock_ns=self._input_clock_ns(),
         )
 
     def _restore_owner_state(self) -> None:
@@ -984,6 +990,14 @@ def _held_horizon(runtime, result: PipelineResult) -> int:
 def _position_pair(frame: RealFrame) -> _QuotePair:
     option = frame.option_book
     underlying = frame.underlying_book
+    # A post-compute book can be available after the immutable forecast cutoff.
+    # The stored quote cutoff covers that observation. The forecast request
+    # cutoff on the quote pair and the later forecast request stay unchanged.
+    quote_cutoff_ns = max(
+        frame.request.cutoff_ns,
+        option.available_ns,
+        underlying.available_ns,
+    )
     stored_option = StoredOptionQuote(
         producer_version="real-owner-v1",
         run_id=frame.request.run_id,
@@ -1000,7 +1014,7 @@ def _position_pair(frame: RealFrame) -> _QuotePair:
         request_ns=option.request_ns,
         receipt_ns=option.receipt_ns,
         available_ns=option.available_ns,
-        cutoff_ns=frame.request.cutoff_ns,
+        cutoff_ns=quote_cutoff_ns,
         bid=option.bid,
         ask=option.ask,
         bid_size=option.bid_size,
@@ -1020,7 +1034,7 @@ def _position_pair(frame: RealFrame) -> _QuotePair:
         request_ns=underlying.request_ns,
         receipt_ns=underlying.receipt_ns,
         available_ns=underlying.available_ns,
-        cutoff_ns=frame.request.cutoff_ns,
+        cutoff_ns=quote_cutoff_ns,
         bid=underlying.bid,
         ask=underlying.ask,
         bid_size=underlying.bid_size,

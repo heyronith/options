@@ -885,6 +885,27 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
             _emit("cleanup_failed", errors=[f"source disconnect failed: {exc}"])
 
 
+def _postcompute_refresh(source, ready: tuple[str, ...], min_option_points: int):
+    """Capture a new source observation after computation for the same ready set."""
+    from optionsbeta.activation.full_preflight import filter_frame_to_ready
+
+    source.require_authorized_session()
+    sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
+    if sample is None:
+        return None
+    current_ready = _ready_ids(
+        source,
+        now_ns=_now_ns(),
+        min_option_points=min_option_points,
+        fallback=ready,
+        warmup_ready=True,
+        view=getattr(source, "last_view", None),
+    )
+    if tuple(current_ready) != tuple(ready):
+        return None
+    return filter_frame_to_ready(sample, ready)
+
+
 def _preflight_on_source(
     source,
     *,
@@ -1040,6 +1061,7 @@ def _preflight_on_source(
             chronos=chronos,
             models_already_warm=True,
             risk_diagnostic=risk,
+            refresh_frame=lambda: _postcompute_refresh(source, ready, forecasting.min_context_bars),
         )
         if sample_epoch is not None:
             from optionsbeta.activation.review import content_digest

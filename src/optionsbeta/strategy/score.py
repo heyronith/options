@@ -141,13 +141,19 @@ def _observational_fresh_at(book: ResearchBook, *, now_ns: int) -> bool:
     return 0 <= age <= FRESH_NS
 
 
-def _health_current(health: ForecastHealth | ForecastHealthFence | None, request: ForecastRequest) -> ForecastHealth | None:
+def _health_current(
+    health: ForecastHealth | ForecastHealthFence | None,
+    request: ForecastRequest,
+    *,
+    validation_ns: int | None = None,
+) -> ForecastHealth | None:
     snapshot = health.snapshot() if isinstance(health, ForecastHealthFence) else health
     if not _health_matches(snapshot, request):
         return None
     if snapshot is None:
         return None
-    if snapshot.utc_ns > request.cutoff_ns + CLOCK_LEAD_NS:
+    limit_ns = request.cutoff_ns if validation_ns is None else validation_ns
+    if snapshot.utc_ns > limit_ns + CLOCK_LEAD_NS:
         return None
     return snapshot
 
@@ -184,6 +190,8 @@ def score_bound_research(
     registry: ForecastRegistry | None = None,
     underlying_books: tuple[ResearchBook, ...] = (),
     horizons: tuple[int, ...] | None = None,
+    validation_ns: int | None = None,
+    valid_until_by_contract: dict[str, int] | None = None,
 ) -> ResearchDecision:
     if research_mode == "real" and fees.synthetic:
         raise ValueError("fixture fee schedule cannot enter real research")
@@ -191,12 +199,15 @@ def score_bound_research(
         return _abstain("bound forecast, pricing, contract, and book inputs required")
     if forecasting is None or pricing is None:
         return _abstain("configured forecasting and pricing policy required")
-    snapshot = _health_current(health, request)
+    snapshot = _health_current(health, request, validation_ns=validation_ns)
     if snapshot is None:
         return _abstain("owner health fence unpublished or mismatched")
     if cutoff_ns != request.cutoff_ns or now_ns < cutoff_ns:
         return _abstain("scoring cutoff must match the request")
-    if isinstance(health, ForecastHealth) and health.utc_ns + FRESH_NS < now_ns:
+    health_age_limit = FRESH_NS
+    if validation_ns is not None and forecasting.decision_compute_budget_ms is not None:
+        health_age_limit = (forecasting.decision_compute_budget_ms + 2000) * 1_000_000
+    if isinstance(health, ForecastHealth) and health.utc_ns + health_age_limit < now_ns:
         return _abstain("stale owner health snapshot cannot authorize scoring")
     try:
         complete = _complete_forecasts(
@@ -347,7 +358,7 @@ def score_bound_research(
                     current_iv_mark=batch.base.theoretical_price,
                 )
             )
-    snapshot = _health_current(health, request)
+    snapshot = _health_current(health, request, validation_ns=validation_ns)
     if snapshot is None:
         return _abstain("owner health fence unpublished or mismatched at final clock")
     if not marks:
@@ -399,6 +410,8 @@ def score_bound_research(
             gates=gates,
             marks_by_horizon=contract_marks,
             fees=fees,
+            validation_ns=validation_ns,
+            valid_until_ns=None if valid_until_by_contract is None else valid_until_by_contract.get(contract.instrument_id),
         )
         logs.extend(decision.candidate_log or decision.reasons)
         if decision.kind.value != "RESEARCH_PAPER_CANDIDATE":

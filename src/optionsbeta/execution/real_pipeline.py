@@ -80,6 +80,8 @@ class BookUpdate:
     option_book: ResearchBook
     underlying_book: ResearchBook
     source_kind: str
+    observed_iv: Decimal | None = None
+    observed_iv_known: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,8 @@ def book_updates_from_frame(frame: RealFrame | None) -> tuple[BookUpdate, ...]:
             option_book=item.option_book,
             underlying_book=item.underlying_book,
             source_kind=item.source_kind,
+            observed_iv=item.observed_iv,
+            observed_iv_known=True,
         )
         for item in (frame, *frame.cycle_candidates)
     )
@@ -250,14 +254,16 @@ def _forecast_one_contract(
     now_ns: int,
     now_mono_ns: int,
     clock_domain_id: str,
+    input_clock_ns: int | None = None,
 ) -> _ForecastStep:
     checked = require_real_frame(frame)
     # Freeze/sample mono stays authoritative; it bounds request age end to end.
     request = checked.request
+    input_now_ns = input_clock_ns if input_clock_ns is not None else now_ns
     option_book, underlying_book = recompute_books(
         checked.option_book,
         checked.underlying_book,
-        now_ns=now_ns,
+        now_ns=input_now_ns,
     )
     clock_ok = clock_is_ok(
         request,
@@ -280,7 +286,7 @@ def _forecast_one_contract(
         synthetic=False,
     )
     missing = list(greeks_missing_reasons(checked))
-    if not observational_age_ok(option_book, now_ns=now_ns) or not observational_age_ok(underlying_book, now_ns=now_ns):
+    if not observational_age_ok(option_book, now_ns=input_now_ns) or not observational_age_ok(underlying_book, now_ns=input_now_ns):
         missing.append("current books are not observationally fresh")
     if not observational_skew_ok(option_book, underlying_book):
         missing.append("paired observational skew exceeds 1 s")
@@ -440,6 +446,7 @@ def compute_real_forecast_pricing(
     now_ns: int,
     now_mono_ns: int,
     clock_domain_id: str,
+    input_clock_ns: int | None = None,
 ) -> RealPipelineCompute:
     checked = require_real_frame(frame)
     stages: dict[str, tuple[int, int]] = {}
@@ -460,6 +467,7 @@ def compute_real_forecast_pricing(
             now_ns=now_ns,
             now_mono_ns=now_mono_ns,
             clock_domain_id=clock_domain_id,
+            input_clock_ns=input_clock_ns,
         )
         for item in _cycle_frames(checked)
     ]

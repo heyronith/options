@@ -1251,6 +1251,8 @@ class WebullReadOnlySource:
             option_book=option,
             underlying_book=underlying,
             source_kind=self.source_kind,
+            observed_iv=self._observed_iv(observation),
+            observed_iv_known=True,
         )
 
     def _frame_from_snapshot(

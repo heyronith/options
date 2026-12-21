@@ -321,7 +321,7 @@ def test_operator_preflight_scores_ready_subset_and_binds_full_membership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, source, calls, report = _run_operator_preflight(
-        tmp_path, monkeypatch, _distinct_frames(SUSTAINED_BATCHES_REQUIRED + 1)
+        tmp_path, monkeypatch, _distinct_frames(2 * (SUSTAINED_BATCHES_REQUIRED + 1))
     )
     payload = run()
     assert payload["success"] is True and payload["live_routing"] is False
@@ -331,9 +331,16 @@ def test_operator_preflight_scores_ready_subset_and_binds_full_membership(
         assert call["shortlist"] == READY
         assert call["membership"] == MEMBERSHIP
     # Each scored batch was graded from the capture behind its own sample.
-    batch_grades = source.graded_views[-SUSTAINED_BATCHES_REQUIRED:]
-    assert batch_grades == source.sample_views[-SUSTAINED_BATCHES_REQUIRED:]
-    assert all(str(view).startswith("sample-") for view in batch_grades)
+    # Configuration version 3 also takes a post-compute refresh sample per batch,
+    # so admission grades and refresh grades alternate.
+    window = 2 * SUSTAINED_BATCHES_REQUIRED
+    batch_grades = source.graded_views[-window::2]
+    refresh_grades = source.graded_views[-window + 1 :: 2]
+    assert batch_grades == source.sample_views[-window::2]
+    assert refresh_grades == source.sample_views[-window + 1 :: 2]
+    assert len(batch_grades) == SUSTAINED_BATCHES_REQUIRED
+    assert set(batch_grades).isdisjoint(refresh_grades)
+    assert all(str(view).startswith("sample-") for view in batch_grades + refresh_grades)
     assert payload["sustained"]["distinct_arrival_digests"] == SUSTAINED_BATCHES_REQUIRED
 
     parsed = parse_preflight_report(report, git_head=current_git_head(), scope=DATED_SCOPE_ID)
@@ -687,6 +694,10 @@ def test_weighted_partial_ready_sustained_preflight_with_real_models(tmp_path: P
                 kronos=kronos,
                 chronos=chronos,
                 models_already_warm=True,
+                # Configuration version 3 revalidates a post-compute capture.
+                # This controlled capture is the same gated observation, and it
+                # is accepted only while its books remain fresh at validation.
+                refresh_frame=lambda frame=frame: frame,
             )
         )
     for batch in batches:

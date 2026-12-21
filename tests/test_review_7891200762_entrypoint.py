@@ -41,6 +41,17 @@ def _runner(root: Path, *, speed: int, mode: str) -> Path:
             time.time_ns = shifted_ns
             time.time = lambda: shifted_ns() / 1_000_000_000
 
+            class ShiftedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    current = datetime.fromtimestamp(shifted_ns() / 1_000_000_000, timezone.utc)
+                    return current if tz is not None else current.replace(tzinfo=None)
+
+            import optionsbeta.activation.authorization as authorization
+            import optionsbeta.activation.retention as retention
+            authorization.datetime = ShiftedDatetime
+            retention.datetime = ShiftedDatetime
+
             import sdk_fixture_7891200762 as fixture
             import optionsbeta.market_data.probe as probe
             probe._clients = lambda *args, **kwargs: fixture.clients()

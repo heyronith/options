@@ -18,6 +18,12 @@ from queue import Empty, Full, Queue
 
 from optionsbeta.config import AppConfig, load_config
 from optionsbeta.core.clock import Clock, ReplayClock, SystemClock
+from optionsbeta.core.decision_timing import (
+    book_observation_ns,
+    input_age_reason,
+    paired_budget_exceeded,
+    separated_compute,
+)
 from optionsbeta.dashboard.commands import (
     COMMAND_TIMEOUT_S,
     CommandFault,
@@ -88,6 +94,9 @@ class _ComputeItem:
     generation: int
     frame_ref: str
     digest: str
+    admission_mono_ns: int | None = None
+    admission_utc_ns: int | None = None
+    risk_config: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +245,11 @@ class FixtureRuntimeOwner:
         self.hub_dropped = 0
         self.pipeline_runs = 0
         self.inference_delay_s = 0.0
+        self._iv_by_instrument: dict[str, tuple[object, int]] = {}
+        self._contracts_by_instrument: dict[str, object] = {}
+        self.decision_timing: list[dict[str, object]] = []
+        self._validated_submission: dict[str, object] | None = None
+        self._active_compute_item: _ComputeItem | None = None
         self.command_fault: str | None = None
         self._publish_hook = None
         self._lock = threading.Lock()
@@ -381,10 +395,15 @@ class FixtureRuntimeOwner:
                     ready = False
                     reasons.append("model publication time is unknown")
                 else:
-                    if clock.utc_ns - self.forecast_published_utc_ns > FRESH_NS:
+                    publication_limit = FRESH_NS
+                    if self._separated_compute():
+                        from optionsbeta.execution.postcompute import publication_age_limit_ns
+
+                        publication_limit = publication_age_limit_ns(self._forecasting)
+                    if clock.utc_ns - self.forecast_published_utc_ns > publication_limit:
                         ready = False
                         reasons.append("forecast publication is stale")
-                    if clock.utc_ns - self.pricing_published_utc_ns > FRESH_NS:
+                    if clock.utc_ns - self.pricing_published_utc_ns > publication_limit:
                         ready = False
                         reasons.append("pricing publication is stale")
         extra = self._health_extra_reasons(entry=entry)
@@ -460,9 +479,48 @@ class FixtureRuntimeOwner:
         self._underlying_by_instrument[instrument_id] = underlying
         return True
 
+    def _remember_iv(self, instrument_id: str, iv, *, known: bool, available_ns: int) -> None:
+        if not known:
+            return
+        prior = self._iv_by_instrument.get(instrument_id)
+        if prior is not None and prior[1] > available_ns:
+            return
+        self._iv_by_instrument[instrument_id] = (iv, available_ns)
+
     def _store_frame_books(self, frame: FixtureFrame) -> None:
         for item in (frame, *getattr(frame, "cycle_candidates", ())):
             self._store_book(item.option_book, item.underlying_book)
+            self._remember_iv(
+                item.contract.instrument_id,
+                item.observed_iv,
+                known=True,
+                available_ns=item.option_book.available_ns,
+            )
+            self._contracts_by_instrument[item.contract.instrument_id] = item.contract
+
+    def _separated_compute(self) -> bool:
+        return separated_compute(getattr(self, "_forecasting", None)) and separated_compute(
+            getattr(self, "_pricing", None)
+        )
+
+    def _fresh_observations(self) -> dict[str, object]:
+        from optionsbeta.execution.postcompute import FreshObservation
+
+        observations: dict[str, object] = {}
+        for instrument_id, option in self.books_by_instrument.items():
+            underlying = self._underlying_by_instrument.get(instrument_id)
+            contract = self._contracts_by_instrument.get(instrument_id)
+            if underlying is None or contract is None:
+                continue
+            iv_record = self._iv_by_instrument.get(instrument_id)
+            observations[instrument_id] = FreshObservation(
+                contract=contract,
+                option_book=option,
+                underlying_book=underlying,
+                observed_iv=None if iv_record is None else iv_record[0],
+                observed_iv_known=iv_record is not None,
+            )
+        return observations
 
     def _validate_book_update(self, update: object) -> tuple[ResearchBook, ResearchBook] | None:
         contract = getattr(update, "contract", None)
@@ -497,6 +555,14 @@ class FixtureRuntimeOwner:
                 break
             for update in updates:
                 pair = self._validate_book_update(update)
+                if pair is not None:
+                    self._remember_iv(
+                        pair[0].instrument_id,
+                        getattr(update, "observed_iv", None),
+                        known=bool(getattr(update, "observed_iv_known", False)),
+                        available_ns=pair[0].available_ns,
+                    )
+                    self._contracts_by_instrument[pair[0].instrument_id] = getattr(update, "contract", None)
                 if pair is not None and self._store_book(*pair):
                     changed.add(pair[0].instrument_id)
             processed += 1
@@ -561,6 +627,10 @@ class FixtureRuntimeOwner:
         return fixture_pricing()
 
     def _score_pipeline(self, computed, **kwargs):
+        if self._separated_compute():
+            from optionsbeta.execution.postcompute import score_fixture_postcompute
+
+            return score_fixture_postcompute(computed, fresh=self._fresh_observations(), **kwargs)
         return score_computed_pipeline(computed, **kwargs)
 
     def _journal_provenance(self) -> Provenance:
@@ -840,6 +910,11 @@ class FixtureRuntimeOwner:
         self._restore_owner_state()
         forecasting = self._forecasting_config()
         pricing = self._pricing_config()
+        budget = self.config.session.decision_compute_budget_ms
+        if budget is not None:
+            # Bound inputs can omit the session budget. The session configuration is authoritative.
+            forecasting = forecasting.model_copy(update={"decision_compute_budget_ms": budget})
+            pricing = pricing.model_copy(update={"decision_compute_budget_ms": budget})
         kronos = chronos = None
         if self._injected_kronos is not None:
             kronos, chronos = self._injected_kronos, self._injected_chronos
@@ -1071,12 +1146,16 @@ class FixtureRuntimeOwner:
                     future.set_exception(exc)
                 processed += 1
                 continue
+            admission_clock = self.sample_clock()
             item = _ComputeItem(
                 frame=frame,
                 future=future,
                 generation=admission.generation,
                 frame_ref=frame_ref,
                 digest=admission.digest,
+                admission_mono_ns=admission_clock.mono_ns,
+                admission_utc_ns=admission_clock.utc_ns,
+                risk_config=self._risk_config_identity(),
             )
             self._pending_frame_futures[frame_ref] = future
             self._compute_backlog.append(item)
@@ -1397,6 +1476,8 @@ class FixtureRuntimeOwner:
         frame = item.frame
         loop = self._require_loop()
         started = time.monotonic_ns()
+        self._active_compute_item = item
+        self._validated_submission = None
         self._require_admitted_frame(frame)
         if self._replay:
             replay = self._clock
@@ -1432,9 +1513,11 @@ class FixtureRuntimeOwner:
                 self._pump_while_waiting()
             self._publication_release.clear()
         self._drain_priority_before_decision()
+        refresh_started = self._clock.monotonic_ns()
         current = self.sample_clock()
         score_now = max(current.utc_ns, admitted.request.cutoff_ns)
         score_mono = current.mono_ns
+        timing_reasons = self._decision_timing_reasons(item, current)
         result = self._score_pipeline(
             computed,
             forecasting=self._forecasting,
@@ -1451,6 +1534,28 @@ class FixtureRuntimeOwner:
             now_ns=score_now,
             now_mono_ns=score_mono,
         )
+        revalidation_ended = self._clock.monotonic_ns()
+        if timing_reasons and self._separated_compute():
+            result = PipelineResult(
+                forecasts=result.forecasts,
+                pricing_batch=result.pricing_batch,
+                decision=ResearchDecision(
+                    kind="ABSTAIN",
+                    reasons=tuple(timing_reasons),
+                    clock_domain_id=result.decision.clock_domain_id,
+                    policy_id=result.decision.policy_id,
+                    fill_model=result.decision.fill_model,
+                ),
+                contract=result.contract,
+                kronos=result.kronos,
+                chronos=result.chronos,
+                stages_ns=result.stages_ns,
+                forecast_published_utc_ns=result.forecast_published_utc_ns,
+                pricing_published_utc_ns=result.pricing_published_utc_ns,
+                decision_option_book=result.decision_option_book,
+                decision_underlying_book=result.decision_underlying_book,
+                decision_request=result.decision_request,
+            )
         decision_option = (
             result.decision_option_book
             if result.decision_option_book is not None
@@ -1604,8 +1709,22 @@ class FixtureRuntimeOwner:
             "reasons": list(result.decision.reasons),
             "order_state": None,
         }
+        if not stale and self._separated_compute() and result.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE:
+            submit_veto = self._presubmission_veto(item, result, tick)
+            if submit_veto is not None:
+                stale = True
+                outcome["reasons"] = [submit_veto]
+        if self._separated_compute():
+            self._record_decision_timing(
+                item,
+                result,
+                refresh_started=refresh_started,
+                revalidation_ended=revalidation_ended,
+                tick=tick,
+            )
         if not stale:
             outcome = self._auto_submit(tick, result.decision)
+        self._active_compute_item = None
         self._after_submit(result, outcome)
         if self.admission_fault == "after_submit":
             self.admission_fault = None
@@ -1642,7 +1761,158 @@ class FixtureRuntimeOwner:
             now_ns=now_ns,
             now_mono_ns=now_mono_ns,
             clock_domain_id=self.clock_domain_id,
+            input_clock_ns=self._input_clock_ns(),
         )
+
+    def _risk_config_identity(self) -> str | None:
+        loop = self.loop
+        if loop is None:
+            return None
+        config = loop.runtime.config
+        return json.dumps(config.model_dump(mode="json"), sort_keys=True, default=str)
+
+    def _decision_timing_reasons(self, item: _ComputeItem, clock: ClockSample) -> list[str]:
+        if not self._separated_compute():
+            return []
+        reasons: list[str] = []
+        if item.risk_config is not None and self._risk_config_identity() != item.risk_config:
+            reasons.append("risk or session configuration changed during the decision")
+        admission_mono = item.admission_mono_ns
+        admission_utc = item.admission_utc_ns
+        if admission_mono is None or admission_utc is None:
+            return ["decision admission clock is unavailable"]
+        budget = paired_budget_exceeded(
+            admission_mono_ns=admission_mono,
+            admission_utc_ns=admission_utc,
+            now_mono_ns=clock.mono_ns,
+            now_utc_ns=clock.utc_ns,
+        )
+        if budget is not None:
+            reasons.append(budget)
+        capture_ns = max(admission_utc, item.frame.request.cutoff_ns)
+        for frame in (item.frame, *getattr(item.frame, "cycle_candidates", ())):
+            for book in (frame.option_book, frame.underlying_book):
+                reason = input_age_reason(book, capture_ns=capture_ns)
+                if reason is not None:
+                    reasons.append(f"{frame.contract.instrument_id}: {reason}")
+            request_age = admission_mono - frame.request.mono_ns
+            if request_age < 0:
+                reasons.append(f"{frame.contract.instrument_id}: request timestamp is after decision admission")
+        return list(dict.fromkeys(reasons))
+
+    def _presubmission_veto(self, item: _ComputeItem, result: PipelineResult, tick: LoopTick) -> str | None:
+        """Revalidate immediately before simulated submission on the owner loop."""
+        self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
+        clock = self.sample_clock()
+        timing = self._decision_timing_reasons(item, clock)
+        # Input age was checked at admission. Submission checks the current executable quote.
+        timing = [
+            reason
+            for reason in timing
+            if "compute" in reason
+            or "admission clock" in reason
+            or "computation" in reason
+            or "configuration changed" in reason
+        ]
+        if timing:
+            return timing[0]
+        if item.generation != self._admit_generation:
+            return "membership or admitted generation changed before submission"
+        decision = result.decision
+        if decision.valid_until_ns is None or clock.utc_ns >= decision.valid_until_ns:
+            return "decision validity expired before submission"
+        instrument_id = decision.instrument_id or result.contract.instrument_id
+        current = self.books_by_instrument.get(instrument_id)
+        underlying = self._underlying_by_instrument.get(instrument_id)
+        validated = result.decision_option_book
+        if current is None or underlying is None or validated is None:
+            return "current executable quote is unavailable before submission"
+        current, underlying = recompute_books(current, underlying, now_ns=clock.utc_ns)
+        if not current.observational_fresh or not underlying.observational_fresh:
+            return "executable quote is older than 2 s at submission"
+        if not current.observational_skew_ok:
+            return "executable quote skew exceeds 1 s at submission"
+        if current.liquidity_identity() != validated.liquidity_identity() or current.ask != decision.buy_limit:
+            return "executable quote changed after post-compute validation"
+        validated_underlying = result.decision_underlying_book
+        if validated_underlying is not None and underlying.liquidity_identity() != validated_underlying.liquidity_identity():
+            return "underlying quote changed after post-compute validation"
+        contract = self._contracts_by_instrument.get(instrument_id)
+        if contract is not None:
+            original = next(
+                (
+                    frame.contract
+                    for frame in (item.frame, *getattr(item.frame, "cycle_candidates", ()))
+                    if frame.contract.instrument_id == instrument_id
+                ),
+                None,
+            )
+            if original is not None and contract.model_dump(mode="json") != original.model_dump(mode="json"):
+                return "contract terms changed before submission"
+        loop = self.loop
+        if loop is not None:
+            runtime = loop.runtime
+            if runtime.positions.open_quantity() >= 1:
+                return "an open position vetoes a new entry before submission"
+            if any(order.machine.working and not order.machine.terminal for order in runtime.orders.orders.values()):
+                return "a working order vetoes a new entry before submission"
+        if self.entry_invalid or self.recovery_required or self.command_unresolved:
+            return "entry is halted pending recovery"
+        self._validated_submission = {
+            "instrument_id": instrument_id,
+            "submit_utc_ns": clock.utc_ns,
+            "option_age_ns": clock.utc_ns - book_observation_ns(current),
+            "underlying_age_ns": clock.utc_ns - book_observation_ns(underlying),
+        }
+        tick_book = tick.book
+        if tick_book is not None and tick_book.instrument_id == instrument_id and tick_book.ask != current.ask:
+            return "submission tick quote differs from the current executable quote"
+        return None
+
+    def _record_decision_timing(
+        self,
+        item: _ComputeItem,
+        result: PipelineResult,
+        *,
+        refresh_started: int,
+        revalidation_ended: int,
+        tick: LoopTick,
+    ) -> None:
+        clock = self.sample_clock()
+        admission_mono = item.admission_mono_ns if item.admission_mono_ns is not None else clock.mono_ns
+        admission_utc = item.admission_utc_ns if item.admission_utc_ns is not None else clock.utc_ns
+        submission = self._validated_submission or {}
+        option = result.decision_option_book
+        record = {
+            "instrument_id": result.contract.instrument_id,
+            "decision_kind": result.decision.kind.value,
+            "input_option_age_at_admission_ms": (admission_utc - book_observation_ns(item.frame.option_book)) / 1_000_000,
+            "input_underlying_age_at_admission_ms": (
+                admission_utc - book_observation_ns(item.frame.underlying_book)
+            )
+            / 1_000_000,
+            "compute_and_queue_ms": (refresh_started - admission_mono) / 1_000_000,
+            "postcompute_refresh_revalidation_ms": (revalidation_ended - refresh_started) / 1_000_000,
+            "postcompute_quote_age_ms": None
+            if option is None
+            else (revalidation_ended and (tick.clock.utc_ns - book_observation_ns(option)) / 1_000_000),
+            "submit_time_quote_age_ms": None
+            if "option_age_ns" not in submission
+            else int(submission["option_age_ns"]) / 1_000_000,
+            "total_decision_age_ms": (clock.mono_ns - admission_mono) / 1_000_000,
+            "decision_compute_budget_ms": self.config.session.decision_compute_budget_ms,
+            "observation_freshness_ms": 2000,
+            "reasons": list(result.decision.reasons),
+        }
+        self.decision_timing.append(record)
+        if len(self.decision_timing) > 64:
+            del self.decision_timing[:-64]
+
+    def _input_clock_ns(self) -> int | None:
+        item = self._active_compute_item
+        if not self._separated_compute() or item is None or item.admission_utc_ns is None:
+            return None
+        return max(item.admission_utc_ns, item.frame.request.cutoff_ns)
 
     def _drain_priority_before_decision(self) -> None:
         self._drain_emergency()

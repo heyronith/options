@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -102,7 +102,14 @@ def _missing_evidence(reasons: tuple[str, ...]) -> bool:
     return any(marker in lowered for marker in MISSING_EVIDENCE_MARKERS)
 
 
-def _contract_complete(item: ContractCompute, *, now_ns: int, now_mono_ns: int, fees: VerifiedFeeSchedule) -> bool:
+def _contract_complete(
+    item: ContractCompute,
+    *,
+    now_ns: int,
+    now_mono_ns: int,
+    fees: VerifiedFeeSchedule,
+    compute_age_limit_ns: int = 2_000_000_000,
+) -> bool:
     if item.pricing_batch is None or not item.forecasts:
         return False
     if item.forecast_published_utc_ns is None or item.pricing_published_utc_ns is None:
@@ -113,9 +120,11 @@ def _contract_complete(item: ContractCompute, *, now_ns: int, now_mono_ns: int, 
         return False
     if fees.synthetic:
         return False
-    if now_ns - item.request.cutoff_ns > 2_000_000_000:
+    if now_ns - item.request.cutoff_ns < 0 or now_mono_ns - item.request.mono_ns < 0:
         return False
-    if now_mono_ns - item.request.mono_ns > 2_000_000_000:
+    if now_ns - item.request.cutoff_ns > compute_age_limit_ns:
+        return False
+    if now_mono_ns - item.request.mono_ns > compute_age_limit_ns:
         return False
     batch = item.pricing_batch
     if not batch.valid or not batch.comparisons:
@@ -182,8 +191,16 @@ def run_full_load_preflight(
     chronos: object | None = None,
     models_already_warm: bool = False,
     risk_diagnostic: RiskDiagnostic | None = None,
+    refresh_frame=None,
 ) -> FullPreflightResult:
     wall_start = time.perf_counter_ns()
+    from optionsbeta.core.decision_timing import computation_age_limit_ms, separated_compute
+
+    budget = config.session.decision_compute_budget_ms
+    if budget is not None:
+        forecasting = forecasting.model_copy(update={"decision_compute_budget_ms": budget})
+        pricing = pricing.model_copy(update={"decision_compute_budget_ms": budget})
+    separated = separated_compute(forecasting) and separated_compute(pricing)
     permissions = evaluate_permissions(attestation_path=attestation_path)
     empty_measurements: dict[str, object] = {
         "models_warmed_before_sample": models_already_warm,
@@ -260,6 +277,8 @@ def run_full_load_preflight(
 
     sample_utc_ns = max(clock.utc_now_ns(), frame.request.cutoff_ns)
     sample_mono_ns = clock.monotonic_ns()
+    admission_mono_ns = sample_mono_ns
+    admission_utc_ns = sample_utc_ns
     compute_started = time.perf_counter_ns()
     computed = compute_real_forecast_pricing(
         frame,
@@ -273,29 +292,132 @@ def run_full_load_preflight(
         now_ns=sample_utc_ns,
         now_mono_ns=sample_mono_ns,
         clock_domain_id=frame.request.clock_domain,
+        input_clock_ns=sample_utc_ns if separated else None,
     )
     compute_ended = time.perf_counter_ns()
     # Paired end clock after compute, before score — observational freshness at decision time.
     end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
     end_mono_ns = clock.monotonic_ns()
     score_started = time.perf_counter_ns()
-    result = score_real_pipeline(
-        computed,
-        forecasting=forecasting,
-        pricing=pricing,
-        registry=registry,
-        published=published,
-        fence=fence,
-        clock=clock,
-        fees=fees,
-        cash=cash,
-        settled_cash=cash,
-        daily_loss=Decimal("0"),
-        open_positions=0,
-        now_ns=end_utc_ns,
-        now_mono_ns=end_mono_ns,
-    )
+    refresh_reasons: list[str] = []
+    fresh_frame = None
+    if separated:
+        from optionsbeta.execution.postcompute import FreshObservation, score_real_postcompute
+        from optionsbeta.core.decision_timing import input_age_reason, paired_budget_exceeded
+
+        refresh_started_mono = clock.monotonic_ns()
+        if refresh_frame is None:
+            refresh_reasons.append("fresh post-compute quote capture is unavailable")
+        else:
+            try:
+                fresh_frame = refresh_frame()
+            except Exception as exc:
+                refresh_reasons.append(f"fresh post-compute quote capture failed: {type(exc).__name__}")
+        fresh: dict[str, FreshObservation] = {}
+        if fresh_frame is not None:
+            original_ids = {item.contract.instrument_id for item in (frame, *frame.cycle_candidates)}
+            refreshed_ids = {item.contract.instrument_id for item in (fresh_frame, *fresh_frame.cycle_candidates)}
+            if not original_ids <= refreshed_ids:
+                refresh_reasons.append("post-compute capture does not contain every admitted contract")
+            for original in (frame, *frame.cycle_candidates):
+                refreshed = next(
+                    (
+                        item
+                        for item in (fresh_frame, *fresh_frame.cycle_candidates)
+                        if item.contract.instrument_id == original.contract.instrument_id
+                    ),
+                    None,
+                )
+                if refreshed is None:
+                    continue
+                # State generation and revision can advance with new observations.
+                # Stream generation, health epoch, run, and clock domain identify continuity.
+                if (
+                    refreshed.request.stream_generation != original.request.stream_generation
+                    or refreshed.request.health_epoch != original.request.health_epoch
+                    or refreshed.request.run_id != original.request.run_id
+                    or refreshed.request.clock_domain != original.request.clock_domain
+                ):
+                    refresh_reasons.append("post-compute series continuity or membership epoch changed")
+            for item in (fresh_frame, *fresh_frame.cycle_candidates):
+                fresh[item.contract.instrument_id] = FreshObservation(
+                    contract=item.contract,
+                    option_book=item.option_book,
+                    underlying_book=item.underlying_book,
+                    observed_iv=item.observed_iv,
+                    observed_iv_known=True,
+                )
+        end_utc_ns = max(clock.utc_now_ns(), sample_utc_ns)
+        end_mono_ns = clock.monotonic_ns()
+        for item in (frame, *frame.cycle_candidates):
+            for book in (item.option_book, item.underlying_book):
+                reason = input_age_reason(book, capture_ns=admission_utc_ns)
+                if reason is not None:
+                    refresh_reasons.append(reason)
+        budget_reason = paired_budget_exceeded(
+            admission_mono_ns=admission_mono_ns,
+            admission_utc_ns=admission_utc_ns,
+            now_mono_ns=end_mono_ns,
+            now_utc_ns=end_utc_ns,
+        )
+        if budget_reason is not None:
+            refresh_reasons.append(budget_reason)
+        result = score_real_postcompute(
+            computed,
+            fresh=fresh,
+            forecasting=forecasting,
+            pricing=pricing,
+            registry=registry,
+            fence=fence,
+            clock=clock,
+            fees=fees,
+            cash=cash,
+            settled_cash=cash,
+            daily_loss=Decimal("0"),
+            open_positions=0,
+            now_ns=end_utc_ns,
+            now_mono_ns=end_mono_ns,
+        )
+        final_clock_utc = max(clock.utc_now_ns(), end_utc_ns)
+        final_clock_mono = clock.monotonic_ns()
+        budget_reason = paired_budget_exceeded(
+            admission_mono_ns=admission_mono_ns,
+            admission_utc_ns=admission_utc_ns,
+            now_mono_ns=final_clock_mono,
+            now_utc_ns=final_clock_utc,
+        )
+        if budget_reason is not None:
+            refresh_reasons.append(budget_reason)
+        refresh_ended_mono = final_clock_mono
+    else:
+        result = score_real_pipeline(
+            computed,
+            forecasting=forecasting,
+            pricing=pricing,
+            registry=registry,
+            published=published,
+            fence=fence,
+            clock=clock,
+            fees=fees,
+            cash=cash,
+            settled_cash=cash,
+            daily_loss=Decimal("0"),
+            open_positions=0,
+            now_ns=end_utc_ns,
+            now_mono_ns=end_mono_ns,
+        )
     score_ended = time.perf_counter_ns()
+    if separated and refresh_reasons:
+        from optionsbeta.strategy.types import ResearchDecision
+
+        result = replace(
+            result,
+            decision=ResearchDecision(
+                kind="ABSTAIN",
+                reasons=tuple(dict.fromkeys(refresh_reasons)),
+                clock_domain_id=result.decision.clock_domain_id,
+            ),
+        )
 
     observed_ids = tuple(
         item.contract.instrument_id for item in (computed.frame, *computed.frame.cycle_candidates)
@@ -309,7 +431,13 @@ def run_full_load_preflight(
         item
         for item in (computed.contract_computes or ())
         if item.contract.instrument_id in shortlist_set
-        and _contract_complete(item, now_ns=end_utc_ns, now_mono_ns=end_mono_ns, fees=fees)
+        and _contract_complete(
+            item,
+            now_ns=end_utc_ns,
+            now_mono_ns=end_mono_ns,
+            fees=fees,
+            compute_age_limit_ns=computation_age_limit_ms(forecasting) * 1_000_000,
+        )
     ]
     completed_contracts = len({item.contract.instrument_id for item in complete_items})
     membership_n = len(shortlist_set)
@@ -429,6 +557,38 @@ def run_full_load_preflight(
         "risk_diagnostic": None if risk_diagnostic is None else risk_diagnostic.dump(),
         "underlying_reuses": computed.underlying_reuses,
         "open_positions": 0,
+        "separated_compute_budget": separated,
+        "decision_compute_budget_ms": budget,
+        "observation_freshness_ms": 2000,
+        "input_age_at_admission_ms": [
+            {
+                "contract_id": item.contract.instrument_id,
+                "option_ms": (admission_utc_ns - (item.option_book.request_ns if item.option_book.request_ns is not None else item.option_book.receipt_ns)) / 1_000_000,
+                "underlying_ms": (admission_utc_ns - (item.underlying_book.request_ns if item.underlying_book.request_ns is not None else item.underlying_book.receipt_ns)) / 1_000_000,
+            }
+            for item in (frame, *frame.cycle_candidates)
+        ],
+        "compute_and_queue_ms": (compute_ended - compute_started) / 1_000_000,
+        "admission_to_validation_mono_ms": (end_mono_ns - admission_mono_ns) / 1_000_000,
+        "postcompute_refresh_revalidation_ms": (
+            (refresh_ended_mono - refresh_started_mono) / 1_000_000 if separated else None
+        ),
+        "postcompute_quote_age_ms": (
+            None
+            if not separated or result.decision_option_book is None
+            else (
+                end_utc_ns
+                - (
+                    result.decision_option_book.request_ns
+                    if result.decision_option_book.request_ns is not None
+                    else result.decision_option_book.receipt_ns
+                )
+            )
+            / 1_000_000
+        ),
+        "submit_time_quote_age_ms": None,
+        "submission": "preflight is routing-disabled; submission-time age is measured by the paper owner",
+        "postcompute_refresh_reasons": refresh_reasons,
     }
     return FullPreflightResult(
         load_ok=load_ok,

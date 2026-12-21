@@ -83,6 +83,22 @@ def _age_ms(stamp: Any, now_ns: int) -> float | None:
     return round((now_ns - int(stamp)) / 1_000_000, 3)
 
 
+def _diagnostic_refresh(source, subset: tuple[str, ...], min_option_points: int):
+    """New post-compute capture. The measured subset must still be ready."""
+    source.require_authorized_session()
+    sample = source.sample(now_ns=time.time_ns(), now_mono_ns=time.monotonic_ns())
+    if sample is None:
+        return None
+    health = source.membership_health(
+        now_ns=time.time_ns(),
+        min_option_points=min_option_points,
+        view=getattr(source, "last_view", None),
+    )
+    if not set(subset) <= set(health.ready_ids):
+        return None
+    return filter_frame_to_ready(sample, subset)
+
+
 def summarize(rows: list[dict[str, object]]) -> dict[str, object]:
     by_count: dict[str, object] = {}
     for count in CANDIDATE_COUNTS:
@@ -275,6 +291,9 @@ def run_capacity_diagnostic(
                 chronos=chronos,
                 models_already_warm=True,
                 risk_diagnostic=risk_diagnostic,
+                refresh_frame=lambda subset=subset: _diagnostic_refresh(
+                    source, subset, forecasting.min_context_bars
+                ),
             )
             wall_ms = round((time.perf_counter_ns() - wall_started) / 1_000_000, 3)
             measurements = result.measurements
@@ -311,6 +330,15 @@ def run_capacity_diagnostic(
                     for item in identity
                 ),
                 "underlying_reuses": measurements.get("underlying_reuses"),
+                "input_age_at_admission_ms": measurements.get("input_age_at_admission_ms"),
+                "compute_and_queue_ms": measurements.get("compute_and_queue_ms"),
+                "admission_to_validation_mono_ms": measurements.get("admission_to_validation_mono_ms"),
+                "postcompute_refresh_revalidation_ms": measurements.get("postcompute_refresh_revalidation_ms"),
+                "postcompute_quote_age_ms": measurements.get("postcompute_quote_age_ms"),
+                "submit_time_quote_age_ms": measurements.get("submit_time_quote_age_ms"),
+                "decision_compute_budget_ms": measurements.get("decision_compute_budget_ms"),
+                "observation_freshness_ms": measurements.get("observation_freshness_ms"),
+                "postcompute_refresh_reasons": measurements.get("postcompute_refresh_reasons"),
                 "arrival_digest": result.digests.get("arrival_digest"),
                 "ready_set_digest": result.digests.get("ready_set_digest"),
                 "config_digest": result.digests.get("config_digest"),
@@ -347,6 +375,10 @@ def run_capacity_diagnostic(
         "summary": summarize(rows),
         "resources": resources,
         "freshness_budget_ms": forecasting.request_max_age_ms,
+        "observation_freshness_ms": 2000,
+        "decision_compute_budget_ms": (
+            None if config is None else config.session.decision_compute_budget_ms
+        ),
         "backlog": "not exposed by the production read-only source",
         "clock": {
             "request_age": "monotonic clock; request.mono_ns compared with time.monotonic_ns()",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from optionsbeta.config import ForecastingConfig, PricingConfig
+from optionsbeta.core.decision_timing import computation_age_limit_ms
 from optionsbeta.intelligence.errors import ForecastRejected
 from optionsbeta.intelligence.forecast_batch import (
     expected_operational_keys,
@@ -54,7 +55,10 @@ def take_complete_forecast_batch(
             tuple(item.forecast_id for item in digest_records),
             now_ns=now_ns,
             now_mono_ns=now_mono_ns,
-            request_max_age_ms=min(forecasting.request_max_age_ms, pricing.request_max_age_ms),
+            request_max_age_ms=min(
+                computation_age_limit_ms(forecasting),
+                computation_age_limit_ms(pricing),
+            ),
             inference_policy=InferencePolicy.OPERATIONAL_MAX_PATH,
             max_path_length=max_path,
         )

@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from optionsbeta.config import ForecastingConfig, PricingConfig
 from optionsbeta.core.clock import Clock, SystemClock
+from optionsbeta.core.decision_timing import computation_age_limit_ms
 from optionsbeta.core.schemas import OptionContract
 from optionsbeta.intelligence.forecast_registry import ForecastRegistry
 from optionsbeta.intelligence.forecast_types import Forecast, ForecastRequest
@@ -129,7 +130,7 @@ class PricingWorker:
         now_mono = self._clock.monotonic_ns()
 
         def sort_key(item: QueuedPricing) -> tuple[int, str]:
-            remaining = self._pricing.request_max_age_ms * 1_000_000 - (now_mono - item.request.mono_ns)
+            remaining = computation_age_limit_ms(self._pricing) * 1_000_000 - (now_mono - item.request.mono_ns)
             return (remaining, item.request.request_id)
 
         chosen = min(self._queue, key=sort_key)
@@ -154,7 +155,7 @@ class PricingWorker:
                     "pricing worker failed closed" if self._failed_closed else "pricing worker is closed"
                 )
                 return False
-            if age_ns < 0 or age_ns > self._pricing.request_max_age_ms * 1_000_000:
+            if age_ns < 0 or age_ns > computation_age_limit_ms(self._pricing) * 1_000_000:
                 self.stats.admission_rejected += 1
                 self.stats.stale += 1
                 self.stats.rejection_reasons.append("forecast batch is stale")
@@ -164,7 +165,7 @@ class PricingWorker:
                 self.stats.admission_rejected += 1
                 self.stats.rejection_reasons.append("pricing admission capacity exceeded")
                 return False
-            remaining_ms = (self._pricing.request_max_age_ms * 1_000_000 - age_ns) / 1_000_000
+            remaining_ms = (computation_age_limit_ms(self._pricing) * 1_000_000 - age_ns) / 1_000_000
             needed_ms = self._service_estimate_ms() * (occupied + 1)
             if remaining_ms < needed_ms:
                 self.stats.admission_rejected += 1

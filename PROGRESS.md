@@ -1,5 +1,112 @@
 # Project progress
 
+## December 21, 2026 — Compute budget separated from freshness, review comment 7926666770
+
+**Owner-approved amendment:** Separate the provisional 5000 ms end-to-end decision compute budget from the 2000 ms market-data and execution freshness requirements. Complete integrated paper-execution lifecycle validation with accelerated controlled fixtures. Preserve accepted SHA `62151ff6b5b2cbf3dc17a7db1748775569508973` as the Tuesday read-only fallback.
+
+### Fallback preservation
+
+- Branch `phase-08-compute-budget-fallback` points to `62151ff6b5b2cbf3dc17a7db1748775569508973`.
+- Checkout `/Users/ronny/Desktop/Fun Projects/optionsbeta` remains on `phase-08-four-contract-warmup` at `62151ff6b5b2cbf3dc17a7db1748775569508973`. Its configuration remains version 2, and `config/system.yaml` SHA-256 remains `199ea3d61394eb95f9ad64dce77c1432e201d276718dc29027c2de40abd3c9dc`.
+- PR #25 head remains `phase-08-four-contract-warmup` at that SHA.
+- Tuesday authorization and review files under `.local/` remain bound to `62151ff6b5b2cbf3dc17a7db1748775569508973`. They were not rebound to the amendment.
+- The amendment is on branch `phase-08-compute-budget-amendment`, in the separate worktree `/Users/ronny/Desktop/Fun Projects/optionsbeta-compute-budget`.
+
+### Implementation
+
+- Configuration version 3 adds `decision_compute_budget_ms: 5000` to the session, forecasting, and pricing sections. Forecasting, pricing, and strategy `request_max_age_ms` remain 2000. The configuration rejects any other request age and any compute budget other than unset or 5000. Version 2 keeps the previous computation behavior.
+- The 5000 ms budget is one end-to-end limit from immutable decision admission through forecast, pricing, scoring, queue, publication, and post-compute revalidation. Paired monotonic and UTC elapsed times reject negative elapsed time and elapsed time above 5000 ms.
+- Internal computation checks that measure age from the request timestamp include observation age at admission of at most 2000 ms. Under version 3 those intermediate checks use 7000 ms. The decision path separately enforces 5000 ms from admission. Observation timestamps are not restamped.
+- Input observations must be within 2000 ms at admission. Future timestamps beyond the 150 ms clock-uncertainty bound are rejected. Cross-instrument skew remains 1000 ms.
+- After computation, the owner revalidates the original model output against current owner-loop books. The original forecast cutoff, horizon, and target are unchanged. Both original model mark hurdles are evaluated again against the fresh ask plus verified round-trip costs, disagreement against the current spread, and current eligibility and size.
+- Decision validity is bound to the fresh quote's 2000 ms freshness, the original forecast expiry, and the contract and session deadlines.
+- Immediately before simulated submission, the owner checks the compute budget, configuration, admitted generation, decision validity, executable quote freshness and skew, quote changes after validation, underlying changes, contract terms, open positions, working orders, and entry halts.
+- Exit, risk, and emergency handling continue on the owner loop while inference runs off that loop.
+- Preflight and the routing-disabled diagnostic take a post-compute source capture and report input age at admission, compute and queue time, post-compute refresh and revalidation latency, post-compute quote age, submission-time quote age, and total decision age. Preflight submission-time age is null because preflight is routing-disabled.
+- Held-position forecast evaluation builds stored quotes from the latest books. A post-compute book can be available after the original forecast cutoff, which previously failed stored-quote causality and halted the entry path with `admission or execution mutation is unproven`. The stored quote cutoff now covers the availability of those later books. The forecast request cutoff is unchanged.
+
+### Post-compute invalidation rule
+
+Pricing uses the underlying bid as its spot. The fresh underlying bid is compared with that input:
+
+```text
+impact = abs(delta) * abs(fresh_underlying_bid - pricing_spot)
+       + abs(vega_per_unit_vol) * abs(fresh_iv - pricing_iv)
+```
+
+The decision abstains when delta or vega is unavailable and the corresponding input changed, when fresh implied volatility is unavailable, when the estimated impact is greater than the fresh option bid-ask spread, when contract identity or terms differ, or when continuity, membership, or configuration changed. No weights are fitted.
+
+### Configuration identity
+
+- Configuration version: 3.
+- `config/system.yaml` SHA-256: `8d5ec47957312a25f0f056a4cfac000aeffbd0715ff9fdcf08ea3ff6dbbbe322`.
+- Loaded configuration digest: `c5e9c81e3f959b311b669d7fdfac36c1778578eb81ed48617489bbad682d6047`.
+
+### Validation
+
+All observations in these tests are labeled gated test doubles or synthetic fixtures. This is synthetic engineering evidence. No Webull authentication was performed for the amendment, and no genuine market-data capacity result is claimed. The 5000 ms limit is an owner-approved provisional limit, not evidence of capacity or market edge.
+
+```text
+Targeted amendment tests with local model weights:
+tests/test_review_7926666770_compute_budget.py
+tests/test_review_7926666770_lifecycle.py
+tests/test_review_7926666770_entrypoint_lifecycle.py
+tests/test_review_7876059189_evidence.py
+
+Full locked suite, pytest -q:
+749 passed, 2 skipped, 2 warnings in 242.91s
+
+Full suite with OPTIONSBETA_FORECAST_WEIGHTS=1:
+749 passed, 2 skipped, 2 warnings in 242.70s
+
+uv lock --check --python 3.12.13: passed
+Offline mock defaults and risk limits: safe
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
+```
+
+The two skips are the optional live R2 tests.
+
+Targeted coverage includes:
+
+- Valid 2.27 s computation with fresh post-compute revalidation and simulated submission.
+- Stale input at admission, stale quote at submission, and computation longer than 5 s.
+- Missing fresh post-compute quote after long computation, changed fresh quote, and material underlying change.
+- Quote change between validation and submission.
+- Risk configuration change during computation.
+- Newer admitted generation discarding a late result, with no buy order.
+- Expired decision validity before submission.
+- Independent emergency exit while computation is in flight.
+- Five distinct sustained preflight batches with post-compute refresh captures.
+
+Production entrypoint lifecycle, `python -m optionsbeta.operator paper --gated`, with a controlled gated source:
+
+- Durable reserve, intent, submission, and simulated fill.
+- Partial fill and cancellation of the remaining quantity.
+- Emergency exit.
+- Restart with the open simulated position retained and no additional buy order.
+- T+1 settlement of simulated sale proceeds.
+- Source disconnection halts the source and produces no simulated submission.
+
+The child process clock is placed on the gated fixture session date, 2026-12-14. The synthetic gated contract expires on 2026-12-18. On the current date, the unmodified gated entrypoint rejects that expired contract and records `source pump fault`. The controlled lifecycle test aligns the synthetic candle ends to the latest closed minute.
+
+Monday authorization fixtures expire at 2026-12-21T20:50:00Z. Test-only clock pinning keeps those fixture modules on Monday 15:00 UTC. Production deadline checks are unchanged.
+
+### Tuesday same-process handoff plan
+
+Use `python -m optionsbeta.operator session --authorize-read-only` only after the amended SHA has independent review and explicit owner authorization bound to that exact SHA and configuration digest. Until then, the previously authorized Tuesday read-only run remains on fallback SHA `62151ff6b5b2cbf3dc17a7db1748775569508973`.
+
+The session command keeps one process and one source connection from startup through model loading, warmup, five distinct full preflight batches, and the wait for a distinct paper authorization. While waiting, it continues sampling so the series remain contiguous. Membership change during that wait requires preflight revalidation. Paper handoff rebinds the same source to the paper authorization and starts the paper owner on that source, with the already loaded models. It does not restart the process to reuse earlier observations. Entries still require an explicit dashboard `trading_start`.
+
+A separate diagnostic command is not the continuous session path, and its result is not a GO decision. Paper trading requires separate explicit owner approval after genuine evidence and engineering acceptance.
+
+Schedule remains 08:00 CT preparation, 08:30 CT discovery, and 14:50 CT hard cutoff. If the amendment is not accepted before the session, use the accepted fallback so the genuine market-data session is not delayed. Do not run parallel sessions or an additional authenticated attempt.
+
+### Limitations
+
+- Genuine counts for one through five contracts, latency tails, and failures are not available from this offline validation.
+- This machine is an Apple M5. Its timings do not establish M4 capacity.
+- Live order submission and live trading remain disabled. No merge was performed.
+
 ## December 21, 2026 — Discovery polling and initialization, review comment 7921291692
 
 **Review finding:** The genuine read-only discovery at accepted `626e89a63c5aad30161c06b310c16e38ef271ef5` ended `NO-GO`. The first command reported `denied` because the Webull credentials were absent from the process environment. The rerun with credentials loaded stopped after its first unscreened `discover_shortlist` result and refused to freeze nearest-strike membership. `cmd_discover` constructed the source without `screening_fees` and `screening_cash`, then assigned runtime screening attributes outside the runtime loop. The owner-loop `discover_shortlist` call passed fees and omitted cash, so cash defaulted to $100 instead of the $50 remaining risk budget.

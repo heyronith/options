@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from optionsbeta.config import ForecastingConfig
 from optionsbeta.core.clock import Clock, SystemClock
+from optionsbeta.core.decision_timing import computation_age_limit_ms
 from optionsbeta.intelligence.baselines import baseline_forecasts, underlying_closes
 from optionsbeta.intelligence.chronos_engine import ChronosEngine
 from optionsbeta.intelligence.errors import ForecastError, ForecastRejected, ForecastUnavailable
@@ -365,7 +366,7 @@ class ForecastWorker:
             or health.clock_domain != request.clock_domain
             or health.epoch != request.health_epoch
             or age_ns < 0
-            or age_ns > self._config.request_max_age_ms * 1_000_000
+            or age_ns > computation_age_limit_ms(self._config) * 1_000_000
             or self._closed
         )
 
