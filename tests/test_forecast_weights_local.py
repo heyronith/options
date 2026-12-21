@@ -96,7 +96,9 @@ def test_kronos_and_chronos_actual_inference_all_horizons() -> None:
 
 
 def test_missing_amount_rejected_without_proxy() -> None:
-    config = load_config(ROOT / "config" / "system.yaml").forecasting
+    config = load_config(ROOT / "config" / "system.yaml").forecasting.model_copy(
+        update={"allow_amount_proxy": False}
+    )
     request = synthetic_request(with_amount=False)
     engine = KronosEngine(config, models_root=ROOT)
     grid = build_horizon_grid(
