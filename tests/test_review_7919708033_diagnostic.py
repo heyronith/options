@@ -20,7 +20,7 @@ from optionsbeta.activation.review import current_git_head
 from optionsbeta.market_data.runtime import MarketRuntime
 from optionsbeta.operator import __main__ as operator_module
 from optionsbeta.strategy.costs import VerifiedFeeSchedule
-from tests.test_review_7876059189_evidence import _ScreenRuntime, _contract, _observation
+from test_review_7876059189_evidence import _ScreenRuntime, _contract, _observation
 from optionsbeta.market_data.sessions import instant
 from datetime import date
 

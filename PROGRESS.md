@@ -29,7 +29,17 @@ Fee and rate provenance blocks authentication for the genuine read-only session.
 
 ```text
 Targeted diagnostic tests, including review 7919708033 wiring and pre-connection checks: 16 passed in 6.02s
-Full locked suite: 705 passed, 16 skipped, 2 warnings in 198.86s
+Full locked suite via python -m pytest: 705 passed, 16 skipped, 2 warnings in 198.86s
+```
+
+CI run 50853656992 at `89ea0d08753b1a09c876daf8b1378286081907fc` failed during collection. `tests/test_review_7919708033_diagnostic.py` imported `tests.test_review_7876059189_evidence`, and the CI command `pytest -q` does not put the repository root on the import path. The import now uses `test_review_7876059189_evidence`, matching the other test modules.
+
+Rerun with the CI invocation `pytest -q`:
+
+```text
+Targeted diagnostic tests: 16 passed in 4.33s
+Full locked suite: 705 passed, 16 skipped, 2 warnings in 190.66s
+Dashboard: 3 tests passed; build succeeded; npm audit 0 vulnerabilities
 ```
 
 No lengthy synthetic benchmark was run. No Webull authentication, paper activation, merge, or order submission occurred.
