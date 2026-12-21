@@ -1,5 +1,41 @@
 # Project progress
 
+## December 21, 2026 — Diagnostic screening-budget wiring, review comment 7919708033
+
+**Review finding:** `cmd_diagnose` constructed `WebullReadOnlySource` with `screening_fees=inputs.fees` and omitted `screening_cash`. The source default is `None`. With dynamic membership enabled, `MarketRuntime._screened_or_nearest` returns empty membership when fees or cash are `None`, even when valid BBOs exist. That can leave warmup unable to reach readiness.
+
+### Correction
+
+- `cmd_diagnose` passes `screening_cash` from `_screening_cash_from_ledger()`, the same helper used by discovery and the continuous session. The budget is not hardcoded in the diagnostic command, and screening is not bypassed.
+- If the ledger budget is unknown or unavailable, the diagnostic refuses before constructing or connecting the source.
+- Before connection, the diagnostic requires the screened membership marker beside the configured shortlist. The marker must match the current authorization session id, session date, rule scope, rule revision, and membership digest.
+- On the Monday session, an authorization expiry later than `2026-12-21T20:50:00Z` is refused.
+- The diagnostic refuses before connection when the remaining regular-session time before the effective deadline is shorter than 32 contiguous option minutes plus the 5-minute shutdown headroom.
+- These checks run before model loading and again after model loading, immediately before source construction.
+- A connection failure still reaches source disconnection.
+- The result records the screening budget and fee version. Diagnostic output remains aggregate counts, identities, ages, latencies, and reasons.
+
+### Input provenance
+
+`.local/verified_inputs_20261221.txt` and `.local/verified_inputs.txt` have the same SHA-256, `ea4f3482cc051f035c62fce887d5f45e5287194a71635d325a8a281f6c8a4000`. The Monday copy's header refers to dated AAPL monthly 2026-12-18. Values were left unchanged.
+
+- Fee: local `webull-paper-fee-v1` is 0.55 per contract on open and 0.55 on close. The public Webull US pricing page, checked December 21, 2026, states no commission for U.S.-listed options. It lists an Options Regulatory Fee of $0.02 per contract, OCC clearing fee of $0, CAT fee of $0.0003 per contract, FINRA Trading Activity Fee of $0.00279 per contract on sales, and SEC fee of $0.0000206 of notional value on sales. The local 0.55 does not match that schedule and has no cited source. **Not established.**
+- Rate: local `verified-rate-v1` is 0.05. The U.S. Treasury daily par yield curve lists the 1-month rate as 4.31% on December 18, 2026. The local version identifies no source or observation date. **Not established.**
+- Dividend: local `verified-dividend-v1` uses continuous yield 0. Apple's dividend history lists the latest dividend with record date November 12, 2026, payable November 16, 2026, at $0.27, and no later declared dividend. Contracts expiring within 14 calendar days of December 21, 2026 expire by January 4, 2027. That history is consistent with no dividend during their remaining life. The continuous-yield form remains an assumption.
+
+Fee and rate provenance blocks authentication for the genuine read-only session.
+
+### Validation
+
+```text
+Targeted diagnostic tests, including review 7919708033 wiring and pre-connection checks: 16 passed in 6.02s
+Full locked suite: 705 passed, 16 skipped, 2 warnings in 198.86s
+```
+
+No lengthy synthetic benchmark was run. No Webull authentication, paper activation, merge, or order submission occurred.
+
+Hardware: MacBook Air, model Mac17,4, Apple M5, 24 GB. The intended deployment host has not been separately identified, and M5 results do not establish M4 capacity.
+
 ## December 21, 2026 — Amount proxy and read-only diagnostic preparation, review comment 7919176660
 
 **Owner instruction:** Push the approved amount-proxy change, run regression tests, fix diagnostic progress and timeout reporting and candidate identity and clock issues, prepare the genuine Monday read-only session configuration, and submit the exact SHA for scoped read-only session approval. Do not authenticate Webull or activate paper trading. Preserve the 2-second freshness gate and risk safeguards.

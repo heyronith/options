@@ -93,7 +93,19 @@ Warmup progress is printed as `diagnostic_warmup`, including warmup state, under
 
 The amount proxy is enabled in `config/system.yaml`, configuration version 2. A supplied candle amount is preserved. A missing amount uses OHLC4 × volume and is labeled `adapter_proxy_volume_times_mean_ohlc`.
 
-The copied verified-input file `.local/verified_inputs_20261221.txt` has a header that refers to dated AAPL monthly 2026-12-18. That header does not establish that the fee, rate, and dividend inputs apply to Monday. Confirm their applicability before the read-only session.
+Before connecting, the diagnostic requires the screened membership marker beside the Monday shortlist. The marker must match the current authorization session id, the current session date, the rule scope, the rule revision, and the membership digest. Discovery and the diagnostic authorization therefore use the same session id. A missing marker, a plain `screened` marker, a Friday marker, or a marker from another session is refused before connection.
+
+The diagnostic passes the screening budget from `_screening_cash_from_ledger()` together with the verified fee schedule, as the continuous session does. If that budget is unknown or unavailable, the diagnostic refuses before constructing the source. An authorization expiry later than `2026-12-21T20:50:00Z` is refused. If the regular-session time remaining before the effective deadline cannot cover 32 contiguous option minutes plus the 5-minute shutdown headroom, the diagnostic refuses before connection. These checks run before model loading and again after model loading. Source cleanup still disconnects after a connection failure.
+
+### Fee, rate, and dividend provenance checked on December 21, 2026
+
+`.local/verified_inputs_20261221.txt` is byte-identical to `.local/verified_inputs.txt`. Its header refers to dated AAPL monthly 2026-12-18. The values were not changed.
+
+- Fees: the file uses `webull-paper-fee-v1`, with 0.55 per contract to open and 0.55 per contract to close. The public [Webull US pricing page](https://www.webull.com/pricing?tab=options), checked on December 21, 2026, states that Webull charges no commission for options listed on U.S. exchanges and charges $0.50 per contract for certain index options. Its regulatory table lists an Options Regulatory Fee of $0.02 per contract on buys and sells, an OCC clearing fee of $0, a CAT fee of $0.0003 per contract, a FINRA Trading Activity Fee of $0.00279 per contract on sales, and an SEC fee of $0.0000206 of total notional value on sales. The local value of 0.55 per contract does not match that published schedule, and the local file cites no source for it. Fee provenance for Monday is not established.
+- Rate: the file uses `verified-rate-v1` with `risk_free_rate: 0.05`. The [U.S. Treasury daily par yield curve](https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/all/202612?_format=csv&field_tdr_date_value_month=202612&page=&type=daily_treasury_yield_curve) lists a 1-month rate of 4.31% on December 18, 2026, the latest published business day before Monday. The local rate of 5% differs from that observation, and the local version name identifies no source or observation date. Rate provenance for Monday is not established.
+- Dividend: the file uses `verified-dividend-v1`, `continuous_yield`, and `dividend_yield: 0`. [Apple's dividend history](https://investor.apple.com/dividend-history/) lists the latest dividend as declared November 2, 2026, with record date November 12, 2026, payable November 16, 2026, at $0.27. It lists no later declared dividend. Monday contracts with 0–14 calendar days to expiration expire by January 4, 2027. The published history is consistent with no dividend during that remaining life. The continuous-yield representation remains an assumption, and the local version name cites no source.
+
+Fee and rate provenance is not established. Authentication for the genuine read-only session remains blocked until those inputs are resolved. The input values were not replaced.
 
 This diagnostic requires separate owner authorization before Webull authentication.
 

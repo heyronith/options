@@ -510,6 +510,62 @@ def cmd_preflight(args: argparse.Namespace) -> None:
         source.disconnect()
 
 
+DIAGNOSTIC_SHUTDOWN_HEADROOM_NS = 5 * 60 * 1_000_000_000
+
+
+def _diagnostic_refuse(message: str) -> NoReturn:
+    _refuse(
+        message,
+        extra={
+            "phase": "diagnostic",
+            "entries_enabled": False,
+            "preflight_report_written": False,
+            "connected": False,
+        },
+    )
+
+
+def _require_diagnostic_preconditions(auth, shortlist: tuple[str, ...], *, option_points_required: int) -> Decimal:
+    """Check marker, authorization window, remaining warmup time, and screening budget before connection."""
+    from optionsbeta.market_data.sessions import market_date, regular_session
+
+    shortlist_path = Path(os.environ.get("OPTIONSBETA_SHORTLIST_PATH") or ".local/shortlist.txt")
+    marker = shortlist_path.with_suffix(shortlist_path.suffix + ".screened")
+    if not marker.is_file():
+        _diagnostic_refuse("diagnostic requires the screened membership marker written by Monday discovery")
+    if not _screened_marker_matches(marker, shortlist):
+        _diagnostic_refuse(
+            "screened membership marker does not match the current session id, session date, rule scope, "
+            "rule revision, and membership digest"
+        )
+
+    session_day = market_date(_now_ns())
+    if session_day <= MONDAY_SESSION_DATE and auth.expires_utc > MONDAY_HARD_CAP:
+        _diagnostic_refuse("diagnostic authorization expiry must be no later than 2026-12-21T20:50:00Z")
+    try:
+        deadline_ns = _require_deadline_open(auth.expires_utc)
+    except AuthorizationRejected as exc:
+        _diagnostic_refuse(str(exc))
+
+    session = regular_session(session_day)
+    now_ns = _now_ns()
+    if session is None:
+        _diagnostic_refuse("diagnostic requires a regular market session")
+    usable_start = max(now_ns, session.open_ns)
+    usable_end = min(deadline_ns, session.close_ns)
+    required_ns = option_points_required * 60 * 1_000_000_000 + DIAGNOSTIC_SHUTDOWN_HEADROOM_NS
+    if usable_end - usable_start < required_ns:
+        _diagnostic_refuse(
+            "insufficient regular-session time remains before the effective deadline for "
+            f"{option_points_required} contiguous option minutes and the 5-minute shutdown headroom"
+        )
+
+    cash = _screening_cash_from_ledger()
+    if cash is None:
+        _diagnostic_refuse("screening budget is unknown or unavailable; diagnostic will not connect")
+    return cash
+
+
 def cmd_diagnose(args: argparse.Namespace) -> None:
     """Routing-disabled capacity diagnostic on the production source and pipeline.
 
@@ -531,17 +587,29 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
     if config.storage.allow_real_market_persistence:
         _refuse("real market-data persistence must remain disabled for the diagnostic")
     forecasting = config.forecasting.model_copy(update={"enabled": True})
+    screening_cash = _require_diagnostic_preconditions(
+        auth, shortlist, option_points_required=forecasting.min_context_bars
+    )
     kronos, chronos = _warm_models_or_fail(forecasting, write_failure=False)
     from optionsbeta.activation.retention import attestation_path_from_env
     from optionsbeta.activation.risk_diagnostic import run_risk_diagnostic
     from optionsbeta.operator.diagnostic import run_capacity_diagnostic
 
+    # Recheck after model loading, immediately before constructing and connecting the source.
+    try:
+        auth = require_session_authorization(authorization_path_from_env() or None, mode="read_only_preflight")
+    except AuthorizationRejected as exc:
+        _diagnostic_refuse(str(exc))
+    screening_cash = _require_diagnostic_preconditions(
+        auth, shortlist, option_points_required=forecasting.min_context_bars
+    )
     source = WebullReadOnlySource(
         authorization_path=authorization_path_from_env() or None,
         clock_domain_id="real-operator",
         context_bars=256,
         shortlist=shortlist,
         screening_fees=inputs.fees,
+        screening_cash=screening_cash,
     )
     try:
         source.connect(mode="read_only_preflight")
@@ -569,6 +637,8 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
         payload["session_id"] = auth.session_id
         payload["git_head"] = current_git_head()
         payload["risk_diagnostic_passed"] = risk.passed
+        payload["screening_budget"] = str(screening_cash)
+        payload["screening_fee_version"] = inputs.fees.version
         print(json.dumps(payload, sort_keys=True), flush=True)
     except SystemExit:
         raise
