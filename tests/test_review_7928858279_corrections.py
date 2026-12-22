@@ -298,9 +298,12 @@ def test_owner_late_no_trade_publication_exceeds_budget(tmp_path: Path) -> None:
 
         owner._persist_admit_effect = effect  # type: ignore[method-assign]
         result = owner.enqueue_frame(gated_real_frame(request_id="late-no-trade", bid="4.00", ask="4.50"))
-        assert result.decision.kind is DecisionKind.ABSTAIN, result.decision
-        assert any("5000 ms" in reason for reason in result.decision.reasons), result.decision.reasons
-        assert any("5000 ms" in payload for payload in _effects(owner))
+        # Review 7930682552: post-submit reporting latency does not relabel the
+        # decision that was already recorded.
+        assert result.decision.kind is DecisionKind.NO_TRADE, result.decision
+        effects = _effects(owner)
+        assert any("post_submit_reporting_latency" in payload and "5000 ms" in payload for payload in effects), effects
+        assert any('"decision_kind":"NO_TRADE"' in payload for payload in effects), effects
         assert owner.loop is not None
         assert owner.loop.runtime.orders.orders == {}
     finally:

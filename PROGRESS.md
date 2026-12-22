@@ -1,5 +1,72 @@
 # Project progress
 
+## December 22, 2026 — Paper-submission boundary correction for review 7930682552
+
+Independent scoped review 7930682552 accepted `09bc04e8b9be35d056d37d4e81b4ed7b29fb9a78` for routing-disabled diagnostic and continuous read-only preflight engineering, and identified one paper-only boundary issue. This correction is on the isolated branch `phase-08-paper-submission-boundary`, based on that SHA. The accepted amendment checkout and the fallback checkout are unchanged.
+
+The 5000 ms end-to-end computation budget, the 2000 ms observation and execution freshness limits, the 1000 ms skew limit, the 150 ms clock-uncertainty bound, and the existing risk limits are unchanged.
+
+### Final submission clock
+
+- Queued book updates are drained before the submission clock is sampled.
+- The submission tick is built from the clock sampled after that drain, together with the current option and underlying books.
+- The presubmission check validates that tick and no longer drains book updates against an earlier tick clock.
+- If book updates arrive while the tick is checked, the owner drains them and rebuilds the tick from a clock sampled after that later drain. After three attempts, updates that remain queued veto submission.
+- Decision timing is recorded after simulated submission, so that recording does not sit between the final check and submission.
+- The presubmission check still covers quote and implied-volatility identity, decision expiry, entry risk state, and the aggregate computation budget against the submission tick clock.
+
+### Post-submit reporting
+
+- The computation-budget check after durable admission, before submission, can still change a decision to ABSTAIN and prevent submission.
+- A computation-budget overrun observed after effect persistence and snapshot publication is recorded as `phase8_publication_budget` with classification `post_submit_reporting_latency`.
+- That late reporting event records the decision kind, submission result, order id, and approval result already produced. It does not replace the returned decision or the recorded candidate, intent, or order outcome with ABSTAIN.
+- The same preservation applies to a late no-trade publication.
+
+### Validation
+
+Observations in these tests are labeled gated test doubles. This is synthetic engineering evidence.
+
+```text
+Targeted boundary and lifecycle tests, OPTIONSBETA_FORECAST_WEIGHTS=1:
+tests/test_review_7930682552_submission_boundary.py
+tests/test_review_7926666770_entrypoint_lifecycle.py::test_production_entrypoint_reserve_fill_exit_restart_and_settlement
+4 passed in 19.03s
+
+Full locked suite, without OPTIONSBETA_FORECAST_WEIGHTS:
+uv run --locked --extra dev --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short
+714 passed, 50 skipped, 2 warnings in 219.79s
+
+Full suite with OPTIONSBETA_FORECAST_WEIGHTS=1:
+762 passed, 2 skipped, 2 warnings in 287.21s
+```
+
+The three new boundary tests require local model weights, so the suite without that setting skipped them. The weighted suite ran them.
+
+Earlier full-suite runs on this uncommitted correction recorded failures in the lifecycle test and in the drain-clock boundary test. Those runs overlapped another pytest process. The lifecycle test also failed on unchanged `09bc04e8b9be35d056d37d4e81b4ed7b29fb9a78` during that overlap, with `executable quote changed after post-compute validation`. The later isolated targeted run and both later full suites passed. The overlap is a possible explanation and is not established as the cause.
+
+The new tests cover:
+
+- Clock advancement of 2.5 s and a changed quote during the final queue drain. Submission is rejected and no simulated order is created.
+- Clock advancement of 100 ms during the final drain. The submitted tick clock is at least the clock after that drain and equals the clock observed at `submit_candidate`.
+- A 5.1 s delay during effect persistence after simulated submission. The returned decision, last pipeline decision, admission record, effect record, and order remain the submitted candidate, and the late publication is classified as post-submit reporting latency.
+
+### Tuesday read-only session
+
+Owner authorization 7957567813 permitted one genuine discovery and, after a successful fresh screened freeze, one continuous read-only session at `09bc04e8b9be35d056d37d4e81b4ed7b29fb9a78`.
+
+Discovery for session `tuesday-readonly-20261222-7957567813` started at 09:57 CT and ended at 10:03 CT:
+
+```text
+status: NO-GO
+connected: false
+shortlist_frozen: false
+reason: source, authentication, or transport fault during discovery connection: authentication_failed
+```
+
+No shortlist was frozen. The continuous session, live option warmup, computational measurements, and five preflight cycles did not run. Discovery was not retried. The authorization does not allow automatic retries.
+
+Paper activation still requires acceptance of the final revision, genuine preflight on that same running revision, separate explicit owner authorization, and explicit `trading_start`. A replacement revision for a running session would require restart, re-authentication, and the 32-minute warmup, under new bounded owner authorization. No paper authorization file was created. No live order or merge was performed.
+
 ## December 21, 2026 — Corrections for independent review comment 7928858279
 
 Independent review of amendment `eba83ec01a8f2dc915dc129c01c7c50725c839c0` accepted the scoped version 3 timing design and held preflight and paper readiness on three defects. This correction addresses those defects on `phase-08-compute-budget-amendment`.

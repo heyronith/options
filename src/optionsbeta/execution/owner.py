@@ -1747,29 +1747,40 @@ class FixtureRuntimeOwner:
                 stale = True
                 outcome["reasons"] = publication_reasons
         if not stale and self._separated_compute() and result.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE:
-            # Build the submission tick from the current clock and books, then
-            # validate that same tick before passing it to submit_candidate.
-            self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
-            submission_clock = self.sample_clock()
+            # Drain queued book updates first. The final clock is sampled only
+            # after that drain, and the submission tick carries that clock.
+            # If updates arrive while the tick is checked, drain them and rebuild
+            # the tick from the clock sampled after that drain.
             instrument_id = result.decision.instrument_id or result.contract.instrument_id
-            submission_option = self.books_by_instrument.get(instrument_id, tick.book)
-            submission_underlying = self._underlying_by_instrument.get(instrument_id, tick.underlying_book)
-            if submission_option is not None and submission_underlying is not None:
-                submission_option, submission_underlying = recompute_books(
-                    submission_option, submission_underlying, now_ns=submission_clock.utc_ns
+            submit_veto: str | None = None
+            for _attempt in range(3):
+                self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
+                submission_clock = self.sample_clock()
+                submission_option = self.books_by_instrument.get(instrument_id, tick.book)
+                submission_underlying = self._underlying_by_instrument.get(instrument_id, tick.underlying_book)
+                if submission_option is not None and submission_underlying is not None:
+                    submission_option, submission_underlying = recompute_books(
+                        submission_option, submission_underlying, now_ns=submission_clock.utc_ns
+                    )
+                tick = replace(
+                    tick,
+                    clock=submission_clock,
+                    health=self.health_for_sample(submission_clock, entry=True),
+                    book=submission_option,
+                    underlying_book=submission_underlying,
+                    order_id=f"entry-{submission_clock.utc_ns}",
                 )
-            tick = replace(
-                tick,
-                clock=submission_clock,
-                health=self.health_for_sample(submission_clock, entry=True),
-                book=submission_option,
-                underlying_book=submission_underlying,
-                order_id=f"entry-{submission_clock.utc_ns}",
-            )
-            submit_veto = self._presubmission_veto(item, result, tick)
+                submit_veto = self._presubmission_veto(item, result, tick)
+                if submit_veto is not None or self._book_updates.empty():
+                    break
+                submit_veto = "book updates arrived after the submission tick was built"
+            if submit_veto is None and not self._book_updates.empty():
+                submit_veto = "book updates arrived after the submission tick was built"
             if submit_veto is not None:
                 stale = True
                 outcome["reasons"] = [submit_veto]
+        if not stale:
+            outcome = self._auto_submit(tick, result.decision)
         if self._separated_compute():
             self._record_decision_timing(
                 item,
@@ -1778,8 +1789,6 @@ class FixtureRuntimeOwner:
                 revalidation_ended=revalidation_ended,
                 tick=tick,
             )
-        if not stale:
-            outcome = self._auto_submit(tick, result.decision)
         self._active_compute_item = None
         self._after_submit(result, outcome)
         if self.admission_fault == "after_submit":
@@ -1816,18 +1825,11 @@ class FixtureRuntimeOwner:
                     ) / 1_000_000
                 self.decision_timing[-1]["publication_utc_ns"] = published_clock.utc_ns
                 self.decision_timing[-1]["publication_mono_ns"] = published_clock.mono_ns
-            if published_reasons and result.decision.kind is not DecisionKind.ABSTAIN:
-                result = replace(
-                    result,
-                    decision=ResearchDecision(
-                        kind="ABSTAIN",
-                        reasons=tuple(published_reasons),
-                        clock_domain_id=result.decision.clock_domain_id,
-                        policy_id=result.decision.policy_id,
-                        fill_model=result.decision.fill_model,
-                    ),
-                )
-                self.last_pipeline = result
+            if published_reasons:
+                # Post-submit reporting latency does not change the decision or
+                # the order outcome that submission already recorded.
+                if self.decision_timing:
+                    self.decision_timing[-1]["post_submit_publication_overrun"] = published_reasons
                 self._journal(
                     event_key=f"phase8-publication-budget-{item.frame_ref}",
                     kind="phase8_publication_budget",
@@ -1839,6 +1841,9 @@ class FixtureRuntimeOwner:
                         "mono_ns": published_clock.mono_ns,
                         "decision_kind": result.decision.kind.value,
                         "submitted": bool(outcome.get("submitted")),
+                        "order_id": outcome.get("order_id"),
+                        "approved": bool(outcome.get("approved")),
+                        "classification": "post_submit_reporting_latency",
                         "reasons": published_reasons,
                     },
                 )
@@ -1903,9 +1908,12 @@ class FixtureRuntimeOwner:
         return list(dict.fromkeys(reasons))
 
     def _presubmission_veto(self, item: _ComputeItem, result: PipelineResult, tick: LoopTick) -> str | None:
-        """Revalidate immediately before simulated submission on the owner loop."""
-        self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
-        # Validate the clock carried by the tick that submission receives.
+        """Revalidate immediately before simulated submission on the owner loop.
+
+        Queued book updates are drained by the caller before the submission tick
+        is built. This check does not drain again, so it validates the clock and
+        books carried by the tick that submission receives.
+        """
         clock = tick.clock
         timing = self._decision_timing_reasons(item, clock)
         # Input age was checked at admission. Submission checks the current executable quote.
