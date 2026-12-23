@@ -1,5 +1,22 @@
 # Project progress
 
+## December 23, 2026 — Optional last-trade zero timestamp correction for review 7998458554
+
+Independent review 7998458554 accepted the genuine diagnostic finding that option snapshot batches failed in optional `last_trade_time` normalization. The exact invalid integer was not retained. This correction is on `phase-08-optional-last-trade-zero`, based on accepted trading SHA `01a983435a7b28d260bdb3e7550dad839c914b29`. The diagnostic branch is not merged.
+
+In `_timestamp_ms_to_ns`, bool and float values are still rejected before any zero handling. Only optional `last_trade_time` exact zero maps to absent, including integer `0` and exact numeric strings `"0"` and `"0.0"` already accepted by the Decimal parser. Required `quote_time` zero, missing, or invalid still rejects. Optional negative, fractional, nonfinite, bool, float, and above-bound last-trade timestamps still reject. Valid positive timestamps are unchanged. No timestamp is invented. BBO/IV freshness, identity, poller, forecasting, pricing, risk, and execution behavior are unchanged.
+
+`OptionQuote.last_trade_timestamp_ns` already admits `None`. Market-state future checks treat a missing last-trade timestamp as absent.
+
+Targeted offline tests, labeled synthetic fixtures only:
+
+```text
+uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short tests/test_broker.py tests/test_sdk.py tests/test_polling.py
+36 passed, 1 warning in 0.79s
+```
+
+This correction is not paper GO. No authentication was started.
+
 ## December 22, 2026 — Paper-submission boundary correction for review 7930682552
 
 Independent scoped review 7930682552 accepted `09bc04e8b9be35d056d37d4e81b4ed7b29fb9a78` for routing-disabled diagnostic and continuous read-only preflight engineering, and identified one paper-only boundary issue. This correction is on the isolated branch `phase-08-paper-submission-boundary`, based on that SHA. The accepted amendment checkout and the fallback checkout are unchanged.
