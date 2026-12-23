@@ -18,18 +18,29 @@ from optionsbeta.core.clock import ReplayClock
 from optionsbeta.core.schemas import EquityTerms, OptionContract
 from optionsbeta.market_data.rate_limit import WINDOW, Budgets
 from optionsbeta.market_data.sdk import WebullHTTP
+from optionsbeta.activation.scope import ScopeRejected
 from optionsbeta.market_data.snapshot_diagnostic import (
     DIAGNOSTIC_MODE,
+    DeadlineGuard,
+    DiagnosticStopped,
     DiagnosticTransport,
+    DiagnosticWindow,
     RecordingClient,
     SnapshotSink,
     assert_sanitized,
     bounded_probe_contracts,
+    effective_window,
+    fallback_contract,
     inspect_snapshot_body,
     observe_snapshot_call,
+    probe_batch_including,
     run_cli,
-    select_liquid_contract,
+    scoped_universe_config,
+    select_spot_contract,
+    validate_diagnostic_contracts,
+    wait_http_idle,
 )
+from optionsbeta.market_data.sessions import instant as session_instant
 from optionsbeta.market_data.sessions import instant
 from optionsbeta.market_data.webull_contracts import rule_revision_for_expiry
 from test_broker import FakeReadOnlyTransport, documented_shape
@@ -131,14 +142,65 @@ def test_inspect_records_chain_identity_mismatch_count_only() -> None:
     assert "SIM-OTHER-ID" not in json.dumps(report)
 
 
-def test_probe_batch_and_liquid_selection_are_deterministic() -> None:
+def test_scoped_universe_is_aapl_0_14_call_put() -> None:
+    config = scoped_universe_config()
+    assert config.tickers == ("AAPL",)
+    assert config.directions == ("CALL", "PUT")
+    assert config.min_dte == 0
+    assert config.max_dte == 14
+
+
+def test_probe_batch_selects_from_full_chain_and_includes_choice() -> None:
     contracts = tuple(_contract(f"ID-{index}", str(100 + index)) for index in range(25))
     probes = bounded_probe_contracts(contracts, limit=20)
     assert len(probes) == 20
-    chosen = select_liquid_contract(probes, Decimal("112"))
-    assert chosen in probes
+    chosen = select_spot_contract(contracts, Decimal("112"))
     assert chosen.strike == Decimal("112")
+    batch, replaced = probe_batch_including(probes, chosen)
+    assert chosen in batch
+    assert len(batch) == 20
+    if chosen not in probes:
+        assert replaced is True
+    fallback = fallback_contract(contracts)
+    assert fallback.expiration_timestamp_ns == min(item.expiration_timestamp_ns for item in contracts)
+    now_ns = session_instant(SESSION, 10, 0)
+    validate_diagnostic_contracts(batch, now_ns=now_ns)
+    far = _contract("ID-FAR", "100", expiry=datetime(2027, 1, 7, tzinfo=timezone.utc).date())
+    with pytest.raises(ScopeRejected):
+        validate_diagnostic_contracts((far,), now_ns=now_ns)
     assert bounded_probe_contracts(contracts, limit=20) == probes
+
+
+def test_deadline_window_requires_open_session_and_min_caps() -> None:
+    open_ns = session_instant(SESSION, 10, 0)
+    window = effective_window(datetime(2026, 12, 23, 20, 40, tzinfo=timezone.utc), open_ns)
+    assert window.deadline_utc == datetime(2026, 12, 23, 20, 40, tzinfo=timezone.utc)
+    with pytest.raises(DiagnosticStopped):
+        effective_window(datetime(2026, 12, 23, 20, 50, tzinfo=timezone.utc), session_instant(SESSION, 9, 0))
+
+
+def test_deadline_guard_blocks_later_dispatch_after_expiry() -> None:
+    open_ns = session_instant(SESSION, 10, 0)
+    window = DiagnosticWindow(
+        deadline_utc=datetime(2026, 12, 23, 20, 50, tzinfo=timezone.utc),
+        session_open_ns=session_instant(SESSION, 9, 30),
+        session_close_ns=session_instant(SESSION, 16, 0),
+    )
+    now = {"ns": open_ns}
+    guard = DeadlineGuard(window, now_ns=lambda: now["ns"], cleanup_reserve_s=0)
+    dispatched: list[str] = []
+
+    def dispatch(name: str) -> None:
+        guard.check(reserve_cleanup=False)
+        dispatched.append(name)
+
+    dispatch("verify")
+    now["ns"] = session_instant(SESSION, 16, 0)
+    with pytest.raises(DiagnosticStopped):
+        dispatch("chain")
+    with pytest.raises(DiagnosticStopped):
+        dispatch("batch")
+    assert dispatched == ["verify"]
 
 
 class FakeSnapshotClient:
@@ -294,3 +356,87 @@ def test_diagnostic_mode_is_distinct_from_discovery() -> None:
 def test_sanitizer_rejects_occ_symbol_leak() -> None:
     with pytest.raises(ValueError):
         assert_sanitized({"note": "AAPL261224C00100000"})
+
+
+def test_late_timeout_response_cannot_overwrite_next_call_sink() -> None:
+    import threading
+    import time
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    class SlowFirst:
+        status_code = 200
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_response(self, request):
+            self.calls += 1
+            call = self.calls
+            if call == 1:
+                first_started.set()
+                release_first.wait(2)
+                self.payload = [documented_shape(bid="9.99")]
+            else:
+                self.payload = [documented_shape()]
+            return self
+
+        def json(self, *, parse_float):
+            assert parse_float is Decimal
+            return self.payload
+
+        def close(self):
+            return None
+
+        def set_token(self, token):
+            self.token = token
+
+    async def scenario() -> None:
+        clock = Time(1)
+        budgets = Budgets(clock, environment="production", sleep=clock.sleep)
+        first_sink = SnapshotSink()
+        second_sink = SnapshotSink()
+        client = SlowFirst()
+        recording = RecordingClient(client, first_sink)
+        http = WebullHTTP(recording, timeout=0.2, workers=2)
+        transport = DiagnosticTransport(http, first_sink)
+        adapter = WebullReadOnlyAdapter(transport)
+
+        first = asyncio.create_task(
+            observe_snapshot_call(
+                label="single",
+                adapter=adapter,
+                budgets=budgets,
+                sink=first_sink,
+                symbols=("SIM-20261214-P-100",),
+                chain_ids={"SIM-20261214-P-100": "SIM-INSTRUMENT-0002"},
+            )
+        )
+        await asyncio.to_thread(first_started.wait, 2)
+        first_report = await first
+        assert first_report["adapter_failure"] == "timeout"
+        assert first_sink.body is None
+
+        recording.bind_sink(second_sink)
+        transport.bind_sink(second_sink)
+        second_report = await observe_snapshot_call(
+            label="batch",
+            adapter=adapter,
+            budgets=budgets,
+            sink=second_sink,
+            symbols=("SIM-20261214-P-100",),
+            chain_ids={"SIM-20261214-P-100": "SIM-INSTRUMENT-0002"},
+        )
+        release_first.set()
+        idle = await wait_http_idle(http, timeout=2)
+        assert idle
+        assert second_report["adapter_failure"] is None
+        assert second_report["inspection"]["validation_reason"] is None
+        assert first_sink.body is None
+        assert second_sink.body is None
+        encoded = json.dumps(second_report)
+        assert "9.99" not in encoded
+        await http.close()
+
+    asyncio.run(scenario())

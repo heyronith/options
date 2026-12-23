@@ -10,14 +10,20 @@ The diagnostic records bounded sanitized stage codes only: request construction,
 
 The operator command is `snapshot-diagnostic`. It requires a distinct `read_only_snapshot_diagnostic` session authorization, an independent review bound to the current SHA, owner attestation, a clean tree, disabled order submission and persistence, and a deadline no later than 2026-12-23T20:50:00Z. After those gates, one authenticated run loads genuine AAPL chain evidence, requests one selected probe contract, then the normal up-to-20 probe batch that includes that contract when feasible. The run is not paper GO.
 
+Independent review 7997902458 held `22f8e650a0b532ca406d5d63df49da08c07522c4` on three diagnostic boundaries. This correction:
+
+- Propagates `min(auth expiry, 2026-12-23T20:50:00Z, regular close)`, requires an open regular session, reserves cleanup time, and rechecks the deadline, authorization, and review before every network dispatch, including after quota waits and during the authentication challenge.
+- Loads the AAPL chain with explicit 0–14 DTE and CALL/PUT scope, validates diagnostic contracts against reviewed rule terms, selects the nearest-to-spot contract from the full scoped chain, includes that contract in the probe batch, and labels liquidity unverified.
+- Isolates a sink per snapshot call, clears bodies in `finally`, waits boundedly for a timed-out worker, and skips the batch when the first transport result is uncertain.
+
 Targeted offline tests, labeled synthetic fixtures only:
 
 ```text
 uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short tests/test_snapshot_diagnostic.py tests/test_broker.py tests/test_sdk.py tests/test_polling.py
-44 passed, 1 warning in 0.15s
+48 passed, 1 warning in 0.42s
 ```
 
-Genuine authentication was not started. Independent review of the diagnostic revision is required first.
+Genuine authentication was not started. Independent review of the corrected diagnostic revision is required first.
 
 ## December 22, 2026 — Paper-submission boundary correction for review 7930682552
 

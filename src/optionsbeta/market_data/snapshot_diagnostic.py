@@ -41,7 +41,13 @@ from optionsbeta.activation.review import (
     parse_activation_review,
     review_path_from_env,
 )
-from optionsbeta.activation.scope import ScopeRejected, require_rule_scope
+from optionsbeta.activation.scope import (
+    MAX_DTE,
+    MIN_DTE,
+    ScopeRejected,
+    _validate_contract,
+    require_rule_scope,
+)
 from optionsbeta.broker.webull_read_only import (
     OPTIONS_SNAPSHOT_PATH,
     BrokerDataError,
@@ -57,7 +63,7 @@ from optionsbeta.market_data.local_config import local_values
 from optionsbeta.market_data.probe import HOSTS, _clients
 from optionsbeta.market_data.rate_limit import Budgets, Endpoint
 from optionsbeta.market_data.sdk import Failure, ProviderError, WebullHTTP, classify
-from optionsbeta.market_data.sessions import market_date, regular_session
+from optionsbeta.market_data.sessions import in_session, market_date, regular_session
 from optionsbeta.market_data.state import identity
 from optionsbeta.market_data.webull_contracts import ContractRequest
 from optionsbeta.market_data.webull_stream import snapshot_ids
@@ -65,6 +71,16 @@ from optionsbeta.market_data.webull_stream import snapshot_ids
 DIAGNOSTIC_MODE = "read_only_snapshot_diagnostic"
 HARD_CAP = datetime(2026, 12, 23, 20, 50, tzinfo=timezone.utc)
 AUTH_WAIT_S = 480
+WARMUP_S = 60
+CLEANUP_RESERVE_S = 15
+UNCERTAIN_TRANSPORT = frozenset(
+    {
+        Failure.TIMEOUT.value,
+        Failure.NETWORK.value,
+        Failure.UNAVAILABLE.value,
+        Failure.OVERLOAD.value,
+    }
+)
 SNAPSHOT_FIELDS = (
     "instrument_id",
     "symbol",
@@ -330,15 +346,125 @@ def bounded_probe_contracts(
     return tuple(ordered[:limit])
 
 
-def select_liquid_contract(
-    probes: Sequence[OptionContract],
-    spot: Decimal | None,
+def scoped_universe_config() -> UniverseConfig:
+    return UniverseConfig(
+        tickers=("AAPL",),
+        directions=("CALL", "PUT"),
+        min_dte=MIN_DTE,
+        max_dte=MAX_DTE,
+    )
+
+
+def validate_diagnostic_contracts(
+    contracts: Sequence[OptionContract],
+    *,
+    now_ns: int,
+) -> None:
+    if not contracts:
+        raise ScopeRejected("diagnostic chain has no eligible AAPL contracts")
+    if len(contracts) > 20:
+        raise ScopeRejected("diagnostic probe batch cannot exceed 20 contracts")
+    for contract in contracts:
+        _validate_contract(contract, now_ns=now_ns)
+
+
+def select_spot_contract(
+    contracts: Sequence[OptionContract],
+    spot: Decimal,
 ) -> OptionContract:
-    if not probes:
-        raise ValueError("no eligible probe contract")
-    if spot is None:
-        return probes[0]
-    return min(probes, key=lambda item: (abs(item.strike - spot), item.option_symbol))
+    if not contracts:
+        raise ValueError("no eligible chain contract")
+    return min(
+        contracts,
+        key=lambda item: (abs(item.strike - spot), item.expiration_timestamp_ns, item.option_symbol),
+    )
+
+
+def fallback_contract(contracts: Sequence[OptionContract]) -> OptionContract:
+    if not contracts:
+        raise ValueError("no eligible chain contract")
+    return min(
+        contracts,
+        key=lambda item: (item.expiration_timestamp_ns, item.strike, item.option_symbol),
+    )
+
+
+def probe_batch_including(
+    probes: Sequence[OptionContract],
+    chosen: OptionContract,
+) -> tuple[tuple[OptionContract, ...], bool]:
+    batch = list(probes[:20])
+    if chosen in batch:
+        return tuple(batch), False
+    if not batch:
+        return (chosen,), True
+    batch[-1] = chosen
+    return tuple(batch), True
+
+
+class DiagnosticStopped(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticWindow:
+    deadline_utc: datetime
+    session_open_ns: int
+    session_close_ns: int
+
+
+def effective_window(auth_expiry: datetime, now_ns: int) -> DiagnosticWindow:
+    session = regular_session(market_date(now_ns))
+    if session is None or not session.contains(now_ns):
+        raise DiagnosticStopped("snapshot diagnostic requires an open regular session")
+    close = datetime.fromtimestamp(session.close_ns / 1_000_000_000, timezone.utc)
+    deadline = min(auth_expiry, HARD_CAP, close)
+    if datetime.fromtimestamp(now_ns / 1_000_000_000, timezone.utc) >= deadline:
+        raise DiagnosticStopped("snapshot diagnostic deadline has passed")
+    return DiagnosticWindow(deadline, session.open_ns, session.close_ns)
+
+
+class DeadlineGuard:
+    def __init__(
+        self,
+        window: DiagnosticWindow,
+        *,
+        now_ns,
+        revalidate=None,
+        cleanup_reserve_s: float = CLEANUP_RESERVE_S,
+    ) -> None:
+        self.window = window
+        self._now_ns = now_ns
+        self._revalidate = revalidate
+        self.cleanup_reserve_s = cleanup_reserve_s
+
+    def remaining_s(self) -> float:
+        now = datetime.fromtimestamp(self._now_ns() / 1_000_000_000, timezone.utc)
+        return (self.window.deadline_utc - now).total_seconds()
+
+    def check(self, *, reserve_cleanup: bool = True, require_warmup: bool = False) -> None:
+        now_ns = self._now_ns()
+        if not in_session(now_ns):
+            raise DiagnosticStopped("snapshot diagnostic requires an open regular session")
+        now = datetime.fromtimestamp(now_ns / 1_000_000_000, timezone.utc)
+        if now >= self.window.deadline_utc:
+            raise DiagnosticStopped("snapshot diagnostic deadline has passed")
+        remaining = self.remaining_s()
+        needed = self.cleanup_reserve_s + (WARMUP_S if require_warmup else 0)
+        if reserve_cleanup and remaining <= needed:
+            raise DiagnosticStopped("insufficient time remains for diagnostic cleanup")
+        if self._revalidate is not None:
+            self._revalidate()
+
+
+async def wait_http_idle(http: WebullHTTP, timeout: float) -> bool:
+    pending = set(getattr(http, "_pending", ()))
+    if not pending:
+        return True
+    _, stuck = await asyncio.wait(pending, timeout=timeout)
+    return not stuck
 
 
 @dataclass
@@ -427,6 +553,9 @@ class RecordingClient:
         self._inner = inner
         self._sink = sink
 
+    def bind_sink(self, sink: SnapshotSink) -> None:
+        self._sink = sink
+
     def set_token(self, token: str) -> None:
         self._inner.set_token(token)
 
@@ -435,17 +564,18 @@ class RecordingClient:
         return None if getter is None else getter()
 
     def get_response(self, request: Any) -> Any:
+        sink = self._sink
         try:
             response = self._inner.get_response(request)
         except Exception as exc:
-            self._sink.note_provider(classify(exc).value)
+            sink.note_provider(classify(exc).value)
             status = getattr(exc, "get_http_status", lambda: None)()
             if isinstance(status, int):
-                self._sink.note_status(status)
+                sink.note_status(status)
             raise
-        self._sink.note_status(getattr(response, "status_code", 0))
-        if self._sink.recording:
-            return RecordingResponse(response, self._sink)
+        sink.note_status(getattr(response, "status_code", 0))
+        if sink.recording:
+            return RecordingResponse(response, sink)
         return response
 
 
@@ -454,15 +584,19 @@ class DiagnosticTransport:
         self._http = http
         self._sink = sink
 
+    def bind_sink(self, sink: SnapshotSink) -> None:
+        self._sink = sink
+
     async def get_json(self, path: str, params: Mapping[str, str]) -> object:
-        self._sink.note_request(path, params)
+        sink = self._sink
+        sink.note_request(path, params)
         try:
             return await self._http.get_json(path, params)
         except ValueError:
-            self._sink.note_request_rejected()
+            sink.note_request_rejected()
             raise
         except ProviderError as exc:
-            self._sink.note_provider(exc.kind.value)
+            sink.note_provider(exc.kind.value)
             raise
 
 
@@ -518,6 +652,7 @@ async def observe_snapshot_call(
     sink: SnapshotSink,
     symbols: Sequence[str],
     chain_ids: Mapping[str, str],
+    guard: DeadlineGuard | None = None,
 ) -> dict[str, object]:
     sink.begin(len(symbols))
     adapter_failure = None
@@ -526,43 +661,46 @@ async def observe_snapshot_call(
     quotes: tuple[OptionQuote, ...] = ()
 
     async def send() -> tuple[OptionQuote, ...]:
+        if guard is not None:
+            guard.check()
         return await adapter.get_option_snapshots(tuple(symbols))
 
     try:
-        quotes = await budgets.call(Endpoint.OPTIONS, send)
-        admitted = len(quotes)
-        poller_mismatch = sum(
-            1
-            for quote in quotes
-            if quote.symbol not in chain_ids or quote.instrument_id != chain_ids[quote.symbol]
-        )
-        if poller_mismatch:
-            adapter_failure = Failure.MALFORMED.value
+        try:
+            quotes = await budgets.call(Endpoint.OPTIONS, send)
+            admitted = len(quotes)
+            poller_mismatch = sum(
+                1
+                for quote in quotes
+                if quote.symbol not in chain_ids or quote.instrument_id != chain_ids[quote.symbol]
+            )
+            if poller_mismatch:
+                adapter_failure = Failure.MALFORMED.value
+                admitted = 0
+        except IncompleteSnapshotBatchError as exc:
+            adapter_failure = Failure.INCOMPLETE.value
+            quotes = exc.quotes
             admitted = 0
-    except IncompleteSnapshotBatchError as exc:
-        adapter_failure = Failure.INCOMPLETE.value
-        quotes = exc.quotes
-        admitted = 0
-        poller_mismatch = sum(
-            1
-            for quote in quotes
-            if quote.symbol not in chain_ids or quote.instrument_id != chain_ids[quote.symbol]
+            poller_mismatch = sum(
+                1
+                for quote in quotes
+                if quote.symbol not in chain_ids or quote.instrument_id != chain_ids[quote.symbol]
+            )
+        except ProviderError as exc:
+            adapter_failure = exc.kind.value
+        except (BrokerDataError, ValueError) as exc:
+            adapter_failure = classify(exc).value
+        inspection = None if sink.body is None else inspect_snapshot_body(sink.body, symbols, chain_ids)
+        return sanitized_call_report(
+            label=label,
+            sink=sink,
+            inspection=inspection,
+            adapter_failure=adapter_failure,
+            admitted_count=admitted,
+            poller_mismatch_count=poller_mismatch,
         )
-    except ProviderError as exc:
-        adapter_failure = exc.kind.value
-    except (BrokerDataError, ValueError) as exc:
-        adapter_failure = classify(exc).value
-    inspection = None if sink.body is None else inspect_snapshot_body(sink.body, symbols, chain_ids)
-    report = sanitized_call_report(
-        label=label,
-        sink=sink,
-        inspection=inspection,
-        adapter_failure=adapter_failure,
-        admitted_count=admitted,
-        poller_mismatch_count=poller_mismatch,
-    )
-    sink.finish()
-    return report
+    finally:
+        sink.finish()
 
 
 def _refuse(message: str, **extra: object) -> None:
@@ -592,9 +730,19 @@ def _load_credentials() -> str:
     return "credential_file"
 
 
-def _require_gates(*, authorize: bool) -> datetime:
+def _revalidate_review_and_auth() -> None:
+    require_session_authorization(
+        authorization_path_from_env() or None,
+        mode=DIAGNOSTIC_MODE,
+    )
+    parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
+
+
+def _require_gates(*, authorize: bool) -> DiagnosticWindow:
     if not authorize:
         _refuse("snapshot diagnostic requires --authorize-read-only")
+    clock = SystemClock()
+    permissions = None
     try:
         auth = require_session_authorization(
             authorization_path_from_env() or None,
@@ -602,21 +750,18 @@ def _require_gates(*, authorize: bool) -> datetime:
         )
         parse_activation_review(review_path_from_env() or None, git_head=current_git_head())
         permissions = evaluate_permissions(attestation_path=attestation_path_from_env() or None)
-        require_rule_scope(now_ns=SystemClock().utc_now_ns(), shortlist=())
-    except (AuthorizationRejected, ReviewRejected, RetentionRejected, ScopeRejected) as exc:
-        _refuse(str(exc))
+        require_rule_scope(now_ns=clock.utc_now_ns(), shortlist=())
+        window = effective_window(auth.expires_utc, clock.utc_now_ns())
+    except (AuthorizationRejected, ReviewRejected, RetentionRejected, ScopeRejected, DiagnosticStopped) as exc:
+        _refuse(str(exc) if not isinstance(exc, DiagnosticStopped) else exc.reason)
+    if permissions is None:
+        _refuse("snapshot diagnostic permissions are unavailable")
     if not genuine_execution_permitted(permissions):
         _refuse(permissions.limitation)
     if not git_tree_clean():
         _refuse("snapshot diagnostic requires a clean git tree")
     if auth.expires_utc > HARD_CAP:
         _refuse("snapshot diagnostic authorization expiry must be no later than 2026-12-23T20:50:00Z")
-    now = datetime.now(timezone.utc)
-    if now >= auth.expires_utc or now >= HARD_CAP:
-        _refuse("snapshot diagnostic deadline has passed")
-    session = regular_session(market_date(SystemClock().utc_now_ns()))
-    if session is None:
-        _refuse("snapshot diagnostic requires a regular market session")
     config = load_config("config/system.yaml")
     if (
         config.execution.live_trading_enabled
@@ -625,34 +770,61 @@ def _require_gates(*, authorize: bool) -> datetime:
         or config.storage.allow_real_market_persistence
     ):
         _refuse("order submission, live trading, and market-data persistence must stay disabled")
-    return auth.expires_utc
+    guard = DeadlineGuard(window, now_ns=clock.utc_now_ns, revalidate=_revalidate_review_and_auth)
+    try:
+        guard.check(require_warmup=True)
+    except (AuthorizationRejected, ReviewRejected, DiagnosticStopped) as exc:
+        _refuse(exc.reason if isinstance(exc, DiagnosticStopped) else str(exc))
+    return window
 
 
-async def _verify_session(http: WebullHTTP, budgets: Budgets) -> str:
+async def guarded_call(guard: DeadlineGuard, budgets: Budgets, endpoint: Endpoint, operation):
+    async def send():
+        guard.check()
+        return await operation()
+
+    guard.check()
+    return await budgets.call(endpoint, send)
+
+
+async def _verify_session(http: WebullHTTP, budgets: Budgets, guard: DeadlineGuard) -> str:
+    guard.check(require_warmup=True)
     await budgets.warmup()
-    needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
+    needs_app = await guarded_call(guard, budgets, Endpoint.CONFIG, http.check_config)
     if not needs_app:
+        guard.check()
+        _revalidate_review_and_auth()
         return "session_verified_no_app_check"
-    pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
+    pending = await guarded_call(guard, budgets, Endpoint.LOGIN, http.verify_session)
     if pending:
         print('{"status":"verification_pending"}', flush=True)
-    deadline = asyncio.get_running_loop().time() + AUTH_WAIT_S
+    wait_s = min(AUTH_WAIT_S, max(0.0, guard.remaining_s() - guard.cleanup_reserve_s))
+    deadline = asyncio.get_running_loop().time() + wait_s
     while pending:
+        guard.check()
         if asyncio.get_running_loop().time() >= deadline:
             raise ProviderError(Failure.AUTHENTICATION)
         await budgets.sleep(5)
-        pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
+        pending = await guarded_call(
+            guard,
+            budgets,
+            Endpoint.VERIFY,
+            partial(http.verify_session, pending),
+        )
+    guard.check()
+    _revalidate_review_and_auth()
     return "session_verified"
 
 
-async def run_diagnostic() -> dict[str, object]:
+async def run_diagnostic(window: DiagnosticWindow) -> dict[str, object]:
     clock = SystemClock()
+    guard = DeadlineGuard(window, now_ns=clock.utc_now_ns, revalidate=_revalidate_review_and_auth)
     budgets = Budgets(clock, environment="production")
-    sink = SnapshotSink()
+    idle_sink = SnapshotSink()
     http_plain, _stream = _clients("production", "AAPL", "US_STOCK", budgets, os.getenv)
-    recording = RecordingClient(http_plain._client, sink)
+    recording = RecordingClient(http_plain._client, idle_sink)
     http = WebullHTTP(recording)
-    transport = DiagnosticTransport(http, sink)
+    transport = DiagnosticTransport(http, idle_sink)
     adapter = WebullReadOnlyAdapter(transport)
     result: dict[str, object] = {
         "status": "completed",
@@ -663,74 +835,127 @@ async def run_diagnostic() -> dict[str, object]:
         "chain_contract_count": 0,
         "probe_count": 0,
         "selection": None,
+        "liquidity": "unverified",
+        "batch_replaced_one": False,
         "stock_snapshot": None,
         "authentication": None,
         "single": None,
         "batch": None,
+        "scope_min_dte": MIN_DTE,
+        "scope_max_dte": MAX_DTE,
     }
+
+    def bind(sink: SnapshotSink) -> None:
+        recording.bind_sink(sink)
+        transport.bind_sink(sink)
+
     try:
-        result["authentication"] = await _verify_session(http, budgets)
+        result["authentication"] = await _verify_session(http, budgets, guard)
 
         async def fetch(page: ContractRequest) -> object:
-            return await budgets.call(Endpoint.CONTRACTS, lambda: http.contracts(page))
+            return await guarded_call(guard, budgets, Endpoint.CONTRACTS, lambda: http.contracts(page))
 
-        universe = await Discovery(UniverseConfig(tickers=("AAPL",)), fetch).refresh(clock.utc_now_ns())
+        universe = await Discovery(scoped_universe_config(), fetch).refresh(clock.utc_now_ns())
         result["chain_contract_count"] = len(universe.contracts)
-        probes = bounded_probe_contracts(universe.contracts, limit=20)
-        result["probe_count"] = len(probes)
-        if not probes:
+        if not universe.contracts:
             raise ProviderError(Failure.INCOMPLETE)
+        for contract in universe.contracts:
+            _validate_contract(contract, now_ns=clock.utc_now_ns())
+        probes = bounded_probe_contracts(universe.contracts, limit=20)
+        validate_diagnostic_contracts(probes, now_ns=clock.utc_now_ns())
+        result["probe_count"] = len(probes)
         spot = None
         try:
-            rows = await budgets.call(Endpoint.STOCKS, lambda: http.stocks(("AAPL",), "US_STOCK"))
+            rows = await guarded_call(
+                guard,
+                budgets,
+                Endpoint.STOCKS,
+                lambda: http.stocks(("AAPL",), "US_STOCK"),
+            )
             snapshot_ids(("AAPL",), rows)
             price = rows[0]["price"]
-            if isinstance(price, str):
+            if isinstance(price, str) and Decimal(price) > 0:
                 spot = Decimal(price)
-            result["stock_snapshot"] = "ok"
-            result["selection"] = "nearest_probe_to_stock_snapshot"
+                result["stock_snapshot"] = "ok"
         except Exception as exc:
             result["stock_snapshot"] = classify(exc).value
-            result["selection"] = "first_probe_without_stock_snapshot"
-        chosen = select_liquid_contract(probes, spot)
+        if spot is None:
+            chosen = fallback_contract(universe.contracts)
+            result["selection"] = "fallback_nearest_expiry_strike_symbol"
+            if result["stock_snapshot"] is None:
+                result["stock_snapshot"] = "unavailable"
+        else:
+            chosen = select_spot_contract(universe.contracts, spot)
+            result["selection"] = "nearest_spot_full_chain"
+        _validate_contract(chosen, now_ns=clock.utc_now_ns())
+        batch, replaced = probe_batch_including(probes, chosen)
+        validate_diagnostic_contracts(batch, now_ns=clock.utc_now_ns())
+        result["batch_replaced_one"] = replaced
         chain_ids = {contract.option_symbol: contract.instrument_id for contract in universe.contracts}
+        single_sink = SnapshotSink()
+        bind(single_sink)
+        guard.check()
         result["single"] = await observe_snapshot_call(
             label="single",
             adapter=adapter,
             budgets=budgets,
-            sink=sink,
+            sink=single_sink,
             symbols=(chosen.option_symbol,),
             chain_ids=chain_ids,
+            guard=guard,
         )
-        batch_symbols = tuple(contract.option_symbol for contract in probes)
-        if chosen.option_symbol not in batch_symbols:
-            batch_symbols = (chosen.option_symbol, *batch_symbols[:-1])
-        result["batch"] = await observe_snapshot_call(
-            label="batch",
-            adapter=adapter,
-            budgets=budgets,
-            sink=sink,
-            symbols=batch_symbols,
-            chain_ids=chain_ids,
-        )
+        idle = await wait_http_idle(http, timeout=http._timeout)
         single = result["single"]
-        batch = result["batch"]
-        if (
-            isinstance(single, dict)
-            and isinstance(batch, dict)
-            and single.get("adapter_failure") is None
-            and batch.get("adapter_failure") is None
-            and single.get("poller_identity_mismatch_count") == 0
-            and batch.get("poller_identity_mismatch_count") == 0
-        ):
-            result["status"] = "snapshots_validated"
-        else:
+        uncertain = (
+            not idle
+            or (
+                isinstance(single, dict)
+                and single.get("adapter_failure") in UNCERTAIN_TRANSPORT
+            )
+        )
+        if uncertain:
             result["status"] = "snapshot_failure_classified"
+            result["batch"] = {"label": "batch", "skipped": "prior_transport_uncertain"}
+        else:
+            batch_sink = SnapshotSink()
+            bind(batch_sink)
+            guard.check()
+            result["batch"] = await observe_snapshot_call(
+                label="batch",
+                adapter=adapter,
+                budgets=budgets,
+                sink=batch_sink,
+                symbols=tuple(contract.option_symbol for contract in batch),
+                chain_ids=chain_ids,
+                guard=guard,
+            )
+            await wait_http_idle(http, timeout=http._timeout)
+            batch_report = result["batch"]
+            if (
+                isinstance(single, dict)
+                and isinstance(batch_report, dict)
+                and single.get("adapter_failure") is None
+                and batch_report.get("adapter_failure") is None
+                and single.get("poller_identity_mismatch_count") == 0
+                and batch_report.get("poller_identity_mismatch_count") == 0
+            ):
+                result["status"] = "snapshots_validated"
+            else:
+                result["status"] = "snapshot_failure_classified"
+    except DiagnosticStopped as exc:
+        result["status"] = "aborted"
+        result["failure"] = exc.reason
     except Exception as exc:
         result["status"] = "aborted"
         result["failure"] = classify(exc).value
     finally:
-        sink.finish()
+        idle_sink.finish()
+        recording.bind_sink(idle_sink)
+        transport.bind_sink(idle_sink)
+        try:
+            guard.check(reserve_cleanup=False)
+        except DiagnosticStopped:
+            pass
         await http.close()
         await http_plain.close()
     assert_sanitized(result)
@@ -738,12 +963,12 @@ async def run_diagnostic() -> dict[str, object]:
 
 
 def run_cli(*, authorize: bool) -> None:
-    _require_gates(authorize=authorize)
+    window = _require_gates(authorize=authorize)
     credential_source = _load_credentials()
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        result = asyncio.run(run_diagnostic())
+        result = asyncio.run(run_diagnostic(window))
     except Exception as exc:
         _refuse("snapshot diagnostic aborted", failure=classify(exc).value)
     finally:
