@@ -15,6 +15,7 @@ ALLOWED_MODES = frozenset(
         "entitlement_metadata",
         "read_only_discovery",
         "read_only_preflight",
+        "read_only_snapshot_diagnostic",
         "paper_session",
     }
 )

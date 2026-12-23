@@ -1,5 +1,30 @@
 # Project progress
 
+## December 23, 2026 — Sanitized option-snapshot diagnostic for authorization 7997672092
+
+Wednesday discovery at accepted `01a983435a7b28d260bdb3e7550dad839c914b29` classified every option snapshot poll as `malformed` and admitted zero quotes. Retained evidence did not identify the failing stage. Owner authorization 7997672092 permits a diagnostic patch on an isolated branch based on that SHA, then one genuine single-contract versus batch snapshot diagnostic only after independent review binds the exact diagnostic revision.
+
+This patch is on `phase-08-snapshot-diagnostic`. It does not change accepted snapshot request construction, JSON decoding, normalization, adapter identity checks, or poller identity checks. Trading modules `broker/webull_read_only.py`, `market_data/sdk.py`, and `market_data/polling.py` are unchanged.
+
+The diagnostic records bounded sanitized stage codes only: request construction, HTTP status or provider category, decode result, top-level type and count, field presence and type counts, validation field and reason without values, and requested/returned/missing/duplicate/identity-mismatch counts. It does not retain response bodies, quote values, symbols, instrument identifiers, tokens, account identifiers, or raw market-data files.
+
+The operator command is `snapshot-diagnostic`. It requires a distinct `read_only_snapshot_diagnostic` session authorization, an independent review bound to the current SHA, owner attestation, a clean tree, disabled order submission and persistence, and a deadline no later than 2026-12-23T20:50:00Z. After those gates, one authenticated run loads genuine AAPL chain evidence, requests one selected probe contract, then the normal up-to-20 probe batch that includes that contract when feasible. The run is not paper GO.
+
+Independent review 7997902458 held `22f8e650a0b532ca406d5d63df49da08c07522c4` on three diagnostic boundaries. This correction:
+
+- Propagates `min(auth expiry, 2026-12-23T20:50:00Z, regular close)`, requires an open regular session, reserves cleanup time, and rechecks the deadline, authorization, and review before every network dispatch, including after quota waits and during the authentication challenge.
+- Loads the AAPL chain with explicit 0–14 DTE and CALL/PUT scope, validates diagnostic contracts against reviewed rule terms, selects the nearest-to-spot contract from the full scoped chain, includes that contract in the probe batch, and labels liquidity unverified.
+- Isolates a sink per snapshot call, clears bodies in `finally`, waits boundedly for a timed-out worker, and skips the batch when the first transport result is uncertain.
+
+Targeted offline tests, labeled synthetic fixtures only:
+
+```text
+uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short tests/test_snapshot_diagnostic.py tests/test_broker.py tests/test_sdk.py tests/test_polling.py
+48 passed, 1 warning in 0.42s
+```
+
+Genuine authentication was not started. Independent review of the corrected diagnostic revision is required first.
+
 ## December 22, 2026 — Paper-submission boundary correction for review 7930682552
 
 Independent scoped review 7930682552 accepted `09bc04e8b9be35d056d37d4e81b4ed7b29fb9a78` for routing-disabled diagnostic and continuous read-only preflight engineering, and identified one paper-only boundary issue. This correction is on the isolated branch `phase-08-paper-submission-boundary`, based on that SHA. The accepted amendment checkout and the fallback checkout are unchanged.
