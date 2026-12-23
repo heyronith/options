@@ -800,6 +800,12 @@ def _require_diagnostic_preconditions(auth, shortlist: tuple[str, ...], *, optio
     return cash
 
 
+def cmd_snapshot_diagnostic(args: argparse.Namespace) -> None:
+    from optionsbeta.market_data.snapshot_diagnostic import run_cli
+
+    run_cli(authorize=args.authorize_read_only)
+
+
 def cmd_diagnose(args: argparse.Namespace) -> None:
     """Routing-disabled capacity diagnostic on the production source and pipeline.
 
@@ -1900,6 +1906,8 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose = sub.add_parser("diagnose")
     diagnose.add_argument("--authorize-read-only", action="store_true")
     diagnose.add_argument("--rounds", type=int, default=5)
+    snapshot_diagnostic = sub.add_parser("snapshot-diagnostic")
+    snapshot_diagnostic.add_argument("--authorize-read-only", action="store_true")
     session = sub.add_parser("session")
     session.add_argument("--authorize-read-only", action="store_true")
     session.add_argument(
@@ -1929,6 +1937,7 @@ def main(argv: list[str] | None = None) -> None:
         "discover": cmd_discover,
         "preflight": cmd_preflight,
         "diagnose": cmd_diagnose,
+        "snapshot-diagnostic": cmd_snapshot_diagnostic,
         "session": cmd_session,
         "paper": cmd_paper,
         "stop": cmd_stop,
