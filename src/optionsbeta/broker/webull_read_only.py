@@ -86,6 +86,16 @@ def _timestamp_ms_to_ns(record: Mapping[str, Any], field: str, *, required: bool
         timestamp_ms = Decimal(str(raw))
     except (InvalidOperation, TypeError, ValueError):
         raise BrokerDataError(f"invalid timestamp field: {field}") from None
+    # Optional last-trade time may be the provider zero sentinel. Do not invent a
+    # timestamp. Required quote_time and every non-zero invalid value still fail.
+    if (
+        not required
+        and field == "last_trade_time"
+        and timestamp_ms.is_finite()
+        and timestamp_ms == 0
+        and timestamp_ms == timestamp_ms.to_integral_value()
+    ):
+        return None
     if not timestamp_ms.is_finite() or not 0 < timestamp_ms <= 9223372036854:
         raise BrokerDataError(f"invalid timestamp field: {field}")
     if timestamp_ms != timestamp_ms.to_integral_value():

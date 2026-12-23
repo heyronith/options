@@ -192,6 +192,68 @@ def test_duplicate_instrument_ids_and_identity_changes_are_rejected() -> None:
     asyncio.run(scenario())
 
 
+def test_optional_last_trade_time_zero_is_absent_without_changing_quote_fields() -> None:
+    async def scenario() -> None:
+        rows = []
+        requested = []
+        for index in range(20):
+            symbol = f"SIM-20261214-C-{100 + index}"
+            requested.append(symbol)
+            updates = {
+                "symbol": symbol,
+                "instrument_id": f"SIM-ID-{index}",
+            }
+            if index == 7:
+                updates["last_trade_time"] = 0
+            rows.append(documented_shape(**updates))
+        quotes = await WebullReadOnlyAdapter(FakeReadOnlyTransport(rows)).get_option_snapshots(requested)
+        assert len(quotes) == 20
+        zero_row = quotes[7]
+        assert zero_row.last_trade_timestamp_ns is None
+        assert zero_row.timestamp_ns == 1_797_260_400_000_000_000
+        assert zero_row.implied_volatility == Decimal("0.31")
+        assert zero_row.instrument_id == "SIM-ID-7"
+        assert zero_row.symbol == requested[7]
+        assert quotes[0].last_trade_timestamp_ns == 1_797_260_399_000_000_000
+
+        string_zero = (
+            await WebullReadOnlyAdapter(
+                FakeReadOnlyTransport([documented_shape(last_trade_time="0")])
+            ).get_option_snapshots(["SIM-20261214-P-100"])
+        )[0]
+        assert string_zero.last_trade_timestamp_ns is None
+        decimal_zero = (
+            await WebullReadOnlyAdapter(
+                FakeReadOnlyTransport([documented_shape(last_trade_time="0.0")])
+            ).get_option_snapshots(["SIM-20261214-P-100"])
+        )[0]
+        assert decimal_zero.last_trade_timestamp_ns is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "updates,match",
+    [
+        ({"last_trade_time": -1}, "timestamp"),
+        ({"last_trade_time": 9223372036855}, "timestamp"),
+        ({"last_trade_time": False}, "timestamp"),
+        ({"last_trade_time": 0.0}, "timestamp"),
+        ({"last_trade_time": "0.5"}, "fractional timestamp"),
+        ({"quote_time": 0}, "timestamp"),
+        ({"quote_time": None}, "timestamp"),
+        ({"last_trade_time": float("nan")}, "timestamp"),
+    ],
+)
+def test_invalid_snapshot_timestamps_still_fail_closed(updates, match) -> None:
+    async def scenario() -> None:
+        adapter = WebullReadOnlyAdapter(FakeReadOnlyTransport([documented_shape(**updates)]))
+        with pytest.raises(BrokerDataError, match=match):
+            await adapter.get_option_snapshots(["SIM-20261214-P-100"])
+
+    asyncio.run(scenario())
+
+
 def test_fractional_snapshot_timestamps_are_rejected_not_truncated() -> None:
     async def scenario() -> None:
         adapter = WebullReadOnlyAdapter(
