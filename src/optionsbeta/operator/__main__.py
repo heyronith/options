@@ -228,7 +228,7 @@ def _startup_stop_kind() -> str | None:
     return STARTUP_STOP.get("kind")
 
 
-DISCOVERY_WINDOW_S = 30.0
+DISCOVERY_WINDOW_S = 180.0
 
 
 def _discovery_refuse(message: str, **extra: object) -> NoReturn:
@@ -299,39 +299,180 @@ def _discovery_warmup_time_remains(deadline_ns: int, *, option_points_required: 
     return usable_end - max(now_ns, session.open_ns) >= required_ns
 
 
-def _discovery_aggregates(runtime, *, attempts: int, elapsed_s: float, last: dict[str, object]) -> dict[str, object]:
+def _process_resource_aggregates() -> dict[str, object]:
+    import resource
+    import sys
+
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    rss = int(usage.ru_maxrss)
+    # macOS reports ru_maxrss in bytes; Linux reports kilobytes.
+    rss_bytes = rss if sys.platform == "darwin" else rss * 1024
+    return {
+        "cpu_user_s": round(float(usage.ru_utime), 3),
+        "cpu_system_s": round(float(usage.ru_stime), 3),
+        "max_rss_bytes": rss_bytes,
+    }
+
+
+def _capture_owner_discovery(source, runtime) -> dict[str, object] | None:
+    """Read a coherent discovery snapshot on the runtime owner loop."""
+    import asyncio
+    import concurrent.futures
+
+    loop = getattr(source, "_loop", None)
+    capture = getattr(runtime, "atomic_discovery_aggregates", None)
+    if loop is None or capture is None or not getattr(loop, "is_running", lambda: False)():
+        return None
+
+    async def _read() -> dict[str, object]:
+        return await capture()
+
+    future = asyncio.run_coroutine_threadsafe(_read(), loop)
+    try:
+        snapshot = future.result(timeout=5)
+    except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError, RuntimeError, OSError):
+        future.cancel()
+        return None
+    return dict(snapshot) if isinstance(snapshot, dict) else None
+
+
+def _discovery_aggregates(
+    runtime,
+    *,
+    attempts: int,
+    elapsed_s: float,
+    last: dict[str, object],
+    chain_elapsed_s: float | None = None,
+    search_elapsed_s: float | None = None,
+    time_to_freeze_s: float | None = None,
+    owner_snapshot: dict[str, object] | None = None,
+) -> dict[str, object]:
+    owner = dict(owner_snapshot or {})
     universe = getattr(runtime, "universe", None) if runtime is not None else None
-    coverage = dict(getattr(runtime, "probe_coverage", {}) or {}) if runtime is not None else {}
+    coverage = dict(
+        owner.get("probe_coverage")
+        or (getattr(runtime, "probe_coverage", {}) if runtime is not None else {})
+        or {}
+    )
     failure = getattr(runtime, "discovery_failure", None) if runtime is not None else None
     poller = getattr(runtime, "poller", None) if runtime is not None else None
-    history = tuple(getattr(poller, "history", ()) or ())
+    history = tuple(getattr(poller, "history", ()) or ()) if not owner else ()
     probe_ids = set(getattr(runtime, "_probe_ids", ()) or ()) if runtime is not None else set()
     probe_symbols = set()
-    if poller is not None:
+    if poller is not None and not owner:
         probe_symbols = {
             contract.option_symbol
             for contract in getattr(poller, "contracts", {}).values()
             if contract.instrument_id in probe_ids
         }
-    probe_polls = sum(
-        1 for report in history if probe_symbols.intersection(getattr(report, "requested", ()) or ())
+    probe_polls = (
+        int(owner.get("probe_count") or 0)
+        if owner
+        else sum(
+            1
+            for report in history
+            if probe_symbols.intersection(getattr(report, "requested", ()) or ())
+        )
     )
     transport_failure = getattr(poller, "transport_failure", None)
+    retries = (
+        int(owner.get("poll_retries") or 0)
+        if owner
+        else sum(max(0, int(getattr(report, "attempts", 1) or 1) - 1) for report in history)
+    )
+    services = tuple(int(getattr(report, "service_ns", 0) or 0) for report in history)
+    budgets = getattr(runtime, "budgets", None) if runtime is not None else None
+    search = {}
+    if owner:
+        search = dict(owner.get("search") or {})
+        owner_epoch = owner.get("chain_epoch")
+        search_epoch = search.get("chain_epoch")
+        if (
+            owner_epoch is not None
+            and search_epoch is not None
+            and tuple(search_epoch) != tuple(owner_epoch)  # type: ignore[arg-type]
+        ):
+            search = dict(getattr(runtime, "search").diagnostics()) if runtime is not None else {}
+            search["chain_epoch"] = tuple(owner_epoch)  # type: ignore[arg-type]
+            search["stale_diagnostics_discarded"] = True
+    elif runtime is not None:
+        cached = dict(getattr(runtime, "last_search_diagnostics", None) or {})
+        current_epoch = tuple(getattr(getattr(runtime, "search", None), "epoch", ()) or ())
+        cached_epoch = cached.get("chain_epoch")
+        if cached and cached_epoch is not None and tuple(cached_epoch) != current_epoch:
+            cached = {}
+        search = cached or (
+            runtime.search.diagnostics() if getattr(runtime, "search", None) is not None else {}
+        )
+    if time_to_freeze_s is not None:
+        search["time_to_freeze_s"] = round(time_to_freeze_s, 3)
+        search["frozen"] = int(last.get("shortlist_count") or search.get("eligible") or 0)
+    latency = owner.get("service_latency_ns") if owner else None
     return {
         "attempts": attempts,
         "elapsed_s": round(elapsed_s, 1),
-        "chain_contracts": 0 if universe is None else len(universe.contracts),
+        "chain_elapsed_s": None if chain_elapsed_s is None else round(chain_elapsed_s, 3),
+        "search_elapsed_s": None if search_elapsed_s is None else round(search_elapsed_s, 3),
+        "search_budget_s": DISCOVERY_WINDOW_S,
+        "search_version": None if not search else search.get("search_version"),
+        "capture_ns": owner.get("capture_ns"),
+        "capture_mono_ns": owner.get("capture_mono_ns"),
+        "chain_epoch": owner.get("chain_epoch") or search.get("chain_epoch"),
+        "chain_contracts": owner.get("chain_contracts")
+        if owner
+        else (0 if universe is None else len(universe.contracts)),
+        "membership_generation": owner.get("membership_generation"),
         "probe_coverage": coverage,
-        "probe_count": len(probe_ids),
-        "option_poll_count": len(history),
+        "probe_count": owner.get("probe_count") if owner else len(probe_ids),
+        "option_poll_count": owner.get("option_poll_count") if owner else len(history),
         "probe_polls": probe_polls,
-        "option_rows_received": sum(len(getattr(report, "received", ()) or ()) for report in history),
-        "poll_transport_failure": None if transport_failure is None else str(getattr(transport_failure, "value", transport_failure)),
+        "option_rows_received": owner.get("identity_validated_rows")
+        if owner
+        else sum(len(getattr(report, "received", ()) or ()) for report in history),
+        "normalized_adapter_rows": owner.get("normalized_adapter_rows")
+        if owner
+        else sum(int(getattr(report, "returned", 0) or 0) for report in history),
+        "poll_retries": retries,
+        "quota_waits": owner.get("quota_waits")
+        if owner
+        else (0 if budgets is None else int(getattr(budgets, "waits", 0) or 0)),
+        "service_latency_ns": latency
+        if isinstance(latency, dict)
+        else {
+            "count": len(services),
+            "p50_ns": None if not services else sorted(services)[max(0, (len(services) - 1) // 2)],
+            "p95_ns": None
+            if not services
+            else sorted(services)[min(len(services) - 1, int(round(0.95 * (len(services) - 1))))],
+            "max_ns": None if not services else max(services),
+        },
+        "poll_transport_failure": owner.get("poll_transport_failure")
+        if owner
+        else (
+            None
+            if transport_failure is None
+            else str(getattr(transport_failure, "value", transport_failure))
+        ),
         "option_quote_count": last.get("option_quote_count", 0),
         "rejection_categories": last.get("rejection_categories", {}),
         "last_outcome": last.get("outcome", "not_started"),
-        "universe_failure": None if failure is None else str(getattr(failure, "value", failure)),
-        "screening_abstention": None if runtime is None else getattr(runtime, "screening_abstention", None),
+        "universe_failure": owner.get("universe_failure")
+        if owner
+        else (None if failure is None else str(getattr(failure, "value", failure))),
+        "screening_abstention": owner.get("screening_abstention")
+        if owner
+        else (None if runtime is None else getattr(runtime, "screening_abstention", None)),
+        "resources": _process_resource_aggregates(),
+        "search": search,
+        "row_coverage_note": owner.get("row_coverage_note")
+        or (
+            "Coverage.returned is normalized adapter rows, not raw HTTP rows. "
+            "Rejected batches are not claimed as raw provider coverage."
+        ),
+        "conversion_note": (
+            "poll rows are cumulative; current screen quotes are the fresh snapshot. "
+            "A missing screening BBO is not evidence that the contract was illiquid."
+        ),
     }
 
 
@@ -435,9 +576,10 @@ def cmd_discover(args: argparse.Namespace) -> None:
         if runtime is None:
             _refuse("discovery runtime is unavailable")
         discovery = None
-        deadline = time.monotonic() + DISCOVERY_WINDOW_S
+        deadline: float | None = None
+        search_started: float | None = None
         stop_reason = "discovery deadline expired before screened membership was available"
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             if _now_ns() >= effective_deadline_ns:
                 stop_reason = "effective session deadline reached during discovery"
                 break
@@ -462,13 +604,24 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 last_progress = now
                 _emit(
                     "discovery_progress",
-                    **_discovery_aggregates(runtime, attempts=attempts, elapsed_s=now - started, last=last),
+                    **_discovery_aggregates(
+                        runtime,
+                        attempts=attempts,
+                        elapsed_s=now - started,
+                        last=last,
+                        chain_elapsed_s=None if search_started is None else search_started - started,
+                        search_elapsed_s=None if search_started is None else now - search_started,
+                        owner_snapshot=_capture_owner_discovery(source, runtime),
+                    ),
                     entries_enabled=False,
                 )
             if runtime.universe is None:
                 last = {"outcome": "waiting_for_contract_universe"}
                 time.sleep(0.5)
                 continue
+            if deadline is None:
+                search_started = time.monotonic()
+                deadline = search_started + DISCOVERY_WINDOW_S
             loop = source._loop
             if loop is None:
                 stop_reason = "discovery runtime loop is unavailable"
@@ -524,12 +677,25 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 "outcome": candidate.outcome,
                 "option_quote_count": candidate.option_quote_count,
                 "rejection_categories": dict(candidate.rejection_categories),
+                "shortlist_count": len(candidate.shortlist),
             }
             if candidate.screened and len(candidate.shortlist) >= MIN_READY_FOR_ENTRY:
                 discovery = candidate
                 break
             time.sleep(0.5)
-        aggregates = _discovery_aggregates(runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last)
+        finished = time.monotonic()
+        aggregates = _discovery_aggregates(
+            runtime,
+            attempts=attempts,
+            elapsed_s=finished - started,
+            last=last,
+            chain_elapsed_s=None if search_started is None else search_started - started,
+            search_elapsed_s=None if search_started is None else finished - search_started,
+            time_to_freeze_s=None
+            if discovery is None or search_started is None
+            else finished - search_started,
+            owner_snapshot=_capture_owner_discovery(source, runtime),
+        )
         if discovery is None:
             detail = last.get("detail")
             _refuse(
@@ -579,7 +745,11 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 "phase": "discovery",
                 "shortlist_frozen": False,
                 "discovery": _discovery_aggregates(
-                    runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last
+                    runtime,
+                    attempts=attempts,
+                    elapsed_s=time.monotonic() - started,
+                    last=last,
+                    owner_snapshot=_capture_owner_discovery(source, runtime),
                 ),
             },
         )

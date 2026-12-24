@@ -723,6 +723,8 @@ class WebullReadOnlySource:
         self._last_series_generation: int = 0
         self._last_stream_generation: int = 0
         self._last_stock_generation: int = 0
+        self._last_membership_generation: int = 0
+        self._series_admission: dict[str, int] = {}
         self._last_capture_ok: bool = False
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
@@ -967,6 +969,7 @@ class WebullReadOnlySource:
                     for instrument_id in removed:
                         self._iv.pop(instrument_id, None)
                         self._premium.pop(instrument_id, None)
+                        self._series_admission.pop(instrument_id, None)
             self.shortlist = current
         return tuple(self.shortlist or ())
 
@@ -1145,9 +1148,21 @@ class WebullReadOnlySource:
         with self._series_lock:
             self._iv.clear()
             self._premium.clear()
+            self._series_admission.clear()
+
+    def _drop_series(self, instrument_id: str) -> None:
+        with self._series_lock:
+            self._iv.pop(instrument_id, None)
+            self._premium.pop(instrument_id, None)
+            self._series_admission.pop(instrument_id, None)
 
     def _maybe_clear_series_on_generation(self, view: SampleView) -> None:
-        """On state/stream/stock generation change, require a full rewarm from empty series."""
+        """Reset series on continuity breaks and on member leave/re-admit.
+
+        Probe-only rotation must not rewarm retained members. A demoted member
+        must not keep warmup, even if it stays as a probe or re-enters between
+        captures with the same membership tuple.
+        """
         state_gen = int(view.state_generation)
         stream_gen = int(view.stream_generation)
         stock_gen = int(view.stock_generation)
@@ -1160,27 +1175,35 @@ class WebullReadOnlySource:
             getattr(self, "_last_clock_generation", 0) and clock_gen != self._last_clock_generation
         )
         self._last_clock_generation = clock_gen
+        membership_gen = int(getattr(view, "membership_generation", 0) or 0)
+        admission = dict(getattr(view, "member_admission", ()) or ())
+        members = set(getattr(view, "membership_ids", ()) or ())
+        pinned = set(getattr(view, "pinned_ids", ()) or ())
+        dynamic = bool(getattr(view, "dynamic_membership", False))
         if reconnect or clock_changed:
             self._clear_option_series()
+        elif dynamic or members or pinned:
+            with self._series_lock:
+                known = set(self._iv) | set(self._premium) | set(self._series_admission)
+            for instrument_id in known:
+                if instrument_id in pinned:
+                    continue
+                current_admission = admission.get(instrument_id)
+                stored = self._series_admission.get(instrument_id)
+                if instrument_id not in members:
+                    self._drop_series(instrument_id)
+                elif (
+                    stored is not None
+                    and current_admission is not None
+                    and stored != current_admission
+                ):
+                    self._drop_series(instrument_id)
         elif self._last_series_generation and state_gen != self._last_series_generation:
-            # Membership replacement changes state generation. Keep histories of contracts
-            # that remain monitored; drop only contracts that left membership.
-            retained = set(getattr(view, "membership_ids", ()) or ())
-            retained.update(getattr(view, "probe_ids", ()) or ())
-            retained.update(getattr(view, "pinned_ids", ()) or ())
-            if retained or getattr(view, "dynamic_membership", False):
-                with self._series_lock:
-                    for instrument_id in list(self._iv):
-                        if instrument_id not in retained:
-                            self._iv.pop(instrument_id, None)
-                    for instrument_id in list(self._premium):
-                        if instrument_id not in retained:
-                            self._premium.pop(instrument_id, None)
-            else:
-                self._clear_option_series()
+            self._clear_option_series()
         self._last_series_generation = state_gen
         self._last_stream_generation = stream_gen
         self._last_stock_generation = stock_gen
+        self._last_membership_generation = membership_gen
 
     def _ingest_snapshot(self, snapshot) -> Decimal | None:
         """Append causal raw IV/premium points for one contract. Returns admitted IV."""
@@ -1212,6 +1235,9 @@ class WebullReadOnlySource:
                     quote_time_ns=quote_time,
                     value=premium,
                 )
+            admission = dict(getattr(getattr(self, "last_view", None), "member_admission", ()) or ())
+            if contract_id in admission:
+                self._series_admission[contract_id] = int(admission[contract_id])
         if iv is not None:
             self.field_presence.note_consumed(implied_volatility=True)
         if premium is not None:
@@ -1399,6 +1425,8 @@ class WebullReadOnlySource:
             int(view.stock_generation),
             int(getattr(view, "clock_generation", 0)),
             tuple(membership),
+            int(getattr(view, "membership_generation", 0) or 0),
+            tuple(getattr(view, "member_admission", ()) or ()),
         )
         # Retain the frame objects so a reused object id cannot inherit another epoch.
         epochs[id(frame)] = (frame, epoch)

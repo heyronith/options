@@ -336,26 +336,31 @@ def test_source_fault_stops_discovery_and_disconnects(tmp_path, monkeypatch, cap
     assert not (tmp_path / "shortlist_20261221.txt").exists()
 
 
-def test_probe_window_is_held_until_option_quotes_are_received() -> None:
+def test_probe_window_advances_to_unqueried_names_after_a_completed_batch() -> None:
+    from optionsbeta.activation.search import DiscoverySearch
+
     contracts = tuple(_contract(f"probe-{index}", str(90 + index)) for index in range(40))
-    quotes: dict[str, list[object]] = {}
     clock_now = {"ns": int(MONDAY.timestamp() * 1_000_000_000)}
     runtime = SimpleNamespace(
         universe=Universe(contracts=contracts, rejected=0, duplicates=0, pages=1, synthetic=False),
         poller=SimpleNamespace(policy=DEFAULT_POLICY),
-        clock=SimpleNamespace(utc_now_ns=lambda: clock_now["ns"]),
+        clock=SimpleNamespace(utc_now_ns=lambda: clock_now["ns"], monotonic_ns=lambda: clock_now["ns"]),
         position=None,
-        state=SimpleNamespace(_quotes=quotes),
-        _probe_round=0,
+        pending_ids=(),
+        screening_cash=None,
+        screening_fees=None,
+        search=DiscoverySearch(),
         probe_coverage={},
+        state=SimpleNamespace(latest=lambda *args, **kwargs: None),
     )
+    runtime._underlying_book = lambda now, mono: MarketRuntime._underlying_book(runtime, now, mono)
     first = MarketRuntime._bounded_probe_contracts(runtime, ())
-    clock_now["ns"] += 5 * 1_000_000_000
+    runtime.search.note_poll(
+        requested_symbols=tuple(item.option_symbol for item in first),
+        received_symbols=tuple(item.option_symbol for item in first),
+        usable_symbols=tuple(item.option_symbol for item in first),
+        now_ns=clock_now["ns"],
+    )
     second = MarketRuntime._bounded_probe_contracts(runtime, ())
-    assert tuple(item.instrument_id for item in second) == tuple(item.instrument_id for item in first)
-
-    for contract in first:
-        quotes[contract.instrument_id] = [object()]
-    clock_now["ns"] += 31 * 1_000_000_000
-    rotated = MarketRuntime._bounded_probe_contracts(runtime, ())
-    assert tuple(item.instrument_id for item in rotated) != tuple(item.instrument_id for item in first)
+    assert tuple(item.instrument_id for item in second) != tuple(item.instrument_id for item in first)
+    assert set(item.instrument_id for item in first).isdisjoint(item.instrument_id for item in second)
