@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
@@ -20,6 +20,7 @@ BATCH_LIMIT = 20
 PROMISING_REASONS = frozenset(
     {
         "eligible",
+        "eligible_not_selected",
         "unaffordable_vs_cash_risk",
         "relative_spread_above_threshold",
     }
@@ -52,6 +53,8 @@ class ContractSearchState:
     attempts: int = 0
     returned: bool = False
     usable: bool = False
+    ever_normalized: bool = False
+    ever_usable: bool = False
     last_returned_ns: int | None = None
     retryable: bool = False
     promising: bool = False
@@ -195,12 +198,20 @@ class DiscoverySearch:
         self._awaiting: tuple[str, ...] = ()
         self.unique_attempted = 0
         self.unique_returned = 0
+        self.unique_normalized = 0
+        self.unique_ever_usable = 0
         self.unique_usable = 0
+        self.latest_usable = 0
         self.poll_rows_received = 0
+        self.normalized_adapter_rows = 0
+        self.identity_validated_rows = 0
+        self.absent_rows = 0
+        self.rejected_or_suppressed_rows = 0
         self.batches = 0
+        self.rejected_batches = 0
         self.retries = 0
         self.time_to_first_eligible_s: float | None = None
-        self.service_ns: list[int] = []
+        self.service_ns: deque[int] = deque(maxlen=640)
 
     def bind_chain(self, contracts: Sequence[OptionContract]) -> None:
         epoch = tuple(sorted(contract.instrument_id for contract in contracts))
@@ -219,12 +230,20 @@ class DiscoverySearch:
         self._awaiting = ()
         self.unique_attempted = 0
         self.unique_returned = 0
+        self.unique_normalized = 0
+        self.unique_ever_usable = 0
         self.unique_usable = 0
+        self.latest_usable = 0
         self.poll_rows_received = 0
+        self.normalized_adapter_rows = 0
+        self.identity_validated_rows = 0
+        self.absent_rows = 0
+        self.rejected_or_suppressed_rows = 0
         self.batches = 0
+        self.rejected_batches = 0
         self.retries = 0
         self.time_to_first_eligible_s = None
-        self.service_ns = []
+        self.service_ns = deque(maxlen=640)
 
     def contract_state(self, instrument_id: str) -> ContractSearchState | None:
         return self._states.get(instrument_id)
@@ -320,15 +339,23 @@ class DiscoverySearch:
         rows_received: int | None = None,
         service_ns: int | None = None,
         attempts: int = 1,
+        outcomes: Sequence[str] = (),
+        batch_rejected: bool = False,
     ) -> None:
         received = set(received_symbols)
         usable = set(usable_symbols)
-        self.poll_rows_received += len(received_symbols) if rows_received is None else rows_received
+        normalized = len(received_symbols) if rows_received is None else rows_received
+        self.normalized_adapter_rows += normalized
+        self.identity_validated_rows += len(received_symbols)
+        self.poll_rows_received += normalized
         self.batches += 1
+        if batch_rejected:
+            self.rejected_batches += 1
         if attempts > 1:
             self.retries += attempts - 1
         if service_ns is not None and service_ns >= 0:
             self.service_ns.append(int(service_ns))
+        _ = outcomes
         requested_ids = {
             self._by_symbol[symbol] for symbol in requested_symbols if symbol in self._by_symbol
         }
@@ -341,19 +368,32 @@ class DiscoverySearch:
             state.queued = False
             if symbol in received:
                 state.returned = True
+                state.ever_normalized = True
                 state.last_returned_ns = now_ns
                 state.usable = symbol in usable
+                if symbol in usable:
+                    state.ever_usable = True
+                else:
+                    self.rejected_or_suppressed_rows += 1
                 state.retryable = symbol not in usable
                 state.last_reason = "returned" if symbol in usable else "returned_unusable"
             else:
                 state.usable = False
                 state.retryable = True
-                state.last_reason = "absent_unreturned"
+                if batch_rejected:
+                    state.last_reason = "returned_unusable"
+                    self.rejected_or_suppressed_rows += 1
+                else:
+                    state.last_reason = "absent_unreturned"
+                    self.absent_rows += 1
         if self._awaiting and set(self._awaiting) & requested_ids:
             self._awaiting = ()
         self.unique_attempted = sum(1 for state in self._states.values() if state.attempts)
         self.unique_returned = sum(1 for state in self._states.values() if state.returned)
-        self.unique_usable = sum(1 for state in self._states.values() if state.usable)
+        self.unique_normalized = sum(1 for state in self._states.values() if state.ever_normalized)
+        self.unique_ever_usable = sum(1 for state in self._states.values() if state.ever_usable)
+        self.latest_usable = sum(1 for state in self._states.values() if state.usable)
+        self.unique_usable = self.unique_ever_usable
 
     def note_screen(
         self,
@@ -375,7 +415,7 @@ class DiscoverySearch:
             elif reason in TERMINAL_REASONS:
                 state.promising = False
             state.terminal = reason in TERMINAL_REASONS
-            if reason in RETRYABLE_REASONS:
+            if reason in RETRYABLE_REASONS or reason == "eligible_not_selected":
                 state.retryable = True
             elif instrument_id in eligible:
                 state.retryable = False
@@ -401,15 +441,27 @@ class DiscoverySearch:
             "in_scope": len(self.epoch),
             "unique_attempted": self.unique_attempted,
             "unique_returned": self.unique_returned,
-            "unique_usable": self.unique_usable,
+            "unique_normalized": self.unique_normalized,
+            "unique_ever_usable": self.unique_ever_usable,
+            "unique_usable": self.unique_ever_usable,
+            "latest_usable": getattr(self, "latest_usable", 0),
             "not_yet_queried": not_yet,
             "queued": queued,
             "retryable": retryable,
             "terminal": terminal,
             "promising": promising,
             "poll_rows_received": self.poll_rows_received,
+            "normalized_adapter_rows": self.normalized_adapter_rows,
+            "identity_validated_rows": self.identity_validated_rows,
+            "absent_rows": self.absent_rows,
+            "rejected_or_suppressed_rows": self.rejected_or_suppressed_rows,
             "search_batches": self.batches,
+            "rejected_batches": self.rejected_batches,
             "poll_retries": self.retries,
+            "row_coverage_note": (
+                "normalized_adapter_rows counts adapter-normalized snapshot rows, "
+                "not raw HTTP rows; rejected batches are not raw provider coverage"
+            ),
             "time_to_first_eligible_s": self.time_to_first_eligible_s,
             "exclusive_reasons": dict(sorted(reasons.items())),
             "exclusive_reason_denominator": len(self.epoch),
@@ -481,9 +533,12 @@ def exclusive_screen_reason(
     missing_fields: bool,
     screen_fault: str | None,
     eligible: bool,
+    eligible_not_selected: bool = False,
 ) -> str:
     if eligible:
         return "eligible"
+    if eligible_not_selected:
+        return "eligible_not_selected"
     if not queried:
         return "not_yet_queried"
     if not returned:

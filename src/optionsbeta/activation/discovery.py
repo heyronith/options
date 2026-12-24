@@ -216,6 +216,7 @@ def _record_search_diagnostics(
     thresholds = ScreeningThresholds(max_monitored=capacity)
     policy = runtime.poller.policy
     eligible = set(eligible_ids)
+    passed: set[str] = set()
     for contract in contracts:
         state = search.contract_state(contract.instrument_id)
         queried = bool(state and state.attempts)
@@ -240,6 +241,8 @@ def _record_search_diagnostics(
                 fees=fee_schedule,
             )
             fault = None if rejected is None else rejected.value
+            if fault is None:
+                passed.add(contract.instrument_id)
         exclusive[contract.instrument_id] = exclusive_screen_reason(
             queried=queried,
             returned=returned,
@@ -247,6 +250,8 @@ def _record_search_diagnostics(
             missing_fields=missing_fields,
             screen_fault=fault,
             eligible=contract.instrument_id in eligible,
+            eligible_not_selected=contract.instrument_id in passed
+            and contract.instrument_id not in eligible,
         )
         if quote is not None:
             all_in = all_in_premium(
@@ -287,6 +292,7 @@ def _record_search_diagnostics(
         "crossed_or_zero_bid": 0,
         "wide_spread": 0,
         "stale_or_skewed": 0,
+        "stale_or_evicted": 0,
         "missing_quote_fields": 0,
     }
     for reason in exclusive.values():
@@ -298,7 +304,10 @@ def _record_search_diagnostics(
             policy.max_observation_age_ns,
             now_mono_ns=now_mono_ns,
         )
+        state = search.contract_state(contract.instrument_id)
         if item is None:
+            if state is not None and state.returned:
+                current_counts["stale_or_evicted"] += 1
             continue
         current_counts["fresh_observations"] += 1
         quote = quotes.get(contract.instrument_id)
@@ -333,7 +342,13 @@ def _record_search_diagnostics(
     payload["current_screen_quotes"] = len(quotes)
     payload["exclusive_screen_reasons"] = dict(sorted(exclusive_counts.items()))
     payload["eligible"] = len(eligible)
+    payload["passed"] = len(passed)
+    payload["selected"] = len(eligible)
+    payload["eligible_not_selected"] = len(passed - eligible)
     payload["frozen"] = 0
+    payload["chain_epoch"] = tuple(getattr(search, "epoch", ()) or ())
+    payload["capture_ns"] = now_ns
+    payload["capture_mono_ns"] = now_mono_ns
     runtime.last_search_diagnostics = payload
     return payload
 

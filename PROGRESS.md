@@ -1,5 +1,57 @@
 # Project progress
 
+## December 24, 2026 — Discovery-search integration correction for HOLD 8041164522
+
+Independent review HOLD 8041164522 on SHA `61136af4d81601ca554bfa9b30fc9a40f96511a7` left three integration gaps: membership continuity, discovery diagnostics, and production-path evidence. This correction stays on `phase-08-discovery-search`. The unique-first deterministic search architecture, screening gates, risk limits, and accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` are unchanged. No authentication, paper order, live order, or market-data persistence was started.
+
+### Membership continuity
+
+Probe-only poll rotation still does not bump membership-facing `state.generation` or `poller.revision`. Membership identity now has its own `membership_generation` and per-contract `member_admission`. A monitored contract that leaves and later re-enters receives a new admission even when the poll set is unchanged. `SampleView` carries those fields. IV/mid series are retained only for current members with unchanged admission, plus pinned held/pending exposure. Probe-only names no longer keep warmup. Capture and handoff epochs include membership generation and the admission snapshot, so a leave/re-admit between captures is visible even if the membership tuple returns to the same values. A same-set promotion does not by itself obsolete an in-flight poll.
+
+### Diagnostics
+
+`unique_returned`, `unique_normalized`, and `unique_ever_usable` are monotonic within a chain epoch. Latest-poll usability is separate. Current snapshot counts remain the fresh screening view and now include stale/evicted observations. `Coverage.returned` is labeled as normalized adapter rows, not raw HTTP rows. Rejected batches are counted as locally rejected/suppressed rather than raw provider coverage. Passing candidates outside selected capacity are `eligible_not_selected`, with passed versus selected totals. Progress and final discovery aggregates are captured on the runtime owner loop with capture time and chain epoch. A cached diagnostic payload from another epoch is discarded. Search service-latency history is bounded to the poller history length.
+
+### Evidence
+
+Synthetic fixtures only. The integrated path uses a 484-name AAPL chain, real `MarketRuntime`/`Budgets`/`MarketState`/`_poll_loop`/`_select`, and 20-name broker snapshot calls. Declared simulated option-snapshot service latency is 10 ms. This is not a genuine Webull throughput measurement.
+
+Observed on this machine during the correction run:
+
+- Unique-first coverage reached 484/484 in 6.01 s simulated search time after universe readiness, within the provisional 180 s budget.
+- 25 option snapshot polls, maximum batch 20, 24 quota waits.
+- Search rank/select CPU for the 484-name chain: 0.873 ms.
+- Early stop admitted a 1–5 screened shortlist before full unique coverage when fresh synthetic books passed screening.
+- Zero eligible books abstained and did not freeze.
+- Held and pending instruments kept poll seats.
+
+```text
+uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8041164522_discovery_correction.py \
+  tests/test_review_8040517915_discovery_search.py \
+  tests/test_review_7921291692_discovery.py \
+  tests/test_polling.py \
+  tests/test_runtime.py \
+  tests/test_phase8_real_runtime.py \
+  tests/test_review_7919708033_diagnostic.py \
+  tests/test_review_7891200762_integration.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_review_7876059189_evidence.py
+132 passed, 3 skipped
+```
+
+The skipped tests require `OPTIONSBETA_FORECAST_WEIGHTS=1`.
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+753 passed, 50 skipped, 2 warnings in 182.23s
+```
+
+Weighted model tests were skipped because `OPTIONSBETA_FORECAST_WEIGHTS` was unset. Search version remains `discovery_search_v1_20261224`. Config digest remains `c5e9c81e3f959b311b669d7fdfac36c1778578eb81ed48617489bbad682d6047`. This correction is not paper GO. The next genuine session still needs independent acceptance and a separate owner grant. The 2026 calendar limitation remains.
+
 ## December 24, 2026 — Optimized deterministic discovery search for review 8040517915
 
 Owner-approved brief 8040517915 asked for a production-grade discovery search after the December 24 genuine NO-GO at accepted SHA `d70b1c91172da25fe26ffff7420b138f0e5dc7d8`. That run observed a 484-name chain, 228 cumulative returned rows, and 7 current screening quotes, all rejected as unaffordable. The 477 `missing_two_sided_bbo` count was not treated as evidence that those contracts were illiquid. This work is on `phase-08-discovery-search`, based on that accepted SHA. The accepted checkout remains the fallback.

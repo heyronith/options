@@ -90,6 +90,8 @@ class SampleView:
     dynamic_membership: bool = False
     pinned_ids: tuple[str, ...] = ()
     clock_generation: int = 0
+    membership_generation: int = 0
+    member_admission: tuple[tuple[str, int], ...] = ()
 
     def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
         for name, rows in self.candle_tails:
@@ -142,6 +144,10 @@ def capture_sample_view(runtime: object, held_id: str | None, *, symbols: Sequen
         ),
         clock_generation=int(
             getattr(getattr(getattr(runtime, "poller", None), "continuity", None), "breaks", 0) or 0
+        ),
+        membership_generation=int(getattr(runtime, "membership_generation", 0) or 0),
+        member_admission=tuple(
+            sorted((getattr(runtime, "member_admission", None) or {}).items())
         ),
     )
 
@@ -233,6 +239,8 @@ class MarketRuntime:
         self.screening_cash = None
         self._probe_ids: set[str] = set()
         self.membership_ids: tuple[str, ...] = ()
+        self.membership_generation = 0
+        self.member_admission: dict[str, int] = {}
         self.screening_abstention: str | None = None
         self.dynamic_membership = False
         self.pending_ids: tuple[str, ...] = ()
@@ -570,6 +578,62 @@ class MarketRuntime:
         """Coherent sample for other threads via ``run_coroutine_threadsafe``. No await inside."""
         return capture_sample_view(self, held_id, symbols=self.config.tickers)
 
+    def discovery_aggregates(self) -> dict[str, object]:
+        """Immutable owner-loop discovery snapshot. Call only on the runtime loop."""
+        poller = self.poller
+        history = tuple(getattr(poller, "history", ()) or ())
+        search = self.search.diagnostics()
+        last = dict(self.last_search_diagnostics or {})
+        if last.get("chain_epoch") not in (None, tuple(self.search.epoch), self.search.epoch):
+            last = {}
+        payload = dict(last or search)
+        payload["chain_epoch"] = tuple(self.search.epoch)
+        payload["capture_ns"] = self.clock.utc_now_ns()
+        payload["capture_mono_ns"] = self.clock.monotonic_ns()
+        payload["membership_generation"] = self.membership_generation
+        payload["membership_ids"] = tuple(self.membership_ids)
+        services = tuple(int(getattr(report, "service_ns", 0) or 0) for report in history)
+        ordered = tuple(sorted(services))
+        return {
+            "capture_ns": payload["capture_ns"],
+            "capture_mono_ns": payload["capture_mono_ns"],
+            "chain_epoch": payload["chain_epoch"],
+            "chain_contracts": 0 if self.universe is None else len(self.universe.contracts),
+            "membership_generation": self.membership_generation,
+            "membership_count": len(self.membership_ids),
+            "probe_count": len(self._probe_ids),
+            "probe_coverage": dict(self.probe_coverage),
+            "option_poll_count": len(history),
+            "normalized_adapter_rows": sum(int(getattr(report, "returned", 0) or 0) for report in history),
+            "identity_validated_rows": sum(len(getattr(report, "received", ()) or ()) for report in history),
+            "poll_retries": sum(max(0, int(getattr(report, "attempts", 1) or 1) - 1) for report in history),
+            "quota_waits": int(getattr(self.budgets, "waits", 0) or 0),
+            "service_latency_ns": {
+                "count": len(ordered),
+                "p50_ns": None if not ordered else ordered[max(0, (len(ordered) - 1) // 2)],
+                "p95_ns": None
+                if not ordered
+                else ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))],
+                "max_ns": None if not ordered else ordered[-1],
+            },
+            "poll_transport_failure": None
+            if poller.transport_failure is None
+            else str(getattr(poller.transport_failure, "value", poller.transport_failure)),
+            "universe_failure": None
+            if self.discovery_failure is None
+            else str(getattr(self.discovery_failure, "value", self.discovery_failure)),
+            "screening_abstention": self.screening_abstention,
+            "search": payload,
+            "row_coverage_note": (
+                "Coverage.returned is normalized adapter rows, not raw HTTP rows. "
+                "Rejected batches are not claimed as raw provider coverage."
+            ),
+        }
+
+    async def atomic_discovery_aggregates(self) -> dict[str, object]:
+        """Coherent discovery aggregates for other threads. No await inside."""
+        return self.discovery_aggregates()
+
     def snapshot(self, symbol: str, cutoff_ns: int | None = None) -> Snapshot | None:
         """Candidate decision view: observational freshness/skew. Not provider-confirmed as-of."""
         return self._view(symbol, cutoff_ns, event_time_baseline=False)
@@ -664,6 +728,19 @@ class MarketRuntime:
             self._needs_selection = True
             return
         self.membership_ids = tuple(c.instrument_id for c in membership)
+        membership_changed = previous_membership != self.membership_ids
+        if membership_changed:
+            # Continuity is per monitored contract. Probe rotation must not reset
+            # retained members, but a leave/re-admit is a new admission even when
+            # the poll set is unchanged.
+            self.membership_generation += 1
+            previous_ids = set(previous_membership)
+            current_ids = set(self.membership_ids)
+            for instrument_id in previous_ids - current_ids:
+                self.member_admission.pop(instrument_id, None)
+            for instrument_id in self.membership_ids:
+                if instrument_id not in previous_ids:
+                    self.member_admission[instrument_id] = self.membership_generation
         polled = membership
         if self.dynamic_membership and self.universe is not None:
             probes = self._bounded_probe_contracts(membership)
@@ -703,7 +780,7 @@ class MarketRuntime:
         self.state.replace(self.config.tickers, polled, bump_generation=not probe_only)
         self.poller.replace(polled, self.position, bump_revision=not probe_only)
         self._needs_selection = False
-        if not probe_only and generation != self.state.generation:
+        if membership_changed or (not probe_only and generation != self.state.generation):
             self._admitted_ns = now
 
     def _underlying_book(self, now: int, mono: int) -> tuple[object, object]:
@@ -771,6 +848,7 @@ class MarketRuntime:
         requested = tuple(getattr(report, "requested", ()) or ())
         received = tuple(getattr(report, "received", ()) or ())
         usable = tuple(getattr(report, "usable", ()) or ())
+        failure = getattr(report, "failure", None)
         self.search.note_poll(
             requested_symbols=requested,
             received_symbols=received,
@@ -779,6 +857,9 @@ class MarketRuntime:
             rows_received=int(getattr(report, "returned", len(received)) or 0),
             service_ns=getattr(report, "service_ns", None),
             attempts=int(getattr(report, "attempts", 1) or 1),
+            outcomes=tuple(getattr(report, "outcomes", ()) or ()),
+            batch_rejected=str(getattr(failure, "value", failure) or "")
+            not in {"", "incomplete"},
         )
 
     def enable_dynamic_membership(self) -> None:
