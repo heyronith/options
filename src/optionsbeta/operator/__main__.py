@@ -228,7 +228,7 @@ def _startup_stop_kind() -> str | None:
     return STARTUP_STOP.get("kind")
 
 
-DISCOVERY_WINDOW_S = 30.0
+DISCOVERY_WINDOW_S = 180.0
 
 
 def _discovery_refuse(message: str, **extra: object) -> NoReturn:
@@ -299,7 +299,31 @@ def _discovery_warmup_time_remains(deadline_ns: int, *, option_points_required: 
     return usable_end - max(now_ns, session.open_ns) >= required_ns
 
 
-def _discovery_aggregates(runtime, *, attempts: int, elapsed_s: float, last: dict[str, object]) -> dict[str, object]:
+def _process_resource_aggregates() -> dict[str, object]:
+    import resource
+    import sys
+
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    rss = int(usage.ru_maxrss)
+    # macOS reports ru_maxrss in bytes; Linux reports kilobytes.
+    rss_bytes = rss if sys.platform == "darwin" else rss * 1024
+    return {
+        "cpu_user_s": round(float(usage.ru_utime), 3),
+        "cpu_system_s": round(float(usage.ru_stime), 3),
+        "max_rss_bytes": rss_bytes,
+    }
+
+
+def _discovery_aggregates(
+    runtime,
+    *,
+    attempts: int,
+    elapsed_s: float,
+    last: dict[str, object],
+    chain_elapsed_s: float | None = None,
+    search_elapsed_s: float | None = None,
+    time_to_freeze_s: float | None = None,
+) -> dict[str, object]:
     universe = getattr(runtime, "universe", None) if runtime is not None else None
     coverage = dict(getattr(runtime, "probe_coverage", {}) or {}) if runtime is not None else {}
     failure = getattr(runtime, "discovery_failure", None) if runtime is not None else None
@@ -317,21 +341,57 @@ def _discovery_aggregates(runtime, *, attempts: int, elapsed_s: float, last: dic
         1 for report in history if probe_symbols.intersection(getattr(report, "requested", ()) or ())
     )
     transport_failure = getattr(poller, "transport_failure", None)
+    retries = sum(max(0, int(getattr(report, "attempts", 1) or 1) - 1) for report in history)
+    services = tuple(int(getattr(report, "service_ns", 0) or 0) for report in history)
+    budgets = getattr(runtime, "budgets", None) if runtime is not None else None
+    search = {}
+    if runtime is not None:
+        search = dict(
+            getattr(runtime, "last_search_diagnostics", None)
+            or (
+                runtime.search.diagnostics()
+                if getattr(runtime, "search", None) is not None
+                else {}
+            )
+        )
+    if time_to_freeze_s is not None:
+        search["time_to_freeze_s"] = round(time_to_freeze_s, 3)
+        search["frozen"] = int(last.get("shortlist_count") or search.get("eligible") or 0)
     return {
         "attempts": attempts,
         "elapsed_s": round(elapsed_s, 1),
+        "chain_elapsed_s": None if chain_elapsed_s is None else round(chain_elapsed_s, 3),
+        "search_elapsed_s": None if search_elapsed_s is None else round(search_elapsed_s, 3),
+        "search_budget_s": DISCOVERY_WINDOW_S,
+        "search_version": None if not search else search.get("search_version"),
         "chain_contracts": 0 if universe is None else len(universe.contracts),
         "probe_coverage": coverage,
         "probe_count": len(probe_ids),
         "option_poll_count": len(history),
         "probe_polls": probe_polls,
         "option_rows_received": sum(len(getattr(report, "received", ()) or ()) for report in history),
+        "poll_retries": retries,
+        "quota_waits": 0 if budgets is None else int(getattr(budgets, "waits", 0) or 0),
+        "service_latency_ns": {
+            "count": len(services),
+            "p50_ns": None if not services else sorted(services)[max(0, (len(services) - 1) // 2)],
+            "p95_ns": None
+            if not services
+            else sorted(services)[min(len(services) - 1, int(round(0.95 * (len(services) - 1))))],
+            "max_ns": None if not services else max(services),
+        },
         "poll_transport_failure": None if transport_failure is None else str(getattr(transport_failure, "value", transport_failure)),
         "option_quote_count": last.get("option_quote_count", 0),
         "rejection_categories": last.get("rejection_categories", {}),
         "last_outcome": last.get("outcome", "not_started"),
         "universe_failure": None if failure is None else str(getattr(failure, "value", failure)),
         "screening_abstention": None if runtime is None else getattr(runtime, "screening_abstention", None),
+        "resources": _process_resource_aggregates(),
+        "search": search,
+        "conversion_note": (
+            "poll rows are cumulative; current screen quotes are the fresh snapshot. "
+            "A missing screening BBO is not evidence that the contract was illiquid."
+        ),
     }
 
 
@@ -435,9 +495,10 @@ def cmd_discover(args: argparse.Namespace) -> None:
         if runtime is None:
             _refuse("discovery runtime is unavailable")
         discovery = None
-        deadline = time.monotonic() + DISCOVERY_WINDOW_S
+        deadline: float | None = None
+        search_started: float | None = None
         stop_reason = "discovery deadline expired before screened membership was available"
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             if _now_ns() >= effective_deadline_ns:
                 stop_reason = "effective session deadline reached during discovery"
                 break
@@ -462,13 +523,23 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 last_progress = now
                 _emit(
                     "discovery_progress",
-                    **_discovery_aggregates(runtime, attempts=attempts, elapsed_s=now - started, last=last),
+                    **_discovery_aggregates(
+                        runtime,
+                        attempts=attempts,
+                        elapsed_s=now - started,
+                        last=last,
+                        chain_elapsed_s=None if search_started is None else search_started - started,
+                        search_elapsed_s=None if search_started is None else now - search_started,
+                    ),
                     entries_enabled=False,
                 )
             if runtime.universe is None:
                 last = {"outcome": "waiting_for_contract_universe"}
                 time.sleep(0.5)
                 continue
+            if deadline is None:
+                search_started = time.monotonic()
+                deadline = search_started + DISCOVERY_WINDOW_S
             loop = source._loop
             if loop is None:
                 stop_reason = "discovery runtime loop is unavailable"
@@ -524,12 +595,24 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 "outcome": candidate.outcome,
                 "option_quote_count": candidate.option_quote_count,
                 "rejection_categories": dict(candidate.rejection_categories),
+                "shortlist_count": len(candidate.shortlist),
             }
             if candidate.screened and len(candidate.shortlist) >= MIN_READY_FOR_ENTRY:
                 discovery = candidate
                 break
             time.sleep(0.5)
-        aggregates = _discovery_aggregates(runtime, attempts=attempts, elapsed_s=time.monotonic() - started, last=last)
+        finished = time.monotonic()
+        aggregates = _discovery_aggregates(
+            runtime,
+            attempts=attempts,
+            elapsed_s=finished - started,
+            last=last,
+            chain_elapsed_s=None if search_started is None else search_started - started,
+            search_elapsed_s=None if search_started is None else finished - search_started,
+            time_to_freeze_s=None
+            if discovery is None or search_started is None
+            else finished - search_started,
+        )
         if discovery is None:
             detail = last.get("detail")
             _refuse(

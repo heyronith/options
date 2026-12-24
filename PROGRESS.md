@@ -1,5 +1,64 @@
 # Project progress
 
+## December 24, 2026 — Optimized deterministic discovery search for review 8040517915
+
+Owner-approved brief 8040517915 asked for a production-grade discovery search after the December 24 genuine NO-GO at accepted SHA `d70b1c91172da25fe26ffff7420b138f0e5dc7d8`. That run observed a 484-name chain, 228 cumulative returned rows, and 7 current screening quotes, all rejected as unaffordable. The 477 `missing_two_sided_bbo` count was not treated as evidence that those contracts were illiquid. This work is on `phase-08-discovery-search`, based on that accepted SHA. The accepted checkout remains the fallback.
+
+### Why conversion was low
+
+Discovery previously used a 30-second window and an overlapping ~30-second probe hold. Runtime state keeps only the current poll batch. Screening uses `state.latest()` with the unchanged 2 s observational freshness window. Cumulative poll rows therefore overstated the contracts that still had a current screening BBO. Probe rotation also incremented market-state generation and poller revision, which would reset membership health if unique-first coverage advanced every batch.
+
+### Architecture
+
+`activation.search.DiscoverySearch` keeps transient per-chain-epoch search state: queued, attempted, returned, usable, retryable, promising, and terminal. Ranking uses the causal underlying book, strike, direction, expiry, moneyness, and a conservative American intrinsic lower bound. Intrinsic-unaffordable names are deprioritized and never excluded. Likely affordable near-budget OTM names are preferred only as a scheduling hint. Direction and expiry are stratified. After unique coverage, fewer attempts win so lower-ranked names are not starved. Black–Scholes was not added: no invented IV, no European estimate as an American price, and estimates never admit a contract.
+
+The scheduler covers distinct names first, holds the current probe batch until that snapshot completes or is rejected, then rechecks promising and temporarily missing observations. Snapshot batches stay at most 20 names. Membership, held, and pending keep reserved seats. Probes are never treated as tradeable members. Probe-only poll-set changes bump an internal poll epoch so obsolete in-flight batches are discarded, while membership generation and poller revision stay unchanged. Continuity still resets on an actual membership or epoch break.
+
+Discovery now starts a versioned 180-second search budget after universe readiness. Chain/connect time and search time are reported separately. The loop stops early when 1–5 current screened contracts are available. Session, early-close, authorization, 32-minute warmup, and shutdown headroom bounds are unchanged. Zero screened membership remains NO-GO. Unscreened nearest-strike membership is still not frozen. `screen_membership` ranking, hysteresis, spread, IV, freshness, skew, fees, and the $50 all-in cap are unchanged.
+
+Diagnostics are sanitized aggregates only: unique attempted/returned/usable, not-yet-queried, exclusive reasons with denominators, independent gate-failure counts, current snapshot counts, poll rows versus unique instruments, quota waits, retries, latency, CPU/RAM, and time-to-first-eligible. Raw quotes and per-contract search metadata stay in RAM.
+
+### Alternatives considered
+
+Keeping the 30-second overlapping rotation would continue to starve unique coverage. Treating historical probe quotes as current screening BBOs would violate freshness and causality. Bumping membership generation on every probe rotation would invalidate warmup during a continuous session. Adding a pricing model for ranking would create an inference dependency and an eligibility shortcut. None of those were implemented.
+
+### Validation
+
+Synthetic fixtures only. No authentication, paper order, live order, or market-data persistence was started under this brief.
+
+```text
+uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8040517915_discovery_search.py \
+  tests/test_review_7921291692_discovery.py \
+  tests/test_polling.py \
+  tests/test_runtime.py \
+  tests/test_phase8_real_runtime.py \
+  tests/test_review_7919708033_diagnostic.py \
+  tests/test_review_7891200762_integration.py
+98 passed, 1 skipped
+```
+
+The skipped real-runtime test requires `OPTIONSBETA_FORECAST_WEIGHTS=1`.
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+740 passed, 50 skipped, 2 warnings in 182.55s
+```
+
+The first full-suite run recorded one timing failure in `tests/test_forecast_worker.py::test_timeout_latches_until_blocked_engine_finishes_then_recovers` (`completed=0` after a blocked engine). That test passed in isolation, and the later full suite passed. The overlap with host load is a possible explanation and is not established as the cause. Weighted model tests were skipped because `OPTIONSBETA_FORECAST_WEIGHTS` was unset.
+
+```text
+dashboard: npm ci && npm test && npm run build
+3 dashboard tests passed; production build succeeded
+```
+
+Search version: `discovery_search_v1_20261224`. Config digest remains `c5e9c81e3f959b311b669d7fdfac36c1778578eb81ed48617489bbad682d6047`. Hardware observed on this machine: Apple M5, 24 GB RAM, arm64.
+
+Genuine validation remains a later independently accepted SHA plus a separate owner authorization on an approved session. This change is not paper GO.
+
 ## December 23, 2026 — Optional last-trade zero timestamp correction for review 7998458554
 
 Independent review 7998458554 accepted the genuine diagnostic finding that option snapshot batches failed in optional `last_trade_time` normalization. The exact invalid integer was not retained. This correction is on `phase-08-optional-last-trade-zero`, based on accepted trading SHA `01a983435a7b28d260bdb3e7550dad839c914b29`. The diagnostic branch is not merged.

@@ -226,7 +226,13 @@ class MarketState:
         self.generation = 0
         self.stock_generation = 0
 
-    def replace(self, symbols: tuple[str, ...], contracts: tuple[OptionContract, ...]) -> None:
+    def replace(
+        self,
+        symbols: tuple[str, ...],
+        contracts: tuple[OptionContract, ...],
+        *,
+        bump_generation: bool = True,
+    ) -> None:
         stocks = set(symbols)
         options = {c.instrument_id: c for c in contracts}
         if len(symbols) + len(contracts) > self.capacity:
@@ -258,7 +264,8 @@ class MarketState:
         if self._stocks != stocks:
             self.stock_generation += 1
         self._stocks, self._contracts = stocks, options
-        self.generation += 1
+        if bump_generation:
+            self.generation += 1
 
     def invalidate(self) -> None:
         self.stock_generation += 1

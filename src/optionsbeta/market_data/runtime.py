@@ -239,6 +239,12 @@ class MarketRuntime:
         self._probe_round = 0
         self.probe_coverage: dict[str, int] = {}
         self.unresolved_exposure: tuple[str, ...] = ()
+        self.universe_ready_mono_ns: int | None = None
+        self.chain_ready_ns: int | None = None
+        from optionsbeta.activation.search import DiscoverySearch
+
+        self.search = DiscoverySearch()
+        self.last_search_diagnostics: dict[str, object] = {}
 
     @classmethod
     def webull(
@@ -650,10 +656,11 @@ class MarketRuntime:
 
     def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> None:
         generation = self.state.generation
+        previous_membership = self.membership_ids
         membership = tuple(contracts)
         if self.dynamic_membership and getattr(self.poller, "_busy", False) and self.poller.contracts:
             # An option snapshot request is in flight. Replacing the poll set now
-            # changes the poller revision and discards that response as obsolete.
+            # changes the poll epoch and discards that response as obsolete.
             self._needs_selection = True
             return
         self.membership_ids = tuple(c.instrument_id for c in membership)
@@ -687,90 +694,92 @@ class MarketRuntime:
                 )[:batch]
         else:
             self._probe_ids = set()
-        self.state.replace(self.config.tickers, polled)
-        self.poller.replace(polled, self.position)
+        probe_only = (
+            self.dynamic_membership
+            and previous_membership == self.membership_ids
+            and bool(self.poller.contracts)
+            and bool(polled)
+        )
+        self.state.replace(self.config.tickers, polled, bump_generation=not probe_only)
+        self.poller.replace(polled, self.position, bump_revision=not probe_only)
         self._needs_selection = False
-        if generation != self.state.generation:
+        if not probe_only and generation != self.state.generation:
             self._admitted_ns = now
 
-    def _bounded_probe_contracts(self, membership: tuple[OptionContract, ...]) -> tuple[OptionContract, ...]:
-        """Bounded chain names outside membership so screening can see farther strikes.
+    def _underlying_book(self, now: int, mono: int) -> tuple[object, object]:
+        item = self.state.latest(
+            "AAPL",
+            now,
+            self.poller.policy.max_observation_age_ns,
+            now_mono_ns=mono,
+        )
+        if item is None:
+            return None, None
+        return item.quote.bid, item.quote.ask
 
-        Polling stays within one snapshot batch (policy.batch, at most 20).
+    def _bounded_probe_contracts(self, membership: tuple[OptionContract, ...]) -> tuple[OptionContract, ...]:
+        """Unique-first discovery probes. Membership, held, and pending keep batch priority.
+
+        Polling stays within one snapshot batch (policy.batch, at most 20). Probe
+        rotation does not change monitored membership identity.
         """
         if self.universe is None:
             return ()
-        member_ids = {c.instrument_id for c in membership}
-        limit = max(0, min(20, int(self.poller.policy.batch)) - len(membership))
-        if self.position:
-            limit = max(0, limit)
+        self.search.bind_chain(self.universe.contracts)
+        reserved = tuple(
+            dict.fromkeys(
+                (
+                    *(c.instrument_id for c in membership),
+                    *(item for item in (self.position, *self.pending_ids) if item),
+                )
+            )
+        )
+        limit = max(0, min(20, int(self.poller.policy.batch)) - len(reserved))
+        now = self.clock.utc_now_ns()
+        mono = self.clock.monotonic_ns()
+        spot_bid, spot_ask = self._underlying_book(now, mono)
+        cash = getattr(self, "screening_cash", None)
+        fees = getattr(self, "screening_fees", None)
+        if cash is not None:
+            from decimal import Decimal
+
+            self.search.rank(
+                spot_bid=None if spot_bid is None else Decimal(str(spot_bid)),
+                spot_ask=None if spot_ask is None else Decimal(str(spot_ask)),
+                cash=Decimal(str(cash)),
+                fees=fees,
+            )
+        chosen = self.search.select_probes(reserved_ids=reserved, limit=limit)
+        self._held_probes = chosen
         candidates = [
             c
             for c in self.universe.contracts
-            if c.instrument_id not in member_ids and c.underlying == "AAPL"
+            if c.instrument_id not in set(reserved) and c.underlying == "AAPL"
         ]
-        if limit <= 0 or not candidates:
-            self.probe_coverage = {"candidates": len(candidates), "probed": 0, "expiries": 0}
-            return ()
-        # Spread probes across expiries and across the strike range of each expiry.
-        # Rotate the window on later selections so bounded probes cover more of the chain.
-        by_expiry: dict[int, list[OptionContract]] = {}
-        for contract in candidates:
-            by_expiry.setdefault(contract.expiration_timestamp_ns, []).append(contract)
-        for group in by_expiry.values():
-            group.sort(key=lambda c: (c.strike, c.instrument_id))
-        expiries = sorted(by_expiry)
-        ordered: list[OptionContract] = []
-        depth = 0
-        while len(ordered) < len(candidates):
-            added = False
-            for expiry in expiries:
-                group = by_expiry[expiry]
-                if not group:
-                    continue
-                # Evenly spaced strike index for this depth.
-                slots = max(1, min(len(group), limit))
-                index = (depth * max(1, len(group) // slots) + self._probe_round) % len(group)
-                candidate = group[index]
-                if candidate not in ordered:
-                    ordered.append(candidate)
-                    added = True
-            if not added:
-                for expiry in expiries:
-                    for candidate in by_expiry[expiry]:
-                        if candidate not in ordered:
-                            ordered.append(candidate)
-                break
-            depth += 1
-            if depth > len(candidates):
-                break
-        now = self.clock.utc_now_ns()
-        previous_rotation = getattr(self, "_probe_rotated_ns", 0)
-        held = tuple(getattr(self, "_held_probes", ()) or ())
-        held_ids = {contract.instrument_id for contract in held}
-        candidate_ids = {contract.instrument_id for contract in candidates}
-        held_still_listed = bool(held) and held_ids <= candidate_ids and len(held) <= limit
-        received = held_still_listed and all(
-            bool(self.state._quotes.get(contract.instrument_id)) for contract in held
-        )
-        interval_elapsed = now - previous_rotation >= 30 * 1_000_000_000
-        if held_still_listed and not received and not interval_elapsed:
-            # Keep the current probe window until its option quotes arrive, so a
-            # rotation does not replace contracts before their snapshots are stored.
-            chosen = held
-        else:
-            if interval_elapsed:
-                self._probe_round += 1
-                self._probe_rotated_ns = now
-            chosen = tuple(ordered[:limit])
-        self._held_probes = chosen
         self.probe_coverage = {
             "candidates": len(candidates),
             "probed": len(chosen),
             "expiries": len({c.expiration_timestamp_ns for c in chosen}),
             "poll_budget": min(20, int(self.poller.policy.batch)),
+            "unique_attempted": self.search.unique_attempted,
+            "unique_returned": self.search.unique_returned,
+            "not_yet_queried": self.search.diagnostics()["not_yet_queried"],
         }
         return chosen
+
+    def note_option_poll(self, report: object) -> None:
+        requested = tuple(getattr(report, "requested", ()) or ())
+        received = tuple(getattr(report, "received", ()) or ())
+        usable = tuple(getattr(report, "usable", ()) or ())
+        self.search.note_poll(
+            requested_symbols=requested,
+            received_symbols=received,
+            usable_symbols=usable,
+            now_ns=self.clock.utc_now_ns(),
+            rows_received=int(getattr(report, "returned", len(received)) or 0),
+            service_ns=getattr(report, "service_ns", None),
+            attempts=int(getattr(report, "attempts", 1) or 1),
+        )
 
     def enable_dynamic_membership(self) -> None:
         """Allow screened replacement of the initial membership on the owner loop."""
@@ -985,6 +994,10 @@ class MarketRuntime:
                     )
                     raise ProviderError(Failure.UNSUPPORTED)
                 self.universe = result
+                self.search.bind_chain(result.contracts)
+                if self.universe_ready_mono_ns is None:
+                    self.universe_ready_mono_ns = self.clock.monotonic_ns()
+                    self.chain_ready_ns = self.clock.utc_now_ns()
                 self._needs_selection = True
                 self.discovery_failure = None
                 self._select()
@@ -1030,6 +1043,10 @@ class MarketRuntime:
                 await self._poll.wait()
                 continue
             report = await self.poller.step()
+            if report:
+                failure = getattr(report, "failure", None)
+                if str(getattr(failure, "value", failure) or "") != "obsolete":
+                    self.note_option_poll(report)
             if report and self.dynamic_membership:
                 # Re-screen after new observations, including bounded chain probes.
                 self._needs_selection = True
