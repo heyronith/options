@@ -765,6 +765,7 @@ class WebullReadOnlySource:
             if self._adapter_source is None:
                 raise SourceRejected("injected adapter transport requires an AdapterTransportSource")
         if self._runtime is not None and mode != "entitlement_metadata":
+            self._bind_authorized_deadline(self._runtime)
             self._start_runtime(self._runtime)
             self._connected = True
             self.authenticated = False
@@ -948,6 +949,7 @@ class WebullReadOnlySource:
         self._runtime = runtime
         runtime.screening_fees = self.screening_fees
         runtime.screening_cash = self.screening_cash
+        runtime.authorized_deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
         self._start_runtime(runtime)
         if MIN_READY_FOR_ENTRY <= len(shortlist) <= MAX_MONITORED_CONTRACTS:
             try:
@@ -1077,6 +1079,18 @@ class WebullReadOnlySource:
             if bound:
                 return
             time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+
+    def _bind_authorized_deadline(self, runtime: MarketRuntime) -> None:
+        path = self.authorization_path
+        if not path:
+            return
+        try:
+            from optionsbeta.activation.authorization import parse_session_authorization
+
+            auth = parse_session_authorization(path)
+        except Exception:
+            return
+        runtime.authorized_deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
 
     def _start_runtime(self, runtime: MarketRuntime) -> None:
         if self._thread is not None:

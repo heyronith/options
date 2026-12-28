@@ -1,5 +1,64 @@
 # Project progress
 
+## December 28, 2026 — Integration corrections for HOLD 8164622963
+
+Independent review HOLD 8164622963 on SHA `9fa858bc2c01e7d56550b83573d70c7657dcbcd9` accepted the core monitoring-retention design and then held paper-activation engineering on the genuine submission boundary, retention-policy details, and the missing production-path evidence. This correction stays on `phase-08-membership-stabilization` against base `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Genuine submission boundary
+
+Authoritative current entry-screen capture now runs before the final drain, clock sample, tick rebuild, and veto. The prepared capture is bound to the scored frame epoch and the immutable admitted ready set, including coalesced and filtered frames. After drain, a changed quote, IV, or epoch forces another capture/drain/clock/veto cycle or abstain. The final tick is then checked for paired clock, 5 s aggregate compute, 2 s quote freshness, decision validity, risk, epoch, exact current quote/IV/terms, and the complete current ready set. Genuine `_auto_submit` does not recapture and does not submit against a stale tick. An empty admitted ready set fails closed. Held exits remain independent of the entry screen.
+
+Direct owner admission still binds the capture epoch of the view present at admission. A pump sample that could not record a frame epoch stays missing and fails closed.
+
+### Retention policy details
+
+Valid-pair evidence is bound to the causal observation minute, not the capture clock. Recapturing a still-fresh prior-minute quote does not invent a new pair minute. Replacement and new-challenger admission require 32 minutes of warmup plus exit headroom before the earliest of contract `decision_end`, session close, and the authorized session deadline, and they still pass hard-invalid checks including identity. Spread persistence is bound to one challenger identity. Retained healthy members are preferred, and a late session does not force replacement. Monitoring counters are computed on a copy and commit only when membership apply succeeds; an in-flight poll defers both membership and monitoring state. Genuine source connect binds `authorized_deadline_ns` from the session authorization expiry.
+
+### Evidence
+
+Controlled fixtures and local forecast weights only. These results are not genuine Webull observations and are not paper GO. The previous accelerated warmup test is renamed to state that it does not execute production preflight. New focused tests cover the production `sample_cycle` path through intermittent screen failures, five complete `run_full_load_preflight` batches with matching instrument identity, and the actual owner submission path without a stubbed parent.
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py \
+  tests/test_review_8162370313_membership_stabilization.py \
+  tests/test_review_8045626433_epoch_diagnostics.py \
+  tests/test_phase8_real_runtime.py \
+  tests/test_review_8041164522_discovery_correction.py
+81 passed, 8 skipped
+```
+
+```text
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py
+15 passed
+```
+
+```text
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py \
+  tests/test_review_7930682552_submission_boundary.py \
+  tests/test_review_7926666770_compute_budget.py
+32 passed
+```
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+790 passed, 57 skipped, 2 warnings in 182.29s
+```
+
+```text
+cd dashboard && npm ci && npm test && npm run build
+3 dashboard tests passed; production build succeeded
+```
+
+### Tuesday 2026-12-29 operational prerequisites
+
+Monday session `monday-readonly-20261228-8159425917` remains stopped and grant 8159425917 remains consumed. No leftover operator process or port 8787 listener was observed during this correction. Tuesday 2026-12-29 is a regular 2026 session. This SHA is not paper GO. After independent acceptance of the exact corrected SHA, a fresh explicit date- and SHA-bound owner grant is required before any genuine discovery, authentication, warmup, preflight, paper activation, or session start. Calendar support remains 2026-only.
+
 ## December 28, 2026 — Membership stabilization for comment 8162370313
 
 Owner-approved corrective action after the Monday routing-disabled session: separate monitoring eligibility from trading eligibility so temporary market-data fluctuations do not reset contract warmup. This work is on `phase-08-membership-stabilization` from accepted `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Search ranking, screening gates, risk limits, 5 s compute, 2 s freshness, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.

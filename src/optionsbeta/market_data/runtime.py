@@ -259,6 +259,8 @@ class MarketRuntime:
         from optionsbeta.activation.monitoring import MonitoringState
 
         self.monitoring_state = MonitoringState()
+        self._pending_monitoring_state = None
+        self.authorized_deadline_ns: int | None = None
         self.pending_ids: tuple[str, ...] = ()
         self._probe_round = 0
         self.probe_coverage: dict[str, int] = {}
@@ -784,7 +786,7 @@ class MarketRuntime:
         held = tuple(c for c in self._frozen if c.instrument_id == self.position)
         return held + tuple(c for c in self._frozen if c.instrument_id != self.position)
 
-    def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> None:
+    def _apply_membership(self, contracts: tuple[OptionContract, ...], now: int) -> bool:
         generation = self.state.generation
         previous_membership = self.membership_ids
         membership = tuple(contracts)
@@ -792,7 +794,7 @@ class MarketRuntime:
             # An option snapshot request is in flight. Replacing the poll set now
             # changes the poll epoch and discards that response as obsolete.
             self._needs_selection = True
-            return
+            return False
         self.membership_ids = tuple(c.instrument_id for c in membership)
         membership_changed = previous_membership != self.membership_ids
         if membership_changed:
@@ -848,6 +850,12 @@ class MarketRuntime:
         self._needs_selection = False
         if membership_changed or (not probe_only and generation != self.state.generation):
             self._admitted_ns = now
+        pending = getattr(self, "_pending_monitoring_state", None)
+        if pending is not None:
+            # Monitoring counters commit with the actual membership transition.
+            self.monitoring_state = pending
+            self._pending_monitoring_state = None
+        return True
 
     def _underlying_book(self, now: int, mono: int) -> tuple[object, object]:
         item = self.state.latest(
@@ -1015,9 +1023,12 @@ class MarketRuntime:
 
             contracts = contracts[:MAX_MONITORED_CONTRACTS]
         self.excluded_capacity = len(self.universe.contracts) - len(contracts)
-        if self.dynamic_membership and contracts:
+        applied = self._apply_membership(contracts, now)
+        if not applied:
+            # Keep the last committed monitoring state until the in-flight poll finishes.
+            self._pending_monitoring_state = None
+        if applied and self.dynamic_membership and contracts:
             self._frozen = tuple(contracts)
-        self._apply_membership(contracts, now)
 
     def refresh_entry_verdicts(self, *, now: int | None = None, mono: int | None = None) -> None:
         """Recompute current full-screen verdicts from authoritative books on the owner loop."""
@@ -1163,6 +1174,7 @@ class MarketRuntime:
             from optionsbeta.activation.monitoring import MonitoringState, select_monitored_membership
 
             identities = getattr(self, "_identities", {}) or {}
+            committed = getattr(self, "monitoring_state", None) or MonitoringState()
             selected, policy, verdicts = select_monitored_membership(
                 self.universe.contracts,
                 quotes,
@@ -1173,12 +1185,13 @@ class MarketRuntime:
                 held_ids=held_ids,
                 pending_ids=pending_ids,
                 known=getattr(self, "_known", {}),
-                state=getattr(self, "monitoring_state", None) or MonitoringState(),
+                state=committed.copy(),
                 expected_underlying_id=identities.get("AAPL"),
+                authorized_deadline_ns=getattr(self, "authorized_deadline_ns", None),
                 thresholds=ScreeningThresholds(max_monitored=capacity),
                 capacity=capacity,
             )
-            self.monitoring_state = policy
+            self._pending_monitoring_state = policy
             self.entry_verdicts = verdicts
             if selected:
                 ineligible = [

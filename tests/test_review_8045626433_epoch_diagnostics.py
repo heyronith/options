@@ -319,9 +319,10 @@ def test_entry_epoch_gate_does_not_apply_to_exit_path() -> None:
     source = inspect.getsource(owner_module.FixtureRuntimeOwner)
     assert "missing genuine capture epoch" not in source
     assert "stale in-flight decision after generation or membership change" not in source
-    real_source = inspect.getsource(real_owner_module.RealRuntimeOwner._auto_submit)
+    real_source = inspect.getsource(real_owner_module.RealRuntimeOwner)
     assert "missing genuine capture epoch" in real_source
     assert "def _auto_submit" in real_source
+    assert "_capture_view" not in inspect.getsource(real_owner_module.RealRuntimeOwner._auto_submit)
 
 
 def test_same_epoch_newer_poll_recomputes_current_and_keeps_history() -> None:

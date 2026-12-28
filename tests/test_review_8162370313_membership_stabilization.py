@@ -43,7 +43,7 @@ def _quote(
     bid: str = "0.20",
     ask: str = "0.22",
     iv: str | None = "0.25",
-    age_ns: int = 100_000_000,
+    age_ns: int = 0,
     skew_ns: int = 50_000_000,
 ) -> ScreenQuote:
     return ScreenQuote(
@@ -485,7 +485,8 @@ def test_capture_recomputes_current_entry_verdicts_without_reselection() -> None
     assert verdicts[members[0].instrument_id] is False
 
 
-def test_accelerated_warmup_survives_intermittent_screen_failures_and_five_preflight_cycles() -> None:
+def test_accelerated_warmup_survives_intermittent_screen_failures_without_preflight() -> None:
+    """Policy-level warmup fixture. Does not execute production preflight or submission."""
     member = _contract("WARM", "100")
     runtime = _runtime()
     _bind_universe(runtime, (member,))
@@ -747,10 +748,14 @@ def test_exit_path_is_not_gated_by_entry_screen() -> None:
 
     fixture = inspect.getsource(FixtureRuntimeOwner._auto_submit)
     real = inspect.getsource(
+        __import__("optionsbeta.execution.real_owner", fromlist=["RealRuntimeOwner"])
+    )
+    submit = inspect.getsource(
         __import__("optionsbeta.execution.real_owner", fromlist=["RealRuntimeOwner"]).RealRuntimeOwner._auto_submit
     )
     assert "membership_health" not in fixture
     assert "membership_health" in real
+    assert "_capture_view" not in submit
     assert "RESEARCH_PAPER_CANDIDATE" in real
 
 

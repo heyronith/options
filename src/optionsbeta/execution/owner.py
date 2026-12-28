@@ -1747,14 +1747,23 @@ class FixtureRuntimeOwner:
                 stale = True
                 outcome["reasons"] = publication_reasons
         if not stale and self._separated_compute() and result.decision.kind is DecisionKind.RESEARCH_PAPER_CANDIDATE:
-            # Drain queued book updates first. The final clock is sampled only
-            # after that drain, and the submission tick carries that clock.
-            # If updates arrive while the tick is checked, drain them and rebuild
-            # the tick from the clock sampled after that drain.
+            # Capture the authoritative entry screen before the final drain so a
+            # blocking recapture cannot stale the submission tick. Drain queued
+            # books, sample the final clock, then revalidate. Fresh books after
+            # capture force another capture/drain/clock/veto cycle or abstain.
             instrument_id = result.decision.instrument_id or result.contract.instrument_id
             submit_veto: str | None = None
             for _attempt in range(3):
+                prepare_veto = self._prepare_final_entry_submission(item, result)
+                if prepare_veto is not None:
+                    submit_veto = prepare_veto
+                    break
                 self._drain_book_updates(limit=BOOK_UPDATE_QUEUE_MAX)
+                if self._final_entry_capture_stale(item, result):
+                    submit_veto = "fresh books arrived after the entry-screen capture"
+                    if _attempt < 2:
+                        continue
+                    break
                 submission_clock = self.sample_clock()
                 submission_option = self.books_by_instrument.get(instrument_id, tick.book)
                 submission_underlying = self._underlying_by_instrument.get(instrument_id, tick.underlying_book)
@@ -1771,6 +1780,8 @@ class FixtureRuntimeOwner:
                     order_id=f"entry-{submission_clock.utc_ns}",
                 )
                 submit_veto = self._presubmission_veto(item, result, tick)
+                if submit_veto is None:
+                    submit_veto = self._final_entry_screen_veto(item, result, tick)
                 if submit_veto is not None or self._book_updates.empty():
                     break
                 submit_veto = "book updates arrived after the submission tick was built"
@@ -1906,6 +1917,18 @@ class FixtureRuntimeOwner:
             if frame.request.cutoff_ns > admission_utc + 150_000_000:
                 reasons.append(f"{frame.contract.instrument_id}: immutable decision cutoff is after admission beyond clock uncertainty")
         return list(dict.fromkeys(reasons))
+
+    def _prepare_final_entry_submission(self, item: _ComputeItem, result: PipelineResult) -> str | None:
+        """Hook for a genuine source to capture the current entry screen before the final tick."""
+        return None
+
+    def _final_entry_capture_stale(self, item: _ComputeItem, result: PipelineResult) -> bool:
+        """True when books drained after capture require another capture before the tick."""
+        return False
+
+    def _final_entry_screen_veto(self, item: _ComputeItem, result: PipelineResult, tick: LoopTick) -> str | None:
+        """Hook for a genuine source to regrade the prepared entry screen against the final tick."""
+        return None
 
     def _presubmission_veto(self, item: _ComputeItem, result: PipelineResult, tick: LoopTick) -> str | None:
         """Revalidate immediately before simulated submission on the owner loop.

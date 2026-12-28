@@ -124,6 +124,12 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._last_scored_request = None
         self._last_scored_frame: RealFrame | None = None
         self._scored_ready_ids: tuple[str, ...] = ()
+        self._admitted_ready_by_request: dict[str, tuple[str, ...]] = {}
+        self._submitted_ready_ids: tuple[str, ...] = ()
+        self._epoch_explicitly_missing = False
+        self._final_entry_prepared = False
+        self._final_entry_view = None
+        self._final_entry_epoch: tuple[object, ...] | None = None
         self._last_contract_computes: tuple = ()
         self._pending_source_fault: str | None = None
         self._source_status: dict[str, object] | None = None
@@ -138,8 +144,45 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 raise RuntimeError("capture mode requires independently accepted G1 evidence")
         super().start(timeout_s=timeout_s)
 
+    def _bind_admitted_ready(self, frame: RealFrame, ready: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        request_id = getattr(getattr(frame, "request", None), "request_id", None)
+        if request_id and request_id in self._admitted_ready_by_request and ready is None:
+            bound = tuple(self._admitted_ready_by_request[request_id])
+            self._submitted_ready_ids = bound
+            return bound
+        if ready is None:
+            health_fn = getattr(self.source, "membership_health", None)
+            if health_fn is None:
+                bound = ()
+            else:
+                try:
+                    health = health_fn(
+                        now_ns=self.sample_clock().utc_ns,
+                        min_option_points=self._forecasting_config().min_context_bars,
+                        view=getattr(self.source, "last_view", None),
+                    )
+                    bound = tuple(health.ready_ids)
+                except Exception:
+                    bound = ()
+        else:
+            bound = tuple(ready)
+        if request_id:
+            self._admitted_ready_by_request[request_id] = bound
+        self._submitted_ready_ids = bound
+        return bound
+
     def _require_admitted_frame(self, frame: RealFrame) -> RealFrame:
-        return require_real_frame(frame, expected_source_kind=self.provenance_mode)
+        admitted = require_real_frame(frame, expected_source_kind=self.provenance_mode)
+        if self.provenance_mode == REAL_SOURCE:
+            self._bind_admitted_ready(admitted)
+            if (
+                getattr(self, "_submitted_source_epoch", None) is None
+                and not getattr(self, "_epoch_explicitly_missing", False)
+            ):
+                # Direct admission still binds the current capture epoch. Pump
+                # admission that could not record a frame epoch stays missing.
+                self._submitted_source_epoch = self._source_epoch()
+        return admitted
 
     def _clone_frame(self, frame: RealFrame, *, option_book, underlying_book, request=None) -> RealFrame:
         return RealFrame(
@@ -394,14 +437,170 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             fallback_membership=tuple(getattr(source, "shortlist", ()) or ()),
         )
 
-    def _auto_submit(self, tick, decision) -> dict[str, object]:
-        scored = getattr(self, "_last_scored_frame", None)
+    def _clear_final_entry_preparation(self) -> None:
+        self._final_entry_prepared = False
+        self._final_entry_view = None
+        self._final_entry_epoch = None
+
+    def _prepared_quote_identity(self, view, instrument_id: str) -> tuple[str, str, str | None] | None:
+        coverage = getattr(view, "coverage", None)
+        for snap in tuple(getattr(coverage, "observational", ()) or ()):
+            contract = getattr(snap, "contract", None)
+            if getattr(contract, "instrument_id", None) != instrument_id:
+                continue
+            option = getattr(snap, "option", None)
+            quote = getattr(option, "quote", None)
+            if quote is None:
+                return None
+            iv = getattr(quote, "implied_volatility", None)
+            return (
+                format(Decimal(str(getattr(quote, "bid", "0"))), "f"),
+                format(Decimal(str(getattr(quote, "ask", "0"))), "f"),
+                None if iv is None else format(Decimal(str(iv)), "f"),
+            )
+        return None
+
+    def _grade_prepared_entry_screen(self, tick, decision, view) -> str | None:
+        health_fn = getattr(self.source, "membership_health", None)
+        if health_fn is None:
+            return "current entry screen is unavailable; entries halted"
+        try:
+            health = health_fn(
+                now_ns=tick.clock.utc_ns,
+                min_option_points=self._forecasting_config().min_context_bars,
+                view=view,
+            )
+        except Exception:
+            return "current entry screen could not be graded; entries halted"
+        ready = tuple(health.ready_ids)
+        scored_ready = tuple(getattr(self, "_scored_ready_ids", ()) or ())
+        if not scored_ready:
+            return "admitted entry-eligible set is unavailable; abstain"
+        if ready != scored_ready:
+            return "entry-eligible set changed after scoring; abstain"
+        instrument_id = getattr(decision, "instrument_id", None)
+        if not instrument_id or instrument_id not in ready:
+            return "retained member is not currently entry-eligible"
+        return None
+
+    def _prepare_final_entry_submission(self, item, result) -> str | None:
+        self._clear_final_entry_preparation()
+        if self.provenance_mode != REAL_SOURCE:
+            return None
+        if getattr(getattr(result.decision, "kind", None), "value", None) != "RESEARCH_PAPER_CANDIDATE":
+            return None
+        source = self.source
+        if source is None:
+            return "current entry screen is unavailable; entries halted"
+        runtime = getattr(source, "_runtime", None)
+        unresolved = tuple(getattr(runtime, "unresolved_exposure", ()) or ())
+        if unresolved:
+            return "unresolved exposure cannot be monitored; entries halted"
+        view = getattr(source, "last_view", None)
+        capture = getattr(source, "_capture_view", None)
+        if callable(capture) and runtime is not None:
+            try:
+                view = capture()
+            except Exception:
+                return "current entry screen could not be recaptured; entries halted"
+        if view is None:
+            return "current entry screen is unavailable; entries halted"
+        if getattr(view, "monitor_error", None):
+            return "unresolved exposure cannot be monitored; entries halted"
+        epoch = canonical_capture_epoch(
+            view,
+            fallback_membership=tuple(getattr(source, "shortlist", ()) or ()),
+        )
+        scored_epoch = getattr(self, "_scored_source_epoch", None)
+        if scored_epoch is None or tuple(epoch) != tuple(scored_epoch):
+            return "stale in-flight decision after generation or membership change"
+        self._final_entry_prepared = True
+        self._final_entry_view = view
+        self._final_entry_epoch = tuple(epoch)
+        return None
+
+    def _final_entry_capture_stale(self, item, result) -> bool:
+        if self.provenance_mode != REAL_SOURCE:
+            return False
+        if not self._final_entry_prepared or self._final_entry_view is None:
+            return True
         current = self._source_epoch()
+        if (
+            current is not None
+            and self._final_entry_epoch is not None
+            and tuple(current) != tuple(self._final_entry_epoch)
+        ):
+            return True
+        instrument_id = result.decision.instrument_id or result.contract.instrument_id
+        prepared = self._prepared_quote_identity(self._final_entry_view, instrument_id)
+        book = self.books_by_instrument.get(instrument_id)
+        if prepared is not None and book is not None and (format(book.bid, "f"), format(book.ask, "f")) != prepared[:2]:
+            return True
+        iv_record = self._iv_by_instrument.get(instrument_id)
+        if (
+            prepared is not None
+            and prepared[2] is not None
+            and iv_record is not None
+            and iv_record[0] is not None
+            and Decimal(str(iv_record[0])) != Decimal(prepared[2])
+        ):
+            return True
+        return False
+
+    def _final_entry_screen_veto(self, item, result, tick) -> str | None:
+        if self.provenance_mode != REAL_SOURCE:
+            return None
+        if getattr(getattr(result.decision, "kind", None), "value", None) != "RESEARCH_PAPER_CANDIDATE":
+            return None
+        if not self._final_entry_prepared or self._final_entry_view is None:
+            return "current entry screen was not captured before the submission tick"
+        veto = self._grade_prepared_entry_screen(tick, result.decision, self._final_entry_view)
+        if veto is not None:
+            return veto
+        instrument_id = result.decision.instrument_id or result.contract.instrument_id
+        prepared = self._prepared_quote_identity(self._final_entry_view, instrument_id)
+        if prepared is not None and tick.book is not None and (format(tick.book.bid, "f"), format(tick.book.ask, "f")) != prepared[:2]:
+            return "executable quote changed after the entry-screen capture"
+        if (
+            prepared is not None
+            and prepared[2] is not None
+            and result.decision_observed_iv is not None
+            and Decimal(prepared[2]) != Decimal(str(result.decision_observed_iv))
+        ):
+            return "implied volatility changed after the entry-screen capture"
+        contract = self._contracts_by_instrument.get(instrument_id)
+        original = next(
+            (
+                frame.contract
+                for frame in (item.frame, *getattr(item.frame, "cycle_candidates", ()))
+                if frame.contract.instrument_id == instrument_id
+            ),
+            None,
+        )
+        if contract is not None and original is not None and contract.model_dump(mode="json") != original.model_dump(mode="json"):
+            return "contract terms changed before submission"
+        return None
+
+    def _auto_submit(self, tick, decision) -> dict[str, object]:
+        try:
+            return self._auto_submit_prepared(tick, decision)
+        finally:
+            self._clear_final_entry_preparation()
+
+    def _auto_submit_prepared(self, tick, decision) -> dict[str, object]:
+        scored = getattr(self, "_last_scored_frame", None)
+        genuine = self.provenance_mode == REAL_SOURCE
+        candidate = getattr(getattr(decision, "kind", None), "value", None) == "RESEARCH_PAPER_CANDIDATE"
+        if genuine and candidate and self._final_entry_prepared and self._final_entry_view is not None:
+            current = self._final_entry_epoch
+            view = self._final_entry_view
+        else:
+            current = self._source_epoch()
+            view = getattr(self.source, "last_view", None)
         scored_epoch = getattr(self, "_scored_source_epoch", None)
         _ = scored
         runtime = getattr(self.source, "_runtime", None)
         unresolved = tuple(getattr(runtime, "unresolved_exposure", ()) or ())
-        view = getattr(self.source, "last_view", None)
         if unresolved or (view is not None and getattr(view, "monitor_error", None)):
             return {
                 "submitted": False,
@@ -410,7 +609,6 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 "reasons": ["unresolved exposure cannot be monitored; entries halted"],
                 "order_state": None,
             }
-        genuine = self.provenance_mode == REAL_SOURCE
         if genuine and (current is None or scored_epoch is None):
             return {
                 "submitted": False,
@@ -427,69 +625,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 "reasons": ["stale in-flight decision after generation or membership change"],
                 "order_state": None,
             }
-        candidate = getattr(getattr(decision, "kind", None), "value", None) == "RESEARCH_PAPER_CANDIDATE"
         if genuine and candidate:
-            capture = getattr(self.source, "_capture_view", None)
-            if callable(capture) and getattr(self.source, "_runtime", None) is not None:
-                try:
-                    view = capture()
-                except Exception:
-                    return {
-                        "submitted": False,
-                        "order_id": tick.order_id,
-                        "approved": False,
-                        "reasons": ["current entry screen could not be recaptured; entries halted"],
-                        "order_state": None,
-                    }
-                current = self._source_epoch()
-                if current is None or scored_epoch is None or tuple(current) != tuple(scored_epoch):
-                    return {
-                        "submitted": False,
-                        "order_id": tick.order_id,
-                        "approved": False,
-                        "reasons": ["stale in-flight decision after generation or membership change"],
-                        "order_state": None,
-                    }
-            health_fn = getattr(self.source, "membership_health", None)
-            if health_fn is None:
+            # Capture already ran before the final drain/clock/tick. Do not block
+            # here or submit against a stale tick after a recapture.
+            veto = self._grade_prepared_entry_screen(tick, decision, view)
+            if veto is not None:
                 return {
                     "submitted": False,
                     "order_id": tick.order_id,
                     "approved": False,
-                    "reasons": ["current entry screen is unavailable; entries halted"],
-                    "order_state": None,
-                }
-            try:
-                health = health_fn(
-                    now_ns=tick.clock.utc_ns,
-                    min_option_points=self._forecasting_config().min_context_bars,
-                    view=view,
-                )
-            except Exception:
-                return {
-                    "submitted": False,
-                    "order_id": tick.order_id,
-                    "approved": False,
-                    "reasons": ["current entry screen could not be graded; entries halted"],
-                    "order_state": None,
-                }
-            ready = tuple(health.ready_ids)
-            scored_ready = tuple(getattr(self, "_scored_ready_ids", ()) or ())
-            instrument_id = getattr(decision, "instrument_id", None)
-            if scored_ready and ready != scored_ready:
-                return {
-                    "submitted": False,
-                    "order_id": tick.order_id,
-                    "approved": False,
-                    "reasons": ["entry-eligible set changed after scoring; abstain"],
-                    "order_state": None,
-                }
-            if not instrument_id or instrument_id not in ready:
-                return {
-                    "submitted": False,
-                    "order_id": tick.order_id,
-                    "approved": False,
-                    "reasons": ["retained member is not currently entry-eligible"],
+                    "reasons": [veto],
                     "order_state": None,
                 }
         return super()._auto_submit(tick, decision)
@@ -497,17 +642,24 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
         self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
         self._scored_ready_ids = ()
-        health_fn = getattr(self.source, "membership_health", None)
-        if health_fn is not None:
-            try:
-                health = health_fn(
-                    now_ns=clock.utc_ns,
-                    min_option_points=self._forecasting_config().min_context_bars,
-                    view=getattr(self.source, "last_view", None),
-                )
-                self._scored_ready_ids = tuple(health.ready_ids)
-            except Exception:
-                self._scored_ready_ids = ()
+        scored_request = self._last_scored_request
+        request_id = None if scored_request is None else getattr(scored_request, "request_id", None)
+        if request_id is not None and request_id in self._admitted_ready_by_request:
+            self._scored_ready_ids = tuple(self._admitted_ready_by_request[request_id])
+        elif self.provenance_mode == REAL_SOURCE:
+            self._scored_ready_ids = ()
+        elif self.provenance_mode != REAL_SOURCE:
+            health_fn = getattr(self.source, "membership_health", None)
+            if health_fn is not None:
+                try:
+                    health = health_fn(
+                        now_ns=clock.utc_ns,
+                        min_option_points=self._forecasting_config().min_context_bars,
+                        view=getattr(self.source, "last_view", None),
+                    )
+                    self._scored_ready_ids = tuple(health.ready_ids)
+                except Exception:
+                    self._scored_ready_ids = ()
         loop = self.loop
         if loop is None:
             return
@@ -806,16 +958,22 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             return frame
         from optionsbeta.activation.full_preflight import filter_frame_to_ready
 
+        request_id = getattr(getattr(frame, "request", None), "request_id", None)
+        bound = None if not request_id else self._admitted_ready_by_request.get(request_id)
         view = getattr(source, "last_view", None)
         try:
-            forecasting = self._forecasting_config()
-            health = health_fn(
-                now_ns=self.sample_clock().utc_ns,
-                min_option_points=forecasting.min_context_bars,
-                view=view,
-            )
-            ready = tuple(health.ready_ids)
-            self._scored_ready_ids = ready
+            if bound is None:
+                forecasting = self._forecasting_config()
+                health = health_fn(
+                    now_ns=self.sample_clock().utc_ns,
+                    min_option_points=forecasting.min_context_bars,
+                    view=view,
+                )
+                ready = tuple(health.ready_ids)
+                self._bind_admitted_ready(frame, ready)
+            else:
+                ready = bound
+                self._bind_admitted_ready(frame, ready)
             observed = {
                 frame.contract.instrument_id,
                 *(item.contract.instrument_id for item in frame.cycle_candidates),
@@ -891,10 +1049,13 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         if captured is None:
             if self.provenance_mode == REAL_SOURCE:
                 self._submitted_source_epoch = None
+                self._epoch_explicitly_missing = True
             else:
                 self._submitted_source_epoch = self._source_epoch()
+                self._epoch_explicitly_missing = False
         else:
             self._submitted_source_epoch = captured
+            self._epoch_explicitly_missing = False
         self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:

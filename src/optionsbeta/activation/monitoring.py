@@ -79,7 +79,9 @@ class MemberMonitor:
     missing_pair_minutes: int = 0
     screen_fail_since_ns: int | None = None
     spread_advantage_since_ns: int | None = None
+    spread_challenger_id: str | None = None
     pair_seen_minute_end_ns: int | None = None
+    last_valid_pair_available_ns: int | None = None
     last_spread: Decimal | None = None
     valid_pair_minutes: int = 0
 
@@ -130,6 +132,34 @@ class MonitoringState:
             "contiguous_iv_mid_min": None if not points else min(points),
             "contiguous_iv_mid_max": None if not points else max(points),
         }
+
+    def copy(self) -> "MonitoringState":
+        copied = MonitoringState(
+            last_complete_minute_end_ns=self.last_complete_minute_end_ns,
+            replacements=self.replacements,
+            removals=self.removals,
+            retained_ineligible=self.retained_ineligible,
+            missing_pair_replacements=self.missing_pair_replacements,
+            screen_fail_replacements=self.screen_fail_replacements,
+            spread_replacements=self.spread_replacements,
+        )
+        copied.members = {
+            instrument_id: MemberMonitor(
+                instrument_id=member.instrument_id,
+                admitted_ns=member.admitted_ns,
+                last_valid_pair_ns=member.last_valid_pair_ns,
+                missing_pair_minutes=member.missing_pair_minutes,
+                screen_fail_since_ns=member.screen_fail_since_ns,
+                spread_advantage_since_ns=member.spread_advantage_since_ns,
+                spread_challenger_id=member.spread_challenger_id,
+                pair_seen_minute_end_ns=member.pair_seen_minute_end_ns,
+                last_valid_pair_available_ns=member.last_valid_pair_available_ns,
+                last_spread=member.last_spread,
+                valid_pair_minutes=member.valid_pair_minutes,
+            )
+            for instrument_id, member in self.members.items()
+        }
+        return copied
 
 
 def usable_warmup_pair(quote: ScreenQuote | None) -> bool:
@@ -200,11 +230,26 @@ def entry_verdict(
     return EntryVerdict(contract.instrument_id, False, (fault.value,), spread)
 
 
-def remaining_warmup_headroom_ok(now_ns: int) -> bool:
+def remaining_warmup_headroom_ok(
+    now_ns: int,
+    *,
+    contract: OptionContract | None = None,
+    authorized_deadline_ns: int | None = None,
+    expected_underlying_id: str | None = None,
+) -> bool:
+    if contract is not None and hard_invalid(
+        contract, now_ns=now_ns, expected_underlying_id=expected_underlying_id
+    ):
+        return False
     session = regular_session(market_date(now_ns))
     if session is None or now_ns >= session.close_ns:
         return False
-    return session.close_ns - now_ns >= (WARMUP_MINUTES * MINUTE + EXIT_HEADROOM_NS)
+    deadline = session.close_ns
+    if contract is not None:
+        deadline = min(deadline, contract.decision_end_ns)
+    if authorized_deadline_ns is not None:
+        deadline = min(deadline, int(authorized_deadline_ns))
+    return deadline - now_ns >= (WARMUP_MINUTES * MINUTE + EXIT_HEADROOM_NS)
 
 
 def _ensure_member(state: MonitoringState, instrument_id: str, now_ns: int) -> MemberMonitor:
@@ -242,14 +287,35 @@ def _advance_minute_counters(state: MonitoringState, now_ns: int) -> None:
     state.last_complete_minute_end_ns = complete
 
 
-def note_valid_pair(state: MonitoringState, instrument_id: str, now_ns: int) -> None:
+def observation_available_ns(quote: ScreenQuote | None, now_ns: int) -> int | None:
+    if quote is None or quote.quote_age_ns is None:
+        return None
+    return now_ns - int(quote.quote_age_ns)
+
+
+def note_valid_pair(
+    state: MonitoringState,
+    instrument_id: str,
+    now_ns: int,
+    *,
+    available_ns: int | None = None,
+) -> None:
     member = state.members.get(instrument_id)
     if member is None:
         return
+    observed_ns = now_ns if available_ns is None else int(available_ns)
+    if observed_ns > now_ns:
+        return
+    # Bind pair evidence to the causal observation minute, not the capture clock.
+    # A still-fresh quote from the previous minute must not invent the new minute.
+    minute_end = ((observed_ns // MINUTE) + 1) * MINUTE
+    if member.last_valid_pair_available_ns == observed_ns and member.pair_seen_minute_end_ns == minute_end:
+        member.last_valid_pair_ns = now_ns
+        return
     member.last_valid_pair_ns = now_ns
+    member.last_valid_pair_available_ns = observed_ns
+    member.pair_seen_minute_end_ns = minute_end
     complete = last_rth_minute_end(now_ns)
-    in_progress_end = ((now_ns // MINUTE) + 1) * MINUTE
-    member.pair_seen_minute_end_ns = in_progress_end
     if complete is not None and member.pair_seen_minute_end_ns == complete:
         member.missing_pair_minutes = 0
 
@@ -268,6 +334,7 @@ def select_monitored_membership(
     state: MonitoringState | None = None,
     option_points: Mapping[str, int] | None = None,
     expected_underlying_id: str | None = None,
+    authorized_deadline_ns: int | None = None,
     thresholds: ScreeningThresholds | None = None,
     capacity: int = MAX_MONITORED_CONTRACTS,
 ) -> tuple[tuple[OptionContract, ...], MonitoringState, dict[str, EntryVerdict]]:
@@ -313,7 +380,12 @@ def select_monitored_membership(
         member = _ensure_member(policy, instrument_id, now_ns)
         quote = quotes.get(instrument_id)
         if usable_warmup_pair(quote):
-            note_valid_pair(policy, instrument_id, now_ns)
+            note_valid_pair(
+                policy,
+                instrument_id,
+                now_ns,
+                available_ns=observation_available_ns(quote, now_ns),
+            )
         verdict = verdicts.get(instrument_id)
         if verdict is not None and verdict.eligible:
             member.screen_fail_since_ns = None
@@ -335,16 +407,27 @@ def select_monitored_membership(
         prior_monitored=tuple(retained),
         fees=fees,
     )
+    def _replacement_ok(instrument_id: str) -> bool:
+        return remaining_warmup_headroom_ok(
+            now_ns,
+            contract=by_id.get(instrument_id),
+            authorized_deadline_ns=authorized_deadline_ns,
+            expected_underlying_id=expected_underlying_id,
+        )
+
     challengers = [
         item.contract.instrument_id
         for item in screened.admitted
-        if item.contract.instrument_id not in retained and item.contract.instrument_id not in pinned
+        if item.contract.instrument_id not in retained
+        and item.contract.instrument_id not in pinned
+        and _replacement_ok(item.contract.instrument_id)
     ]
 
     def _challenger() -> str | None:
         return challengers[0] if challengers else None
 
     # Fill vacant seats from a current full screen. Never force nearest strikes.
+    # New challengers still need a full warmup plus exit headroom before the cutoff.
     for instrument_id in challengers:
         if len(retained) >= capacity:
             break
@@ -353,7 +436,12 @@ def select_monitored_membership(
             _ensure_member(policy, instrument_id, now_ns)
             quote = quotes.get(instrument_id)
             if usable_warmup_pair(quote):
-                note_valid_pair(policy, instrument_id, now_ns)
+                note_valid_pair(
+                    policy,
+                    instrument_id,
+                    now_ns,
+                    available_ns=observation_available_ns(quote, now_ns),
+                )
 
     replacements_this_cycle = 0
 
@@ -362,6 +450,8 @@ def select_monitored_membership(
         if old_id in pinned or new_id in retained:
             return False
         if replacements_this_cycle >= MAX_REPLACEMENTS_PER_CYCLE:
+            return False
+        if not _replacement_ok(new_id):
             return False
         retained[retained.index(old_id)] = new_id
         policy.members.pop(old_id, None)
@@ -376,7 +466,12 @@ def select_monitored_membership(
             policy.spread_replacements += 1
         quote = quotes.get(new_id)
         if usable_warmup_pair(quote):
-            note_valid_pair(policy, new_id, now_ns)
+            note_valid_pair(
+                policy,
+                new_id,
+                now_ns,
+                available_ns=observation_available_ns(quote, now_ns),
+            )
         return True
 
     initial_ns = INITIAL_RETENTION_MINUTES * MINUTE
@@ -396,7 +491,7 @@ def select_monitored_membership(
     missing_victims.sort(reverse=True)
     for _, instrument_id in missing_victims:
         challenger = _challenger()
-        if challenger and remaining_warmup_headroom_ok(now_ns):
+        if challenger and _replacement_ok(challenger):
             if _replace(instrument_id, challenger, "missing_pair"):
                 challengers = [item for item in challengers if item != challenger]
                 break
@@ -414,6 +509,7 @@ def select_monitored_membership(
             age = now_ns - member.admitted_ns
             if age < initial_ns:
                 member.spread_advantage_since_ns = None
+                member.spread_challenger_id = None
                 continue
             challenger = _challenger()
             verdict = verdicts.get(instrument_id)
@@ -433,15 +529,19 @@ def select_monitored_membership(
                 )
                 continue
             challenger_verdict = None if challenger is None else verdicts.get(challenger)
-            if (
+            spread_better = bool(
                 challenger
                 and challenger_verdict is not None
                 and challenger_verdict.eligible
                 and challenger_verdict.relative_spread is not None
                 and member.last_spread is not None
                 and challenger_verdict.relative_spread + SPREAD_IMPROVEMENT < member.last_spread
-            ):
-                if member.spread_advantage_since_ns is None:
+            )
+            if spread_better:
+                if member.spread_challenger_id != challenger:
+                    member.spread_challenger_id = challenger
+                    member.spread_advantage_since_ns = now_ns
+                elif member.spread_advantage_since_ns is None:
                     member.spread_advantage_since_ns = now_ns
                 elif now_ns - member.spread_advantage_since_ns >= spread_ns:
                     spread_victims.append(
@@ -454,6 +554,7 @@ def select_monitored_membership(
                     )
             else:
                 member.spread_advantage_since_ns = None
+                member.spread_challenger_id = None
         fail_victims.sort()
         spread_victims.sort()
         chosen = fail_victims[0][-1] if fail_victims else (spread_victims[0][-1] if spread_victims else None)
