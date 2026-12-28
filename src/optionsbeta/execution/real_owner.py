@@ -123,6 +123,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._auth_reasons: tuple[str, ...] = ()
         self._last_scored_request = None
         self._last_scored_frame: RealFrame | None = None
+        self._scored_ready_ids: tuple[str, ...] = ()
         self._last_contract_computes: tuple = ()
         self._pending_source_fault: str | None = None
         self._source_status: dict[str, object] | None = None
@@ -426,10 +427,87 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 "reasons": ["stale in-flight decision after generation or membership change"],
                 "order_state": None,
             }
+        candidate = getattr(getattr(decision, "kind", None), "value", None) == "RESEARCH_PAPER_CANDIDATE"
+        if genuine and candidate:
+            capture = getattr(self.source, "_capture_view", None)
+            if callable(capture) and getattr(self.source, "_runtime", None) is not None:
+                try:
+                    view = capture()
+                except Exception:
+                    return {
+                        "submitted": False,
+                        "order_id": tick.order_id,
+                        "approved": False,
+                        "reasons": ["current entry screen could not be recaptured; entries halted"],
+                        "order_state": None,
+                    }
+                current = self._source_epoch()
+                if current is None or scored_epoch is None or tuple(current) != tuple(scored_epoch):
+                    return {
+                        "submitted": False,
+                        "order_id": tick.order_id,
+                        "approved": False,
+                        "reasons": ["stale in-flight decision after generation or membership change"],
+                        "order_state": None,
+                    }
+            health_fn = getattr(self.source, "membership_health", None)
+            if health_fn is None:
+                return {
+                    "submitted": False,
+                    "order_id": tick.order_id,
+                    "approved": False,
+                    "reasons": ["current entry screen is unavailable; entries halted"],
+                    "order_state": None,
+                }
+            try:
+                health = health_fn(
+                    now_ns=tick.clock.utc_ns,
+                    min_option_points=self._forecasting_config().min_context_bars,
+                    view=view,
+                )
+            except Exception:
+                return {
+                    "submitted": False,
+                    "order_id": tick.order_id,
+                    "approved": False,
+                    "reasons": ["current entry screen could not be graded; entries halted"],
+                    "order_state": None,
+                }
+            ready = tuple(health.ready_ids)
+            scored_ready = tuple(getattr(self, "_scored_ready_ids", ()) or ())
+            instrument_id = getattr(decision, "instrument_id", None)
+            if scored_ready and ready != scored_ready:
+                return {
+                    "submitted": False,
+                    "order_id": tick.order_id,
+                    "approved": False,
+                    "reasons": ["entry-eligible set changed after scoring; abstain"],
+                    "order_state": None,
+                }
+            if not instrument_id or instrument_id not in ready:
+                return {
+                    "submitted": False,
+                    "order_id": tick.order_id,
+                    "approved": False,
+                    "reasons": ["retained member is not currently entry-eligible"],
+                    "order_state": None,
+                }
         return super()._auto_submit(tick, decision)
 
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
         self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
+        self._scored_ready_ids = ()
+        health_fn = getattr(self.source, "membership_health", None)
+        if health_fn is not None:
+            try:
+                health = health_fn(
+                    now_ns=clock.utc_ns,
+                    min_option_points=self._forecasting_config().min_context_bars,
+                    view=getattr(self.source, "last_view", None),
+                )
+                self._scored_ready_ids = tuple(health.ready_ids)
+            except Exception:
+                self._scored_ready_ids = ()
         loop = self.loop
         if loop is None:
             return
@@ -737,6 +815,7 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 view=view,
             )
             ready = tuple(health.ready_ids)
+            self._scored_ready_ids = ready
             observed = {
                 frame.contract.instrument_id,
                 *(item.contract.instrument_id for item in frame.cycle_candidates),

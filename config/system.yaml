@@ -103,6 +103,15 @@ strategy:
   cost_assumption_version: null
   request_max_age_ms: 2000
 
+membership:
+  # Trial defaults for monitored-set retention. Entry still requires the full current screen.
+  policy_version: monitoring_retention_v1_20261228
+  initial_retention_minutes: 32
+  missing_pair_minutes: 5
+  persistent_screen_fail_minutes: 5
+  spread_improvement: "0.05"
+  spread_improvement_minutes: 5
+
 dashboard:
   enabled: false
   bind_host: "127.0.0.1"

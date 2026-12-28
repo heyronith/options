@@ -92,6 +92,7 @@ class SampleView:
     clock_generation: int = 0
     membership_generation: int = 0
     member_admission: tuple[tuple[str, int], ...] = ()
+    entry_verdicts: tuple[tuple[str, bool, tuple[str, ...]], ...] = ()
 
     def candles(self, symbol: str) -> tuple[CandleObservation, ...]:
         for name, rows in self.candle_tails:
@@ -113,6 +114,9 @@ def capture_sample_view(runtime: object, held_id: str | None, *, symbols: Sequen
         except (ValueError, ProviderError) as exc:
             monitor_error = str(exc) or "held position cannot be monitored"
     coverage = runtime.measure()  # type: ignore[attr-defined]
+    refresh = getattr(runtime, "refresh_entry_verdicts", None)
+    if callable(refresh):
+        refresh(now=coverage.cutoff_ns, mono=coverage.mono_ns)
     names = dict.fromkeys((*symbols, *(item.contract.underlying for item in coverage.observational)))
     tails = tuple((name, tuple(runtime.candles(name))) for name in names)  # type: ignore[attr-defined]
     state = getattr(runtime, "state", None)
@@ -148,6 +152,14 @@ def capture_sample_view(runtime: object, held_id: str | None, *, symbols: Sequen
         membership_generation=int(getattr(runtime, "membership_generation", 0) or 0),
         member_admission=tuple(
             sorted((getattr(runtime, "member_admission", None) or {}).items())
+        ),
+        entry_verdicts=tuple(
+            (
+                str(instrument_id),
+                bool(getattr(verdict, "eligible", False)),
+                tuple(getattr(verdict, "reasons", ()) or ()),
+            )
+            for instrument_id, verdict in sorted((getattr(runtime, "entry_verdicts", None) or {}).items())
         ),
     )
 
@@ -243,6 +255,10 @@ class MarketRuntime:
         self.member_admission: dict[str, int] = {}
         self.screening_abstention: str | None = None
         self.dynamic_membership = False
+        self.entry_verdicts: dict[str, object] = {}
+        from optionsbeta.activation.monitoring import MonitoringState
+
+        self.monitoring_state = MonitoringState()
         self.pending_ids: tuple[str, ...] = ()
         self._probe_round = 0
         self.probe_coverage: dict[str, int] = {}
@@ -635,6 +651,19 @@ class MarketRuntime:
             "chain_contracts": 0 if self.universe is None else len(self.universe.contracts),
             "membership_generation": self.membership_generation,
             "membership_count": len(self.membership_ids),
+            "monitoring": self.monitoring_state.dump_aggregates(
+                ineligible_now=sum(
+                    1
+                    for instrument_id in self.membership_ids
+                    if not bool(getattr(self.entry_verdicts.get(instrument_id), "eligible", False))
+                ),
+                now_ns=now_ns,
+            ),
+            "entry_ready_monitored": sum(
+                1
+                for instrument_id in self.membership_ids
+                if bool(getattr(self.entry_verdicts.get(instrument_id), "eligible", False))
+            ),
             "probe_count": len(self._probe_ids),
             "probe_coverage": dict(self.probe_coverage),
             "option_poll_count": len(history),
@@ -990,6 +1019,81 @@ class MarketRuntime:
             self._frozen = tuple(contracts)
         self._apply_membership(contracts, now)
 
+    def refresh_entry_verdicts(self, *, now: int | None = None, mono: int | None = None) -> None:
+        """Recompute current full-screen verdicts from authoritative books on the owner loop."""
+        from decimal import Decimal
+
+        from optionsbeta.activation.monitoring import entry_verdict
+        from optionsbeta.activation.screening import ScreeningThresholds, observational_screen_quote
+
+        if not getattr(self, "dynamic_membership", False):
+            return
+        now_ns = self.clock.utc_now_ns() if now is None else int(now)
+        mono_ns = self.clock.monotonic_ns() if mono is None else int(mono)
+        cash = getattr(self, "screening_cash", None)
+        fees = getattr(self, "screening_fees", None)
+        policy = self.poller.policy
+        spots: dict[str, object] = {}
+        underlying_obs: dict[str, int] = {}
+        for symbol in self.config.tickers:
+            item = self.state.latest(
+                symbol,
+                now_ns,
+                policy.max_observation_age_ns,
+                now_mono_ns=mono_ns,
+            )
+            if item:
+                spots[symbol] = item.quote.bid
+                obs = item.available_ns if item.available_ns is not None else item.received_ns
+                underlying_obs[symbol] = int(obs)
+        verdicts: dict[str, object] = {}
+        members = tuple(
+            dict.fromkeys(
+                (
+                    *tuple(getattr(self, "membership_ids", ()) or ()),
+                    *(item for item in (self.position, *tuple(getattr(self, "pending_ids", ()) or ())) if item),
+                )
+            )
+        )
+        known = getattr(self, "_known", {}) or {}
+        universe = () if self.universe is None else self.universe.contracts
+        by_id = {item.instrument_id: item for item in universe}
+        by_id.update(known)
+        for instrument_id in members:
+            contract = by_id.get(instrument_id)
+            if contract is None:
+                continue
+            item = self.state.latest(
+                instrument_id,
+                now_ns,
+                policy.max_observation_age_ns,
+                now_mono_ns=mono_ns,
+            )
+            quote = None
+            if item is not None:
+                quote = observational_screen_quote(
+                    item,
+                    spot=Decimal(str(spots[contract.underlying])) if contract.underlying in spots else None,
+                    now_ns=now_ns,
+                    underlying_obs_ns=underlying_obs.get(contract.underlying),
+                )
+            if cash is None or fees is None:
+                from optionsbeta.activation.monitoring import EntryVerdict
+
+                verdicts[instrument_id] = EntryVerdict(
+                    instrument_id, False, ("verified_fees_or_remaining_cash_unavailable",)
+                )
+                continue
+            verdicts[instrument_id] = entry_verdict(
+                contract,
+                quote,
+                now_ns=now_ns,
+                cash=Decimal(str(cash)),
+                fees=fees,
+                thresholds=ScreeningThresholds(max_monitored=min(self.admission.limit, 5)),
+            )
+        self.entry_verdicts = verdicts
+
     def _screened_or_nearest(
         self,
         spots: Mapping[str, object],
@@ -1044,17 +1148,58 @@ class MarketRuntime:
         from optionsbeta.activation.scope import MAX_MONITORED_CONTRACTS
 
         capacity = min(self.admission.limit, MAX_MONITORED_CONTRACTS)
+        dynamic = bool(getattr(self, "dynamic_membership", False))
+        cash = getattr(self, "screening_cash", None)
+        fees = getattr(self, "screening_fees", None)
+        if dynamic and (fees is None or cash is None) and (quotes or prior):
+            self.screening_abstention = "verified fees or remaining cash unavailable; screening abstains"
+            pinned = tuple(dict.fromkeys((*held_ids, *pending_ids, *prior)))
+            if pinned:
+                return tuple(self._known[i] for i in pinned if i in self._known)
+            return ()
+        if cash is None:
+            cash = Decimal("100.00")
+        if dynamic:
+            from optionsbeta.activation.monitoring import MonitoringState, select_monitored_membership
+
+            identities = getattr(self, "_identities", {}) or {}
+            selected, policy, verdicts = select_monitored_membership(
+                self.universe.contracts,
+                quotes,
+                now_ns=now,
+                cash=Decimal(str(cash)),
+                fees=fees,
+                prior_ids=prior,
+                held_ids=held_ids,
+                pending_ids=pending_ids,
+                known=getattr(self, "_known", {}),
+                state=getattr(self, "monitoring_state", None) or MonitoringState(),
+                expected_underlying_id=identities.get("AAPL"),
+                thresholds=ScreeningThresholds(max_monitored=capacity),
+                capacity=capacity,
+            )
+            self.monitoring_state = policy
+            self.entry_verdicts = verdicts
+            if selected:
+                ineligible = [
+                    item.instrument_id
+                    for item in selected
+                    if not bool(getattr(verdicts.get(item.instrument_id), "eligible", False))
+                ]
+                self.screening_abstention = (
+                    None
+                    if not ineligible
+                    else "retained monitored members are not currently entry-eligible"
+                )
+                return selected
+            self.screening_abstention = "deterministic screening admitted zero trade-ready contracts; abstain"
+            pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
+            if pinned:
+                held = tuple(self._known[i] for i in pinned if i in self._known)
+                if held:
+                    return held
+            return ()
         if len(quotes) >= MIN_READY_FOR_ENTRY:
-            cash = getattr(self, "screening_cash", None)
-            fees = getattr(self, "screening_fees", None)
-            if getattr(self, "dynamic_membership", False) and (fees is None or cash is None):
-                self.screening_abstention = "verified fees or remaining cash unavailable; screening abstains"
-                pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
-                if pinned:
-                    return tuple(self._known[i] for i in pinned if i in self._known)
-                return ()
-            if cash is None:
-                cash = Decimal("100.00")
             result = screen_membership(
                 self.universe.contracts,
                 quotes,
@@ -1078,12 +1223,6 @@ class MarketRuntime:
                 if held:
                     return held
             return ()
-        if getattr(self, "dynamic_membership", False):
-            # No eligible option BBO yet: keep waiting with bounded probes. Do not
-            # substitute nearest strikes, and do not turn probes into members.
-            self.screening_abstention = "waiting for eligible option BBOs; uninitialized screening"
-            pinned = tuple(dict.fromkeys((*held_ids, *pending_ids)))
-            return tuple(self._known[i] for i in pinned if i in self._known)
         return self.universe.shortlist(spots, self.admission.limit, self.position)
 
     async def _discover(self) -> None:

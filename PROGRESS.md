@@ -1,5 +1,53 @@
 # Project progress
 
+## December 28, 2026 — Membership stabilization for comment 8162370313
+
+Owner-approved corrective action after the Monday routing-disabled session: separate monitoring eligibility from trading eligibility so temporary market-data fluctuations do not reset contract warmup. This work is on `phase-08-membership-stabilization` from accepted `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Search ranking, screening gates, risk limits, 5 s compute, 2 s freshness, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Monday session closeout
+
+Session `monday-readonly-20261228-8159425917` ran at `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47` under consumed grant 8159425917. Optimized discovery passed: 16 affordable eligible contracts, 5 selected, 36 unique queried, 0.51 s search. The continuous routing-disabled session authenticated, warmed models, and kept `live_routing` false. Warmup never reached 32 contiguous option minutes because `_screened_or_nearest` replaced membership from the instantaneous screen; zero admits dropped to pinned-only and IV/mid series were popped on leave. Last observed aggregates before stop showed contiguous option points well below 32, with membership size changing and empty monitored sets.
+
+Dashboard graceful stop was unavailable because `OPTIONSBETA_DASHBOARD_TOKEN` was absent. SIGINT was sent instead. The process exited, port 8787 closed, and no leftover operator process remained. Stderr recorded `KeyboardInterrupt` during `sample()`. Paper never activated, so there was no exposure or order. No market-data retention artifacts were kept. The prior grant is consumed; this closeout does not authorize restart or authentication.
+
+### Stable monitoring versus entry eligibility
+
+The initial screened shortlist becomes retained monitored membership, max 5 including held/pending. During the first 32 elapsed minutes, valid in-scope members stay monitored across a single stale, wide, missing-IV, size, affordability, or absent-refresh observation. Hard removal is limited to conclusively invalid, expired, nonstandard, identity-conflicting, or insufficient remaining session/contract exit headroom. Held and pending instruments stay pinned. Early replacement requires five consecutive completed RTH minutes without a genuine usable IV/mid pair, a currently fully screened challenger, and remaining warmup plus exit headroom; otherwise the recoverable member stays monitored. After the initial retention window, persistent entry-screen failure of at least 5 minutes, or sustained 5 percentage-point spread improvement for 5 minutes, may replace at most one member per cycle when a verified challenger exists. Probe rotation still does not reset retained warmup. Genuine leave/re-admit still resets.
+
+Entry still requires the current full screen: 35% relative spread, positive uncrossed BBO and sizes, positive IV, paired 2 s / 1 s / 150 ms observational checks, standard terms, expiry/headroom, settled cash, risk budget, and fees. Owner-loop capture recomputes per-member verdicts from current books. `membership_health` READY intersects that current screen. Preflight, coalesced frames, postcompute refresh, handoff, and final genuine submit regrade the current ready set and abstain if it changed after scoring. Held exits remain independent of entry eligibility.
+
+Warmup continues to collect causal fresh IV and mid for retained members when the quote is observationally fresh, uncrossed, positive, and has positive IV, even if spread or affordability currently fail. Missing minutes are not invented. Reconnect, clock, and admission breaks still clear genuine histories. Public diagnostics expose sanitized monitoring counts only.
+
+Policy version `monitoring_retention_v1_20261228`. Config digest `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`.
+
+### Evidence
+
+Synthetic fixtures only. No genuine Webull warmup or preflight was rerun under the consumed grant.
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8162370313_membership_stabilization.py \
+  tests/test_m1_option_series.py
+31 passed
+```
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+782 passed, 50 skipped, 2 warnings in 183.35s
+```
+
+```text
+cd dashboard && npm ci && npm test && npm run build
+3 dashboard tests passed; production build succeeded
+```
+
+Weighted model tests were skipped because `OPTIONSBETA_FORECAST_WEIGHTS` was unset. This correction is not paper GO.
+
+The remaining Monday window after 20:14Z cannot fit startup, 32 genuine option minutes, five preflight cycles, and 5 minutes of shutdown before the 20:50Z / 12:50 PM Pacific cutoff. After independent acceptance of the exact SHA, a fresh explicit owner grant is required for one discovery plus continuous read-only session. Paper activation remains a separate explicit decision after genuine preflight GO on that same running revision.
+
 ## December 28, 2026 — Capture-epoch and discovery-diagnostics correction for HOLD 8045626433
 
 Independent review HOLD 8045626433 on SHA `6e114bb00b3333c61c1b16d9da28e64d48c72f9d` accepted the integrated discovery coverage evidence and per-member warmup admission design, then held continuous paper readiness for two residual integration defects: a six-field capture epoch that the owner truncated before comparison, and discovery diagnostics that advertised cached screen counts as current while emitting instrument-identity fields. This correction stays on `phase-08-discovery-search` against accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8`. Search ranking, screening gates, risk limits, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, or market-data persistence was started.

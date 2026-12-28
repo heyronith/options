@@ -1239,10 +1239,37 @@ class WebullReadOnlySource:
         iv = self._observed_iv(observation)
         bid = getattr(quote, "bid", None)
         ask = getattr(quote, "ask", None)
-        premium = None if bid is None or ask is None else (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
+        bid_size = getattr(quote, "bid_size", None)
+        ask_size = getattr(quote, "ask_size", None)
+        usable_quote = (
+            bid is not None
+            and ask is not None
+            and bid_size is not None
+            and ask_size is not None
+            and Decimal(str(bid)) > 0
+            and Decimal(str(ask)) > 0
+            and int(bid_size) > 0
+            and int(ask_size) > 0
+            and Decimal(str(bid)) < Decimal(str(ask))
+        )
+        # Warmup collection continues for retained members with a usable quote/IV
+        # even when the current entry screen fails on spread or affordability.
+        if not usable_quote:
+            iv = None
+        premium = (
+            None
+            if not usable_quote or bid is None or ask is None
+            else (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
+        )
         quote_time = int(quote.timestamp_ns)
         available = int(observation.available_ns or snapshot.cutoff_ns)
         receipt_ns = int(observation.received_ns)
+        cutoff = int(getattr(snapshot, "cutoff_ns", available) or available)
+        age_ns = cutoff - available
+        # Observational freshness is required for causal warmup collection.
+        if age_ns < 0 or age_ns > 2_000_000_000:
+            iv = None
+            premium = None
         with self._series_lock:
             if iv is not None:
                 self._iv[contract_id] = _ingest_raw(
@@ -1514,7 +1541,10 @@ class WebullReadOnlySource:
         if not capture_failed and view is not None:
             self._last_series_generation = generation
         points: dict[str, int] = {}
-        for contract_id in self.shortlist or ():
+        monitored = tuple(self.shortlist or ())
+        if view is not None and getattr(view, "dynamic_membership", False):
+            monitored = tuple(getattr(view, "membership_ids", ()) or ())
+        for contract_id in monitored:
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
             iv_n = len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
@@ -1524,7 +1554,7 @@ class WebullReadOnlySource:
             now_ns=now_ns,
             underlying_bars=underlying,
             option_points=points,
-            shortlist=self.shortlist or (),
+            shortlist=monitored,
             context_bars=self.context_bars,
             min_option_points=min_option_points,
             underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,
@@ -1580,6 +1610,11 @@ class WebullReadOnlySource:
         health_membership = tuple(self.shortlist or ())
         if view is not None and getattr(view, "dynamic_membership", False):
             health_membership = tuple(view.membership_ids)
+        verdicts = {
+            instrument_id: (eligible, reasons)
+            for instrument_id, eligible, reasons in tuple(getattr(view, "entry_verdicts", ()) or ())
+        } if view is not None else {}
+        genuine = not bool(getattr(view, "synthetic", True)) if view is not None else False
         for contract_id in health_membership:
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
@@ -1619,6 +1654,13 @@ class WebullReadOnlySource:
             terms = snap.contract.equity_terms
             if terms is None:
                 ineligible.add(contract_id)
+            verdict = verdicts.get(contract_id)
+            if genuine or verdicts:
+                # Retained monitoring is not entry permission. READY requires the
+                # current full screen, including 35% spread, affordability, IV,
+                # freshness/skew, terms, and headroom.
+                if verdict is None or not verdict[0]:
+                    ineligible.add(contract_id)
         global_fault = bool(self._runtime_error) or not self._connected
         if view is not None and not getattr(view.coverage, "clock_ok", True):
             global_fault = True
