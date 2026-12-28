@@ -109,6 +109,7 @@ class Poller:
         self.failed: set[str] = set()
         self.position: str | None = None
         self.revision = 0
+        self.poll_epoch = 0
         self._busy = False
         self.transport_failure: Failure | None = None
         self._service: deque[int] = deque(maxlen=32)
@@ -153,14 +154,22 @@ class Poller:
             return Candidate(c.option_symbol, Priority.LIQUID, p.liquid_ns)
         return Candidate(c.option_symbol, Priority.OTHER, p.other_ns)
 
-    def replace(self, contracts: tuple[OptionContract, ...], position: str | None = None) -> None:
+    def replace(
+        self,
+        contracts: tuple[OptionContract, ...],
+        position: str | None = None,
+        *,
+        bump_revision: bool = True,
+    ) -> None:
         new = {c.option_symbol: c for c in contracts}
         if len(new) != len(contracts) or len(new) > self.state.capacity:
             raise ValueError("invalid polling universe")
         if position and not any(c.instrument_id == position for c in contracts):
             raise ValueError("position missing from shortlist")
         if new != self.contracts or position != self.position:
-            self.revision += 1
+            self.poll_epoch += 1
+            if bump_revision:
+                self.revision += 1
         self.contracts, self.position = new, position
         self.failed.intersection_update(new)
         self.adapt()
@@ -168,6 +177,7 @@ class Poller:
     def revoke(self) -> None:
         """Fence delayed batches even when a later discovery returns the same IDs."""
         self.revision += 1
+        self.poll_epoch += 1
         for contract in self.contracts.values():
             self.state.suppress(contract.instrument_id)
         self.scheduler.replace(())
@@ -240,10 +250,10 @@ class Poller:
         symbols = self.scheduler.due(self.clock.monotonic_ns(), batch_size=self.policy.batch)
         if not symbols:
             return None
-        tag = self.state.generation, self.revision
+        tag = self.state.generation, self.poll_epoch
 
         def current() -> bool:
-            return tag == (self.state.generation, self.revision)
+            return tag == (self.state.generation, self.poll_epoch)
 
         dispatch = None
         request: ClockSample | None = None
