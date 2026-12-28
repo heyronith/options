@@ -1,5 +1,52 @@
 # Project progress
 
+## December 28, 2026 — Capture-epoch and discovery-diagnostics correction for HOLD 8045626433
+
+Independent review HOLD 8045626433 on SHA `6e114bb00b3333c61c1b16d9da28e64d48c72f9d` accepted the integrated discovery coverage evidence and per-member warmup admission design, then held continuous paper readiness for two residual integration defects: a six-field capture epoch that the owner truncated before comparison, and discovery diagnostics that advertised cached screen counts as current while emitting instrument-identity fields. This correction stays on `phase-08-discovery-search` against accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8`. Search ranking, screening gates, risk limits, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, or market-data persistence was started.
+
+### Canonical capture epoch
+
+Capture, current owner view, submitted frame, preflight, and handoff now share `canonical_capture_epoch`: stream generation, stock generation, clock generation, membership tuple, membership generation, and per-contract admission. The owner stores the full recorded frame epoch and compares every field. A genuine real-source entry with a missing epoch fails closed. Probe-only rotation that leaves membership and admission unchanged does not veto. Exit handling remains on the independent fixture-owner path and is not gated by this entry epoch check.
+
+### Discovery diagnostics
+
+Owner-loop `discovery_aggregates` recomputes current screening counts from authoritative time, remaining cash, fees, and fresh underlying/option observations. The last screen payload is retained separately with its original timestamp and labeled historical. If the current snapshot cannot be computed, the status is explicit `empty` or `unknown`. Public diagnostics use an opaque local `chain_epoch_id` and counts only. Genuine runtime capture failure returns unavailable/unknown instead of reading mutable runtime state off-loop. `probe_polls` counts probe snapshot polls rather than probe names.
+
+### Evidence
+
+Synthetic fixtures only. The accepted 484-name integrated benchmark was not repeated.
+
+```text
+uv run --locked --extra dev pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8045626433_epoch_diagnostics.py \
+  tests/test_review_8041164522_discovery_correction.py \
+  tests/test_review_8040517915_discovery_search.py \
+  tests/test_review_7921291692_discovery.py \
+  tests/test_polling.py \
+  tests/test_runtime.py \
+  tests/test_phase8_real_runtime.py \
+  tests/test_review_7919708033_diagnostic.py \
+  tests/test_review_7891200762_integration.py \
+  tests/test_review_7876059189_lifecycle.py \
+  tests/test_review_7876059189_evidence.py \
+  tests/test_audit_7820974049.py
+165 passed, 3 skipped
+```
+
+The skipped tests require `OPTIONSBETA_FORECAST_WEIGHTS=1`.
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+763 passed, 50 skipped, 2 warnings in 181.85s
+```
+
+Weighted model tests were skipped because `OPTIONSBETA_FORECAST_WEIGHTS` was unset. Search version remains `discovery_search_v1_20261224`. Config digest remains `c5e9c81e3f959b311b669d7fdfac36c1778578eb81ed48617489bbad682d6047`. This correction is not paper GO.
+
+Monday 2026-12-28 is a regular 2026 session, 09:30–16:00 ET. Local operational prerequisites were prepared outside git: session window, expired prior artifacts, public fee/rate/dividend recheck notes, and remaining blockers. Those files do not authorize authentication. The next genuine session still needs independent acceptance of the exact SHA, a separate owner grant, and actual preflight.
+
 ## December 24, 2026 — Discovery-search integration correction for HOLD 8041164522
 
 Independent review HOLD 8041164522 on SHA `61136af4d81601ca554bfa9b30fc9a40f96511a7` left three integration gaps: membership continuity, discovery diagnostics, and production-path evidence. This correction stays on `phase-08-discovery-search`. The unique-first deterministic search architecture, screening gates, risk limits, and accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` are unchanged. No authentication, paper order, live order, or market-data persistence was started.

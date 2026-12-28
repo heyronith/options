@@ -580,30 +580,65 @@ class MarketRuntime:
 
     def discovery_aggregates(self) -> dict[str, object]:
         """Immutable owner-loop discovery snapshot. Call only on the runtime loop."""
+        from optionsbeta.activation.discovery import recompute_current_screen_diagnostics
+
         poller = self.poller
         history = tuple(getattr(poller, "history", ()) or ())
-        search = self.search.diagnostics()
-        last = dict(self.last_search_diagnostics or {})
-        if last.get("chain_epoch") not in (None, tuple(self.search.epoch), self.search.epoch):
-            last = {}
-        payload = dict(last or search)
-        payload["chain_epoch"] = tuple(self.search.epoch)
-        payload["capture_ns"] = self.clock.utc_now_ns()
-        payload["capture_mono_ns"] = self.clock.monotonic_ns()
-        payload["membership_generation"] = self.membership_generation
-        payload["membership_ids"] = tuple(self.membership_ids)
+        now_ns = self.clock.utc_now_ns()
+        now_mono_ns = self.clock.monotonic_ns()
+        cumulative = dict(self.search.diagnostics())
+        current = recompute_current_screen_diagnostics(
+            self, now_ns=now_ns, now_mono_ns=now_mono_ns
+        )
+        historical = dict(self.last_search_diagnostics or {})
+        historical_epoch = historical.get("chain_epoch")
+        if isinstance(historical_epoch, (tuple, list, dict)):
+            historical = {}
+        elif historical and int(historical_epoch or 0) not in {0, self.search.epoch_id}:
+            historical = {}
+        if historical:
+            historical = {
+                key: value
+                for key, value in historical.items()
+                if key not in {"membership_ids", "epoch"}
+            }
+            historical["historical"] = True
+            historical["chain_epoch"] = int(historical.get("chain_epoch") or self.search.epoch_id)
+        probe_symbols = {
+            contract.option_symbol
+            for contract in getattr(poller, "contracts", {}).values()
+            if contract.instrument_id in self._probe_ids
+        }
+        probe_polls = sum(
+            1
+            for report in history
+            if probe_symbols.intersection(getattr(report, "requested", ()) or ())
+        )
+        payload = dict(cumulative)
+        payload["chain_epoch"] = self.search.epoch_id
+        payload["current_snapshot"] = current["current_snapshot"]
+        payload["current_screen_quotes"] = current["current_screen_quotes"]
+        payload["current_status"] = current["status"]
+        payload["current_reason"] = current["reason"]
+        payload["passed"] = current["passed"]
+        payload["selected"] = current["selected"]
+        payload["eligible_not_selected"] = current["eligible_not_selected"]
+        payload["capture_ns"] = now_ns
+        payload["capture_mono_ns"] = now_mono_ns
         services = tuple(int(getattr(report, "service_ns", 0) or 0) for report in history)
         ordered = tuple(sorted(services))
         return {
-            "capture_ns": payload["capture_ns"],
-            "capture_mono_ns": payload["capture_mono_ns"],
-            "chain_epoch": payload["chain_epoch"],
+            "aggregates_status": "current",
+            "capture_ns": now_ns,
+            "capture_mono_ns": now_mono_ns,
+            "chain_epoch": self.search.epoch_id,
             "chain_contracts": 0 if self.universe is None else len(self.universe.contracts),
             "membership_generation": self.membership_generation,
             "membership_count": len(self.membership_ids),
             "probe_count": len(self._probe_ids),
             "probe_coverage": dict(self.probe_coverage),
             "option_poll_count": len(history),
+            "probe_polls": probe_polls,
             "normalized_adapter_rows": sum(int(getattr(report, "returned", 0) or 0) for report in history),
             "identity_validated_rows": sum(len(getattr(report, "received", ()) or ()) for report in history),
             "poll_retries": sum(max(0, int(getattr(report, "attempts", 1) or 1) - 1) for report in history),
@@ -624,6 +659,8 @@ class MarketRuntime:
             else str(getattr(self.discovery_failure, "value", self.discovery_failure)),
             "screening_abstention": self.screening_abstention,
             "search": payload,
+            "current": current,
+            "historical_screen": historical or None,
             "row_coverage_note": (
                 "Coverage.returned is normalized adapter rows, not raw HTTP rows. "
                 "Rejected batches are not claimed as raw provider coverage."

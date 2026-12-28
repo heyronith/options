@@ -346,11 +346,159 @@ def _record_search_diagnostics(
     payload["selected"] = len(eligible)
     payload["eligible_not_selected"] = len(passed - eligible)
     payload["frozen"] = 0
-    payload["chain_epoch"] = tuple(getattr(search, "epoch", ()) or ())
+    payload["chain_epoch"] = int(getattr(search, "epoch_id", 0) or 0)
     payload["capture_ns"] = now_ns
     payload["capture_mono_ns"] = now_mono_ns
+    payload["historical"] = True
     runtime.last_search_diagnostics = payload
     return payload
+
+
+def _empty_current_snapshot() -> dict[str, int]:
+    return {
+        "fresh_observations": 0,
+        "normalized_screen_quotes": 0,
+        "valid_iv": 0,
+        "positive_bid_ask_size": 0,
+        "crossed_or_zero_bid": 0,
+        "wide_spread": 0,
+        "stale_or_skewed": 0,
+        "stale_or_evicted": 0,
+        "missing_quote_fields": 0,
+    }
+
+
+def recompute_current_screen_diagnostics(
+    runtime: "MarketRuntime",
+    *,
+    now_ns: int,
+    now_mono_ns: int,
+) -> dict[str, object]:
+    """Owner-loop current screening counts. Does not mutate search scheduling state."""
+    empty = {
+        "status": "unknown",
+        "reason": "unavailable",
+        "current_snapshot": _empty_current_snapshot(),
+        "current_screen_quotes": 0,
+        "passed": 0,
+        "selected": 0,
+        "eligible_not_selected": 0,
+        "capture_ns": now_ns,
+        "capture_mono_ns": now_mono_ns,
+    }
+    universe = getattr(runtime, "universe", None)
+    if universe is None:
+        empty["reason"] = "universe_unavailable"
+        return empty
+    cash = getattr(runtime, "screening_cash", None)
+    fees = getattr(runtime, "screening_fees", None)
+    if cash is None or fees is None:
+        empty["reason"] = "screening_inputs_unavailable"
+        return empty
+    policy = runtime.poller.policy
+    spots: dict[str, Decimal] = {}
+    underlying_obs: dict[str, int] = {}
+    for symbol in runtime.config.tickers:
+        item = runtime.state.latest(
+            symbol,
+            now_ns,
+            policy.max_observation_age_ns,
+            now_mono_ns=now_mono_ns,
+        )
+        bid = None if item is None else item.quote.bid
+        if bid is None or bid <= 0:
+            empty["reason"] = "missing_underlying_observation"
+            empty["status"] = "empty"
+            return empty
+        spots[symbol] = bid
+        available = getattr(item, "available_ns", None)
+        received = getattr(item, "received_ns", None)
+        obs = available if available is not None else received
+        if obs is not None:
+            underlying_obs[symbol] = int(obs)
+    quotes: dict[str, object] = {}
+    current_counts = _empty_current_snapshot()
+    search = getattr(runtime, "search", None)
+    held = runtime.position
+    held_ids = () if held is None else (held,)
+    thresholds = ScreeningThresholds(max_monitored=MAX_MONITORED_CONTRACTS)
+    passed: set[str] = set()
+    for contract in universe.contracts:
+        item = runtime.state.latest(
+            contract.instrument_id,
+            now_ns,
+            policy.max_observation_age_ns,
+            now_mono_ns=now_mono_ns,
+        )
+        state = None if search is None else search.contract_state(contract.instrument_id)
+        if item is None:
+            if state is not None and state.returned:
+                current_counts["stale_or_evicted"] += 1
+            continue
+        current_counts["fresh_observations"] += 1
+        built = observational_screen_quote(
+            item,
+            spot=spots.get(contract.underlying),
+            now_ns=now_ns,
+            underlying_obs_ns=underlying_obs.get(contract.underlying),
+        )
+        if built is None:
+            current_counts["missing_quote_fields"] += 1
+            continue
+        quotes[contract.instrument_id] = built
+        current_counts["normalized_screen_quotes"] += 1
+        if built.iv is not None and built.iv > 0:
+            current_counts["valid_iv"] += 1
+        if built.bid > 0 and built.ask > 0 and built.bid_size > 0 and built.ask_size > 0:
+            current_counts["positive_bid_ask_size"] += 1
+        if built.bid <= 0 or built.ask <= 0 or built.bid >= built.ask:
+            current_counts["crossed_or_zero_bid"] += 1
+        if built.ask > 0 and ((built.ask - built.bid) / built.ask) > thresholds.max_relative_spread:
+            current_counts["wide_spread"] += 1
+        if (
+            built.quote_age_ns is None
+            or built.skew_ns is None
+            or built.quote_age_ns > thresholds.max_observational_age_ns
+            or built.skew_ns > thresholds.max_observational_skew_ns
+        ):
+            current_counts["stale_or_skewed"] += 1
+        rejected = evaluate_candidate(
+            contract,
+            built,
+            now_ns=now_ns,
+            cash=Decimal(str(cash)),
+            thresholds=thresholds,
+            require_affordability=contract.instrument_id not in held_ids,
+            fees=fees,
+        )
+        if rejected is None:
+            passed.add(contract.instrument_id)
+    selected = 0
+    eligible_not_selected = 0
+    if quotes:
+        result = screen_membership(
+            universe.contracts,
+            quotes,  # type: ignore[arg-type]
+            now_ns=now_ns,
+            cash=Decimal(str(cash)),
+            thresholds=thresholds,
+            held_ids=held_ids,
+            fees=fees,
+        )
+        selected_ids = {item.contract.instrument_id for item in result.admitted}
+        selected = len(selected_ids)
+        eligible_not_selected = len(passed - selected_ids)
+    return {
+        "status": "current",
+        "reason": None,
+        "current_snapshot": current_counts,
+        "current_screen_quotes": len(quotes),
+        "passed": len(passed),
+        "selected": selected,
+        "eligible_not_selected": eligible_not_selected,
+        "capture_ns": now_ns,
+        "capture_mono_ns": now_mono_ns,
+    }
 
 
 def freeze_shortlist(path: Path, discovery: DiscoveryResult) -> DiscoveryResult:

@@ -82,6 +82,31 @@ REAL_SOURCE = "real_webull_observation"
 SERIES_MAX = 256
 GATED_CUTOFF_OFFSET_NS = 15_000_000_000
 SAMPLE_VIEW_TIMEOUT_S = 2.0
+CAPTURE_EPOCH_FIELDS = 6
+
+
+def canonical_capture_epoch(
+    view: object,
+    *,
+    fallback_membership: tuple[str, ...] = (),
+) -> tuple[object, ...]:
+    """Six-field continuity epoch shared by capture, owner, preflight, and handoff."""
+    membership = tuple(getattr(view, "membership_ids", ()) or ())
+    if not membership and not getattr(view, "dynamic_membership", False):
+        membership = tuple(fallback_membership or ())
+    admission = getattr(view, "member_admission", ()) or ()
+    if isinstance(admission, dict):
+        admission = tuple(sorted(admission.items()))
+    else:
+        admission = tuple(admission)
+    return (
+        int(getattr(view, "stream_generation", 0) or 0),
+        int(getattr(view, "stock_generation", 0) or 0),
+        int(getattr(view, "clock_generation", 0) or 0),
+        membership,
+        int(getattr(view, "membership_generation", 0) or 0),
+        admission,
+    )
 
 
 class SourceRejected(RuntimeError):
@@ -1420,14 +1445,7 @@ class WebullReadOnlySource:
         if epochs is None:
             epochs = {}
             self._frame_epochs = epochs
-        epoch = (
-            int(view.stream_generation),
-            int(view.stock_generation),
-            int(getattr(view, "clock_generation", 0)),
-            tuple(membership),
-            int(getattr(view, "membership_generation", 0) or 0),
-            tuple(getattr(view, "member_admission", ()) or ()),
-        )
+        epoch = canonical_capture_epoch(view, fallback_membership=tuple(membership))
         # Retain the frame objects so a reused object id cannot inherit another epoch.
         epochs[id(frame)] = (frame, epoch)
         for candidate in candidates:

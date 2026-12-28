@@ -188,22 +188,10 @@ def test_capture_epoch_detects_membership_churn_with_same_tuple() -> None:
     runtime._apply_membership(original[1:], NOW_NS)
     runtime._apply_membership(original, NOW_NS)
     after = capture_sample_view(runtime, None, symbols=("AAPL",))
-    before_epoch = (
-        before.stream_generation,
-        before.stock_generation,
-        before.clock_generation,
-        before.membership_ids,
-        before.membership_generation,
-        before.member_admission,
-    )
-    after_epoch = (
-        after.stream_generation,
-        after.stock_generation,
-        after.clock_generation,
-        after.membership_ids,
-        after.membership_generation,
-        after.member_admission,
-    )
+    from optionsbeta.execution.real_source import canonical_capture_epoch
+
+    before_epoch = canonical_capture_epoch(before)
+    after_epoch = canonical_capture_epoch(after)
     assert before.membership_ids == after.membership_ids
     assert before_epoch != after_epoch
 
@@ -368,8 +356,8 @@ def test_owner_loop_aggregates_include_capture_epoch_and_ignore_stale_cache() ->
     }
     snapshot = runtime.discovery_aggregates()
     assert snapshot["capture_ns"] == NOW_NS
-    assert snapshot["chain_epoch"] == runtime.search.epoch
-    assert snapshot["search"]["chain_epoch"] == runtime.search.epoch
+    assert snapshot["chain_epoch"] == runtime.search.epoch_id
+    assert snapshot["search"]["chain_epoch"] == runtime.search.epoch_id
     assert snapshot["search"].get("unique_attempted") != 99
     aggregates = operator_module._discovery_aggregates(
         runtime,
@@ -379,7 +367,7 @@ def test_owner_loop_aggregates_include_capture_epoch_and_ignore_stale_cache() ->
         owner_snapshot=snapshot,
     )
     assert aggregates["capture_ns"] == NOW_NS
-    assert aggregates["chain_epoch"] == runtime.search.epoch
+    assert aggregates["chain_epoch"] == runtime.search.epoch_id
     assert aggregates["search"]["unique_attempted"] != 99
 
 

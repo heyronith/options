@@ -188,6 +188,7 @@ class DiscoverySearch:
     def __init__(self) -> None:
         self.version = SEARCH_CONFIG_VERSION
         self.epoch: tuple[str, ...] = ()
+        self.epoch_id = 0
         self._states: dict[str, ContractSearchState] = {}
         self._by_id: dict[str, OptionContract] = {}
         self._by_symbol: dict[str, str] = {}
@@ -220,6 +221,7 @@ class DiscoverySearch:
             self._by_symbol = {contract.option_symbol: contract.instrument_id for contract in contracts}
             return
         self.epoch = epoch
+        self.epoch_id += 1
         self._by_id = {contract.instrument_id: contract for contract in contracts}
         self._by_symbol = {contract.option_symbol: contract.instrument_id for contract in contracts}
         self._states = {instrument_id: ContractSearchState(instrument_id) for instrument_id in epoch}
@@ -437,6 +439,7 @@ class DiscoverySearch:
         services = tuple(self.service_ns)
         return {
             "search_version": self.version,
+            "chain_epoch": self.epoch_id,
             "chain_epoch_size": len(self.epoch),
             "in_scope": len(self.epoch),
             "unique_attempted": self.unique_attempted,

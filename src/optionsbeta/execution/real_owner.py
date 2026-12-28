@@ -32,7 +32,13 @@ from optionsbeta.execution.real_pipeline import (
     score_real_pipeline,
 )
 from optionsbeta.market_data.state import standard
-from optionsbeta.execution.real_source import GATED_SOURCE, ObservationSource, REAL_SOURCE, SourceRejected
+from optionsbeta.execution.real_source import (
+    GATED_SOURCE,
+    ObservationSource,
+    REAL_SOURCE,
+    SourceRejected,
+    canonical_capture_epoch,
+)
 from optionsbeta.risk.types import ClockSample
 from optionsbeta.storage.budgets import StorageBudgets
 from optionsbeta.storage.rights import Provenance
@@ -382,16 +388,9 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         view = getattr(source, "last_view", None)
         if view is None:
             return None
-        membership = (
-            tuple(getattr(view, "membership_ids", ()) or ())
-            if getattr(view, "dynamic_membership", False)
-            else tuple(getattr(view, "membership_ids", ()) or ()) or tuple(getattr(source, "shortlist", ()) or ())
-        )
-        return (
-            int(getattr(view, "stream_generation", 0)),
-            int(getattr(view, "stock_generation", 0)),
-            int(getattr(view, "clock_generation", 0)),
-            membership,
+        return canonical_capture_epoch(
+            view,
+            fallback_membership=tuple(getattr(source, "shortlist", ()) or ()),
         )
 
     def _auto_submit(self, tick, decision) -> dict[str, object]:
@@ -410,7 +409,16 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
                 "reasons": ["unresolved exposure cannot be monitored; entries halted"],
                 "order_state": None,
             }
-        if current is not None and scored_epoch is not None and current != scored_epoch:
+        genuine = self.provenance_mode == REAL_SOURCE
+        if genuine and (current is None or scored_epoch is None):
+            return {
+                "submitted": False,
+                "order_id": tick.order_id,
+                "approved": False,
+                "reasons": ["missing genuine capture epoch; entries halted"],
+                "order_state": None,
+            }
+        if current is not None and scored_epoch is not None and tuple(current) != tuple(scored_epoch):
             return {
                 "submitted": False,
                 "order_id": tick.order_id,
@@ -800,11 +808,14 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         recorded = getattr(source, "_frame_epochs", {}).get(id(frame))
         captured = None
         if recorded is not None and recorded[0] is frame:
-            captured = recorded[1]
+            captured = tuple(recorded[1])
         if captured is None:
-            self._submitted_source_epoch = self._source_epoch()
+            if self.provenance_mode == REAL_SOURCE:
+                self._submitted_source_epoch = None
+            else:
+                self._submitted_source_epoch = self._source_epoch()
         else:
-            self._submitted_source_epoch = tuple(captured[:5])
+            self._submitted_source_epoch = captured
         self._decision_future = self.submit_frame(frame)
 
     def _pump_source(self) -> None:
