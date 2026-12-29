@@ -169,6 +169,101 @@ def test_417_is_authentication_and_does_not_create_again() -> None:
     asyncio.run(run())
 
 
+def test_expired_cached_token_creates_once() -> None:
+    store = MemoryTokenStore()
+    binding = app_key_binding("synthetic-app-key")
+    store.save(
+        StoredToken(
+            token="cached-normal",
+            status="NORMAL",
+            expires_at_ms=1,
+            environment="sandbox",
+            binding=binding,
+        )
+    )
+    http = _HTTP()
+    notes: list[str] = []
+    status = asyncio.run(
+        authorize_http_session(
+            http,
+            _Budgets(),
+            environment="sandbox",
+            getenv=lambda name: "synthetic-app-key" if name == "WEBULL_APP_KEY" else None,
+            store=store,
+            notify=notes.append,
+            config_already_checked=True,
+            clock_utc_ns=lambda: 2_000_000_000,
+        )
+    )
+    assert status == "session_verified"
+    assert http.creates == 1
+    assert notes and "verification_pending" in notes[0]
+
+
+def test_wrong_app_binding_does_not_reuse_cached_token() -> None:
+    store = MemoryTokenStore()
+    store.save(
+        StoredToken(
+            token="cached-normal",
+            status="NORMAL",
+            expires_at_ms=9_999_999_999_999,
+            environment="sandbox",
+            binding=app_key_binding("other-app-key"),
+        )
+    )
+    http = _HTTP()
+    status = asyncio.run(
+        authorize_http_session(
+            http,
+            _Budgets(),
+            environment="sandbox",
+            getenv=lambda name: "synthetic-app-key" if name == "WEBULL_APP_KEY" else None,
+            store=store,
+            notify=lambda _: None,
+            config_already_checked=True,
+        )
+    )
+    assert status == "session_verified"
+    assert http.creates == 1
+    assert http.token == "pending-token"
+
+
+def test_cached_401_clears_store_and_does_not_create() -> None:
+    store = MemoryTokenStore()
+    binding = app_key_binding("synthetic-app-key")
+    store.save(
+        StoredToken(
+            token="cached-normal",
+            status="NORMAL",
+            expires_at_ms=9_999_999_999_999,
+            environment="sandbox",
+            binding=binding,
+        )
+    )
+
+    class _Unauthorized(_HTTP):
+        async def check_token(self, token: str):
+            del token
+            self.checks += 1
+            raise ProviderError(Failure.AUTHENTICATION, http_status=401, category="UNAUTHORIZED")
+
+    http = _Unauthorized()
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(
+            authorize_http_session(
+                http,
+                _Budgets(),
+                environment="sandbox",
+                getenv=lambda name: "synthetic-app-key" if name == "WEBULL_APP_KEY" else None,
+                store=store,
+                config_already_checked=True,
+            )
+        )
+    assert caught.value.http_status == 401
+    assert http.creates == 0
+    assert store.load(environment="sandbox", binding=binding) is None
+
+
 def test_connect_without_grant_does_not_authenticate(monkeypatch: pytest.MonkeyPatch) -> None:
     from optionsbeta.execution.real_source import SourceRejected, WebullReadOnlySource
 

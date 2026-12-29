@@ -85,47 +85,38 @@ def _age_ms(stamp: Any, now_ns: int) -> float | None:
 
 def _diagnostic_refresh(
     source,
+    admitted,
     subset: tuple[str, ...],
     min_option_points: int,
     *,
     admitted_epoch: tuple[object, ...] | None = None,
+    admission_mono_ns: int | None = None,
+    admission_utc_ns: int | None = None,
+    clock=None,
 ):
-    """New post-compute capture. The measured subset must still be ready."""
-    from optionsbeta.activation.full_preflight import frame_capture_epoch
-
-    source.require_authorized_session()
-    sample = source.sample(now_ns=time.time_ns(), now_mono_ns=time.monotonic_ns())
-    if sample is None:
-        return None
-    if admitted_epoch is not None and frame_capture_epoch(source, sample) != admitted_epoch:
-        return None
-    health = source.membership_health(
-        now_ns=time.time_ns(),
-        min_option_points=min_option_points,
-        view=getattr(source, "last_view", None),
-    )
-    if not set(subset) <= set(health.ready_ids):
-        return None
-    admitted = filter_frame_to_ready(sample, subset)
-    capture_fn = getattr(source, "capture_postcompute_books", None)
-    if not callable(capture_fn):
-        return admitted
-    from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
+    """Recapture current books onto the original admitted frame within the original 5 s budget."""
     from optionsbeta.core.clock import SystemClock
+    from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
 
-    clock = SystemClock()
+    used_clock = SystemClock() if clock is None else clock
+    utc = used_clock.utc_now_ns
+    mono = used_clock.monotonic_ns
     capture = wait_for_fresh_capture(
         source,
         admitted,
         ready=subset,
         min_option_points=min_option_points,
         admitted_epoch=admitted_epoch,
-        admission_mono_ns=clock.monotonic_ns(),
-        admission_utc_ns=clock.utc_now_ns(),
-        clock_utc_ns=clock.utc_now_ns,
-        clock_mono_ns=clock.monotonic_ns,
+        admission_mono_ns=mono() if admission_mono_ns is None else admission_mono_ns,
+        admission_utc_ns=utc() if admission_utc_ns is None else admission_utc_ns,
+        clock_utc_ns=utc,
+        clock_mono_ns=mono,
     )
-    return capture.frame
+    try:
+        source.last_postcompute_capture = capture
+    except Exception:
+        pass
+    return capture
 
 
 def summarize(rows: list[dict[str, object]]) -> dict[str, object]:
@@ -324,11 +315,15 @@ def run_capacity_diagnostic(
                 chronos=chronos,
                 models_already_warm=True,
                 risk_diagnostic=risk_diagnostic,
-                refresh_frame=lambda subset=subset, admitted_epoch=admitted_epoch: _diagnostic_refresh(
+                refresh_frame=lambda cycle=cycle, subset=subset, admitted_epoch=admitted_epoch, **kwargs: _diagnostic_refresh(
                     source,
+                    cycle,
                     subset,
                     forecasting.min_context_bars,
                     admitted_epoch=admitted_epoch,
+                    admission_mono_ns=kwargs.get("admission_mono_ns"),
+                    admission_utc_ns=kwargs.get("admission_utc_ns"),
+                    clock=kwargs.get("clock"),
                 ),
             )
             wall_ms = round((time.perf_counter_ns() - wall_started) / 1_000_000, 3)

@@ -203,3 +203,71 @@ def test_retry_exhaustion_fails_closed(tmp_path: Path, monkeypatch: pytest.Monke
     failed = (tmp_path / "preflight_report.failed.json").read_text(encoding="utf-8")
     assert "preflight_retry_v1_20261229" in failed
     assert source.disconnected is False
+
+
+def test_terminal_authentication_fault_fails_closed_without_retry_burn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from optionsbeta.activation.full_preflight import FullPreflightResult
+    from optionsbeta.config import load_config
+    from optionsbeta.market_data.sessions import instant
+    from datetime import date
+
+    report = tmp_path / "preflight_report.txt"
+    monkeypatch.setenv("OPTIONSBETA_PREFLIGHT_REPORT_PATH", str(report))
+    monkeypatch.setattr(operator_module, "PREFLIGHT_POLL_S", 0.0)
+    monkeypatch.setattr(operator_module, "_now_ns", lambda: instant(date(2026, 12, 29), 11, 0))
+    monkeypatch.setattr(
+        "optionsbeta.activation.risk_diagnostic.run_risk_diagnostic",
+        lambda **_: SimpleNamespace(passed=True, exercised=True, dump=lambda: {"passed": True}),
+    )
+    calls = {"n": 0}
+
+    def _batch(frame, **kwargs):
+        del frame, kwargs
+        calls["n"] += 1
+        return FullPreflightResult(
+            load_ok=True,
+            health_ok=True,
+            pipeline_ok=False,
+            routing_disabled=True,
+            context_bars=256,
+            shortlist_count=1,
+            completed_contracts=0,
+            decision_kind="ABSTAIN",
+            contract_id=None,
+            reasons=("webull authentication failed",),
+            digests={
+                "shortlist_digest": "s",
+                "ready_set_digest": "r",
+                "epoch_digest": "e",
+                "arrival_digest": "a",
+                "inputs_digest": "i",
+                "attestation_digest": "t",
+                "config_digest": "c",
+                "frame_digest": "f",
+                "decision_digest": "d",
+            },
+            authorization_basis=None,
+            policy_amendment="monitoring_retention_v1_20261228",
+            measurements={"wall_latency_ns": 1, "postcompute_refresh_reasons": ["authentication"]},
+            abstention_class="missing_evidence",
+        )
+
+    monkeypatch.setattr("optionsbeta.activation.full_preflight.run_full_load_preflight", _batch)
+    frame = gated_real_frame()
+    config = load_config("config/system.yaml")
+    source = _ReadySource(frame)
+    with pytest.raises(SystemExit):
+        operator_module._preflight_on_source(
+            source,
+            auth=SimpleNamespace(expires_utc=datetime(2099, 1, 1, tzinfo=timezone.utc), session_id="retry-auth"),
+            inputs=_inputs(tmp_path),
+            shortlist=(frame.contract.instrument_id,),
+            config=config,
+            forecasting=config.forecasting.model_copy(update={"enabled": True, "context_bars": len(frame.request.candles)}),
+            kronos=object(),
+            chronos=object(),
+        )
+    assert calls["n"] == 1
+    assert source.disconnected is False
