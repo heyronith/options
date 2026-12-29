@@ -15,7 +15,7 @@ Genuine Dec 29 grant 8197601948 at `4e39f41` reached discovery freeze of 5, sess
 | Post-compute book synchronization and bounded preflight retry | `e2943219effa5193eea098a536a1c8fea10b3d9a` |
 | Diagnostic recapture stays on the original admitted frame and 5 s budget | `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05` |
 
-Review tip: `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05`. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+Implementation tip before this documentation commit: `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05`. The submitted review SHA is the branch HEAD that includes this record. This is not an independent ACCEPT and does not authorize authentication or paper trading.
 
 ### A. Production post-compute synchronization (`postcompute_refresh_v1_20261229`)
 
