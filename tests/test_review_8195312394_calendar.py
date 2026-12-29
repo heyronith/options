@@ -50,29 +50,28 @@ def _assert_positive_and_negative(now_ns: int) -> None:
 def test_dec29_selects_supported_remaining_expiry_and_runs_diagnostic() -> None:
     now_ns = instant(date(2026, 12, 29), 11, 0)
     assert regular_session(date(2027, 1, 1)) is None
-    assert select_diagnostic_expiry(session_day=date(2026, 12, 29), now_ns=now_ns) == date(2026, 12, 31)
+    assert select_diagnostic_expiry(session_day=date(2026, 12, 29), now_ns=now_ns) == date(2027, 1, 4)
     _assert_positive_and_negative(now_ns)
 
 
 def test_dec30_selects_supported_remaining_expiry_and_runs_diagnostic() -> None:
     now_ns = instant(date(2026, 12, 30), 11, 0)
-    assert select_diagnostic_expiry(session_day=date(2026, 12, 30), now_ns=now_ns) == date(2026, 12, 31)
+    assert select_diagnostic_expiry(session_day=date(2026, 12, 30), now_ns=now_ns) == date(2027, 1, 4)
     _assert_positive_and_negative(now_ns)
 
 
-def test_dec31_fails_closed_without_supported_settlement_date() -> None:
+def test_dec31_settles_on_verified_2027_session() -> None:
+    from optionsbeta.risk.settlement import next_regular_session_day
+
     now_ns = instant(date(2026, 12, 31), 11, 0)
-    result = run_risk_diagnostic(fees=_approved_fees(), now_ns=now_ns)
-    assert result.exercised is False
-    assert result.passed is False
-    assert result.reasons == (SETTLEMENT_DATE_UNSUPPORTED,)
-    assert result.live_routing is False
+    assert next_regular_session_day(date(2026, 12, 31)) == date(2027, 1, 4)
+    _assert_positive_and_negative(now_ns)
 
 
 def test_unsupported_year_boundary_does_not_overflow() -> None:
-    assert regular_session(date(2027, 1, 4)) is None
-    assert select_diagnostic_expiry(session_day=date(2027, 1, 4), now_ns=instant(date(2026, 12, 31), 11, 0)) is None
-    outside = run_risk_diagnostic(fees=_approved_fees(), now_ns=instant(date(2027, 1, 4), 11, 0))
+    assert regular_session(date(2028, 1, 3)) is None
+    assert select_diagnostic_expiry(session_day=date(2028, 1, 3), now_ns=instant(date(2027, 12, 31), 11, 0)) is None
+    outside = run_risk_diagnostic(fees=_approved_fees(), now_ns=instant(date(2028, 1, 3), 11, 0))
     assert outside.exercised is False and outside.passed is False
     # The previous unbounded walk raised OverflowError("date value out of range").
     select_diagnostic_expiry(session_day=date(2026, 12, 29), now_ns=instant(date(2026, 12, 29), 15, 0))

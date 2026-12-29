@@ -1,7 +1,18 @@
-"""Verified US equity regular sessions for calendar 2026 only.
+"""Verified US equity regular sessions for calendars 2026 and 2027.
 
-Nasdaq US market holiday schedule and Cboe US options hours, reviewed 2026-12-14.
-This is a scheduled calendar, not evidence that trading is currently open.
+Sources reviewed 2026-12-29:
+- NYSE Holidays & Trading Hours, 2026–2029:
+  https://www.nyse.com/trade/hours-calendars
+- Cboe US options hours and 2026/2027 holiday schedules:
+  https://www.cboe.com/about/hours/us-options
+- Cboe US equities hours and 2026/2027 holiday schedules:
+  https://www.cboe.com/about/hours/
+
+AAPL equity options use the product-specific regular session 09:30–16:00 ET,
+with published 13:00 ET early closes. This is a scheduled calendar, not
+evidence that trading is currently open. Dates outside 2026–2027 fail closed.
+Nasdaq Trader's holiday page did not respond during the 2026-12-29 review;
+NYSE and Cboe official schedules agreed on every 2027 closed and early-close date.
 """
 
 from dataclasses import dataclass
@@ -11,8 +22,49 @@ from zoneinfo import ZoneInfo
 EASTERN = ZoneInfo("America/New_York")
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
-CLOSED = {(1, 1), (1, 19), (2, 16), (4, 3), (5, 25), (6, 19), (7, 3), (9, 7), (11, 26), (12, 25)}
-EARLY = {(11, 27), (12, 24)}
+CALENDAR_VERSION = "us_regular_session_calendar_v2_20261229"
+SUPPORTED_YEARS = frozenset({2026, 2027})
+
+# NYSE/Cboe full closures. Weekend dates are rejected separately.
+CLOSED_BY_YEAR: dict[int, frozenset[tuple[int, int]]] = {
+    2026: frozenset(
+        {
+            (1, 1),
+            (1, 19),
+            (2, 16),
+            (4, 3),
+            (5, 25),
+            (6, 19),
+            (7, 3),
+            (9, 7),
+            (11, 26),
+            (12, 25),
+        }
+    ),
+    2027: frozenset(
+        {
+            (1, 1),
+            (1, 18),
+            (2, 15),
+            (3, 26),
+            (5, 31),
+            (6, 18),
+            (7, 5),
+            (9, 6),
+            (11, 25),
+            (12, 24),
+        }
+    ),
+}
+# Regular-session early closes at 13:00 ET. 2027 has no published Dec 31 early close.
+EARLY_BY_YEAR: dict[int, frozenset[tuple[int, int]]] = {
+    2026: frozenset({(11, 27), (12, 24)}),
+    2027: frozenset({(11, 26)}),
+}
+
+# Backward-compatible aliases for 2026 callers and tests.
+CLOSED = set(CLOSED_BY_YEAR[2026])
+EARLY = set(EARLY_BY_YEAR[2026])
 
 
 def instant(day: date, hour: int, minute: int = 0) -> int:
@@ -35,10 +87,14 @@ class Session:
 
 
 def regular_session(day: date) -> Session | None:
-    key = (day.month, day.day)
-    if day.year != 2026 or day.weekday() >= 5 or key in CLOSED:
+    closed = CLOSED_BY_YEAR.get(day.year)
+    early = EARLY_BY_YEAR.get(day.year)
+    if closed is None or early is None or day.weekday() >= 5:
         return None
-    return Session(day, instant(day, 9, 30), instant(day, 13 if key in EARLY else 16))
+    key = (day.month, day.day)
+    if key in closed:
+        return None
+    return Session(day, instant(day, 9, 30), instant(day, 13 if key in early else 16))
 
 
 def in_session(ns: int) -> bool:
