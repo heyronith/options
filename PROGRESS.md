@@ -1,5 +1,103 @@
 # Project progress
 
+## December 29, 2026 — Phase 8 operational-readiness corrections, brief 8199168934 / authorization 8199260660
+
+Offline engineering only. Base accepted SHA `4e39f41bca1fe901b91cb17ab244fefa3a491155`. Fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+Genuine Dec 29 grant 8197601948 at `4e39f41` reached discovery freeze of 5, session authentication, stable 5-member 32/32 READY, and a passing risk diagnostic. The first full-load batch then NO-GO'd: compute 3.67 s / 5 s, 0/5 post-compute capture, admission option 276.543 ms / underlying 141.974 ms, reported post-compute age 3948.153 ms from the admitted book. `_postcompute_refresh` returned no frame. `sample_cycle` can return `frame=None` when forecast freeze fails even if books exist. Preflight stopped on the first unsuccessful batch and later disconnect discarded in-memory warmup. That run is not paper GO.
+
+### Isolated commits
+
+| Delta | SHA |
+| --- | --- |
+| Verified 2027 sessions, expirations, and T+1 settlement | `4821107c2c699e1d503cf6793c7fd863f4c64578` |
+| Secure Webull NORMAL token reuse | `1234269227ac3b76a5d4f523a1b5beeb207037b9` |
+| Post-compute book synchronization and bounded preflight retry | `e2943219effa5193eea098a536a1c8fea10b3d9a` |
+| Diagnostic recapture stays on the original admitted frame and 5 s budget | `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05` |
+
+Review tip: `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05`. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+
+### A. Production post-compute synchronization (`postcompute_refresh_v1_20261229`)
+
+- Capture current option/underlying books, observed IV, screen/ready set, and the six-field continuity epoch from one owner-loop sample. Forecast reconstruction is not required.
+- Preserve the original admitted request, cutoff, and timestamps. Do not restamp.
+- Wait only for a later coherent poll while remaining budget can still cover the 0.5 s poll and a 400 ms score/publication reserve. Do not restart the 5 s clock or relax 2 s / 1 s / 150 ms.
+- Distinguish unavailable book, stale books, observational skew, missing IV/size, eligibility/ready-set change, epoch change, source/clock/auth fault, and remaining-budget exhaustion.
+- Failed artifacts separately label admission ages and refreshed ages. `postcompute_quote_age_ms` is null unless every contract was captured.
+- Paper owner recaptures after compute through the same helper. Final submission still uses the existing drain/clock/veto path and does not recapture afterwards.
+- Diagnostic recapture now reuses the admitted cycle frame and original admission clocks.
+
+### B. Bounded same-process preflight retry (`preflight_retry_v1_20261229`)
+
+- Recoverable observation, eligibility, or membership failures reset the consecutive five-batch streak and continue on fresh distinct arrivals.
+- Warmup histories stay in the same routing-disabled process. Failed or duplicate arrivals are not counted as successes.
+- Cap: 20 attempts or 120 s per ready period, whichever first, and always inside the hard deadline with 8 s headroom.
+- Terminal authentication, authorization, clock, source, disconnect, stop, or insufficient-time faults fail closed.
+- `_preflight_on_source` does not disconnect between retries. Exhaustion reports NO-GO.
+
+### C. Secure token reuse (`webull_token_reuse_v1_20261229`)
+
+Official sources reviewed 2026-12-29:
+- https://developer.webull.com/apis/docs/authentication/token/
+- https://developer.webull.com/apis/docs/faq/ (Q16–18)
+- https://developer.webull.com/apis/docs/reference/check-token/
+
+Pinned SDK is `webull-openapi-python-sdk==3.1.3`. This application does not use SDK `TokenManager` or `conf/token.txt`. Confirmed NORMAL tokens are stored in the macOS Keychain via Security.framework, service `com.optionsbeta.webull.session-token`, account `{environment}:{sha256(app_key)[:32]}`. Check Token reports status and `expires_at`. A still-valid cached NORMAL token is reused and is not recreated. Absent, expired, or invalid confirmed tokens cause one standard challenge. PENDING notifies immediately and is bounded to the 5-minute provider verification window. 401/417 stop with sanitized HTTP status and allowlisted category. Token storage is an authentication secret only and does not grant session or paper authorization. Connect still requires a date/SHA grant. CI injects `MemoryTokenStore` because Ubuntu has no Keychain.
+
+### D. Verified 2027 calendar (`us_regular_session_calendar_v2_20261229`)
+
+Official sources reviewed 2026-12-29:
+- NYSE Holidays & Trading Hours: https://www.nyse.com/trade/hours-calendars
+- Cboe US options hours: https://www.cboe.com/about/hours/us-options
+- Cboe US equities hours: https://www.cboe.com/about/hours/
+- OCC Infomemo #60537, 2027 Holiday and Expiration Schedule, dated 2026-12-15: https://infomemo.theocc.com/infomemos?number=60537
+
+AAPL equity options use the product-specific regular session 09:30–16:00 ET. 2027 closed dates: Jan 1, Jan 18, Feb 15, Mar 26, May 31, Jun 18, Jul 5, Sep 6, Nov 25, Dec 24. 2027 early close: Nov 26 at 13:00 ET. 2027 has no published Dec 31 early close. DST uses `America/New_York` (2027-03-14 / 2027-11-07). OCC holidays match the equity closed dates. OCC banking holidays Columbus Day and Veterans Day are not equity closures. December 30 0–14 DTE window is 2026-12-30 through 2027-01-13. December 31 T+1 is 2027-01-04. Session search remains bounded to 10 days. Years outside 2026–2027 fail closed, including end-of-2027 next-session lookup. Actual chain expiry terms remain the source of listed contracts; this calendar does not invent weekly series.
+
+Nasdaq Trader's holiday page did not respond during the 2026-12-29 review.
+
+### Validation
+
+Offline only.
+
+```text
+Targeted 8199168934 + related diagnostic/preflight/probe:
+53 passed, 1 skipped in 49.56s
+
+Weighted causal refresh, OPTIONSBETA_FORECAST_WEIGHTS=1:
+1 passed in 5.52s
+metrics: compute_and_queue_ms 608.586; refresh_wait_ms 3.802; refresh_attempts 1;
+refreshed option/underlying age 199.352 ms; admission-to-publication 2307.211 ms;
+completed_contracts 1; captured success True; live_routing False.
+Labeled 1-contract synthetic fixture with causal 0.5 s arrivals during inference.
+The refresh path delayed 2.2 s so admitted books aged past 2 s while remaining inside 5 s.
+This is not a 5-contract genuine GO.
+
+Weighted related suite, OPTIONSBETA_FORECAST_WEIGHTS=1:
+167 passed in 213.67s
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+821 passed, 58 skipped, 2 warnings in 227.67s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+Index and reachable history scan passed.
+```
+
+A first weighted-refresh attempt hung during local weight load and was stopped; the immediate retry completed. Cause is not established.
+
+### Remaining limitations
+
+- Genuine Webull token reuse has not been verified live. First Darwin Keychain use may prompt. Ubuntu CI has no Keychain.
+- Token reuse may reduce, not eliminate, in-app verification prompts.
+- Weighted fixture is one labeled synthetic contract, not five-contract genuine-market preflight.
+- Nasdaq holiday page remained unavailable.
+- 2028 and later calendars remain unsupported.
+- Observational pairs still do not prove provider-confirmed executable currency.
+- December 30 genuine discovery/warmup/preflight still requires independent exact-SHA ACCEPT and a fresh date/SHA grant. Paper activation and `trading_start` require separate authorization on the same healthy process.
+- Operator verified fee/rate/dividend inputs for December 30 are not yet bound. Public recheck notes: fee assumption remains `$0.55` per side; Treasury 1-month CMT on 2026-12-29 is 4.34% (continuous equivalent `0.042936`); Apple's latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`, with no later declared dividend through the 2027-01-13 horizon.
+- Offline host check: no operator process, local Kronos-mini/Chronos-2 weights present, Keychain available without reading a production token, December 30 is a verified regular session, live/order/paper submission remain disabled.
+
 ## December 29, 2026 — Bounded risk-diagnostic calendar correction, review comment 8195312394
 
 **Genuine Dec 29 run (grant 8194061331, SHA `953b19c0ba70c92bc2a3d59551abd74fdde1cb5a`):** discovery froze five screened contracts. The continuous routing-disabled session authenticated, kept a stable five-member set, and reached 32/32 warmup READY. Immediately after READY, preflight exited `NO-GO` with `date value out of range`. That run is not paper GO. Discovery, membership stabilization, 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged.
