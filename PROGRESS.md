@@ -1,5 +1,45 @@
 # Project progress
 
+## December 29, 2026 — Bounded risk-diagnostic calendar correction, review comment 8195312394
+
+**Genuine Dec 29 run (grant 8194061331, SHA `953b19c0ba70c92bc2a3d59551abd74fdde1cb5a`):** discovery froze five screened contracts. The continuous routing-disabled session authenticated, kept a stable five-member set, and reached 32/32 warmup READY. Immediately after READY, preflight exited `NO-GO` with `date value out of range`. That run is not paper GO. Discovery, membership stabilization, 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged.
+
+**Offline reproduction on exact `953b19c0`:** with a December 29 in-session clock, the gated December 18 fixture is expired, so `run_risk_diagnostic` starts `expiry = session_day + 3 days` (`2027-01-01`). `regular_session` returns `None` for every non-2026 date. The unbounded `while session is None: expiry += 1 day` loop then raises `OverflowError: date value out of range`. This is a local diagnostic/calendar boundary, not a quote or model-latency failure.
+
+### Correction
+
+- Replace the unbounded expiry walk with `select_diagnostic_expiry`: prefer a verified regular-session 3-DTE expiry inside 0–14 DTE; otherwise the next verified in-scope session; otherwise the latest remaining supported in-scope session with remaining horizon, including December 30/31 when valid.
+- Fail closed with a sanitized `RiskDiagnostic` reason if no valid fixture expiry exists or the required T+1 settlement session is unsupported. The diagnostic is not skipped.
+- Record stage, exception type, and code location on a failed preflight artifact. Traceback locals, secrets, market values, and instrument identifiers are omitted.
+- Adjacent date searches: `sessions.next_regular_session` / `previous_regular_session` and `settlement.next_regular_session_day` are already bounded (10 days) and fail closed. No other unbounded calendar walk was found.
+
+December 29 itself does **not** require a 2027 calendar: T+1 settlement is December 30, and the selected fixture expiry is December 31, both verified 2026 regular sessions. Before year rollover, verified 2027 session holidays/early closes, 0–14 DTE expiry coverage, and T+1 settlement across December 31 → January 2027 must be reviewed. This correction does not invent 2027 holidays or treat an unsupported session as tradable. December 31 diagnostics fail closed because the next settlement session is outside the verified 2026 calendar.
+
+### Validation
+
+Offline only. No authentication, paper order, live order, merge, or market-data persistence.
+
+```text
+Reproduction on 953b19c0, Dec 29 11:00 ET:
+OverflowError: date value out of range
+
+After correction, Dec 29 approved-cost diagnostic:
+expiry 2026-12-31; exercised/passed/positive_approved true; four negatives rejected
+
+Targeted tests:
+tests/test_review_8195312394_calendar.py
+tests/test_audit_7820974049.py::test_risk_diagnostic_exercises_positive_and_negative_paths
+tests/test_review_7876059189_evidence.py
+tests/test_review_8164622963_integration.py
+tests/test_review_7919708033_diagnostic.py
+41 passed, 8 skipped in 2.44s
+Locked suite via pytest -q, with GIT_DIR and GIT_WORK_TREE unset:
+798 passed, 57 skipped, 2 warnings in 183.57s
+Lock check passed. Live trading, order submission, paper submission, and real market-data persistence remain disabled.
+```
+
+A later genuine restart still requires independent acceptance of the corrected SHA and a fresh owner grant, and only if enough regular-session time remains before 20:50Z for authentication, 32 actual minutes, five preflight batches, and shutdown.
+
 ## December 28, 2026 — Integration corrections for HOLD 8164622963
 
 Independent review HOLD 8164622963 on SHA `9fa858bc2c01e7d56550b83573d70c7657dcbcd9` accepted the core monitoring-retention design and then held paper-activation engineering on the genuine submission boundary, retention-policy details, and the missing production-path evidence. This correction stays on `phase-08-membership-stabilization` against base `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.

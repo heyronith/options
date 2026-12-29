@@ -926,6 +926,28 @@ def _preflight_paths() -> tuple[Path, Path, Path]:
     return report_path, report_path.with_suffix(".full.json"), report_path.with_suffix(".failed.json")
 
 
+def _safe_exception_detail(exc: BaseException, *, stage: str) -> dict[str, object]:
+    """Sanitized exception identity for a failed preflight artifact.
+
+    Records stage, exception type, and code location only. Traceback locals,
+    secrets, market values, and instrument identifiers are omitted.
+    """
+    location = "unknown"
+    tb = exc.__traceback__
+    last = None
+    while tb is not None:
+        last = tb
+        tb = tb.tb_next
+    if last is not None:
+        code = last.tb_frame.f_code
+        location = f"{Path(code.co_filename).name}:{code.co_name}:{last.tb_lineno}"
+    return {
+        "stage": stage,
+        "exception_type": type(exc).__name__,
+        "location": location,
+    }
+
+
 def _preflight_fail(message: str, *, detail: dict[str, object] | None = None) -> NoReturn:
     report_path, detail_path, failed_path = _preflight_paths()
     payload: dict[str, object] = {"status": "NO-GO", "reason": message, "live_routing": False, "go": False}
@@ -1035,7 +1057,7 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        _preflight_fail(str(exc))
+        _preflight_fail(str(exc), detail=_safe_exception_detail(exc, stage="preflight"))
     finally:
         source.disconnect()
 
@@ -1308,7 +1330,13 @@ def _preflight_on_source(
             },
         )
     clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
-    risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+    try:
+        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+    except Exception as exc:
+        _fail(
+            "routing-disabled risk/OMS diagnostic failed",
+            detail=_safe_exception_detail(exc, stage="risk_diagnostic"),
+        )
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
@@ -1870,7 +1898,7 @@ def cmd_session(args: argparse.Namespace) -> None:
     except Exception as exc:
         dash_server.should_exit = True
         if not preflighted:
-            _preflight_fail(str(exc))
+            _preflight_fail(str(exc), detail=_safe_exception_detail(exc, stage="session_preflight"))
         _refuse(str(exc), extra={"phase": "awaiting_paper" if owner is None else "paper_session"})
     finally:
         if owner is None:

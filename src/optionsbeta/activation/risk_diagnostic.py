@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 from optionsbeta.risk.types import ClockSample, HealthSample
@@ -19,6 +20,9 @@ from optionsbeta.strategy.types import DecisionKind, ResearchBook, ResearchContr
 
 DIAGNOSTIC_CLOCK_DOMAIN = "risk-diagnostic-gated-double"
 DIAGNOSTIC_LABEL = "gated_test_double_books_not_market_data"
+DESIRED_DIAGNOSTIC_DTE = 3
+FIXTURE_EXPIRY_UNSUPPORTED = "diagnostic fixture expiry is unsupported"
+SETTLEMENT_DATE_UNSUPPORTED = "diagnostic settlement date is unsupported"
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +89,57 @@ def _decision(instrument_id: str, *, ask: str, now_ns: int) -> ResearchDecision:
     )
 
 
+def _failed_diagnostic(reason: str) -> RiskDiagnostic:
+    return RiskDiagnostic(exercised=False, positive_approved=False, reasons=(reason,))
+
+
+def _expiry_has_horizon(expiry: date, *, now_ns: int) -> bool:
+    from optionsbeta.market_data.sessions import regular_session
+
+    session = regular_session(expiry)
+    return session is not None and now_ns < session.close_ns
+
+
+def select_diagnostic_expiry(*, session_day: date, now_ns: int) -> date | None:
+    """Bounded 0–14 DTE fixture expiry. Prefer 3-DTE, else a supported remaining session.
+
+    Search is limited to the approved rule window. Unsupported years and missing
+    sessions return None rather than walking past ``datetime.date.max``.
+    """
+    from datetime import timedelta
+
+    from optionsbeta.activation.scope import MAX_DTE, MIN_DTE
+    from optionsbeta.market_data.sessions import regular_session
+
+    window_end = session_day + timedelta(days=MAX_DTE)
+    desired = session_day + timedelta(days=DESIRED_DIAGNOSTIC_DTE)
+    if MIN_DTE <= DESIRED_DIAGNOSTIC_DTE <= MAX_DTE and _expiry_has_horizon(desired, now_ns=now_ns):
+        return desired
+    cursor = desired + timedelta(days=1)
+    while cursor <= window_end:
+        if _expiry_has_horizon(cursor, now_ns=now_ns):
+            return cursor
+        cursor += timedelta(days=1)
+    # Year-end remainder: later desired/forward sessions may be outside the verified calendar.
+    remaining = None
+    cursor = session_day + timedelta(days=MIN_DTE)
+    while cursor <= window_end:
+        if regular_session(cursor) is not None and _expiry_has_horizon(cursor, now_ns=now_ns):
+            remaining = cursor
+        cursor += timedelta(days=1)
+    return remaining
+
+
+def _settlement_supported(session_day: date) -> bool:
+    from optionsbeta.risk.settlement import SettlementUnknown, next_regular_session_day
+
+    try:
+        next_regular_session_day(session_day)
+    except SettlementUnknown:
+        return False
+    return True
+
+
 def run_risk_diagnostic(*, fees: VerifiedFeeSchedule, now_ns: int) -> RiskDiagnostic:
     """Positive and negative admission scenarios. ``now_ns`` must be inside a regular session."""
     from optionsbeta.execution.paper_runtime import PaperRuntime
@@ -102,21 +157,20 @@ def run_risk_diagnostic(*, fees: VerifiedFeeSchedule, now_ns: int) -> RiskDiagno
         utc_ns=now_ns, mono_ns=1, clock_domain_id=DIAGNOSTIC_CLOCK_DOMAIN, ready=False, reasons=("diagnostic stale health",)
     )
     base = gated_aapl_contract()
-    from datetime import timedelta
-
     from optionsbeta.core.schemas import EquityTerms
     from optionsbeta.market_data.sessions import instant, market_date, regular_session
     from optionsbeta.market_data.webull_contracts import rule_revision_for_expiry
 
+    session_day = market_date(now_ns)
+    if not _settlement_supported(session_day):
+        return _failed_diagnostic(SETTLEMENT_DATE_UNSUPPORTED)
     if base.equity_terms is not None and now_ns >= base.equity_terms.last_regular_ns:
         # The fixed gated contract expires before later sessions. Use a labeled
         # diagnostic contract whose expiry is inside the 0–14 DTE rule window.
-        session_day = market_date(now_ns)
-        expiry = session_day + timedelta(days=3)
-        session = regular_session(expiry)
-        while session is None:
-            expiry += timedelta(days=1)
-            session = regular_session(expiry)
+        expiry = select_diagnostic_expiry(session_day=session_day, now_ns=now_ns)
+        session = None if expiry is None else regular_session(expiry)
+        if expiry is None or session is None:
+            return _failed_diagnostic(FIXTURE_EXPIRY_UNSUPPORTED)
         decision_end = session.close_ns
         expiry_ns = instant(expiry, 23, 59)
         symbol = f"AAPL{expiry:%y%m%d}C00100000"
