@@ -718,6 +718,7 @@ class WebullReadOnlySource:
         http_client: object | None = None,
         screening_fees: object | None = None,
         screening_cash: object | None = None,
+        token_store: object | None = None,
     ) -> None:
         self.screening_fees = screening_fees
         self.screening_cash = screening_cash
@@ -753,6 +754,8 @@ class WebullReadOnlySource:
         self._last_capture_ok: bool = False
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
+        self._token_store = token_store
+        self.last_postcompute_capture = None
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
         if self._adapter_source is not None:
@@ -827,41 +830,48 @@ class WebullReadOnlySource:
         # Metadata-only: no MarketRuntime, no quote sampling, no OMS.
 
     def _verify_webull_session(self, http, budgets) -> None:
-        """Probe-style config check + in-app verify_session before runtime start."""
+        """Reuse a confirmed NORMAL token or complete one in-app challenge."""
         import asyncio
-        from functools import partial
+        import os
 
-        from optionsbeta.market_data.rate_limit import Endpoint
+        from optionsbeta.market_data.sdk import Failure, ProviderError
+        from optionsbeta.market_data.token_session import authorize_http_session
+        from optionsbeta.market_data.token_store import TokenStoreError, default_token_store
 
-        auth_wait_s = 480
+        auth_wait_s = 295
+
+        def _stop() -> str | None:
+            from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+            kind = STARTUP_STOP.get("kind")
+            return None if not kind else str(kind)
 
         async def _run() -> str:
             await budgets.warmup()
-            needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
-            if not needs_app:
-                return "session_verified_no_app_check"
-            pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
-            try:
-                async with asyncio.timeout(auth_wait_s):
-                    for _ in range(max(1, auth_wait_s // 5)):
-                        if not pending:
-                            break
-                        from optionsbeta.dashboard.session_host import STARTUP_STOP
+            store = self._token_store if self._token_store is not None else default_token_store()
+            return await authorize_http_session(
+                http,
+                budgets,
+                environment=self.environment,
+                getenv=os.getenv,
+                store=store,
+                stop_requested=_stop,
+                timeout_s=auth_wait_s,
+            )
 
-                        if STARTUP_STOP.get("kind"):
-                            raise SourceRejected(
-                                f"startup stop requested during authentication challenge: {STARTUP_STOP['kind']}"
-                            )
-                        await budgets.sleep(5)
-                        pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
-            except TimeoutError as exc:
+        try:
+            status = asyncio.run(_run())
+        except TokenStoreError as exc:
+            raise SourceRejected(str(exc)) from exc
+        except ProviderError as exc:
+            if exc.kind == Failure.CANCELLED:
+                raise SourceRejected("startup stop requested during authentication challenge") from exc
+            if exc.kind == Failure.TIMEOUT:
                 raise SourceRejected("webull in-app session verification timed out") from exc
-            if pending:
-                raise SourceRejected("webull in-app session verification timed out")
-            return "session_verified"
-
-        status = asyncio.run(_run())
-        if status not in {"session_verified", "session_verified_no_app_check"}:
+            category = f":{exc.category}" if exc.category else ""
+            http_status = "" if exc.http_status is None else f":http_{exc.http_status}"
+            raise SourceRejected(f"webull authentication failed{http_status}{category}") from exc
+        if status not in {"session_verified", "session_verified_no_app_check", "session_verified_reused"}:
             raise SourceRejected(f"webull authentication did not complete: {status}")
 
     def _connect_authenticated(self, *, require_frozen_shortlist: bool, mode: str) -> None:

@@ -252,6 +252,8 @@ async def diagnose(
     verify_in_app: bool = False,
     static_check: bool = False,
     regular: bool = False,
+    getenv=os.getenv,
+    token_store=None,
 ) -> dict:
     result = {"environment": environment, "entitlements": "inferred_access_only"}
     clock = budgets.clock
@@ -432,24 +434,27 @@ async def diagnose(
         if needs_app:
             if not verify_in_app:
                 return {"status": "app_verification_required"}
-            pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
-            if pending:
-                print('{"status":"verification_pending"}', flush=True)
+            from optionsbeta.market_data.token_session import authorize_http_session
+            from optionsbeta.market_data.token_store import TokenStoreError, default_token_store
+
             try:
-                async with asyncio.timeout(295):
-                    # The iteration cap also bounds replay under a virtual clock.
-                    for _ in range(59):
-                        if not pending:
-                            break
-                        await budgets.sleep(5)
-                        pending = await budgets.call(
-                            Endpoint.VERIFY, partial(http.verify_session, pending)
-                        )
-            except TimeoutError:
-                return {"status": "verification_timeout"}
-            if pending:
-                return {"status": "verification_timeout"}
-            result["authentication"] = "session_verified"
+                status = await authorize_http_session(
+                    http,
+                    budgets,
+                    environment=environment,
+                    getenv=getenv,
+                    store=default_token_store() if token_store is None else token_store,
+                    config_already_checked=True,
+                )
+            except TokenStoreError:
+                return {"status": "token_store_unavailable"}
+            except ProviderError as exc:
+                if exc.kind is Failure.TIMEOUT:
+                    return {"status": "verification_timeout"}
+                result["authentication_http_status"] = exc.http_status
+                result["authentication_category"] = exc.category
+                return {"status": exc.kind.value}
+            result["authentication"] = status
         if regular:
             engine = MarketRuntime(
                 UniverseConfig(tickers=(stock,)),
@@ -553,6 +558,7 @@ def probe(
                 verify_in_app,
                 static_check,
                 regular,
+                getenv,
             )
         )
     except Exception as exc:

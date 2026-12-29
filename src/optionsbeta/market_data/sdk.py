@@ -53,16 +53,41 @@ class Failure(StrEnum):
     OBSOLETE = "obsolete"
 
 
+ALLOWLISTED_AUTH_CATEGORIES = frozenset(
+    {
+        "VERIFY_FAILURE_EXCEED_LIMIT",
+        "NO_AVAILABLE_DEVICE",
+        "UNAUTHORIZED",
+        "INVALID_TOKEN",
+        "TOKEN_EXPIRED",
+    }
+)
+
+
 class ProviderError(Exception):
-    def __init__(self, kind: Failure):
+    def __init__(
+        self,
+        kind: Failure,
+        *,
+        category: str | None = None,
+        http_status: int | None = None,
+    ):
         self.kind = kind
+        self.category = category
+        self.http_status = http_status
         super().__init__(kind.value)
+
+
+def allowlisted_auth_category(code: object) -> str | None:
+    if isinstance(code, str) and code in ALLOWLISTED_AUTH_CATEGORIES:
+        return code
+    return None
 
 
 def status_failure(status: int) -> Failure:
     if status == 429:
         return Failure.THROTTLED
-    if status == 401:
+    if status in {401, 417}:
         return Failure.AUTHENTICATION
     if status == 403:
         return Failure.DENIED
@@ -102,18 +127,52 @@ class Client(Protocol):
     def get_response(self, api_request: ApiRequest) -> Response: ...
 
 
+def _token_payload(body: object) -> dict[str, object]:
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("token"), str)
+        or not body["token"]
+        or not isinstance(body.get("status"), str)
+    ):
+        raise ProviderError(Failure.MALFORMED)
+    expires = body.get("expires_at")
+    if expires is not None and type(expires) is not int:
+        try:
+            expires = int(expires)
+        except (TypeError, ValueError) as exc:
+            raise ProviderError(Failure.MALFORMED) from exc
+    return {"token": body["token"], "status": body["status"], "expires_at": expires}
+
+
+def _provider_error_from(exc: Exception) -> ProviderError:
+    if isinstance(exc, ProviderError):
+        return exc
+    if isinstance(exc, ServerException):
+        status = exc.get_http_status()
+        kind = classify(exc)
+        return ProviderError(
+            kind,
+            category=allowlisted_auth_category(exc.get_error_code()),
+            http_status=status,
+        )
+    return ProviderError(classify(exc))
+
+
 def _read(client: Client, request: ApiRequest) -> object:
     try:
         response = client.get_response(request)
         try:
             if response.status_code != 200:
-                raise ProviderError(status_failure(response.status_code))
+                raise ProviderError(
+                    status_failure(response.status_code),
+                    http_status=response.status_code,
+                )
             return response.json(parse_float=Decimal)
         finally:
             response.close()
     except Exception as exc:
-        failure = classify(exc)
-    raise ProviderError(failure)
+        error = _provider_error_from(exc)
+    raise ProviderError(error.kind, category=error.category, http_status=error.http_status)
 
 
 def stock_symbols(symbols: tuple[str, ...], category: str) -> None:
@@ -210,25 +269,27 @@ class WebullHTTP:
             raise ProviderError(Failure.UNSUPPORTED)
         return body["token_check_enabled"]
 
+    def set_token(self, token: str) -> None:
+        self._client.set_token(token)
+
+    async def create_token(self) -> dict[str, object]:
+        return _token_payload(await self._send(CreateTokenRequest()))
+
+    async def check_token(self, token: str) -> dict[str, object]:
+        if not isinstance(token, str) or not token:
+            raise ProviderError(Failure.MALFORMED)
+        request = CheckTokenRequest()
+        request.set_token(token)
+        return _token_payload(await self._send(request))
+
     async def verify_session(self, pending: str | None = None) -> str | None:
         """SDK authentication only. Return a pending challenge to the probe in memory."""
-        if pending is None:
-            request = CreateTokenRequest()
-        else:
-            request = CheckTokenRequest()
-            request.set_token(pending)
-        body = await self._send(request)
-        if (
-            not isinstance(body, dict)
-            or not isinstance(body.get("token"), str)
-            or not body["token"]
-        ):
-            raise ProviderError(Failure.MALFORMED)
+        body = await (self.create_token() if pending is None else self.check_token(pending))
         if body.get("status") == "PENDING":
-            return body["token"]
+            return str(body["token"])
         if body.get("status") != "NORMAL":
             raise ProviderError(Failure.AUTHENTICATION)
-        self._client.set_token(body["token"])
+        self._client.set_token(str(body["token"]))
         return None
 
     async def depth(self, symbol: str, category: str) -> object:

@@ -145,6 +145,10 @@ class Budgets:
             failure = classify(exc)
             if failure == Failure.THROTTLED:
                 self.blocked[endpoint] = self.clock.monotonic_ns() + WINDOW
+            if isinstance(exc, ProviderError):
+                raise ProviderError(
+                    failure, category=exc.category, http_status=exc.http_status
+                ) from None
             raise ProviderError(failure) from None
         except Exception:
             failure = Failure.SDK
