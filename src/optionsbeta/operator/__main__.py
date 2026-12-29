@@ -890,6 +890,21 @@ PREFLIGHT_POLL_S = 0.5
 WARMUP_SETTLE_S = 60.0
 DUPLICATE_ARRIVAL_WAIT_S = 60.0
 SESSION_STATUS_INTERVAL_S = 30.0
+PREFLIGHT_RETRY_VERSION = "preflight_retry_v1_20261229"
+PREFLIGHT_RETRY_MAX_S = 120.0
+PREFLIGHT_RETRY_MAX_ATTEMPTS = 20
+PREFLIGHT_RETRY_HEADROOM_S = 8.0
+_TERMINAL_PREFLIGHT_MARKERS = (
+    "authentication",
+    "authorization",
+    "clock fault",
+    "clock moved backwards",
+    "source fault",
+    "disconnected",
+    "startup stop",
+    "deadline",
+    "runtime thread",
+)
 
 
 def _emit(status: str, **fields: object) -> None:
@@ -1205,33 +1220,44 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
 
 def _postcompute_refresh(
     source,
+    admitted,
     ready: tuple[str, ...],
     min_option_points: int,
     *,
     admitted_epoch: tuple[object, ...] | None = None,
+    admission_mono_ns: int | None = None,
+    admission_utc_ns: int | None = None,
+    clock=None,
 ):
-    """Capture a new source observation after computation for the same ready set."""
-    from optionsbeta.activation.full_preflight import filter_frame_to_ready, frame_capture_epoch
+    """Capture fresh books after computation without rebuilding forecast frames."""
+    from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
 
-    source.require_authorized_session()
-    sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-    if sample is None:
-        return None
-    refreshed_epoch = frame_capture_epoch(source, sample)
-    if admitted_epoch is not None and refreshed_epoch != admitted_epoch:
-        # Full membership or continuity changed, including contracts outside the ready subset.
-        return None
-    current_ready = _ready_ids(
+    utc = (lambda: clock.utc_now_ns()) if clock is not None else _now_ns
+    mono = (lambda: clock.monotonic_ns()) if clock is not None else time.monotonic_ns
+    capture = wait_for_fresh_capture(
         source,
-        now_ns=_now_ns(),
+        admitted,
+        ready=ready,
         min_option_points=min_option_points,
-        fallback=ready,
-        warmup_ready=True,
-        view=getattr(source, "last_view", None),
+        admitted_epoch=admitted_epoch,
+        admission_mono_ns=mono() if admission_mono_ns is None else admission_mono_ns,
+        admission_utc_ns=utc() if admission_utc_ns is None else admission_utc_ns,
+        clock_utc_ns=utc,
+        clock_mono_ns=mono,
+        poll_s=PREFLIGHT_POLL_S,
     )
-    if tuple(current_ready) != tuple(ready):
-        return None
-    return filter_frame_to_ready(sample, ready)
+    source.last_postcompute_capture = capture
+    return capture
+
+
+def _preflight_terminal(batch) -> bool:
+    reasons = " ".join(str(item).lower() for item in getattr(batch, "reasons", ()) or ())
+    refresh = " ".join(
+        str(item).lower()
+        for item in (getattr(batch, "measurements", {}) or {}).get("postcompute_refresh_reasons") or ()
+    )
+    blob = f"{reasons} {refresh}"
+    return any(marker in blob for marker in _TERMINAL_PREFLIGHT_MARKERS)
 
 
 def _preflight_on_source(
@@ -1343,6 +1369,9 @@ def _preflight_on_source(
     batch_epochs: list[tuple[object, ...] | None] = []
     duplicate_since: float | None = None
     duplicate_evaluations = 0
+    retry_attempts = 0
+    retry_started: float | None = None
+    retry_log: list[dict[str, object]] = []
     # Every batch takes its own sample. The warmup-loop sample is never reused because
     # warmup/health captures after it replace last_view; the ready set must be graded
     # from the capture behind the frame being scored.
@@ -1399,11 +1428,15 @@ def _preflight_on_source(
             chronos=chronos,
             models_already_warm=True,
             risk_diagnostic=risk,
-            refresh_frame=lambda admitted_epoch=admitted_epoch: _postcompute_refresh(
+            refresh_frame=lambda admitted=cycle_frame, admitted_epoch=admitted_epoch, **kwargs: _postcompute_refresh(
                 source,
+                admitted,
                 ready,
                 forecasting.min_context_bars,
                 admitted_epoch=admitted_epoch,
+                admission_mono_ns=kwargs.get("admission_mono_ns"),
+                admission_utc_ns=kwargs.get("admission_utc_ns"),
+                clock=kwargs.get("clock"),
             ),
         )
         if sample_epoch is not None:
@@ -1449,11 +1482,67 @@ def _preflight_on_source(
 
         if STARTUP_STOP.get("kind"):
             _fail("startup stop requested during preflight batches")
-        batches.append(batch)
-        batch_epochs.append(sample_epoch)
         sample = None
         if not batch.success:
-            break
+            retry_attempts += 1
+            if retry_started is None:
+                retry_started = time.monotonic()
+            retry_log.append(
+                {
+                    "attempt": retry_attempts,
+                    "success": False,
+                    "reason_count": len(batch.reasons),
+                    "refresh_reason_count": len(batch.measurements.get("postcompute_refresh_reasons") or ()),
+                    "wall_latency_ns": batch.measurements.get("wall_latency_ns"),
+                }
+            )
+            batches = []
+            batch_epochs = []
+            remaining_deadline_s = max(0.0, (deadline_ns - _now_ns()) / 1_000_000_000)
+            retry_elapsed = time.monotonic() - retry_started
+            if _preflight_terminal(batch):
+                write_full_preflight_json(failed_path, batch)
+                _fail(
+                    "strict full-load preflight stopped on a terminal fault",
+                    detail={
+                        "retry_version": PREFLIGHT_RETRY_VERSION,
+                        "retry_attempts": retry_attempts,
+                        "retry_log": retry_log,
+                        "last_batch": {
+                            "completed_contracts": batch.completed_contracts,
+                            "abstention_class": batch.abstention_class,
+                            "reasons": list(batch.reasons),
+                            "measurements": batch.measurements,
+                        },
+                    },
+                )
+            if (
+                retry_attempts >= PREFLIGHT_RETRY_MAX_ATTEMPTS
+                or retry_elapsed >= PREFLIGHT_RETRY_MAX_S
+                or remaining_deadline_s < PREFLIGHT_RETRY_HEADROOM_S
+            ):
+                write_full_preflight_json(failed_path, batch)
+                _fail(
+                    "strict full-load preflight retry budget exhausted",
+                    detail={
+                        "retry_version": PREFLIGHT_RETRY_VERSION,
+                        "retry_attempts": retry_attempts,
+                        "retry_elapsed_s": round(retry_elapsed, 3),
+                        "retry_log": retry_log,
+                        "warmup": None if warmup is None else warmup.dump(),
+                        "last_batch": {
+                            "completed_contracts": batch.completed_contracts,
+                            "abstention_class": batch.abstention_class,
+                            "reasons": list(batch.reasons),
+                            "measurements": batch.measurements,
+                        },
+                    },
+                )
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        retry_started = None
+        batches.append(batch)
+        batch_epochs.append(sample_epoch)
     # Sequential batches: no queue, so backlog is structurally zero here.
     sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
     full = batches[-1] if batches else None
@@ -1467,6 +1556,9 @@ def _preflight_on_source(
         _fail(
             f"strict full-load preflight did not complete {SUSTAINED_BATCHES_REQUIRED}/{SUSTAINED_BATCHES_REQUIRED} valid batches",
             detail={
+                "retry_version": PREFLIGHT_RETRY_VERSION,
+                "retry_attempts": retry_attempts,
+                "retry_log": retry_log,
                 "sustained": sustained.metrics(),
                 "warmup": None if warmup is None else warmup.dump(),
                 "field_presence": getattr(source, "field_presence_report", lambda: {})(),

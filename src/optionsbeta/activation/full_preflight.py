@@ -327,18 +327,40 @@ def run_full_load_preflight(
     score_started = time.perf_counter_ns()
     refresh_reasons: list[str] = []
     fresh_frame = None
+    capture_meta = None
     if separated:
         from optionsbeta.execution.postcompute import FreshObservation, score_real_postcompute
         from optionsbeta.core.decision_timing import input_age_reason, paired_budget_exceeded
 
         refresh_started_mono = clock.monotonic_ns()
+        capture_meta = None
         if refresh_frame is None:
             refresh_reasons.append("fresh post-compute quote capture is unavailable")
         else:
             try:
-                fresh_frame = refresh_frame()
+                import inspect
+
+                params = inspect.signature(refresh_frame).parameters
+                accepts_kwargs = any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values())
+                kwargs = {}
+                if accepts_kwargs or "admission_mono_ns" in params:
+                    kwargs = {
+                        "admission_mono_ns": admission_mono_ns,
+                        "admission_utc_ns": admission_utc_ns,
+                        "clock": clock,
+                    }
+                refreshed = refresh_frame(**kwargs) if kwargs else refresh_frame()
             except Exception as exc:
                 refresh_reasons.append(f"fresh post-compute quote capture failed: {type(exc).__name__}")
+                refreshed = None
+            from optionsbeta.execution.postcompute_capture import PostcomputeCapture
+
+            if isinstance(refreshed, PostcomputeCapture):
+                capture_meta = refreshed
+                fresh_frame = refreshed.frame
+                refresh_reasons.extend(refreshed.reasons)
+            else:
+                fresh_frame = refreshed
         fresh: dict[str, FreshObservation] = {}
         if fresh_frame is not None:
             original_members = [item.contract.instrument_id for item in (frame, *frame.cycle_candidates)]
@@ -652,9 +674,33 @@ def run_full_load_preflight(
         "postcompute_refresh_revalidation_ms": (
             (refresh_ended_mono - refresh_started_mono) / 1_000_000 if separated else None
         ),
+        "admission_book_age_ms": [
+            {
+                "option_ms": (admission_utc_ns - (item.option_book.request_ns if item.option_book.request_ns is not None else item.option_book.receipt_ns)) / 1_000_000,
+                "underlying_ms": (admission_utc_ns - (item.underlying_book.request_ns if item.underlying_book.request_ns is not None else item.underlying_book.receipt_ns)) / 1_000_000,
+            }
+            for item in (frame, *frame.cycle_candidates)
+        ],
+        "refreshed_book_age_ms": None
+        if capture_meta is None or not capture_meta.refreshed
+        else [
+            {"option_ms": option_ms, "underlying_ms": underlying_ms}
+            for option_ms, underlying_ms in zip(
+                capture_meta.refreshed_option_age_ms, capture_meta.refreshed_underlying_age_ms, strict=True
+            )
+        ],
+        "postcompute_capture_attempts": None if capture_meta is None else capture_meta.attempts,
+        "postcompute_capture_wait_ms": None if capture_meta is None else capture_meta.wait_ms,
+        "postcompute_refresh_version": None
+        if capture_meta is None
+        else __import__("optionsbeta.execution.postcompute_capture", fromlist=["POSTCOMPUTE_REFRESH_VERSION"]).POSTCOMPUTE_REFRESH_VERSION,
         "postcompute_quote_age_ms": (
             None
-            if not separated or result.decision_option_book is None
+            if (
+                not separated
+                or result.decision_option_book is None
+                or not all(bool(record.get("captured")) for record in result.postcompute_contract_results)
+            )
             else (
                 final_clock_utc
                 - (
@@ -697,12 +743,17 @@ def run_full_load_preflight(
         measurements["admission_to_publication_mono_ms"] = (
             publication_mono_ns - admission_mono_ns
         ) / 1_000_000
-        if result.decision_option_book is not None:
+        captured_all = bool(result.postcompute_contract_results) and all(
+            bool(record.get("captured")) for record in result.postcompute_contract_results
+        )
+        if result.decision_option_book is not None and captured_all:
             option_book = result.decision_option_book
             measurements["postcompute_quote_age_ms"] = (
                 publication_utc_ns
                 - (option_book.request_ns if option_book.request_ns is not None else option_book.receipt_ns)
             ) / 1_000_000
+        elif separated:
+            measurements["postcompute_quote_age_ms"] = None
         publication_budget = paired_budget_exceeded(
             admission_mono_ns=admission_mono_ns,
             admission_utc_ns=admission_utc_ns,

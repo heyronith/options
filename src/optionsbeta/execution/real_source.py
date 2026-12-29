@@ -1510,6 +1510,63 @@ class WebullReadOnlySource:
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
+    def capture_postcompute_books(
+        self,
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        ready: tuple[str, ...],
+        min_option_points: int = 32,
+    ) -> dict[str, object]:
+        """Atomic option/underlying books, IV, screen, and epoch. Independent of forecast freeze."""
+        del now_mono_ns
+        if self._runtime_error:
+            self._connected = False
+            raise SourceRejected(self._runtime_error)
+        if not self._connected:
+            raise SourceRejected("Webull source is not connected")
+        if self.connect_mode == "entitlement_metadata":
+            raise SourceRejected("metadata-only entitlement probe cannot sample market observations")
+        if self._adapter_source is not None:
+            cycle = self.sample_cycle(now_ns=now_ns, now_mono_ns=0)
+            books = {item.contract.instrument_id: item for item in cycle.books}
+            return {
+                "books": {contract_id: books[contract_id] for contract_id in ready if contract_id in books},
+                "ready_ids": ready,
+                "capture_epoch": getattr(self, "capture_epoch", None),
+            }
+        if self._runtime is None:
+            raise SourceRejected("Webull runtime is unavailable")
+        view = self._capture_view()
+        coverage = view.coverage
+        if getattr(view, "dynamic_membership", False):
+            self.sync_membership_from_runtime(tuple(view.membership_ids))
+        by_id = {item.contract.instrument_id: item for item in coverage.observational}
+        captured_membership = tuple(getattr(view, "membership_ids", ()) or ())
+        dynamic = bool(getattr(view, "dynamic_membership", False))
+        membership = captured_membership if dynamic else (captured_membership or tuple(self.shortlist or ()))
+        books: dict[str, BookUpdate] = {}
+        for contract_id in ready:
+            snap = by_id.get(contract_id)
+            if snap is None:
+                continue
+            self._ingest_snapshot(snap)
+            book = self._book_update(snap, now_ns=now_ns)
+            if book is not None:
+                books[contract_id] = book
+        health = self.membership_health(
+            now_ns=now_ns,
+            min_option_points=min_option_points,
+            view=view,
+        )
+        epoch = canonical_capture_epoch(view, fallback_membership=tuple(membership))
+        self.capture_epoch = epoch
+        return {
+            "books": books,
+            "ready_ids": tuple(health.ready_ids),
+            "capture_epoch": epoch,
+        }
+
     def warmup_status(
         self,
         *,

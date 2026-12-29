@@ -106,7 +106,26 @@ def _diagnostic_refresh(
     )
     if not set(subset) <= set(health.ready_ids):
         return None
-    return filter_frame_to_ready(sample, subset)
+    admitted = filter_frame_to_ready(sample, subset)
+    capture_fn = getattr(source, "capture_postcompute_books", None)
+    if not callable(capture_fn):
+        return admitted
+    from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
+    from optionsbeta.core.clock import SystemClock
+
+    clock = SystemClock()
+    capture = wait_for_fresh_capture(
+        source,
+        admitted,
+        ready=subset,
+        min_option_points=min_option_points,
+        admitted_epoch=admitted_epoch,
+        admission_mono_ns=clock.monotonic_ns(),
+        admission_utc_ns=clock.utc_now_ns(),
+        clock_utc_ns=clock.utc_now_ns,
+        clock_mono_ns=clock.monotonic_ns,
+    )
+    return capture.frame
 
 
 def summarize(rows: list[dict[str, object]]) -> dict[str, object]:

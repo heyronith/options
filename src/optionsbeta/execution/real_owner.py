@@ -214,6 +214,50 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             return real_pricing(self._bound_pricing)
         return real_pricing(self.config.pricing)
 
+    def _refresh_separated_observations(self, item) -> None:
+        if not self._separated_compute():
+            return
+        source = self.source
+        if source is None or not callable(getattr(source, "capture_postcompute_books", None)):
+            return
+        if item.admission_mono_ns is None or item.admission_utc_ns is None:
+            return
+        from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
+        from optionsbeta.execution.real_pipeline import BookUpdate
+
+        admitted = item.frame
+        ready = tuple(
+            member.contract.instrument_id for member in (admitted, *getattr(admitted, "cycle_candidates", ()))
+        )
+        clock = self._clock
+        capture = wait_for_fresh_capture(
+            source,
+            admitted,
+            ready=ready,
+            min_option_points=self._forecasting_config().min_context_bars,
+            admitted_epoch=getattr(self, "_submitted_source_epoch", None),
+            admission_mono_ns=item.admission_mono_ns,
+            admission_utc_ns=item.admission_utc_ns,
+            clock_utc_ns=clock.utc_now_ns,
+            clock_mono_ns=clock.monotonic_ns,
+        )
+        if capture.frame is None:
+            return
+        updates = tuple(
+            BookUpdate(
+                contract=fresh.contract,
+                option_book=fresh.option_book,
+                underlying_book=fresh.underlying_book,
+                source_kind=getattr(admitted, "source_kind", "real_webull_observation"),
+                observed_iv=fresh.observed_iv,
+                observed_iv_known=fresh.observed_iv_known,
+            )
+            for fresh in capture.observations.values()
+        )
+        if updates:
+            self.observe_books(updates)
+            self._drain_book_updates(limit=16)
+
     def _score_pipeline(self, computed, **kwargs):
         self._last_contract_computes = getattr(computed, "contract_computes", ()) or ()
         if self._separated_compute():

@@ -507,6 +507,10 @@ class FixtureRuntimeOwner:
             getattr(self, "_pricing", None)
         )
 
+    def _refresh_separated_observations(self, item: _ComputeItem) -> None:
+        """Paper/real owners may recapture current books after compute. Fixture path is unchanged."""
+        del item
+
     def _fresh_observations(self) -> dict[str, object]:
         from optionsbeta.execution.postcompute import FreshObservation
 
@@ -1520,6 +1524,7 @@ class FixtureRuntimeOwner:
                 self._pump_while_waiting()
             self._publication_release.clear()
         self._drain_priority_before_decision()
+        self._refresh_separated_observations(item)
         refresh_started = self._clock.monotonic_ns()
         current = self.sample_clock()
         if self._separated_compute():
