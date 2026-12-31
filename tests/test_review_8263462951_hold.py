@@ -187,6 +187,9 @@ def test_auth_deadline_crossing_during_config_check_create_and_keychain() -> Non
         _run_auth(http, budgets, store, deadline_ns=clock.utc() + 40_000_000, clock=clock, config_already_checked=True)
     assert caught.value.kind == Failure.TIMEOUT
     assert http.token is None
+    from optionsbeta.market_data.token_session import wait_for_native_auth_idle
+
+    assert wait_for_native_auth_idle()
 
     class _SlowSave(MemoryTokenStore):
         def save(self, record: StoredToken) -> None:
@@ -200,6 +203,9 @@ def test_auth_deadline_crossing_during_config_check_create_and_keychain() -> Non
     with pytest.raises(ProviderError) as caught:
         _run_auth(http, _Budgets(), slow_save, deadline_ns=clock.utc() + 40_000_000, clock=clock, config_already_checked=True)
     assert caught.value.kind == Failure.TIMEOUT
+    from optionsbeta.market_data.token_session import wait_for_native_auth_idle
+
+    assert wait_for_native_auth_idle()
 
 
 def test_auth_stop_during_pending_check_preserves_cache() -> None:

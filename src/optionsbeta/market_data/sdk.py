@@ -1,6 +1,7 @@
 """Webull 3.1.3. Typed authentication and market-data requests only."""
 
 import asyncio
+import concurrent.futures
 import math
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -196,21 +197,41 @@ class WebullHTTP:
         self._pool = ThreadPoolExecutor(max_workers=workers)
         self._workers = workers
         self._pending: set[asyncio.Future] = set()
+        self._native: set[concurrent.futures.Future] = set()
         self._closed = False
+        self._dispatch_guard = None
+
+    def set_dispatch_guard(self, guard) -> None:
+        """Optional admission check immediately before an SDK executor dispatch."""
+        self._dispatch_guard = guard
+
+    def pending_http(self) -> bool:
+        finished = {item for item in self._native if item.done()}
+        self._native.difference_update(finished)
+        return bool(self._native)
 
     def _done(self, future: asyncio.Future) -> None:
         self._pending.discard(future)
         if not future.cancelled():
             future.exception()  # Observe failures even after cancellation/timeout.
 
+    def _native_done(self, future: concurrent.futures.Future) -> None:
+        self._native.discard(future)
+        if not future.cancelled():
+            future.exception()
+
     async def _send(self, request: ApiRequest) -> object:
-        if self._closed or len(self._pending) >= self._workers:
+        self.pending_http()
+        if self._closed or len(self._native) >= self._workers:
             raise ProviderError(Failure.OVERLOAD)
+        if self._dispatch_guard is not None:
+            self._dispatch_guard()
         request.set_connect_timeout(self._timeout)
         request.set_read_timeout(self._timeout)
-        future = asyncio.get_running_loop().run_in_executor(
-            self._pool, _read, self._client, request
-        )
+        native = self._pool.submit(_read, self._client, request)
+        self._native.add(native)
+        native.add_done_callback(self._native_done)
+        future = asyncio.wrap_future(native)
         self._pending.add(future)
         future.add_done_callback(self._done)
         try:
@@ -222,10 +243,11 @@ class WebullHTTP:
     async def close(self) -> None:
         self._closed = True
         self._pool.shutdown(wait=False, cancel_futures=True)
-        if self._pending:
-            _, stuck = await asyncio.wait(self._pending, timeout=self._timeout)
-            if stuck:
-                raise ProviderError(Failure.TIMEOUT)
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        while self.pending_http() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        if self.pending_http():
+            raise ProviderError(Failure.TIMEOUT)
 
     async def get_json(self, path: str, params: Mapping[str, str]) -> object:
         if (

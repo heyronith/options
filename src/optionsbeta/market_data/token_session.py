@@ -1,8 +1,14 @@
-"""Documented Webull token reuse. One challenge maximum; no SDK TokenManager."""
+"""Documented Webull token reuse. One challenge maximum; no SDK TokenManager.
+
+Native HTTP and Keychain workers cannot be cancelled after admission. A timed-out
+or stopped authorization fails closed and refuses a new attempt until that
+already-dispatched work drains. The local Keychain must already be unlocked.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import time
@@ -26,6 +32,36 @@ TOKEN_SESSION_VERSION = TOKEN_STORE_VERSION
 DOCUMENTED_CREATE_STATUSES = frozenset({"INVALID", "EXPIRED"})
 CONFIRMED_REVOCATION_CATEGORIES = frozenset({"INVALID_TOKEN", "TOKEN_EXPIRED"})
 ALLOWED_ENVIRONMENTS = frozenset({"sandbox", "production"})
+_KEYCHAIN_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="webull-keychain")
+_KEYCHAIN_PENDING: set[concurrent.futures.Future[Any]] = set()
+
+
+def native_keychain_pending() -> bool:
+    finished = {item for item in _KEYCHAIN_PENDING if item.done()}
+    _KEYCHAIN_PENDING.difference_update(finished)
+    return bool(_KEYCHAIN_PENDING)
+
+
+def native_http_pending(http: Any) -> bool:
+    pending = getattr(http, "pending_http", None)
+    if callable(pending):
+        return bool(pending())
+    held = getattr(http, "_pending", None)
+    return bool(held)
+
+
+def native_auth_work_pending(http: Any | None = None) -> bool:
+    return native_keychain_pending() or (http is not None and native_http_pending(http))
+
+
+def wait_for_native_auth_idle(*, http: Any | None = None, timeout_s: float = 2.0) -> bool:
+    """Test helper. Production authorization fails closed instead of waiting here."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not native_auth_work_pending(http):
+            return True
+        time.sleep(0.01)
+    return not native_auth_work_pending(http)
 
 
 def _now_ms(clock_utc_ns: Callable[[], int] | None) -> int:
@@ -95,6 +131,32 @@ def _confirmed_revocation(exc: ProviderError) -> bool:
     return exc.category in CONFIRMED_REVOCATION_CATEGORIES
 
 
+def _require_idle(http: Any | None) -> None:
+    if native_auth_work_pending(http):
+        raise ProviderError(Failure.TIMEOUT)
+
+
+async def _join_child(task: asyncio.Task[Any]) -> None:
+    """Cancel and drain a cancellable asyncio child even if this task is already cancelled.
+
+    The current task is left uncancelled so the original CancelledError can be
+    re-raised. asyncio.timeout then converts that into TimeoutError. Recancelling
+    here would queue a second CancelledError and block timeout cleanup.
+    """
+    if not task.done():
+        task.cancel()
+    current = asyncio.current_task()
+    if current is not None:
+        while current.cancelling():
+            current.uncancel()
+    if task.done():
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            task.result()
+        return
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 async def _bounded_await(
     make_awaitable: Callable[[], Any],
     *,
@@ -109,10 +171,6 @@ async def _bounded_await(
         "clock_utc_ns": clock_utc_ns,
     }
     _guard(**envelope)
-    if deadline_utc_ns is None and stop_requested is None:
-        result = await make_awaitable()
-        _guard(**envelope)
-        return result
     task = asyncio.ensure_future(make_awaitable())
     try:
         while True:
@@ -124,17 +182,8 @@ async def _bounded_await(
                 result = task.result()
                 _guard(**envelope)
                 return result
-    except ProviderError:
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        raise
-    except Exception:
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+    except BaseException:
+        await _join_child(task)
         raise
 
 
@@ -146,10 +195,22 @@ async def _bounded_call(
     stop_requested: Callable[[], str | None] | None,
     deadline_utc_ns: int | None,
     clock_utc_ns: Callable[[], int] | None,
+    http: Any | None = None,
 ) -> Any:
     """Quota wait, dispatch, and HTTP are one remaining-deadline envelope."""
+    envelope = {
+        "stop_requested": stop_requested,
+        "deadline_utc_ns": deadline_utc_ns,
+        "clock_utc_ns": clock_utc_ns,
+    }
+
+    async def _dispatch() -> Any:
+        _guard(**envelope)
+        _require_idle(http)
+        return await operation()
+
     return await _bounded_await(
-        lambda: budgets.call(endpoint, operation),
+        lambda: budgets.call(endpoint, _dispatch),
         stop_requested=stop_requested,
         deadline_utc_ns=deadline_utc_ns,
         clock_utc_ns=clock_utc_ns,
@@ -163,17 +224,36 @@ async def _bounded_store(
     deadline_utc_ns: int | None,
     clock_utc_ns: Callable[[], int] | None,
 ) -> Any:
-    """Keychain work is bounded by the grant deadline; a late result is not accepted.
+    """Keychain work uses a dedicated worker. Native calls are not cancelled.
 
-    A timed-out Keychain thread may still finish locally. Authorization does not
-    continue, mutate further secrets, or accept that late result.
+    A timed-out worker may still finish locally. Authorization does not continue,
+    accept a late result, or start another attempt until that worker drains.
     """
-    return await _bounded_await(
-        lambda: asyncio.to_thread(operation),
-        stop_requested=stop_requested,
-        deadline_utc_ns=deadline_utc_ns,
-        clock_utc_ns=clock_utc_ns,
-    )
+    envelope = {
+        "stop_requested": stop_requested,
+        "deadline_utc_ns": deadline_utc_ns,
+        "clock_utc_ns": clock_utc_ns,
+    }
+    _guard(**envelope)
+    _require_idle(None)
+    loop = asyncio.get_running_loop()
+    native = _KEYCHAIN_POOL.submit(operation)
+    _KEYCHAIN_PENDING.add(native)
+    native.add_done_callback(_KEYCHAIN_PENDING.discard)
+    wrapped = asyncio.wrap_future(native, loop=loop)
+    try:
+        while True:
+            _guard(**envelope)
+            remaining = _remaining_s(deadline_utc_ns=deadline_utc_ns, clock_utc_ns=clock_utc_ns)
+            wait_s = 0.01 if remaining is None else min(0.01, remaining)
+            done, _pending = await asyncio.wait({wrapped}, timeout=wait_s)
+            if wrapped in done:
+                result = wrapped.result()
+                _guard(**envelope)
+                return result
+    except BaseException:
+        # Do not join the native worker. Cancellation does not stop SecItem/ctypes.
+        raise
 
 
 async def authorize_http_session(
@@ -202,38 +282,94 @@ async def authorize_http_session(
         "deadline_utc_ns": deadline_utc_ns,
         "clock_utc_ns": clock_utc_ns,
     }
+    call_envelope = {**envelope, "http": http}
     if environment not in ALLOWED_ENVIRONMENTS:
         raise ProviderError(Failure.AUTHENTICATION)
     _guard(**envelope)
-    token_store = default_token_store() if store is None else store
-    if config_already_checked:
-        needs_app = True
-    else:
-        needs_app = await _bounded_call(budgets, Endpoint.CONFIG, http.check_config, **envelope)
-    if not needs_app:
+    _require_idle(http)
+
+    def _dispatch_guard() -> None:
         _guard(**envelope)
-        return "session_verified_no_app_check"
-    if not await _bounded_store(token_store.available, **envelope):
-        raise TokenStoreError("token store is unavailable or locked")
-    app_key = getenv("WEBULL_APP_KEY") or ""
-    binding = app_key_binding(app_key)
-    now_ms = _now_ms(clock_utc_ns)
-    cached = await _bounded_store(lambda: token_store.load(environment=environment, binding=binding), **envelope)
-    if cached is not None and (cached.environment != environment or cached.binding != binding):
-        cached = None
-    if cached is not None and not _expired(cached, now_ms=now_ms):
-        try:
-            checked = await _bounded_call(
-                budgets, Endpoint.VERIFY, lambda: http.check_token(cached.token), **envelope
-            )
-        except ProviderError as exc:
-            if _confirmed_revocation(exc):
-                await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
-            raise
-        status = str(checked.get("status") or "")
+        _require_idle(http)
+
+    setter = getattr(http, "set_dispatch_guard", None)
+    if callable(setter):
+        setter(_dispatch_guard)
+    try:
+        token_store = default_token_store() if store is None else store
+        if config_already_checked:
+            needs_app = True
+        else:
+            needs_app = await _bounded_call(budgets, Endpoint.CONFIG, http.check_config, **call_envelope)
+        if not needs_app:
+            _guard(**envelope)
+            return "session_verified_no_app_check"
+        if not await _bounded_store(token_store.available, **envelope):
+            raise TokenStoreError("token store is unavailable or locked")
+        app_key = getenv("WEBULL_APP_KEY") or ""
+        binding = app_key_binding(app_key)
+        now_ms = _now_ms(clock_utc_ns)
+        cached = await _bounded_store(lambda: token_store.load(environment=environment, binding=binding), **envelope)
+        if cached is not None and (cached.environment != environment or cached.binding != binding):
+            cached = None
+        if cached is not None and not _expired(cached, now_ms=now_ms):
+            try:
+                checked = await _bounded_call(
+                    budgets, Endpoint.VERIFY, lambda: http.check_token(cached.token), **call_envelope
+                )
+            except ProviderError as exc:
+                if _confirmed_revocation(exc):
+                    await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
+                raise
+            status = str(checked.get("status") or "")
+            if status == "NORMAL":
+                token = str(checked.get("token") or cached.token)
+                expires = checked.get("expires_at")
+                _guard(**envelope)
+                http.set_token(token)
+                await _bounded_store(
+                    lambda: token_store.save(
+                        StoredToken(
+                            token=token,
+                            status="NORMAL",
+                            expires_at_ms=None if expires is None else int(expires),
+                            environment=environment,
+                            binding=binding,
+                        )
+                    ),
+                    **envelope,
+                )
+                _guard(**envelope)
+                return "session_verified_reused"
+            if status == "PENDING":
+                return await _complete_challenge(
+                    http,
+                    budgets,
+                    pending=str(checked.get("token") or cached.token),
+                    environment=environment,
+                    binding=binding,
+                    store=token_store,
+                    notify=notify,
+                    stop_requested=stop_requested,
+                    timeout_s=_remaining_timeout_s(
+                        timeout_s, deadline_utc_ns=deadline_utc_ns, clock_utc_ns=clock_utc_ns
+                    ),
+                    clock_utc_ns=clock_utc_ns,
+                    deadline_utc_ns=deadline_utc_ns,
+                )
+            if status not in DOCUMENTED_CREATE_STATUSES:
+                raise ProviderError(Failure.AUTHENTICATION)
+            await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
+        elif cached is not None:
+            await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
+
+        created = await _bounded_call(budgets, Endpoint.LOGIN, http.create_token, **call_envelope)
+        status = str(created.get("status") or "")
+        token = str(created.get("token") or "")
+        if not token:
+            raise ProviderError(Failure.MALFORMED)
         if status == "NORMAL":
-            token = str(checked.get("token") or cached.token)
-            expires = checked.get("expires_at")
+            expires = created.get("expires_at")
             _guard(**envelope)
             http.set_token(token)
             await _bounded_store(
@@ -249,67 +385,25 @@ async def authorize_http_session(
                 **envelope,
             )
             _guard(**envelope)
-            return "session_verified_reused"
-        if status == "PENDING":
-            return await _complete_challenge(
-                http,
-                budgets,
-                pending=str(checked.get("token") or cached.token),
-                environment=environment,
-                binding=binding,
-                store=token_store,
-                notify=notify,
-                stop_requested=stop_requested,
-                timeout_s=_remaining_timeout_s(
-                    timeout_s, deadline_utc_ns=deadline_utc_ns, clock_utc_ns=clock_utc_ns
-                ),
-                clock_utc_ns=clock_utc_ns,
-                deadline_utc_ns=deadline_utc_ns,
-            )
-        if status not in DOCUMENTED_CREATE_STATUSES:
+            return "session_verified"
+        if status != "PENDING":
             raise ProviderError(Failure.AUTHENTICATION)
-        await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
-    elif cached is not None:
-        await _bounded_store(lambda: token_store.clear(environment=environment, binding=binding), **envelope)
-
-    created = await _bounded_call(budgets, Endpoint.LOGIN, http.create_token, **envelope)
-    status = str(created.get("status") or "")
-    token = str(created.get("token") or "")
-    if not token:
-        raise ProviderError(Failure.MALFORMED)
-    if status == "NORMAL":
-        expires = created.get("expires_at")
-        _guard(**envelope)
-        http.set_token(token)
-        await _bounded_store(
-            lambda: token_store.save(
-                StoredToken(
-                    token=token,
-                    status="NORMAL",
-                    expires_at_ms=None if expires is None else int(expires),
-                    environment=environment,
-                    binding=binding,
-                )
-            ),
-            **envelope,
+        return await _complete_challenge(
+            http,
+            budgets,
+            pending=token,
+            environment=environment,
+            binding=binding,
+            store=token_store,
+            notify=notify,
+            stop_requested=stop_requested,
+            timeout_s=_remaining_timeout_s(timeout_s, deadline_utc_ns=deadline_utc_ns, clock_utc_ns=clock_utc_ns),
+            clock_utc_ns=clock_utc_ns,
+            deadline_utc_ns=deadline_utc_ns,
         )
-        _guard(**envelope)
-        return "session_verified"
-    if status != "PENDING":
-        raise ProviderError(Failure.AUTHENTICATION)
-    return await _complete_challenge(
-        http,
-        budgets,
-        pending=token,
-        environment=environment,
-        binding=binding,
-        store=token_store,
-        notify=notify,
-        stop_requested=stop_requested,
-        timeout_s=_remaining_timeout_s(timeout_s, deadline_utc_ns=deadline_utc_ns, clock_utc_ns=clock_utc_ns),
-        clock_utc_ns=clock_utc_ns,
-        deadline_utc_ns=deadline_utc_ns,
-    )
+    finally:
+        if callable(setter):
+            setter(None)
 
 
 async def _complete_challenge(
@@ -335,6 +429,7 @@ async def _complete_challenge(
         "deadline_utc_ns": deadline_utc_ns,
         "clock_utc_ns": clock_utc_ns,
     }
+    call_envelope = {**envelope, "http": http}
     _notify_pending(notify)
     deadline = time.monotonic() + timeout_s
     current = pending
@@ -348,7 +443,7 @@ async def _complete_challenge(
                 sleep_s = VERIFY_POLL_S if remaining is None else min(VERIFY_POLL_S, remaining)
                 await _bounded_await(lambda: budgets.sleep(sleep_s), **envelope)
                 checked = await _bounded_call(
-                    budgets, Endpoint.VERIFY, partial(http.check_token, current), **envelope
+                    budgets, Endpoint.VERIFY, partial(http.check_token, current), **call_envelope
                 )
                 status = str(checked.get("status") or "")
                 token = str(checked.get("token") or current)
@@ -376,15 +471,17 @@ async def _complete_challenge(
                 _guard(**envelope)
                 return "session_verified"
     except TimeoutError as exc:
+        if not native_auth_work_pending(http):
+            try:
+                await _bounded_store(lambda: store.clear(environment=environment, binding=binding), **envelope)
+            except (ProviderError, TokenStoreError, asyncio.CancelledError):
+                pass
+        raise ProviderError(Failure.TIMEOUT) from exc
+    if not native_auth_work_pending(http):
         try:
             await _bounded_store(lambda: store.clear(environment=environment, binding=binding), **envelope)
-        except ProviderError:
+        except (ProviderError, TokenStoreError, asyncio.CancelledError):
             pass
-        raise ProviderError(Failure.TIMEOUT) from exc
-    try:
-        await _bounded_store(lambda: store.clear(environment=environment, binding=binding), **envelope)
-    except ProviderError:
-        pass
     raise ProviderError(Failure.TIMEOUT)
 
 
