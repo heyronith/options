@@ -169,15 +169,22 @@ def test_pending_login_is_bounded_and_never_reissued(capsys):
             async def check_config(self):
                 return True
 
-            async def verify_session(self, pending=None):
-                if pending:
-                    self.checked += 1
-                else:
-                    self.created += 1
-                return "synthetic-private"
+            async def create_token(self):
+                self.created += 1
+                return {"status": "PENDING", "token": "synthetic-private", "expires_at": None}
+
+            async def check_token(self, token):
+                del token
+                self.checked += 1
+                return {"status": "PENDING", "token": "synthetic-private", "expires_at": None}
+
+            def set_token(self, token):
+                del token
 
             async def close(self):
                 self.closed = True
+
+        from optionsbeta.market_data.token_store import MemoryTokenStore
 
         http = Pending()
         result = await diagnose(
@@ -189,6 +196,8 @@ def test_pending_login_is_bounded_and_never_reissued(capsys):
             "",
             1,
             verify_in_app=True,
+            getenv=lambda name: "synthetic-app-key" if name == "WEBULL_APP_KEY" else None,
+            token_store=MemoryTokenStore(),
         )
         assert result["status"] == "verification_timeout"
         assert http.created == 1 and http.checked == 59 and http.closed

@@ -239,6 +239,36 @@ class _PartialReadySource:
             min_option_points=min_option_points,
         )
 
+    def capture_postcompute_books(
+        self,
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        ready: tuple[str, ...],
+        min_option_points: int = 32,
+    ) -> dict[str, object]:
+        from optionsbeta.execution.real_pipeline import BookUpdate
+
+        del now_ns, now_mono_ns, min_option_points
+        self._capture("refresh")
+        frame = self._frames[min(max(self.samples - 1, 0), len(self._frames) - 1)]
+        members = {
+            frame.contract.instrument_id: frame,
+            **{item.contract.instrument_id: item for item in frame.cycle_candidates},
+        }
+        books = {}
+        for contract_id in ready:
+            item = members.get(contract_id, frame)
+            books[contract_id] = BookUpdate(
+                contract=item.contract,
+                option_book=item.option_book,
+                underlying_book=item.underlying_book,
+                source_kind=item.source_kind,
+                observed_iv=item.observed_iv,
+                observed_iv_known=item.observed_iv is not None,
+            )
+        return {"books": books, "ready_ids": ready, "capture_epoch": getattr(self, "capture_epoch", None)}
+
     def field_presence_report(self) -> dict[str, object]:
         return {"samples": self.samples, "note": "counts only"}
 
@@ -330,17 +360,12 @@ def test_operator_preflight_scores_ready_subset_and_binds_full_membership(
         assert call["frame_ids"] == READY, "cold siblings are filtered out of the scored cycle"
         assert call["shortlist"] == READY
         assert call["membership"] == MEMBERSHIP
-    # Each scored batch was graded from the capture behind its own sample.
-    # Configuration version 3 also takes a post-compute refresh sample per batch,
-    # so admission grades and refresh grades alternate.
-    window = 2 * SUSTAINED_BATCHES_REQUIRED
-    batch_grades = source.graded_views[-window::2]
-    refresh_grades = source.graded_views[-window + 1 :: 2]
-    assert batch_grades == source.sample_views[-window::2]
-    assert refresh_grades == source.sample_views[-window + 1 :: 2]
+    # Each scored batch is graded from the capture behind its own sample.
+    # Post-compute refresh captures books independently and does not resample a forecast frame.
+    batch_grades = source.graded_views[-SUSTAINED_BATCHES_REQUIRED:]
+    assert batch_grades == source.sample_views[-SUSTAINED_BATCHES_REQUIRED:]
     assert len(batch_grades) == SUSTAINED_BATCHES_REQUIRED
-    assert set(batch_grades).isdisjoint(refresh_grades)
-    assert all(str(view).startswith("sample-") for view in batch_grades + refresh_grades)
+    assert all(str(view).startswith("sample-") for view in batch_grades)
     assert payload["sustained"]["distinct_arrival_digests"] == SUSTAINED_BATCHES_REQUIRED
 
     parsed = parse_preflight_report(report, git_head=current_git_head(), scope=DATED_SCOPE_ID)

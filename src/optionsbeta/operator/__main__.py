@@ -890,6 +890,69 @@ PREFLIGHT_POLL_S = 0.5
 WARMUP_SETTLE_S = 60.0
 DUPLICATE_ARRIVAL_WAIT_S = 60.0
 SESSION_STATUS_INTERVAL_S = 30.0
+PREFLIGHT_RETRY_VERSION = "preflight_retry_v3_20261231"
+PREFLIGHT_RETRY_MAX_S = 120.0
+PREFLIGHT_RETRY_MAX_ATTEMPTS = 20
+PREFLIGHT_RETRY_HEADROOM_S = 8.0
+_TERMINAL_PREFLIGHT_MARKERS = (
+    "authentication",
+    "authorization",
+    "clock fault",
+    "clock moved backwards",
+    "source fault",
+    "disconnected",
+    "startup stop",
+    "deadline",
+    "runtime thread",
+)
+_RECOVERABLE_PREFLIGHT_REASONS = frozenset(
+    {
+        "unavailable post-compute book",
+        "missing post-compute size",
+        "missing post-compute implied volatility",
+        "stale post-compute books",
+        "post-compute observational skew exceeds 1 s",
+        "post-compute membership or continuity epoch changed",
+        "post-compute entry eligibility or ready set changed",
+        "post-compute capture is missing an admitted contract",
+        "post-compute source capture timed out",
+        "post-compute book capture is unavailable",
+        "post-compute refresh exhausted the remaining decision budget",
+        "fresh post-compute quote capture is unavailable",
+        "fresh post-compute quote is unavailable",
+        "fresh post-compute quote capture is unavailable for this admitted contract",
+        "fresh post-compute books are not observationally fresh within 2 s",
+        "fresh post-compute observational skew exceeds 1 s",
+        "fresh post-compute option book is not two-sided",
+        "fresh post-compute implied volatility was not observed",
+        "fresh post-compute implied volatility is unavailable",
+        "post-compute capture membership does not match the full admitted membership",
+        "post-compute series continuity or membership epoch changed",
+        "observed contracts do not match the admitted monitored membership for this cycle",
+        "input observation age at capture exceeds 2 s",
+        "observed iv is missing",
+        "observed iv required",
+        "observational freshness exceeds 2 s",
+        "current books are not observationally fresh",
+        "two-sided contemporaneous book and sizes required",
+        "forecast request exceeded the 2 s freshness gate",
+        "stale forecast publications dropped",
+        "stale pricing publications dropped",
+        "original forecast validity expired before post-compute validation",
+        "consumable crr pricing batch required",
+        "complete unexpired forecast batch required",
+        "membership, ready set, or continuity epoch changed",
+        "missing sample",
+        "empty ready set",
+        "ready-set filter failure",
+        "post-compute underlying or implied-volatility change invalidates the input-dependent prediction",
+    }
+)
+_RECOVERABLE_PREFLIGHT_PREFIXES = (
+    "complete healthy per-contract forecast/pricing required",
+    "fresh post-compute quote capture failed:",
+    "decision computation exceeded the ",
+)
 
 
 def _emit(status: str, **fields: object) -> None:
@@ -924,6 +987,28 @@ def _preflight_paths() -> tuple[Path, Path, Path]:
 
     report_path = Path(preflight_path_from_env() or ".local/preflight_report.txt")
     return report_path, report_path.with_suffix(".full.json"), report_path.with_suffix(".failed.json")
+
+
+def _safe_exception_detail(exc: BaseException, *, stage: str) -> dict[str, object]:
+    """Sanitized exception identity for a failed preflight artifact.
+
+    Records stage, exception type, and code location only. Traceback locals,
+    secrets, market values, and instrument identifiers are omitted.
+    """
+    location = "unknown"
+    tb = exc.__traceback__
+    last = None
+    while tb is not None:
+        last = tb
+        tb = tb.tb_next
+    if last is not None:
+        code = last.tb_frame.f_code
+        location = f"{Path(code.co_filename).name}:{code.co_name}:{last.tb_lineno}"
+    return {
+        "stage": stage,
+        "exception_type": type(exc).__name__,
+        "location": location,
+    }
 
 
 def _preflight_fail(message: str, *, detail: dict[str, object] | None = None) -> NoReturn:
@@ -1035,7 +1120,7 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        _preflight_fail(str(exc))
+        _preflight_fail(str(exc), detail=_safe_exception_detail(exc, stage="preflight"))
     finally:
         source.disconnect()
 
@@ -1183,33 +1268,94 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
 
 def _postcompute_refresh(
     source,
+    admitted,
     ready: tuple[str, ...],
     min_option_points: int,
     *,
     admitted_epoch: tuple[object, ...] | None = None,
+    admission_mono_ns: int | None = None,
+    admission_utc_ns: int | None = None,
+    clock=None,
 ):
-    """Capture a new source observation after computation for the same ready set."""
-    from optionsbeta.activation.full_preflight import filter_frame_to_ready, frame_capture_epoch
+    """Capture fresh books after computation without rebuilding forecast frames."""
+    from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
 
-    source.require_authorized_session()
-    sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
-    if sample is None:
-        return None
-    refreshed_epoch = frame_capture_epoch(source, sample)
-    if admitted_epoch is not None and refreshed_epoch != admitted_epoch:
-        # Full membership or continuity changed, including contracts outside the ready subset.
-        return None
-    current_ready = _ready_ids(
+    utc = (lambda: clock.utc_now_ns()) if clock is not None else _now_ns
+    mono = (lambda: clock.monotonic_ns()) if clock is not None else time.monotonic_ns
+    capture = wait_for_fresh_capture(
         source,
-        now_ns=_now_ns(),
+        admitted,
+        ready=ready,
         min_option_points=min_option_points,
-        fallback=ready,
-        warmup_ready=True,
-        view=getattr(source, "last_view", None),
+        admitted_epoch=admitted_epoch,
+        admission_mono_ns=mono() if admission_mono_ns is None else admission_mono_ns,
+        admission_utc_ns=utc() if admission_utc_ns is None else admission_utc_ns,
+        clock_utc_ns=utc,
+        clock_mono_ns=mono,
+        poll_s=PREFLIGHT_POLL_S,
     )
-    if tuple(current_ready) != tuple(ready):
-        return None
-    return filter_frame_to_ready(sample, ready)
+    source.last_postcompute_capture = capture
+    return capture
+
+
+def _preflight_blob(batch) -> str:
+    reasons = " ".join(str(item).lower() for item in getattr(batch, "reasons", ()) or ())
+    refresh = " ".join(
+        str(item).lower()
+        for item in (getattr(batch, "measurements", {}) or {}).get("postcompute_refresh_reasons") or ()
+    )
+    abstention = str(getattr(batch, "abstention_class", "") or "").lower()
+    return f"{reasons} {refresh} {abstention}"
+
+
+def _preflight_terminal(batch) -> bool:
+    return any(marker in _preflight_blob(batch) for marker in _TERMINAL_PREFLIGHT_MARKERS)
+
+
+def _preflight_causes(batch) -> tuple[str, ...]:
+    reasons = tuple(str(item).strip() for item in (getattr(batch, "reasons", ()) or ()) if str(item).strip())
+    refresh = tuple(
+        str(item).strip()
+        for item in ((getattr(batch, "measurements", {}) or {}).get("postcompute_refresh_reasons") or ())
+        if str(item).strip()
+    )
+    return reasons + refresh
+
+
+def _cause_is_recoverable(cause: str) -> bool:
+    lowered = cause.strip().lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _TERMINAL_PREFLIGHT_MARKERS):
+        return False
+    if lowered in _RECOVERABLE_PREFLIGHT_REASONS:
+        return True
+    return any(lowered.startswith(prefix) for prefix in _RECOVERABLE_PREFLIGHT_PREFIXES)
+
+
+def _preflight_recoverable(batch) -> bool:
+    if _preflight_terminal(batch):
+        return False
+    causes = _preflight_causes(batch)
+    if not causes:
+        return False
+    return all(_cause_is_recoverable(cause) for cause in causes)
+
+
+def _retry_budget_reason(
+    *,
+    retry_attempts: int,
+    retry_started: float | None,
+    deadline_ns: int,
+) -> str | None:
+    remaining_deadline_s = max(0.0, (deadline_ns - _now_ns()) / 1_000_000_000)
+    if remaining_deadline_s < PREFLIGHT_RETRY_HEADROOM_S:
+        return "insufficient authorized deadline headroom"
+    if retry_attempts >= PREFLIGHT_RETRY_MAX_ATTEMPTS:
+        return "preflight retry attempt cap reached"
+    if retry_started is not None and time.monotonic() - retry_started >= PREFLIGHT_RETRY_MAX_S:
+        return "preflight retry time cap reached"
+    return None
 
 
 def _preflight_on_source(
@@ -1308,22 +1454,80 @@ def _preflight_on_source(
             },
         )
     clock = runtime.clock if hasattr(runtime, "clock") else SystemClock()
-    risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+    try:
+        risk = run_risk_diagnostic(fees=inputs.fees, now_ns=_now_ns())
+    except Exception as exc:
+        _fail(
+            "routing-disabled risk/OMS diagnostic failed",
+            detail=_safe_exception_detail(exc, stage="risk_diagnostic"),
+        )
     if not risk.passed:
         _fail("routing-disabled risk/OMS diagnostic did not pass", detail={"risk_diagnostic": risk.dump()})
     batches = []
     batch_epochs: list[tuple[object, ...] | None] = []
     duplicate_since: float | None = None
     duplicate_evaluations = 0
+    retry_attempts = 0
+    retry_started: float | None = None
+    retry_log: list[dict[str, object]] = []
     # Every batch takes its own sample. The warmup-loop sample is never reused because
     # warmup/health captures after it replace last_view; the ready set must be graded
     # from the capture behind the frame being scored.
     sample = None
+
+    def _record_retry(reason: str, *, success: bool = False, extra: dict[str, object] | None = None) -> None:
+        nonlocal retry_attempts, retry_started
+        retry_attempts += 1
+        if retry_started is None:
+            retry_started = time.monotonic()
+        payload: dict[str, object] = {
+            "attempt": retry_attempts,
+            "success": success,
+            "reason": reason,
+            "success_streak": len(batches),
+            "retry_attempts": retry_attempts,
+        }
+        if extra:
+            payload.update(extra)
+        retry_log.append(payload)
+
+    def _fail_retry_budget(reason: str, batch: object | None = None) -> None:
+        if batch is not None:
+            write_full_preflight_json(failed_path, batch)
+        retry_elapsed = None if retry_started is None else round(time.monotonic() - retry_started, 3)
+        _fail(
+            "strict full-load preflight retry budget exhausted",
+            detail={
+                "retry_version": PREFLIGHT_RETRY_VERSION,
+                "retry_attempts": retry_attempts,
+                "retry_elapsed_s": retry_elapsed,
+                "retry_reason": reason,
+                "retry_log": retry_log,
+                "success_streak": len(batches),
+                "warmup": None if warmup is None else warmup.dump(),
+                "last_batch": None
+                if batch is None
+                else {
+                    "completed_contracts": getattr(batch, "completed_contracts", None),
+                    "abstention_class": getattr(batch, "abstention_class", None),
+                    "reasons": list(getattr(batch, "reasons", ()) or ()),
+                    "measurements": getattr(batch, "measurements", None),
+                },
+            },
+        )
+
     while len(batches) < SUSTAINED_BATCHES_REQUIRED:
         if _now_ns() >= deadline_ns:
             break
         if _startup_stop_kind():
             _fail(f"startup stop requested during preflight batches: {_startup_stop_kind()}")
+        budget_reason = _retry_budget_reason(
+            retry_attempts=retry_attempts,
+            retry_started=retry_started,
+            deadline_ns=deadline_ns,
+        )
+        if budget_reason is not None:
+            _fail_retry_budget(budget_reason)
         source.require_authorized_session()
         sample = source.sample(now_ns=_now_ns(), now_mono_ns=time.monotonic_ns())
         recorded_epoch = getattr(source, "_frame_epochs", {}).get(id(sample)) if sample is not None else None
@@ -1341,11 +1545,31 @@ def _preflight_on_source(
             view=getattr(source, "last_view", None),
         )
         if sample is None or not ready:
+            batches = []
+            batch_epochs = []
+            _record_retry("missing sample" if sample is None else "empty ready set")
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason)
             time.sleep(PREFLIGHT_POLL_S)
             continue
         try:
             cycle_frame = filter_frame_to_ready(sample, ready)
         except ValueError:
+            batches = []
+            batch_epochs = []
+            _record_retry("ready-set filter failure")
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason)
             time.sleep(PREFLIGHT_POLL_S)
             continue
         from optionsbeta.activation.full_preflight import frame_capture_epoch, remember_filtered_epoch
@@ -1371,11 +1595,15 @@ def _preflight_on_source(
             chronos=chronos,
             models_already_warm=True,
             risk_diagnostic=risk,
-            refresh_frame=lambda admitted_epoch=admitted_epoch: _postcompute_refresh(
+            refresh_frame=lambda admitted=cycle_frame, admitted_epoch=admitted_epoch, **kwargs: _postcompute_refresh(
                 source,
+                admitted,
                 ready,
                 forecasting.min_context_bars,
                 admitted_epoch=admitted_epoch,
+                admission_mono_ns=kwargs.get("admission_mono_ns"),
+                admission_utc_ns=kwargs.get("admission_utc_ns"),
+                clock=kwargs.get("clock"),
             ),
         )
         if sample_epoch is not None:
@@ -1387,18 +1615,68 @@ def _preflight_on_source(
                     "capture_epoch": [list(item) if isinstance(item, tuple) else item for item in sample_epoch],
                 }
             )
-        if batches and (
-            batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest")
-            or batch.digests.get("ready_set_digest") != batches[-1].digests.get("ready_set_digest")
-            or batch.digests.get("epoch_digest") != batches[-1].digests.get("epoch_digest")
-            or (batch_epochs and sample_epoch != batch_epochs[-1])
-        ):
-            # Membership, ready set, or continuity epoch changed: earlier batches do not bind it.
+        from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+        if STARTUP_STOP.get("kind"):
+            _fail("startup stop requested during preflight batches")
+        if not batch.success and _preflight_terminal(batch):
+            write_full_preflight_json(failed_path, batch)
+            _fail(
+                "strict full-load preflight stopped on a terminal fault",
+                detail={
+                    "retry_version": PREFLIGHT_RETRY_VERSION,
+                    "retry_attempts": retry_attempts,
+                    "retry_log": retry_log,
+                    "success_streak": len(batches),
+                    "last_batch": {
+                        "completed_contracts": batch.completed_contracts,
+                        "abstention_class": batch.abstention_class,
+                        "reasons": list(batch.reasons),
+                        "measurements": batch.measurements,
+                    },
+                },
+            )
+        digest_changed = bool(
+            batches
+            and (
+                batch.digests.get("shortlist_digest") != batches[-1].digests.get("shortlist_digest")
+                or batch.digests.get("ready_set_digest") != batches[-1].digests.get("ready_set_digest")
+                or batch.digests.get("epoch_digest") != batches[-1].digests.get("epoch_digest")
+                or (batch_epochs and sample_epoch != batch_epochs[-1])
+            )
+        )
+        epoch_changed = epoch_before is not None and captured_after_epoch_changed(source, epoch_before)
+        if digest_changed or epoch_changed:
+            if not batch.success and not _preflight_recoverable(batch):
+                write_full_preflight_json(failed_path, batch)
+                _fail(
+                    "strict full-load preflight stopped on a non-recoverable fault",
+                    detail={
+                        "retry_version": PREFLIGHT_RETRY_VERSION,
+                        "retry_attempts": retry_attempts,
+                        "retry_log": retry_log,
+                        "success_streak": len(batches),
+                        "last_batch": {
+                            "completed_contracts": batch.completed_contracts,
+                            "abstention_class": batch.abstention_class,
+                            "reasons": list(batch.reasons),
+                            "measurements": batch.measurements,
+                        },
+                    },
+                )
             batches = []
             batch_epochs = []
-        if epoch_before is not None and captured_after_epoch_changed(source, epoch_before):
-            batches = []
-            batch_epochs = []
+            _record_retry(
+                "membership, ready set, or continuity epoch changed",
+                extra={"reason_count": len(batch.reasons)},
+            )
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason, batch)
             time.sleep(PREFLIGHT_POLL_S)
             continue
         arrival = str(batch.digests.get("arrival_digest") or "")
@@ -1407,25 +1685,94 @@ def _preflight_on_source(
             if duplicate_since is None:
                 duplicate_since = time.monotonic()
             duplicate_evaluations += 1
+            retry_log.append(
+                {
+                    "attempt": retry_attempts,
+                    "success": True,
+                    "reason": "duplicate arrival",
+                    "success_streak": len(batches),
+                    "duplicate": True,
+                }
+            )
             if (
                 time.monotonic() - duplicate_since >= DUPLICATE_ARRIVAL_WAIT_S
                 or len(batches) + duplicate_evaluations >= SUSTAINED_BATCHES_REQUIRED
             ):
                 batches.append(batch)
                 batch_epochs.append(sample_epoch)
+                budget_reason = _retry_budget_reason(
+                    retry_attempts=retry_attempts,
+                    retry_started=retry_started,
+                    deadline_ns=deadline_ns,
+                )
+                if budget_reason is not None:
+                    _fail_retry_budget(budget_reason, batch)
                 break
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason, batch)
             time.sleep(PREFLIGHT_POLL_S)
             continue
         duplicate_since = None
-        from optionsbeta.dashboard.session_host import STARTUP_STOP
-
-        if STARTUP_STOP.get("kind"):
-            _fail("startup stop requested during preflight batches")
-        batches.append(batch)
-        batch_epochs.append(sample_epoch)
         sample = None
         if not batch.success:
-            break
+            if not _preflight_recoverable(batch):
+                write_full_preflight_json(failed_path, batch)
+                _fail(
+                    "strict full-load preflight stopped on a non-recoverable fault",
+                    detail={
+                        "retry_version": PREFLIGHT_RETRY_VERSION,
+                        "retry_attempts": retry_attempts,
+                        "retry_log": retry_log,
+                        "success_streak": len(batches),
+                        "last_batch": {
+                            "completed_contracts": batch.completed_contracts,
+                            "abstention_class": batch.abstention_class,
+                            "reasons": list(batch.reasons),
+                            "measurements": batch.measurements,
+                        },
+                    },
+                )
+            batches = []
+            batch_epochs = []
+            _record_retry(
+                "recoverable scored batch failure",
+                extra={
+                    "reason_count": len(batch.reasons),
+                    "refresh_reason_count": len(batch.measurements.get("postcompute_refresh_reasons") or ()),
+                    "wall_latency_ns": batch.measurements.get("wall_latency_ns"),
+                },
+            )
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason, batch)
+            time.sleep(PREFLIGHT_POLL_S)
+            continue
+        batches.append(batch)
+        batch_epochs.append(sample_epoch)
+        retry_log.append(
+            {
+                "attempt": retry_attempts,
+                "success": True,
+                "reason": "scored batch accepted",
+                "success_streak": len(batches),
+            }
+        )
+        budget_reason = _retry_budget_reason(
+            retry_attempts=retry_attempts,
+            retry_started=retry_started,
+            deadline_ns=deadline_ns,
+        )
+        if budget_reason is not None:
+            _fail_retry_budget(budget_reason, batch)
     # Sequential batches: no queue, so backlog is structurally zero here.
     sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
     full = batches[-1] if batches else None
@@ -1439,6 +1786,9 @@ def _preflight_on_source(
         _fail(
             f"strict full-load preflight did not complete {SUSTAINED_BATCHES_REQUIRED}/{SUSTAINED_BATCHES_REQUIRED} valid batches",
             detail={
+                "retry_version": PREFLIGHT_RETRY_VERSION,
+                "retry_attempts": retry_attempts,
+                "retry_log": retry_log,
                 "sustained": sustained.metrics(),
                 "warmup": None if warmup is None else warmup.dump(),
                 "field_presence": getattr(source, "field_presence_report", lambda: {})(),
@@ -1870,7 +2220,7 @@ def cmd_session(args: argparse.Namespace) -> None:
     except Exception as exc:
         dash_server.should_exit = True
         if not preflighted:
-            _preflight_fail(str(exc))
+            _preflight_fail(str(exc), detail=_safe_exception_detail(exc, stage="session_preflight"))
         _refuse(str(exc), extra={"phase": "awaiting_paper" if owner is None else "paper_session"})
     finally:
         if owner is None:

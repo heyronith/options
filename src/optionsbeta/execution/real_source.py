@@ -112,6 +112,10 @@ def canonical_capture_epoch(
 class SourceRejected(RuntimeError):
     """Real-source adapter refused collection or authentication."""
 
+    def __init__(self, message: str, *, category: str | None = None) -> None:
+        self.category = category
+        super().__init__(message)
+
 
 class ObservationSource(Protocol):
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None: ...
@@ -718,6 +722,7 @@ class WebullReadOnlySource:
         http_client: object | None = None,
         screening_fees: object | None = None,
         screening_cash: object | None = None,
+        token_store: object | None = None,
     ) -> None:
         self.screening_fees = screening_fees
         self.screening_cash = screening_cash
@@ -753,6 +758,8 @@ class WebullReadOnlySource:
         self._last_capture_ok: bool = False
         self.bootstrap_coverage: BarCoverage | None = None
         self.field_presence = FieldPresenceAggregate()
+        self._token_store = token_store
+        self.last_postcompute_capture = None
 
     def connect(self, *, mode: str = "read_only_preflight") -> None:
         if self._adapter_source is not None:
@@ -765,6 +772,7 @@ class WebullReadOnlySource:
             if self._adapter_source is None:
                 raise SourceRejected("injected adapter transport requires an AdapterTransportSource")
         if self._runtime is not None and mode != "entitlement_metadata":
+            self._bind_authorized_deadline(self._runtime)
             self._start_runtime(self._runtime)
             self._connected = True
             self.authenticated = False
@@ -826,41 +834,68 @@ class WebullReadOnlySource:
         # Metadata-only: no MarketRuntime, no quote sampling, no OMS.
 
     def _verify_webull_session(self, http, budgets) -> None:
-        """Probe-style config check + in-app verify_session before runtime start."""
+        """Reuse a confirmed NORMAL token or complete one in-app challenge."""
         import asyncio
-        from functools import partial
+        import os
 
-        from optionsbeta.market_data.rate_limit import Endpoint
+        from optionsbeta.market_data.sdk import Failure, ProviderError
+        from optionsbeta.market_data.token_session import authorize_http_session
+        from optionsbeta.market_data.token_store import TokenStoreError, default_token_store
 
-        auth_wait_s = 480
+        from optionsbeta.activation.authorization import parse_session_authorization
+        from optionsbeta.core.clock import SystemClock
+
+        auth = parse_session_authorization(self.authorization_path or None)
+        deadline_utc_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+        remaining_s = (deadline_utc_ns - SystemClock().utc_now_ns()) / 1_000_000_000
+        if remaining_s <= 0:
+            raise SourceRejected("session authorization deadline has passed", category="timeout")
+        auth_wait_s = min(295.0, remaining_s)
+
+        def _stop() -> str | None:
+            from optionsbeta.dashboard.session_host import STARTUP_STOP
+
+            kind = STARTUP_STOP.get("kind")
+            return None if not kind else str(kind)
 
         async def _run() -> str:
-            await budgets.warmup()
-            needs_app = await budgets.call(Endpoint.CONFIG, http.check_config)
-            if not needs_app:
-                return "session_verified_no_app_check"
-            pending = await budgets.call(Endpoint.LOGIN, http.verify_session)
-            try:
-                async with asyncio.timeout(auth_wait_s):
-                    for _ in range(max(1, auth_wait_s // 5)):
-                        if not pending:
-                            break
-                        from optionsbeta.dashboard.session_host import STARTUP_STOP
+            from optionsbeta.core.clock import SystemClock
+            from optionsbeta.market_data.token_session import _bounded_await, _guard
 
-                        if STARTUP_STOP.get("kind"):
-                            raise SourceRejected(
-                                f"startup stop requested during authentication challenge: {STARTUP_STOP['kind']}"
-                            )
-                        await budgets.sleep(5)
-                        pending = await budgets.call(Endpoint.VERIFY, partial(http.verify_session, pending))
-            except TimeoutError as exc:
+            clock = SystemClock()
+            envelope = {
+                "stop_requested": _stop,
+                "deadline_utc_ns": deadline_utc_ns,
+                "clock_utc_ns": clock.utc_now_ns,
+            }
+            _guard(**envelope)
+            await _bounded_await(budgets.warmup, **envelope)
+            store = self._token_store if self._token_store is not None else default_token_store()
+            return await authorize_http_session(
+                http,
+                budgets,
+                environment=self.environment,
+                getenv=os.getenv,
+                store=store,
+                stop_requested=_stop,
+                clock_utc_ns=clock.utc_now_ns,
+                timeout_s=auth_wait_s,
+                deadline_utc_ns=deadline_utc_ns,
+            )
+
+        try:
+            status = asyncio.run(_run())
+        except TokenStoreError as exc:
+            raise SourceRejected(str(exc)) from exc
+        except ProviderError as exc:
+            if exc.kind == Failure.CANCELLED:
+                raise SourceRejected("startup stop requested during authentication challenge") from exc
+            if exc.kind == Failure.TIMEOUT:
                 raise SourceRejected("webull in-app session verification timed out") from exc
-            if pending:
-                raise SourceRejected("webull in-app session verification timed out")
-            return "session_verified"
-
-        status = asyncio.run(_run())
-        if status not in {"session_verified", "session_verified_no_app_check"}:
+            category = f":{exc.category}" if exc.category else ""
+            http_status = "" if exc.http_status is None else f":http_{exc.http_status}"
+            raise SourceRejected(f"webull authentication failed{http_status}{category}") from exc
+        if status not in {"session_verified", "session_verified_no_app_check", "session_verified_reused"}:
             raise SourceRejected(f"webull authentication did not complete: {status}")
 
     def _connect_authenticated(self, *, require_frozen_shortlist: bool, mode: str) -> None:
@@ -948,6 +983,7 @@ class WebullReadOnlySource:
         self._runtime = runtime
         runtime.screening_fees = self.screening_fees
         runtime.screening_cash = self.screening_cash
+        runtime.authorized_deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
         self._start_runtime(runtime)
         if MIN_READY_FOR_ENTRY <= len(shortlist) <= MAX_MONITORED_CONTRACTS:
             try:
@@ -1078,6 +1114,18 @@ class WebullReadOnlySource:
                 return
             time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
 
+    def _bind_authorized_deadline(self, runtime: MarketRuntime) -> None:
+        path = self.authorization_path
+        if not path:
+            return
+        try:
+            from optionsbeta.activation.authorization import parse_session_authorization
+
+            auth = parse_session_authorization(path)
+        except Exception:
+            return
+        runtime.authorized_deadline_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+
     def _start_runtime(self, runtime: MarketRuntime) -> None:
         if self._thread is not None:
             return
@@ -1133,36 +1181,70 @@ class WebullReadOnlySource:
         value, status = classify_iv(getattr(observation.quote, "implied_volatility", None))
         return value if status == IV_PRESENT else None
 
-    def _capture_view(self) -> SampleView:
+    def _capture_view(
+        self,
+        *,
+        timeout_s: float | None = None,
+        pump: Callable[[], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> SampleView:
         """monitor→measure→candles as one step on the runtime loop; never from this thread."""
         import concurrent.futures
+        import time
 
         runtime = self._runtime
         held = self.held_instrument_id
         loop, thread = self._loop, self._thread
+        limit = SAMPLE_VIEW_TIMEOUT_S if timeout_s is None else min(SAMPLE_VIEW_TIMEOUT_S, float(timeout_s))
         if loop is not None and thread is not None:
             if not thread.is_alive():
-                raise SourceRejected(self._runtime_error or "Webull runtime thread is not running")
+                raise SourceRejected(
+                    self._runtime_error or "Webull runtime thread is not running",
+                    category="source",
+                )
             atomic = getattr(runtime, "atomic_sample_view", None)
             if atomic is None:
-                raise SourceRejected("runtime does not expose an atomic loop sample")
+                raise SourceRejected("runtime does not expose an atomic loop sample", category="source")
+            if limit <= 0:
+                raise SourceRejected("atomic runtime sample timed out", category="timeout")
             future = asyncio.run_coroutine_threadsafe(atomic(held), loop)
-            try:
-                view = future.result(timeout=SAMPLE_VIEW_TIMEOUT_S)
-            except concurrent.futures.TimeoutError:
-                future.cancel()
-                raise SourceRejected("atomic runtime sample timed out") from None
-            except SourceRejected:
-                raise
-            except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
-                raise SourceRejected(str(exc) or "atomic runtime sample failed") from exc
+            deadline = time.monotonic() + limit
+            view = None
+            while view is None:
+                if pump is not None:
+                    pump()
+                if stop_requested is not None and stop_requested():
+                    future.cancel()
+                    raise SourceRejected("atomic runtime sample stopped", category="timeout")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    future.cancel()
+                    raise SourceRejected("atomic runtime sample timed out", category="timeout")
+                slice_s = min(0.01, remaining) if pump is not None or stop_requested is not None else remaining
+                try:
+                    view = future.result(timeout=slice_s)
+                except concurrent.futures.TimeoutError:
+                    if pump is None and stop_requested is None:
+                        future.cancel()
+                        raise SourceRejected("atomic runtime sample timed out", category="timeout") from None
+                    continue
+                except SourceRejected:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
+                    text = str(exc) or "atomic runtime sample failed"
+                    category = "clock" if "clock" in text.lower() else "source"
+                    raise SourceRejected(text, category=category) from exc
+            if view is None:
+                raise SourceRejected("atomic runtime sample timed out", category="timeout")
         else:
             # No runtime loop thread (offline injected runtime): this caller is the sole accessor.
             tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
             view = capture_sample_view(runtime, held, symbols=tickers)
         if view.monitor_error:
             self._last_capture_ok = False
-            raise SourceRejected(view.monitor_error)
+            text = str(view.monitor_error)
+            category = "clock" if "clock" in text.lower() else "source"
+            raise SourceRejected(text, category=category)
         self._maybe_clear_series_on_generation(view)
         self.last_view = view
         self._last_capture_ok = True
@@ -1239,10 +1321,37 @@ class WebullReadOnlySource:
         iv = self._observed_iv(observation)
         bid = getattr(quote, "bid", None)
         ask = getattr(quote, "ask", None)
-        premium = None if bid is None or ask is None else (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
+        bid_size = getattr(quote, "bid_size", None)
+        ask_size = getattr(quote, "ask_size", None)
+        usable_quote = (
+            bid is not None
+            and ask is not None
+            and bid_size is not None
+            and ask_size is not None
+            and Decimal(str(bid)) > 0
+            and Decimal(str(ask)) > 0
+            and int(bid_size) > 0
+            and int(ask_size) > 0
+            and Decimal(str(bid)) < Decimal(str(ask))
+        )
+        # Warmup collection continues for retained members with a usable quote/IV
+        # even when the current entry screen fails on spread or affordability.
+        if not usable_quote:
+            iv = None
+        premium = (
+            None
+            if not usable_quote or bid is None or ask is None
+            else (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
+        )
         quote_time = int(quote.timestamp_ns)
         available = int(observation.available_ns or snapshot.cutoff_ns)
         receipt_ns = int(observation.received_ns)
+        cutoff = int(getattr(snapshot, "cutoff_ns", available) or available)
+        age_ns = cutoff - available
+        # Observational freshness is required for causal warmup collection.
+        if age_ns < 0 or age_ns > 2_000_000_000:
+            iv = None
+            premium = None
         with self._series_lock:
             if iv is not None:
                 self._iv[contract_id] = _ingest_raw(
@@ -1459,6 +1568,66 @@ class WebullReadOnlySource:
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None:
         return self.sample_cycle(now_ns=now_ns, now_mono_ns=now_mono_ns).frame
 
+    def capture_postcompute_books(
+        self,
+        *,
+        now_ns: int,
+        now_mono_ns: int,
+        ready: tuple[str, ...],
+        min_option_points: int = 32,
+        timeout_s: float | None = None,
+        pump: Callable[[], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        """Atomic option/underlying books, IV, screen, and epoch. Independent of forecast freeze."""
+        del now_mono_ns
+        if self._runtime_error:
+            self._connected = False
+            raise SourceRejected(self._runtime_error, category="source")
+        if not self._connected:
+            raise SourceRejected("Webull source is not connected", category="source")
+        if self.connect_mode == "entitlement_metadata":
+            raise SourceRejected("metadata-only entitlement probe cannot sample market observations", category="source")
+        if self._adapter_source is not None:
+            cycle = self.sample_cycle(now_ns=now_ns, now_mono_ns=0)
+            books = {item.contract.instrument_id: item for item in cycle.books}
+            return {
+                "books": {contract_id: books[contract_id] for contract_id in ready if contract_id in books},
+                "ready_ids": ready,
+                "capture_epoch": getattr(self, "capture_epoch", None),
+            }
+        if self._runtime is None:
+            raise SourceRejected("Webull runtime is unavailable", category="source")
+        view = self._capture_view(timeout_s=timeout_s, pump=pump, stop_requested=stop_requested)
+        coverage = view.coverage
+        if getattr(view, "dynamic_membership", False):
+            self.sync_membership_from_runtime(tuple(view.membership_ids))
+        by_id = {item.contract.instrument_id: item for item in coverage.observational}
+        captured_membership = tuple(getattr(view, "membership_ids", ()) or ())
+        dynamic = bool(getattr(view, "dynamic_membership", False))
+        membership = captured_membership if dynamic else (captured_membership or tuple(self.shortlist or ()))
+        books: dict[str, BookUpdate] = {}
+        for contract_id in ready:
+            snap = by_id.get(contract_id)
+            if snap is None:
+                continue
+            self._ingest_snapshot(snap)
+            book = self._book_update(snap, now_ns=now_ns)
+            if book is not None:
+                books[contract_id] = book
+        health = self.membership_health(
+            now_ns=now_ns,
+            min_option_points=min_option_points,
+            view=view,
+        )
+        epoch = canonical_capture_epoch(view, fallback_membership=tuple(membership))
+        self.capture_epoch = epoch
+        return {
+            "books": books,
+            "ready_ids": tuple(health.ready_ids),
+            "capture_epoch": epoch,
+        }
+
     def warmup_status(
         self,
         *,
@@ -1514,7 +1683,10 @@ class WebullReadOnlySource:
         if not capture_failed and view is not None:
             self._last_series_generation = generation
         points: dict[str, int] = {}
-        for contract_id in self.shortlist or ():
+        monitored = tuple(self.shortlist or ())
+        if view is not None and getattr(view, "dynamic_membership", False):
+            monitored = tuple(getattr(view, "membership_ids", ()) or ())
+        for contract_id in monitored:
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
             iv_n = len(_m1_series_from_raw(iv_rows, session_bars, min_bars=1)) if session_bars else 0
@@ -1524,7 +1696,7 @@ class WebullReadOnlySource:
             now_ns=now_ns,
             underlying_bars=underlying,
             option_points=points,
-            shortlist=self.shortlist or (),
+            shortlist=monitored,
             context_bars=self.context_bars,
             min_option_points=min_option_points,
             underlying_source=HISTORICAL_BOOTSTRAP if underlying > live else LIVE,
@@ -1580,6 +1752,11 @@ class WebullReadOnlySource:
         health_membership = tuple(self.shortlist or ())
         if view is not None and getattr(view, "dynamic_membership", False):
             health_membership = tuple(view.membership_ids)
+        verdicts = {
+            instrument_id: (eligible, reasons)
+            for instrument_id, eligible, reasons in tuple(getattr(view, "entry_verdicts", ()) or ())
+        } if view is not None else {}
+        genuine = not bool(getattr(view, "synthetic", True)) if view is not None else False
         for contract_id in health_membership:
             iv_rows = [row for row in iv_snap.get(contract_id, ()) if row[0] <= cutoff]
             mid_rows = [row for row in mid_snap.get(contract_id, ()) if row[0] <= cutoff]
@@ -1619,6 +1796,13 @@ class WebullReadOnlySource:
             terms = snap.contract.equity_terms
             if terms is None:
                 ineligible.add(contract_id)
+            verdict = verdicts.get(contract_id)
+            if genuine or verdicts:
+                # Retained monitoring is not entry permission. READY requires the
+                # current full screen, including 35% spread, affordability, IV,
+                # freshness/skew, terms, and headroom.
+                if verdict is None or not verdict[0]:
+                    ineligible.add(contract_id)
         global_fault = bool(self._runtime_error) or not self._connected
         if view is not None and not getattr(view.coverage, "clock_ok", True):
             global_fault = True

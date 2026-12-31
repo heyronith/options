@@ -40,6 +40,8 @@ def test_default_config_is_offline_and_never_submits_orders() -> None:
     assert config.pricing.date_level_reference == "quantlib_american"
     assert config.pricing.dividend_assumption == "fail_closed"
     assert config.pricing.dividend_schedule_kind == "unknown"
+    assert config.membership.policy_version == "monitoring_retention_v1_20261228"
+    assert config.membership.initial_retention_minutes == 32
     assert config.pricing.request_max_age_ms == 2000
     assert config.pricing.admission_max_contracts == 8
     assert config.storage.collection.enabled is False

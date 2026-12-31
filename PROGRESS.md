@@ -1,5 +1,363 @@
 # Project progress
 
+## December 31, 2026 — HOLD 8264015814 corrections from exact `088229190546f567c69af6d47c82f18793025758`
+
+Offline engineering only. Independent HOLD: [PR #29 comment 8264015814](https://github.com/heyronith/options/pull/29#issuecomment-8264015814). Base HOLD SHA `088229190546f567c69af6d47c82f18793025758`. Accepted preflight monotonic recovery, terminal/unknown classification, post-batch headroom, sliced atomic capture pumping, and prior capture/decision-budget/calendar were not reopened. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. Calendar remains `us_regular_session_calendar_v2_20261229`. Retry remains `preflight_retry_v3_20261231`. Refresh remains `postcompute_refresh_v2_20261231`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. Models, discovery, retry, capture, and the completed 2027 calendar were not reopened. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Corrections
+
+1. **Dispatch-time authorization (`webull_token_reuse_v4_20261231`).** After quota admission, the actual CONFIG/VERIFY/LOGIN operation is guarded immediately before dispatch. SDK executor admission uses the same stop, deadline, and pending-native-work check. A quota wait that returns after the grant cutoff or stop cannot dispatch before the 10 ms watchdog wakes.
+2. **Child cancellation.** `_bounded_await` catches `BaseException`, including `asyncio.CancelledError`, and cancels/joins the child quota or HTTP task before re-raising. Challenge `asyncio.timeout` cannot leave a queued VERIFY child alive. No late dispatch and no new request after stop or timeout.
+3. **Native HTTP and Keychain.** Already-dispatched SDK HTTP is tracked on native executor futures that survive loop close. Authorization fails closed and refuses restart until that uninterruptible work drains. Keychain uses a dedicated worker, not the default executor. Native SecItem/ctypes and already-sent HTTP are not claimed cancellable. The local Keychain must already be unlocked. Timed-out native work is bounded by tracking and fail-closed restart, not by a claimed hard elapsed bound.
+
+### Validation
+
+Offline only. Labeled gated fixtures. Not genuine Webull evidence and not paper GO.
+
+```text
+Targeted HOLD 8264015814:
+4 passed in 0.60s
+
+Related HOLD/auth/SDK/probe:
+48 related tests plus the targeted HOLD tests passed in the focused suites.
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+849 passed, 58 skipped, 2 warnings in 235.86s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+```
+
+Weighted one-contract refresh was not re-run in this correction. Prior weighted results remain author-reported fixture evidence, not sustained genuine-market evidence.
+
+Implementation tip before this documentation commit: `b908c4f25b5b56c91335917c19635d91e08ab287`. The submitted review SHA is the branch HEAD that includes this record. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+
+### Next eligible session prerequisites
+
+December 31, 2026 is a verified regular session. January 1, 2027 is closed. January 2–3 are weekend. The next eligible regular session is Monday 2027-01-04, 09:30–16:00 ET. T+1 from January 4 is January 5. The January 4 0–14 DTE window is 2027-01-04 through 2027-01-18; January 18 is a verified 2027 closure, and listed expiries still come from the actual chain.
+
+This SHA is not paper GO. After independent ACCEPT of the exact corrected SHA, a fresh date- and SHA-bound owner grant is required before discovery, authentication, warmup, preflight, paper activation, or `trading_start`. Public recheck on 2026-12-31: fee assumption remains conservative simulated `$0.55` per side (Webull public pricing still lists $0 commission for U.S.-listed equity options; that page is not a verified actual fill fee); Treasury daily par yield 2026-12-30 1-month CMT 4.33% (continuous equivalent `0.042838`); 2026-12-31 CMT was not yet published; Apple latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`. Operator verified-inputs binding for January 4 is still required. Offline host check: no operator process, no port 8787 listener, local Kronos-mini/Chronos-2 weights present.
+
+## December 31, 2026 — HOLD 8263462951 corrections from exact `236a2333864a33cc87a83854fa966ccec8e514bb`
+
+Offline engineering only. Independent HOLD: [PR #29 comment 8263462951](https://github.com/heyronith/options/pull/29#issuecomment-8263462951). Base HOLD SHA `236a2333864a33cc87a83854fa966ccec8e514bb`. Accepted scoped capture veto/exact observations and paired before/after decision-budget checks were not reopened. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. Calendar remains `us_regular_session_calendar_v2_20261229`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. Models, discovery, and the completed 2027 calendar were not reopened. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Corrections
+
+1. **Absolute authentication deadline (`webull_token_reuse_v3_20261231`).** Quota admission, CONFIG/VERIFY/LOGIN dispatch, challenge sleep, budget warmup, and Keychain load/save/clear share one remaining-grant and startup-stop envelope. A call cannot dispatch or be accepted after the grant cutoff. Keychain work is bounded by the remaining deadline; a timed-out local thread may still finish, but authorization does not continue or accept that late result. Secret mutation and NORMAL return are guarded. Ambiguous transport/401/417 still preserves a valid cache unless revocation is confirmed.
+2. **Single preflight recovery deadline (`preflight_retry_v3_20261231`).** `retry_started` is set on the first recovery event and is not reset by an intermittent successful batch. The 120 s cap, 20-attempt cap, and 8 s headroom are rechecked after every batch, including the fifth, and after duplicate handling. Recoverable causes use an exact allowlist of actual observation, eligibility, membership, and budget-exhaustion reasons. Blank, unknown, mixed, and terminal faults fail closed, including when the epoch changes.
+3. **Capture-future pumping.** `_capture_view` waits on the atomic runtime future in short slices and pumps independent safety, exit, and stop processing while the future is pending. Owner capture passes the same pump and stop callbacks through `wait_for_fresh_capture` and `capture_once`. A delayed capture cannot admit a stale entry.
+
+### Validation
+
+Offline only. Labeled gated fixtures. Not genuine Webull evidence and not paper GO.
+
+```text
+Targeted HOLD 8263462951:
+10 passed in 2.79s
+
+Related HOLD/retry/auth/refresh/calendar/runtime/integration:
+43 related tests plus the 10 targeted tests passed in the focused suites.
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+845 passed, 58 skipped, 2 warnings in 234.92s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+```
+
+Weighted one-contract refresh was not re-run in this correction. Prior weighted results remain author-reported fixture evidence, not sustained genuine-market evidence.
+
+Implementation tip before this documentation commit: `958662e61584143a7b6b5f51906cebe8e524d13c`. The submitted review SHA is the branch HEAD that includes this record. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+
+### Next eligible session prerequisites
+
+December 31, 2026 is a verified regular session. January 1, 2027 is closed. January 2–3 are weekend. The next eligible regular session is Monday 2027-01-04, 09:30–16:00 ET. T+1 from January 4 is January 5. The January 4 0–14 DTE window is 2027-01-04 through 2027-01-18; January 18 is a verified 2027 closure, and listed expiries still come from the actual chain.
+
+This SHA is not paper GO. After independent ACCEPT of the exact corrected SHA, a fresh date- and SHA-bound owner grant is required before discovery, authentication, warmup, preflight, paper activation, or `trading_start`. Public recheck on 2026-12-31: fee assumption remains conservative simulated `$0.55` per side (Webull public pricing still lists $0 commission for U.S.-listed equity options; that page is not a verified actual fill fee); Treasury daily par yield 2026-12-30 1-month CMT 4.33% (continuous equivalent `0.042838`); 2026-12-31 CMT was not yet published; Apple latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`. Operator verified-inputs binding for January 4 is still required. Offline host check: no operator process, no port 8787 listener, local Kronos-mini/Chronos-2 weights present.
+
+## December 31, 2026 — HOLD 8263020648 corrections from exact `2b8ac538a837b719a730f5f978a5b1751a56f49b`
+
+Offline engineering only. Independent HOLD: [PR #29 comment 8263020648](https://github.com/heyronith/options/pull/29#issuecomment-8263020648). Base HOLD SHA `2b8ac538a837b719a730f5f978a5b1751a56f49b`. Accepted fallback before that package remains `4e39f41bca1fe901b91cb17ab244fefa3a491155`. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. Calendar remains `us_regular_session_calendar_v2_20261229`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. Models, discovery, and the completed 2027 calendar were not reopened. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Corrections
+
+1. **Authoritative post-compute capture (`postcompute_refresh_v2_20261231`).** `RealRuntimeOwner` keeps the per-item admission epoch on `_ComputeItem`. When the source exposes `capture_postcompute_books`, scoring uses only that atomic capture. Failed, partial, timed-out, epoch/ready-set, source, clock, or auth capture produces no entry candidate and does not score retained owner-cache or admitted-frame books. Successful capture scores the exact immutable observations. Independent exit/safety pumping continues during waits.
+2. **Original 5 s deadline.** `wait_for_fresh_capture` checks the paired original budget and 400 ms score/publication reserve before the first capture and after every attempt, including success. Capture/runtime futures are bounded by remaining budget minus reserve. Typed timeout/source/clock categories are preserved. No clock restamp or cache fallback.
+3. **Bounded preflight retry (`preflight_retry_v2_20261231`).** Deadline, 8 s headroom, 20-attempt cap, and 120 s cap are enforced at the top of every batch loop and on missing sample, empty ready set, filter failure, epoch/set change, and recoverable scored failure. Terminal faults are handled before epoch-change continue. Recoverable reasons use an explicit allowlist. Duplicate arrivals stay distinct and do not increment the retry counter. Every attempt logs reason and success streak.
+4. **Authentication deadline (`webull_token_reuse_v2_20261231`).** Session grant deadline and startup-stop cancellation bind config, Keychain, and HTTP. Challenge timeout is `min(295 s, remaining grant)`. Only documented `INVALID`/`EXPIRED` (or local expiry) may create a new token. Unknown status fails closed without create. Ambiguous transport/401/417 does not clear a valid cache unless revocation is confirmed (`INVALID_TOKEN` / `TOKEN_EXPIRED`). Account/app/environment binding is unchanged. Errors stay sanitized.
+
+### Validation
+
+Offline only. Labeled gated fixtures. Not genuine Webull evidence and not paper GO.
+
+```text
+Targeted HOLD 8263020648:
+14 passed in 6.08s
+
+Related refresh/retry/auth/calendar/runtime/evidence/integration:
+90 passed, 9 skipped in 56.12s
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+835 passed, 58 skipped, 2 warnings in 233.21s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+```
+
+Weighted one-contract refresh was not re-run in this correction. Prior weighted results remain author-reported fixture evidence, not sustained genuine-market evidence.
+
+### Next eligible session prerequisites
+
+December 31, 2026 is a verified regular session. January 1, 2027 is closed. January 2–3 are weekend. The next eligible regular session is Monday 2027-01-04, 09:30–16:00 ET. T+1 from January 4 is January 5. The January 4 0–14 DTE window is 2027-01-04 through 2027-01-18; January 18 is a verified 2027 closure, and listed expiries still come from the actual chain.
+
+This SHA is not paper GO. After independent ACCEPT of the exact corrected SHA, a fresh date- and SHA-bound owner grant is required before discovery, authentication, warmup, preflight, paper activation, or `trading_start`. Public recheck on 2026-12-31: fee assumption remains conservative simulated `$0.55` per side (Webull public pricing still lists $0 commission for U.S.-listed equity options; that page is not a verified actual fill fee); Treasury daily par yield 2026-12-30 1-month CMT 4.33% (continuous equivalent `0.042838`); 2026-12-31 CMT was not yet published; Apple latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`. Operator verified-inputs binding for January 4 is still required. Offline host check: no operator process, no port 8787 listener, local Kronos-mini/Chronos-2 weights present.
+
+## December 29, 2026 — Phase 8 operational-readiness corrections, brief 8199168934 / authorization 8199260660
+
+Offline engineering only. Base accepted SHA `4e39f41bca1fe901b91cb17ab244fefa3a491155`. Fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+Genuine Dec 29 grant 8197601948 at `4e39f41` reached discovery freeze of 5, session authentication, stable 5-member 32/32 READY, and a passing risk diagnostic. The first full-load batch then NO-GO'd: compute 3.67 s / 5 s, 0/5 post-compute capture, admission option 276.543 ms / underlying 141.974 ms, reported post-compute age 3948.153 ms from the admitted book. `_postcompute_refresh` returned no frame. `sample_cycle` can return `frame=None` when forecast freeze fails even if books exist. Preflight stopped on the first unsuccessful batch and later disconnect discarded in-memory warmup. That run is not paper GO.
+
+### Isolated commits
+
+| Delta | SHA |
+| --- | --- |
+| Verified 2027 sessions, expirations, and T+1 settlement | `4821107c2c699e1d503cf6793c7fd863f4c64578` |
+| Secure Webull NORMAL token reuse | `1234269227ac3b76a5d4f523a1b5beeb207037b9` |
+| Post-compute book synchronization and bounded preflight retry | `e2943219effa5193eea098a536a1c8fea10b3d9a` |
+| Diagnostic recapture stays on the original admitted frame and 5 s budget | `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05` |
+
+Implementation tip before this documentation commit: `2bd1ab1fcc8d781fb8110a6700a3b99eccd79e05`. The submitted review SHA is the branch HEAD that includes this record. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+
+### A. Production post-compute synchronization (`postcompute_refresh_v1_20261229`)
+
+- Capture current option/underlying books, observed IV, screen/ready set, and the six-field continuity epoch from one owner-loop sample. Forecast reconstruction is not required.
+- Preserve the original admitted request, cutoff, and timestamps. Do not restamp.
+- Wait only for a later coherent poll while remaining budget can still cover the 0.5 s poll and a 400 ms score/publication reserve. Do not restart the 5 s clock or relax 2 s / 1 s / 150 ms.
+- Distinguish unavailable book, stale books, observational skew, missing IV/size, eligibility/ready-set change, epoch change, source/clock/auth fault, and remaining-budget exhaustion.
+- Failed artifacts separately label admission ages and refreshed ages. `postcompute_quote_age_ms` is null unless every contract was captured.
+- Paper owner recaptures after compute through the same helper. Final submission still uses the existing drain/clock/veto path and does not recapture afterwards.
+- Diagnostic recapture now reuses the admitted cycle frame and original admission clocks.
+
+### B. Bounded same-process preflight retry (`preflight_retry_v1_20261229`)
+
+- Recoverable observation, eligibility, or membership failures reset the consecutive five-batch streak and continue on fresh distinct arrivals.
+- Warmup histories stay in the same routing-disabled process. Failed or duplicate arrivals are not counted as successes.
+- Cap: 20 attempts or 120 s per ready period, whichever first, and always inside the hard deadline with 8 s headroom.
+- Terminal authentication, authorization, clock, source, disconnect, stop, or insufficient-time faults fail closed.
+- `_preflight_on_source` does not disconnect between retries. Exhaustion reports NO-GO.
+
+### C. Secure token reuse (`webull_token_reuse_v1_20261229`)
+
+Official sources reviewed 2026-12-29:
+- https://developer.webull.com/apis/docs/authentication/token/
+- https://developer.webull.com/apis/docs/faq/ (Q16–18)
+- https://developer.webull.com/apis/docs/reference/check-token/
+
+Pinned SDK is `webull-openapi-python-sdk==3.1.3`. This application does not use SDK `TokenManager` or `conf/token.txt`. Confirmed NORMAL tokens are stored in the macOS Keychain via Security.framework, service `com.optionsbeta.webull.session-token`, account `{environment}:{sha256(app_key)[:32]}`. Check Token reports status and `expires_at`. A still-valid cached NORMAL token is reused and is not recreated. Absent, expired, or invalid confirmed tokens cause one standard challenge. PENDING notifies immediately and is bounded to the 5-minute provider verification window. 401/417 stop with sanitized HTTP status and allowlisted category. Token storage is an authentication secret only and does not grant session or paper authorization. Connect still requires a date/SHA grant. CI injects `MemoryTokenStore` because Ubuntu has no Keychain.
+
+### D. Verified 2027 calendar (`us_regular_session_calendar_v2_20261229`)
+
+Official sources reviewed 2026-12-29:
+- NYSE Holidays & Trading Hours: https://www.nyse.com/trade/hours-calendars
+- Cboe US options hours: https://www.cboe.com/about/hours/us-options
+- Cboe US equities hours: https://www.cboe.com/about/hours/
+- OCC Infomemo #60537, 2027 Holiday and Expiration Schedule, dated 2026-12-15: https://infomemo.theocc.com/infomemos?number=60537
+
+AAPL equity options use the product-specific regular session 09:30–16:00 ET. 2027 closed dates: Jan 1, Jan 18, Feb 15, Mar 26, May 31, Jun 18, Jul 5, Sep 6, Nov 25, Dec 24. 2027 early close: Nov 26 at 13:00 ET. 2027 has no published Dec 31 early close. DST uses `America/New_York` (2027-03-14 / 2027-11-07). OCC holidays match the equity closed dates. OCC banking holidays Columbus Day and Veterans Day are not equity closures. December 30 0–14 DTE window is 2026-12-30 through 2027-01-13. December 31 T+1 is 2027-01-04. Session search remains bounded to 10 days. Years outside 2026–2027 fail closed, including end-of-2027 next-session lookup. Actual chain expiry terms remain the source of listed contracts; this calendar does not invent weekly series.
+
+Nasdaq Trader's holiday page did not respond during the 2026-12-29 review.
+
+### Validation
+
+Offline only.
+
+```text
+Targeted 8199168934 + related diagnostic/preflight/probe:
+53 passed, 1 skipped in 49.56s
+
+Weighted causal refresh, OPTIONSBETA_FORECAST_WEIGHTS=1:
+1 passed in 5.52s
+metrics: compute_and_queue_ms 608.586; refresh_wait_ms 3.802; refresh_attempts 1;
+refreshed option/underlying age 199.352 ms; admission-to-publication 2307.211 ms;
+completed_contracts 1; captured success True; live_routing False.
+Labeled 1-contract synthetic fixture with causal 0.5 s arrivals during inference.
+The refresh path delayed 2.2 s so admitted books aged past 2 s while remaining inside 5 s.
+This is not a 5-contract genuine GO.
+
+Weighted related suite, OPTIONSBETA_FORECAST_WEIGHTS=1:
+167 passed in 213.67s
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+821 passed, 58 skipped, 2 warnings in 227.67s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+Index and reachable history scan passed.
+```
+
+A first weighted-refresh attempt hung during local weight load and was stopped; the immediate retry completed. Cause is not established.
+
+### Remaining limitations
+
+- Genuine Webull token reuse has not been verified live. First Darwin Keychain use may prompt. Ubuntu CI has no Keychain.
+- Token reuse may reduce, not eliminate, in-app verification prompts.
+- Weighted fixture is one labeled synthetic contract, not five-contract genuine-market preflight.
+- Nasdaq holiday page remained unavailable.
+- 2028 and later calendars remain unsupported.
+- Observational pairs still do not prove provider-confirmed executable currency.
+- December 30 genuine discovery/warmup/preflight still requires independent exact-SHA ACCEPT and a fresh date/SHA grant. Paper activation and `trading_start` require separate authorization on the same healthy process.
+- Operator verified fee/rate/dividend inputs for December 30 are not yet bound. Public recheck notes: fee assumption remains `$0.55` per side; Treasury 1-month CMT on 2026-12-29 is 4.34% (continuous equivalent `0.042936`); Apple's latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`, with no later declared dividend through the 2027-01-13 horizon.
+- Offline host check: no operator process, local Kronos-mini/Chronos-2 weights present, Keychain available without reading a production token, December 30 is a verified regular session, live/order/paper submission remain disabled.
+
+## December 29, 2026 — Bounded risk-diagnostic calendar correction, review comment 8195312394
+
+**Genuine Dec 29 run (grant 8194061331, SHA `953b19c0ba70c92bc2a3d59551abd74fdde1cb5a`):** discovery froze five screened contracts. The continuous routing-disabled session authenticated, kept a stable five-member set, and reached 32/32 warmup READY. Immediately after READY, preflight exited `NO-GO` with `date value out of range`. That run is not paper GO. Discovery, membership stabilization, 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged.
+
+**Offline reproduction on exact `953b19c0`:** with a December 29 in-session clock, the gated December 18 fixture is expired, so `run_risk_diagnostic` starts `expiry = session_day + 3 days` (`2027-01-01`). `regular_session` returns `None` for every non-2026 date. The unbounded `while session is None: expiry += 1 day` loop then raises `OverflowError: date value out of range`. This is a local diagnostic/calendar boundary, not a quote or model-latency failure.
+
+### Correction
+
+- Replace the unbounded expiry walk with `select_diagnostic_expiry`: prefer a verified regular-session 3-DTE expiry inside 0–14 DTE; otherwise the next verified in-scope session; otherwise the latest remaining supported in-scope session with remaining horizon, including December 30/31 when valid.
+- Fail closed with a sanitized `RiskDiagnostic` reason if no valid fixture expiry exists or the required T+1 settlement session is unsupported. The diagnostic is not skipped.
+- Record stage, exception type, and code location on a failed preflight artifact. Traceback locals, secrets, market values, and instrument identifiers are omitted.
+- Adjacent date searches: `sessions.next_regular_session` / `previous_regular_session` and `settlement.next_regular_session_day` are already bounded (10 days) and fail closed. No other unbounded calendar walk was found.
+
+December 29 itself does **not** require a 2027 calendar: T+1 settlement is December 30, and the selected fixture expiry is December 31, both verified 2026 regular sessions. Before year rollover, verified 2027 session holidays/early closes, 0–14 DTE expiry coverage, and T+1 settlement across December 31 → January 2027 must be reviewed. This correction does not invent 2027 holidays or treat an unsupported session as tradable. December 31 diagnostics fail closed because the next settlement session is outside the verified 2026 calendar.
+
+### Validation
+
+Offline only. No authentication, paper order, live order, merge, or market-data persistence.
+
+```text
+Reproduction on 953b19c0, Dec 29 11:00 ET:
+OverflowError: date value out of range
+
+After correction, Dec 29 approved-cost diagnostic:
+expiry 2026-12-31; exercised/passed/positive_approved true; four negatives rejected
+
+Targeted tests:
+tests/test_review_8195312394_calendar.py
+tests/test_audit_7820974049.py::test_risk_diagnostic_exercises_positive_and_negative_paths
+tests/test_review_7876059189_evidence.py
+tests/test_review_8164622963_integration.py
+tests/test_review_7919708033_diagnostic.py
+41 passed, 8 skipped in 2.44s
+Locked suite via pytest -q, with GIT_DIR and GIT_WORK_TREE unset:
+798 passed, 57 skipped, 2 warnings in 183.57s
+Lock check passed. Live trading, order submission, paper submission, and real market-data persistence remain disabled.
+```
+
+A later genuine restart still requires independent acceptance of the corrected SHA and a fresh owner grant, and only if enough regular-session time remains before 20:50Z for authentication, 32 actual minutes, five preflight batches, and shutdown.
+
+## December 28, 2026 — Integration corrections for HOLD 8164622963
+
+Independent review HOLD 8164622963 on SHA `9fa858bc2c01e7d56550b83573d70c7657dcbcd9` accepted the core monitoring-retention design and then held paper-activation engineering on the genuine submission boundary, retention-policy details, and the missing production-path evidence. This correction stays on `phase-08-membership-stabilization` against base `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Genuine submission boundary
+
+Authoritative current entry-screen capture now runs before the final drain, clock sample, tick rebuild, and veto. The prepared capture is bound to the scored frame epoch and the immutable admitted ready set, including coalesced and filtered frames. After drain, a changed quote, IV, or epoch forces another capture/drain/clock/veto cycle or abstain. The final tick is then checked for paired clock, 5 s aggregate compute, 2 s quote freshness, decision validity, risk, epoch, exact current quote/IV/terms, and the complete current ready set. Genuine `_auto_submit` does not recapture and does not submit against a stale tick. An empty admitted ready set fails closed. Held exits remain independent of the entry screen.
+
+Direct owner admission still binds the capture epoch of the view present at admission. A pump sample that could not record a frame epoch stays missing and fails closed.
+
+### Retention policy details
+
+Valid-pair evidence is bound to the causal observation minute, not the capture clock. Recapturing a still-fresh prior-minute quote does not invent a new pair minute. Replacement and new-challenger admission require 32 minutes of warmup plus exit headroom before the earliest of contract `decision_end`, session close, and the authorized session deadline, and they still pass hard-invalid checks including identity. Spread persistence is bound to one challenger identity. Retained healthy members are preferred, and a late session does not force replacement. Monitoring counters are computed on a copy and commit only when membership apply succeeds; an in-flight poll defers both membership and monitoring state. Genuine source connect binds `authorized_deadline_ns` from the session authorization expiry.
+
+### Evidence
+
+Controlled fixtures and local forecast weights only. These results are not genuine Webull observations and are not paper GO. The previous accelerated warmup test is renamed to state that it does not execute production preflight. New focused tests cover the production `sample_cycle` path through intermittent screen failures, five complete `run_full_load_preflight` batches with matching instrument identity, and the actual owner submission path without a stubbed parent.
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py \
+  tests/test_review_8162370313_membership_stabilization.py \
+  tests/test_review_8045626433_epoch_diagnostics.py \
+  tests/test_phase8_real_runtime.py \
+  tests/test_review_8041164522_discovery_correction.py
+81 passed, 8 skipped
+```
+
+```text
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py
+15 passed
+```
+
+```text
+OPTIONSBETA_FORECAST_WEIGHTS=1 uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8164622963_integration.py \
+  tests/test_review_7930682552_submission_boundary.py \
+  tests/test_review_7926666770_compute_budget.py
+32 passed
+```
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+790 passed, 57 skipped, 2 warnings in 182.29s
+```
+
+```text
+cd dashboard && npm ci && npm test && npm run build
+3 dashboard tests passed; production build succeeded
+```
+
+### Tuesday 2026-12-29 operational prerequisites
+
+Monday session `monday-readonly-20261228-8159425917` remains stopped and grant 8159425917 remains consumed. No leftover operator process or port 8787 listener was observed during this correction. Tuesday 2026-12-29 is a regular 2026 session. This SHA is not paper GO. After independent acceptance of the exact corrected SHA, a fresh explicit date- and SHA-bound owner grant is required before any genuine discovery, authentication, warmup, preflight, paper activation, or session start. Calendar support remains 2026-only.
+
+## December 28, 2026 — Membership stabilization for comment 8162370313
+
+Owner-approved corrective action after the Monday routing-disabled session: separate monitoring eligibility from trading eligibility so temporary market-data fluctuations do not reset contract warmup. This work is on `phase-08-membership-stabilization` from accepted `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47`. Accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8` is unchanged. Search ranking, screening gates, risk limits, 5 s compute, 2 s freshness, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Monday session closeout
+
+Session `monday-readonly-20261228-8159425917` ran at `fa504021c1a2a015dbfc8fd39b758ce8a3c5ac47` under consumed grant 8159425917. Optimized discovery passed: 16 affordable eligible contracts, 5 selected, 36 unique queried, 0.51 s search. The continuous routing-disabled session authenticated, warmed models, and kept `live_routing` false. Warmup never reached 32 contiguous option minutes because `_screened_or_nearest` replaced membership from the instantaneous screen; zero admits dropped to pinned-only and IV/mid series were popped on leave. Last observed aggregates before stop showed contiguous option points well below 32, with membership size changing and empty monitored sets.
+
+Dashboard graceful stop was unavailable because `OPTIONSBETA_DASHBOARD_TOKEN` was absent. SIGINT was sent instead. The process exited, port 8787 closed, and no leftover operator process remained. Stderr recorded `KeyboardInterrupt` during `sample()`. Paper never activated, so there was no exposure or order. No market-data retention artifacts were kept. The prior grant is consumed; this closeout does not authorize restart or authentication.
+
+### Stable monitoring versus entry eligibility
+
+The initial screened shortlist becomes retained monitored membership, max 5 including held/pending. During the first 32 elapsed minutes, valid in-scope members stay monitored across a single stale, wide, missing-IV, size, affordability, or absent-refresh observation. Hard removal is limited to conclusively invalid, expired, nonstandard, identity-conflicting, or insufficient remaining session/contract exit headroom. Held and pending instruments stay pinned. Early replacement requires five consecutive completed RTH minutes without a genuine usable IV/mid pair, a currently fully screened challenger, and remaining warmup plus exit headroom; otherwise the recoverable member stays monitored. After the initial retention window, persistent entry-screen failure of at least 5 minutes, or sustained 5 percentage-point spread improvement for 5 minutes, may replace at most one member per cycle when a verified challenger exists. Probe rotation still does not reset retained warmup. Genuine leave/re-admit still resets.
+
+Entry still requires the current full screen: 35% relative spread, positive uncrossed BBO and sizes, positive IV, paired 2 s / 1 s / 150 ms observational checks, standard terms, expiry/headroom, settled cash, risk budget, and fees. Owner-loop capture recomputes per-member verdicts from current books. `membership_health` READY intersects that current screen. Preflight, coalesced frames, postcompute refresh, handoff, and final genuine submit regrade the current ready set and abstain if it changed after scoring. Held exits remain independent of entry eligibility.
+
+Warmup continues to collect causal fresh IV and mid for retained members when the quote is observationally fresh, uncrossed, positive, and has positive IV, even if spread or affordability currently fail. Missing minutes are not invented. Reconnect, clock, and admission breaks still clear genuine histories. Public diagnostics expose sanitized monitoring counts only.
+
+Policy version `monitoring_retention_v1_20261228`. Config digest `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`.
+
+### Evidence
+
+Synthetic fixtures only. No genuine Webull warmup or preflight was rerun under the consumed grant.
+
+```text
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=short \
+  tests/test_review_8162370313_membership_stabilization.py \
+  tests/test_m1_option_series.py
+31 passed
+```
+
+```text
+uv lock --check --python 3.12.13
+Resolved 107 packages
+
+uv run --locked --extra storage --extra forecast --extra pricing --extra dashboard pytest -q -p no:cacheprovider --tb=line
+782 passed, 50 skipped, 2 warnings in 183.35s
+```
+
+```text
+cd dashboard && npm ci && npm test && npm run build
+3 dashboard tests passed; production build succeeded
+```
+
+Weighted model tests were skipped because `OPTIONSBETA_FORECAST_WEIGHTS` was unset. This correction is not paper GO.
+
+The remaining Monday window after 20:14Z cannot fit startup, 32 genuine option minutes, five preflight cycles, and 5 minutes of shutdown before the 20:50Z / 12:50 PM Pacific cutoff. After independent acceptance of the exact SHA, a fresh explicit owner grant is required for one discovery plus continuous read-only session. Paper activation remains a separate explicit decision after genuine preflight GO on that same running revision.
+
 ## December 28, 2026 — Capture-epoch and discovery-diagnostics correction for HOLD 8045626433
 
 Independent review HOLD 8045626433 on SHA `6e114bb00b3333c61c1b16d9da28e64d48c72f9d` accepted the integrated discovery coverage evidence and per-member warmup admission design, then held continuous paper readiness for two residual integration defects: a six-field capture epoch that the owner truncated before comparison, and discovery diagnostics that advertised cached screen counts as current while emitting instrument-identity fields. This correction stays on `phase-08-discovery-search` against accepted fallback `d70b1c91172da25fe26ffff7420b138f0e5dc7d8`. Search ranking, screening gates, risk limits, and the 2026 calendar limitation are unchanged. No authentication, paper order, live order, or market-data persistence was started.

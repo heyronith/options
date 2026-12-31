@@ -383,8 +383,8 @@ def test_source_builds_causal_m1_series_from_runtime_candles(monkeypatch: pytest
     source.connect_mode = "read_only_preflight"
     source.source_kind = "real_webull_observation"
 
-    _snapshot(ends[28] - 30 * SEC, "0.30", ends[28] + 5 * SEC)
-    first = source.sample(now_ns=ends[28] + 5 * SEC, now_mono_ns=999)
+    _snapshot(ends[28] - SEC, "0.30", ends[28])
+    first = source.sample(now_ns=ends[28], now_mono_ns=999)
     assert first is not None
     assert captured[-1]["iv_series"] == () and captured[-1]["premium_series"] == ()
     assert first.request.mono_ns == 123
@@ -392,8 +392,8 @@ def test_source_builds_causal_m1_series_from_runtime_candles(monkeypatch: pytest
     assert first.underlying_book.observation_kind == "source_change"
     assert first.observed_iv == Decimal("0.30")
 
-    _snapshot(ends[29] - 30 * SEC, "0.31", ends[29] + 5 * SEC)
-    second = source.sample(now_ns=ends[29] + 5 * SEC, now_mono_ns=999)
+    _snapshot(ends[29] - SEC, "0.31", ends[29])
+    second = source.sample(now_ns=ends[29], now_mono_ns=999)
     assert second is not None
     iv_series = captured[-1]["iv_series"]
     assert [point.timestamp_ns for point in iv_series] == [ends[28], ends[29]]
@@ -403,6 +403,6 @@ def test_source_builds_causal_m1_series_from_runtime_candles(monkeypatch: pytest
     assert [point.timestamp_ns for point in captured[-1]["premium_series"]] == [ends[28], ends[29]]
 
     # Bucket 30 has no observation: the tail restarts and is withheld, not carried forward.
-    _snapshot(ends[31] - 30 * SEC, "0.33", ends[31] + 5 * SEC)
-    assert source.sample(now_ns=ends[31] + 5 * SEC, now_mono_ns=999) is not None
+    _snapshot(ends[31] - SEC, "0.33", ends[31])
+    assert source.sample(now_ns=ends[31], now_mono_ns=999) is not None
     assert captured[-1]["iv_series"] == ()

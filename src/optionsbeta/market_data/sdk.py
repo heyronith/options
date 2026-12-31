@@ -1,6 +1,7 @@
 """Webull 3.1.3. Typed authentication and market-data requests only."""
 
 import asyncio
+import concurrent.futures
 import math
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -53,16 +54,41 @@ class Failure(StrEnum):
     OBSOLETE = "obsolete"
 
 
+ALLOWLISTED_AUTH_CATEGORIES = frozenset(
+    {
+        "VERIFY_FAILURE_EXCEED_LIMIT",
+        "NO_AVAILABLE_DEVICE",
+        "UNAUTHORIZED",
+        "INVALID_TOKEN",
+        "TOKEN_EXPIRED",
+    }
+)
+
+
 class ProviderError(Exception):
-    def __init__(self, kind: Failure):
+    def __init__(
+        self,
+        kind: Failure,
+        *,
+        category: str | None = None,
+        http_status: int | None = None,
+    ):
         self.kind = kind
+        self.category = category
+        self.http_status = http_status
         super().__init__(kind.value)
+
+
+def allowlisted_auth_category(code: object) -> str | None:
+    if isinstance(code, str) and code in ALLOWLISTED_AUTH_CATEGORIES:
+        return code
+    return None
 
 
 def status_failure(status: int) -> Failure:
     if status == 429:
         return Failure.THROTTLED
-    if status == 401:
+    if status in {401, 417}:
         return Failure.AUTHENTICATION
     if status == 403:
         return Failure.DENIED
@@ -102,18 +128,52 @@ class Client(Protocol):
     def get_response(self, api_request: ApiRequest) -> Response: ...
 
 
+def _token_payload(body: object) -> dict[str, object]:
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("token"), str)
+        or not body["token"]
+        or not isinstance(body.get("status"), str)
+    ):
+        raise ProviderError(Failure.MALFORMED)
+    expires = body.get("expires_at")
+    if expires is not None and type(expires) is not int:
+        try:
+            expires = int(expires)
+        except (TypeError, ValueError) as exc:
+            raise ProviderError(Failure.MALFORMED) from exc
+    return {"token": body["token"], "status": body["status"], "expires_at": expires}
+
+
+def _provider_error_from(exc: Exception) -> ProviderError:
+    if isinstance(exc, ProviderError):
+        return exc
+    if isinstance(exc, ServerException):
+        status = exc.get_http_status()
+        kind = classify(exc)
+        return ProviderError(
+            kind,
+            category=allowlisted_auth_category(exc.get_error_code()),
+            http_status=status,
+        )
+    return ProviderError(classify(exc))
+
+
 def _read(client: Client, request: ApiRequest) -> object:
     try:
         response = client.get_response(request)
         try:
             if response.status_code != 200:
-                raise ProviderError(status_failure(response.status_code))
+                raise ProviderError(
+                    status_failure(response.status_code),
+                    http_status=response.status_code,
+                )
             return response.json(parse_float=Decimal)
         finally:
             response.close()
     except Exception as exc:
-        failure = classify(exc)
-    raise ProviderError(failure)
+        error = _provider_error_from(exc)
+    raise ProviderError(error.kind, category=error.category, http_status=error.http_status)
 
 
 def stock_symbols(symbols: tuple[str, ...], category: str) -> None:
@@ -137,21 +197,41 @@ class WebullHTTP:
         self._pool = ThreadPoolExecutor(max_workers=workers)
         self._workers = workers
         self._pending: set[asyncio.Future] = set()
+        self._native: set[concurrent.futures.Future] = set()
         self._closed = False
+        self._dispatch_guard = None
+
+    def set_dispatch_guard(self, guard) -> None:
+        """Optional admission check immediately before an SDK executor dispatch."""
+        self._dispatch_guard = guard
+
+    def pending_http(self) -> bool:
+        finished = {item for item in self._native if item.done()}
+        self._native.difference_update(finished)
+        return bool(self._native)
 
     def _done(self, future: asyncio.Future) -> None:
         self._pending.discard(future)
         if not future.cancelled():
             future.exception()  # Observe failures even after cancellation/timeout.
 
+    def _native_done(self, future: concurrent.futures.Future) -> None:
+        self._native.discard(future)
+        if not future.cancelled():
+            future.exception()
+
     async def _send(self, request: ApiRequest) -> object:
-        if self._closed or len(self._pending) >= self._workers:
+        self.pending_http()
+        if self._closed or len(self._native) >= self._workers:
             raise ProviderError(Failure.OVERLOAD)
+        if self._dispatch_guard is not None:
+            self._dispatch_guard()
         request.set_connect_timeout(self._timeout)
         request.set_read_timeout(self._timeout)
-        future = asyncio.get_running_loop().run_in_executor(
-            self._pool, _read, self._client, request
-        )
+        native = self._pool.submit(_read, self._client, request)
+        self._native.add(native)
+        native.add_done_callback(self._native_done)
+        future = asyncio.wrap_future(native)
         self._pending.add(future)
         future.add_done_callback(self._done)
         try:
@@ -163,10 +243,11 @@ class WebullHTTP:
     async def close(self) -> None:
         self._closed = True
         self._pool.shutdown(wait=False, cancel_futures=True)
-        if self._pending:
-            _, stuck = await asyncio.wait(self._pending, timeout=self._timeout)
-            if stuck:
-                raise ProviderError(Failure.TIMEOUT)
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        while self.pending_http() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        if self.pending_http():
+            raise ProviderError(Failure.TIMEOUT)
 
     async def get_json(self, path: str, params: Mapping[str, str]) -> object:
         if (
@@ -210,25 +291,27 @@ class WebullHTTP:
             raise ProviderError(Failure.UNSUPPORTED)
         return body["token_check_enabled"]
 
+    def set_token(self, token: str) -> None:
+        self._client.set_token(token)
+
+    async def create_token(self) -> dict[str, object]:
+        return _token_payload(await self._send(CreateTokenRequest()))
+
+    async def check_token(self, token: str) -> dict[str, object]:
+        if not isinstance(token, str) or not token:
+            raise ProviderError(Failure.MALFORMED)
+        request = CheckTokenRequest()
+        request.set_token(token)
+        return _token_payload(await self._send(request))
+
     async def verify_session(self, pending: str | None = None) -> str | None:
         """SDK authentication only. Return a pending challenge to the probe in memory."""
-        if pending is None:
-            request = CreateTokenRequest()
-        else:
-            request = CheckTokenRequest()
-            request.set_token(pending)
-        body = await self._send(request)
-        if (
-            not isinstance(body, dict)
-            or not isinstance(body.get("token"), str)
-            or not body["token"]
-        ):
-            raise ProviderError(Failure.MALFORMED)
+        body = await (self.create_token() if pending is None else self.check_token(pending))
         if body.get("status") == "PENDING":
-            return body["token"]
+            return str(body["token"])
         if body.get("status") != "NORMAL":
             raise ProviderError(Failure.AUTHENTICATION)
-        self._client.set_token(body["token"])
+        self._client.set_token(str(body["token"]))
         return None
 
     async def depth(self, symbol: str, category: str) -> object:

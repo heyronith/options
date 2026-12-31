@@ -157,8 +157,9 @@ def test_dated_equity_terms_and_signed_price_bands():
     assert terms.increment(Decimal("3")) == Decimal(".05")
     assert terms.increment(Decimal("3.01")) == Decimal(".05")
     assert regular_session(date(2026, 12, 24)).close_ns == instant(date(2026, 12, 24), 13)
-    for day in (date(2026, 12, 25), date(2026, 12, 26), date(2027, 1, 4)):
+    for day in (date(2026, 12, 25), date(2026, 12, 26), date(2027, 1, 1), date(2028, 1, 3)):
         assert regular_session(day) is None
+    assert regular_session(date(2027, 1, 4)) is not None
     # WEEKLY cycles are admitted under the 0–14 DTE rule when other terms match.
     assert check(dict(expired_cycle="WEEKLY")).rejected == 0
     for change in (

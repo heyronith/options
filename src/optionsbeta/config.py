@@ -435,6 +435,29 @@ class DashboardConfig(StrictConfig):
         return self
 
 
+class MembershipConfig(StrictConfig):
+    """Versioned monitoring-retention defaults. Entry screening remains separate."""
+
+    policy_version: str = "monitoring_retention_v1_20261228"
+    initial_retention_minutes: int = Field(default=32, gt=0)
+    missing_pair_minutes: int = Field(default=5, gt=0)
+    persistent_screen_fail_minutes: int = Field(default=5, gt=0)
+    spread_improvement: NonNegativeDecimal = "0.05"
+    spread_improvement_minutes: int = Field(default=5, gt=0)
+
+    @model_validator(mode="after")
+    def frozen_trial_defaults(self) -> MembershipConfig:
+        if self.policy_version != "monitoring_retention_v1_20261228":
+            raise ValueError("membership policy_version must be monitoring_retention_v1_20261228")
+        if self.initial_retention_minutes != 32:
+            raise ValueError("initial monitoring retention remains 32 minutes")
+        if self.missing_pair_minutes != 5 or self.persistent_screen_fail_minutes != 5:
+            raise ValueError("replacement persistence remains 5 minutes")
+        if self.spread_improvement != Decimal("0.05") or self.spread_improvement_minutes != 5:
+            raise ValueError("spread-improvement hysteresis remains 0.05 for 5 minutes")
+        return self
+
+
 class StrategyConfig(StrictConfig):
     enabled: bool = False
     policy: str = "research_paper_v1"
@@ -468,6 +491,7 @@ class AppConfig(StrictConfig):
     session: SessionConfig = SessionConfig()
     storage: StorageConfig = StorageConfig()
     strategy: StrategyConfig = StrategyConfig()
+    membership: MembershipConfig = MembershipConfig()
     dashboard: DashboardConfig = DashboardConfig()
 
     @model_validator(mode="after")
