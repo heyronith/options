@@ -117,7 +117,10 @@ def test_recoverable_batch_failure_retries_without_disconnect(
             },
             authorization_basis=None,
             policy_amendment="monitoring_retention_v1_20261228",
-            measurements={"wall_latency_ns": 1, "postcompute_refresh_reasons": [] if success else ["unavailable"]},
+            measurements={
+                "wall_latency_ns": 1,
+                "postcompute_refresh_reasons": [] if success else ["fresh post-compute quote capture is unavailable"],
+            },
             abstention_class="legitimate_no_trade" if success else "missing_evidence",
         )
 
@@ -181,7 +184,10 @@ def test_retry_exhaustion_fails_closed(tmp_path: Path, monkeypatch: pytest.Monke
             },
             authorization_basis=None,
             policy_amendment="monitoring_retention_v1_20261228",
-            measurements={"wall_latency_ns": 1, "postcompute_refresh_reasons": ["unavailable"]},
+            measurements={
+                "wall_latency_ns": 1,
+                "postcompute_refresh_reasons": ["fresh post-compute quote capture is unavailable"],
+            },
             abstention_class="missing_evidence",
         )
 
@@ -201,7 +207,7 @@ def test_retry_exhaustion_fails_closed(tmp_path: Path, monkeypatch: pytest.Monke
             chronos=object(),
         )
     failed = (tmp_path / "preflight_report.failed.json").read_text(encoding="utf-8")
-    assert "preflight_retry_v2_20261231" in failed
+    assert "preflight_retry_v3_20261231" in failed
     assert source.disconnected is False
 
 

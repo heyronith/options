@@ -127,6 +127,8 @@ def capture_once(
     now_ns: int,
     now_mono_ns: int,
     timeout_s: float | None = None,
+    pump: Callable[[], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> PostcomputeCapture:
     """One atomic book/IV/screen/epoch capture. Does not rebuild forecast frames."""
     admission_option = tuple(_age_ms(item.option_book, now_ns) for item in _admitted_members(admitted))
@@ -179,19 +181,28 @@ def capture_once(
         }
         try:
             parameters = inspect.signature(capture).parameters
-            accepts_timeout = "timeout_s" in parameters or any(
-                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
-            )
+            accepts_kwargs = any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+            accepts_timeout = "timeout_s" in parameters or accepts_kwargs
+            accepts_pump = "pump" in parameters or accepts_kwargs
+            accepts_stop = "stop_requested" in parameters or accepts_kwargs
         except (TypeError, ValueError):
             accepts_timeout = False
+            accepts_pump = False
+            accepts_stop = False
         if accepts_timeout:
             kwargs["timeout_s"] = timeout_s
+        if accepts_pump and pump is not None:
+            kwargs["pump"] = pump
+        if accepts_stop and stop_requested is not None:
+            kwargs["stop_requested"] = stop_requested
         payload = capture(**kwargs)
     except Exception as exc:
         category = getattr(exc, "category", None)
         text = str(exc).lower()
         name = type(exc).__name__
-        if category == "timeout" or "Timeout" in name or "timed out" in text:
+        if "stopped" in text or (stop_requested is not None and stop_requested()):
+            reason = "post-compute refresh stopped"
+        elif category == "timeout" or "Timeout" in name or "timed out" in text:
             reason = "post-compute source capture timed out"
         elif category == "clock" or "clock" in text:
             reason = "post-compute clock fault"
@@ -387,6 +398,8 @@ def wait_for_fresh_capture(
             now_ns=clock_utc_ns(),
             now_mono_ns=clock_mono_ns(),
             timeout_s=capture_timeout_s,
+            pump=pump,
+            stop_requested=stop_requested,
         )
         attempts += 1
         budget_reason = _budget_reason()

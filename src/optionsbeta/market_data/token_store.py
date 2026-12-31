@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 SERVICE_NAME = "com.optionsbeta.webull.session-token"
-TOKEN_STORE_VERSION = "webull_token_reuse_v2_20261231"
+TOKEN_STORE_VERSION = "webull_token_reuse_v3_20261231"
 
 
 class TokenStoreError(RuntimeError):

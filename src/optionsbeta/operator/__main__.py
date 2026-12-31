@@ -890,7 +890,7 @@ PREFLIGHT_POLL_S = 0.5
 WARMUP_SETTLE_S = 60.0
 DUPLICATE_ARRIVAL_WAIT_S = 60.0
 SESSION_STATUS_INTERVAL_S = 30.0
-PREFLIGHT_RETRY_VERSION = "preflight_retry_v2_20261231"
+PREFLIGHT_RETRY_VERSION = "preflight_retry_v3_20261231"
 PREFLIGHT_RETRY_MAX_S = 120.0
 PREFLIGHT_RETRY_MAX_ATTEMPTS = 20
 PREFLIGHT_RETRY_HEADROOM_S = 8.0
@@ -905,25 +905,53 @@ _TERMINAL_PREFLIGHT_MARKERS = (
     "deadline",
     "runtime thread",
 )
-_RECOVERABLE_PREFLIGHT_MARKERS = (
-    "fresh post-compute",
-    "unavailable post-compute",
-    "stale post-compute",
-    "observational skew",
-    "missing post-compute",
-    "post-compute refresh",
-    "post-compute capture",
-    "post-compute quote",
-    "ready set",
-    "eligibility",
-    "membership",
-    "continuity epoch",
-    "missing sample",
-    "filter",
-    "missing_evidence",
-    "warmup",
-    "capture is unavailable",
-    "books",
+_RECOVERABLE_PREFLIGHT_REASONS = frozenset(
+    {
+        "unavailable post-compute book",
+        "missing post-compute size",
+        "missing post-compute implied volatility",
+        "stale post-compute books",
+        "post-compute observational skew exceeds 1 s",
+        "post-compute membership or continuity epoch changed",
+        "post-compute entry eligibility or ready set changed",
+        "post-compute capture is missing an admitted contract",
+        "post-compute source capture timed out",
+        "post-compute book capture is unavailable",
+        "post-compute refresh exhausted the remaining decision budget",
+        "fresh post-compute quote capture is unavailable",
+        "fresh post-compute quote is unavailable",
+        "fresh post-compute quote capture is unavailable for this admitted contract",
+        "fresh post-compute books are not observationally fresh within 2 s",
+        "fresh post-compute observational skew exceeds 1 s",
+        "fresh post-compute option book is not two-sided",
+        "fresh post-compute implied volatility was not observed",
+        "fresh post-compute implied volatility is unavailable",
+        "post-compute capture membership does not match the full admitted membership",
+        "post-compute series continuity or membership epoch changed",
+        "observed contracts do not match the admitted monitored membership for this cycle",
+        "input observation age at capture exceeds 2 s",
+        "observed iv is missing",
+        "observed iv required",
+        "observational freshness exceeds 2 s",
+        "current books are not observationally fresh",
+        "two-sided contemporaneous book and sizes required",
+        "forecast request exceeded the 2 s freshness gate",
+        "stale forecast publications dropped",
+        "stale pricing publications dropped",
+        "original forecast validity expired before post-compute validation",
+        "consumable crr pricing batch required",
+        "complete unexpired forecast batch required",
+        "membership, ready set, or continuity epoch changed",
+        "missing sample",
+        "empty ready set",
+        "ready-set filter failure",
+        "post-compute underlying or implied-volatility change invalidates the input-dependent prediction",
+    }
+)
+_RECOVERABLE_PREFLIGHT_PREFIXES = (
+    "complete healthy per-contract forecast/pricing required",
+    "fresh post-compute quote capture failed:",
+    "decision computation exceeded the ",
 )
 
 
@@ -1284,13 +1312,34 @@ def _preflight_terminal(batch) -> bool:
     return any(marker in _preflight_blob(batch) for marker in _TERMINAL_PREFLIGHT_MARKERS)
 
 
+def _preflight_causes(batch) -> tuple[str, ...]:
+    reasons = tuple(str(item).strip() for item in (getattr(batch, "reasons", ()) or ()) if str(item).strip())
+    refresh = tuple(
+        str(item).strip()
+        for item in ((getattr(batch, "measurements", {}) or {}).get("postcompute_refresh_reasons") or ())
+        if str(item).strip()
+    )
+    return reasons + refresh
+
+
+def _cause_is_recoverable(cause: str) -> bool:
+    lowered = cause.strip().lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _TERMINAL_PREFLIGHT_MARKERS):
+        return False
+    if lowered in _RECOVERABLE_PREFLIGHT_REASONS:
+        return True
+    return any(lowered.startswith(prefix) for prefix in _RECOVERABLE_PREFLIGHT_PREFIXES)
+
+
 def _preflight_recoverable(batch) -> bool:
     if _preflight_terminal(batch):
         return False
-    blob = _preflight_blob(batch).strip()
-    if not blob:
-        return True
-    return any(marker in blob for marker in _RECOVERABLE_PREFLIGHT_MARKERS)
+    causes = _preflight_causes(batch)
+    if not causes:
+        return False
+    return all(_cause_is_recoverable(cause) for cause in causes)
 
 
 def _retry_budget_reason(
@@ -1598,6 +1647,23 @@ def _preflight_on_source(
         )
         epoch_changed = epoch_before is not None and captured_after_epoch_changed(source, epoch_before)
         if digest_changed or epoch_changed:
+            if not batch.success and not _preflight_recoverable(batch):
+                write_full_preflight_json(failed_path, batch)
+                _fail(
+                    "strict full-load preflight stopped on a non-recoverable fault",
+                    detail={
+                        "retry_version": PREFLIGHT_RETRY_VERSION,
+                        "retry_attempts": retry_attempts,
+                        "retry_log": retry_log,
+                        "success_streak": len(batches),
+                        "last_batch": {
+                            "completed_contracts": batch.completed_contracts,
+                            "abstention_class": batch.abstention_class,
+                            "reasons": list(batch.reasons),
+                            "measurements": batch.measurements,
+                        },
+                    },
+                )
             batches = []
             batch_epochs = []
             _record_retry(
@@ -1634,7 +1700,21 @@ def _preflight_on_source(
             ):
                 batches.append(batch)
                 batch_epochs.append(sample_epoch)
+                budget_reason = _retry_budget_reason(
+                    retry_attempts=retry_attempts,
+                    retry_started=retry_started,
+                    deadline_ns=deadline_ns,
+                )
+                if budget_reason is not None:
+                    _fail_retry_budget(budget_reason, batch)
                 break
+            budget_reason = _retry_budget_reason(
+                retry_attempts=retry_attempts,
+                retry_started=retry_started,
+                deadline_ns=deadline_ns,
+            )
+            if budget_reason is not None:
+                _fail_retry_budget(budget_reason, batch)
             time.sleep(PREFLIGHT_POLL_S)
             continue
         duplicate_since = None
@@ -1676,7 +1756,6 @@ def _preflight_on_source(
                 _fail_retry_budget(budget_reason, batch)
             time.sleep(PREFLIGHT_POLL_S)
             continue
-        retry_started = None
         batches.append(batch)
         batch_epochs.append(sample_epoch)
         retry_log.append(
@@ -1687,6 +1766,13 @@ def _preflight_on_source(
                 "success_streak": len(batches),
             }
         )
+        budget_reason = _retry_budget_reason(
+            retry_attempts=retry_attempts,
+            retry_started=retry_started,
+            deadline_ns=deadline_ns,
+        )
+        if budget_reason is not None:
+            _fail_retry_budget(budget_reason, batch)
     # Sequential batches: no queue, so backlog is structurally zero here.
     sustained = SustainedPreflight(batches=tuple(batches), max_backlog=0)
     full = batches[-1] if batches else None

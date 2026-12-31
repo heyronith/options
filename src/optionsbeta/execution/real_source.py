@@ -860,9 +860,16 @@ class WebullReadOnlySource:
 
         async def _run() -> str:
             from optionsbeta.core.clock import SystemClock
+            from optionsbeta.market_data.token_session import _bounded_await, _guard
 
             clock = SystemClock()
-            await budgets.warmup()
+            envelope = {
+                "stop_requested": _stop,
+                "deadline_utc_ns": deadline_utc_ns,
+                "clock_utc_ns": clock.utc_now_ns,
+            }
+            _guard(**envelope)
+            await _bounded_await(budgets.warmup, **envelope)
             store = self._token_store if self._token_store is not None else default_token_store()
             return await authorize_http_session(
                 http,
@@ -1174,9 +1181,16 @@ class WebullReadOnlySource:
         value, status = classify_iv(getattr(observation.quote, "implied_volatility", None))
         return value if status == IV_PRESENT else None
 
-    def _capture_view(self, *, timeout_s: float | None = None) -> SampleView:
+    def _capture_view(
+        self,
+        *,
+        timeout_s: float | None = None,
+        pump: Callable[[], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> SampleView:
         """monitor→measure→candles as one step on the runtime loop; never from this thread."""
         import concurrent.futures
+        import time
 
         runtime = self._runtime
         held = self.held_instrument_id
@@ -1194,17 +1208,34 @@ class WebullReadOnlySource:
             if limit <= 0:
                 raise SourceRejected("atomic runtime sample timed out", category="timeout")
             future = asyncio.run_coroutine_threadsafe(atomic(held), loop)
-            try:
-                view = future.result(timeout=limit)
-            except concurrent.futures.TimeoutError:
-                future.cancel()
-                raise SourceRejected("atomic runtime sample timed out", category="timeout") from None
-            except SourceRejected:
-                raise
-            except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
-                text = str(exc) or "atomic runtime sample failed"
-                category = "clock" if "clock" in text.lower() else "source"
-                raise SourceRejected(text, category=category) from exc
+            deadline = time.monotonic() + limit
+            view = None
+            while view is None:
+                if pump is not None:
+                    pump()
+                if stop_requested is not None and stop_requested():
+                    future.cancel()
+                    raise SourceRejected("atomic runtime sample stopped", category="timeout")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    future.cancel()
+                    raise SourceRejected("atomic runtime sample timed out", category="timeout")
+                slice_s = min(0.01, remaining) if pump is not None or stop_requested is not None else remaining
+                try:
+                    view = future.result(timeout=slice_s)
+                except concurrent.futures.TimeoutError:
+                    if pump is None and stop_requested is None:
+                        future.cancel()
+                        raise SourceRejected("atomic runtime sample timed out", category="timeout") from None
+                    continue
+                except SourceRejected:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
+                    text = str(exc) or "atomic runtime sample failed"
+                    category = "clock" if "clock" in text.lower() else "source"
+                    raise SourceRejected(text, category=category) from exc
+            if view is None:
+                raise SourceRejected("atomic runtime sample timed out", category="timeout")
         else:
             # No runtime loop thread (offline injected runtime): this caller is the sole accessor.
             tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
@@ -1545,6 +1576,8 @@ class WebullReadOnlySource:
         ready: tuple[str, ...],
         min_option_points: int = 32,
         timeout_s: float | None = None,
+        pump: Callable[[], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         """Atomic option/underlying books, IV, screen, and epoch. Independent of forecast freeze."""
         del now_mono_ns
@@ -1565,7 +1598,7 @@ class WebullReadOnlySource:
             }
         if self._runtime is None:
             raise SourceRejected("Webull runtime is unavailable", category="source")
-        view = self._capture_view(timeout_s=timeout_s)
+        view = self._capture_view(timeout_s=timeout_s, pump=pump, stop_requested=stop_requested)
         coverage = view.coverage
         if getattr(view, "dynamic_membership", False):
             self.sync_membership_from_runtime(tuple(view.membership_ids))
