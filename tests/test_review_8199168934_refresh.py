@@ -34,8 +34,8 @@ class _BookSource:
         self.samples += 1
         return None
 
-    def capture_postcompute_books(self, *, now_ns: int, now_mono_ns: int, ready: tuple[str, ...], min_option_points: int = 32):
-        del now_mono_ns, min_option_points
+    def capture_postcompute_books(self, *, now_ns: int, now_mono_ns: int, ready: tuple[str, ...], min_option_points: int = 32, timeout_s: float | None = None):
+        del now_mono_ns, min_option_points, timeout_s
         books = {}
         if self.books_present:
             for contract_id in ready:
@@ -179,8 +179,8 @@ class _TimedSource:
     def require_authorized_session(self) -> None:
         return None
 
-    def capture_postcompute_books(self, *, now_ns: int, now_mono_ns: int, ready: tuple[str, ...], min_option_points: int = 32):
-        del now_mono_ns, min_option_points
+    def capture_postcompute_books(self, *, now_ns: int, now_mono_ns: int, ready: tuple[str, ...], min_option_points: int = 32, timeout_s: float | None = None):
+        del now_mono_ns, min_option_points, timeout_s
         if self.fault is not None:
             raise self.fault
         self.captures += 1

@@ -228,7 +228,7 @@ def test_wrong_app_binding_does_not_reuse_cached_token() -> None:
     assert http.token == "pending-token"
 
 
-def test_cached_401_clears_store_and_does_not_create() -> None:
+def test_cached_401_does_not_create_and_keeps_unconfirmed_cache() -> None:
     store = MemoryTokenStore()
     binding = app_key_binding("synthetic-app-key")
     store.save(
@@ -261,7 +261,8 @@ def test_cached_401_clears_store_and_does_not_create() -> None:
         )
     assert caught.value.http_status == 401
     assert http.creates == 0
-    assert store.load(environment="sandbox", binding=binding) is None
+    loaded = store.load(environment="sandbox", binding=binding)
+    assert loaded is not None and loaded.token == "cached-normal"
 
 
 def test_connect_without_grant_does_not_authenticate(monkeypatch: pytest.MonkeyPatch) -> None:

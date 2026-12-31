@@ -97,6 +97,7 @@ class _ComputeItem:
     admission_mono_ns: int | None = None
     admission_utc_ns: int | None = None
     risk_config: str | None = None
+    source_epoch: tuple[object, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1164,6 +1165,7 @@ class FixtureRuntimeOwner:
                 admission_mono_ns=admission_clock.mono_ns,
                 admission_utc_ns=admission_clock.utc_ns,
                 risk_config=self._risk_config_identity(),
+                source_epoch=getattr(self, "_submitted_source_epoch", None),
             )
             self._pending_frame_futures[frame_ref] = future
             self._compute_backlog.append(item)

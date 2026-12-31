@@ -201,7 +201,7 @@ def test_retry_exhaustion_fails_closed(tmp_path: Path, monkeypatch: pytest.Monke
             chronos=object(),
         )
     failed = (tmp_path / "preflight_report.failed.json").read_text(encoding="utf-8")
-    assert "preflight_retry_v1_20261229" in failed
+    assert "preflight_retry_v2_20261231" in failed
     assert source.disconnected is False
 
 

@@ -112,6 +112,10 @@ def canonical_capture_epoch(
 class SourceRejected(RuntimeError):
     """Real-source adapter refused collection or authentication."""
 
+    def __init__(self, message: str, *, category: str | None = None) -> None:
+        self.category = category
+        super().__init__(message)
+
 
 class ObservationSource(Protocol):
     def sample(self, *, now_ns: int, now_mono_ns: int) -> RealFrame | None: ...
@@ -838,7 +842,15 @@ class WebullReadOnlySource:
         from optionsbeta.market_data.token_session import authorize_http_session
         from optionsbeta.market_data.token_store import TokenStoreError, default_token_store
 
-        auth_wait_s = 295
+        from optionsbeta.activation.authorization import parse_session_authorization
+        from optionsbeta.core.clock import SystemClock
+
+        auth = parse_session_authorization(self.authorization_path or None)
+        deadline_utc_ns = int(auth.expires_utc.timestamp() * 1_000_000_000)
+        remaining_s = (deadline_utc_ns - SystemClock().utc_now_ns()) / 1_000_000_000
+        if remaining_s <= 0:
+            raise SourceRejected("session authorization deadline has passed", category="timeout")
+        auth_wait_s = min(295.0, remaining_s)
 
         def _stop() -> str | None:
             from optionsbeta.dashboard.session_host import STARTUP_STOP
@@ -847,6 +859,9 @@ class WebullReadOnlySource:
             return None if not kind else str(kind)
 
         async def _run() -> str:
+            from optionsbeta.core.clock import SystemClock
+
+            clock = SystemClock()
             await budgets.warmup()
             store = self._token_store if self._token_store is not None else default_token_store()
             return await authorize_http_session(
@@ -856,7 +871,9 @@ class WebullReadOnlySource:
                 getenv=os.getenv,
                 store=store,
                 stop_requested=_stop,
+                clock_utc_ns=clock.utc_now_ns,
                 timeout_s=auth_wait_s,
+                deadline_utc_ns=deadline_utc_ns,
             )
 
         try:
@@ -1157,36 +1174,46 @@ class WebullReadOnlySource:
         value, status = classify_iv(getattr(observation.quote, "implied_volatility", None))
         return value if status == IV_PRESENT else None
 
-    def _capture_view(self) -> SampleView:
+    def _capture_view(self, *, timeout_s: float | None = None) -> SampleView:
         """monitor→measure→candles as one step on the runtime loop; never from this thread."""
         import concurrent.futures
 
         runtime = self._runtime
         held = self.held_instrument_id
         loop, thread = self._loop, self._thread
+        limit = SAMPLE_VIEW_TIMEOUT_S if timeout_s is None else min(SAMPLE_VIEW_TIMEOUT_S, float(timeout_s))
         if loop is not None and thread is not None:
             if not thread.is_alive():
-                raise SourceRejected(self._runtime_error or "Webull runtime thread is not running")
+                raise SourceRejected(
+                    self._runtime_error or "Webull runtime thread is not running",
+                    category="source",
+                )
             atomic = getattr(runtime, "atomic_sample_view", None)
             if atomic is None:
-                raise SourceRejected("runtime does not expose an atomic loop sample")
+                raise SourceRejected("runtime does not expose an atomic loop sample", category="source")
+            if limit <= 0:
+                raise SourceRejected("atomic runtime sample timed out", category="timeout")
             future = asyncio.run_coroutine_threadsafe(atomic(held), loop)
             try:
-                view = future.result(timeout=SAMPLE_VIEW_TIMEOUT_S)
+                view = future.result(timeout=limit)
             except concurrent.futures.TimeoutError:
                 future.cancel()
-                raise SourceRejected("atomic runtime sample timed out") from None
+                raise SourceRejected("atomic runtime sample timed out", category="timeout") from None
             except SourceRejected:
                 raise
             except Exception as exc:  # noqa: BLE001 - surfaced as an explicit source fault
-                raise SourceRejected(str(exc) or "atomic runtime sample failed") from exc
+                text = str(exc) or "atomic runtime sample failed"
+                category = "clock" if "clock" in text.lower() else "source"
+                raise SourceRejected(text, category=category) from exc
         else:
             # No runtime loop thread (offline injected runtime): this caller is the sole accessor.
             tickers = tuple(getattr(getattr(runtime, "config", None), "tickers", ()) or ())
             view = capture_sample_view(runtime, held, symbols=tickers)
         if view.monitor_error:
             self._last_capture_ok = False
-            raise SourceRejected(view.monitor_error)
+            text = str(view.monitor_error)
+            category = "clock" if "clock" in text.lower() else "source"
+            raise SourceRejected(text, category=category)
         self._maybe_clear_series_on_generation(view)
         self.last_view = view
         self._last_capture_ok = True
@@ -1517,16 +1544,17 @@ class WebullReadOnlySource:
         now_mono_ns: int,
         ready: tuple[str, ...],
         min_option_points: int = 32,
+        timeout_s: float | None = None,
     ) -> dict[str, object]:
         """Atomic option/underlying books, IV, screen, and epoch. Independent of forecast freeze."""
         del now_mono_ns
         if self._runtime_error:
             self._connected = False
-            raise SourceRejected(self._runtime_error)
+            raise SourceRejected(self._runtime_error, category="source")
         if not self._connected:
-            raise SourceRejected("Webull source is not connected")
+            raise SourceRejected("Webull source is not connected", category="source")
         if self.connect_mode == "entitlement_metadata":
-            raise SourceRejected("metadata-only entitlement probe cannot sample market observations")
+            raise SourceRejected("metadata-only entitlement probe cannot sample market observations", category="source")
         if self._adapter_source is not None:
             cycle = self.sample_cycle(now_ns=now_ns, now_mono_ns=0)
             books = {item.contract.instrument_id: item for item in cycle.books}
@@ -1536,8 +1564,8 @@ class WebullReadOnlySource:
                 "capture_epoch": getattr(self, "capture_epoch", None),
             }
         if self._runtime is None:
-            raise SourceRejected("Webull runtime is unavailable")
-        view = self._capture_view()
+            raise SourceRejected("Webull runtime is unavailable", category="source")
+        view = self._capture_view(timeout_s=timeout_s)
         coverage = view.coverage
         if getattr(view, "dynamic_membership", False):
             self.sync_membership_from_runtime(tuple(view.membership_ids))

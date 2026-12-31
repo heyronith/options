@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from decimal import Decimal
 from concurrent.futures import Future
 from pathlib import Path
@@ -131,6 +132,10 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         self._final_entry_view = None
         self._final_entry_epoch: tuple[object, ...] | None = None
         self._last_contract_computes: tuple = ()
+        self._last_postcompute_capture = None
+        self._entry_capture_ok = False
+        self._postcompute_capture_required = False
+        self._compute_item_source_epoch: tuple[object, ...] | None = None
         self._pending_source_fault: str | None = None
         self._source_status: dict[str, object] | None = None
         self._source_status_mono: float | None = None
@@ -215,11 +220,19 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         return real_pricing(self.config.pricing)
 
     def _refresh_separated_observations(self, item) -> None:
+        self._last_postcompute_capture = None
+        self._entry_capture_ok = False
+        self._postcompute_capture_required = False
+        self._compute_item_source_epoch = getattr(item, "source_epoch", None)
         if not self._separated_compute():
             return
         source = self.source
-        if source is None or not callable(getattr(source, "capture_postcompute_books", None)):
+        capture_fn = None if source is None else getattr(source, "capture_postcompute_books", None)
+        if not callable(capture_fn):
+            # Gated doubles without an atomic capture interface keep owner-loop books.
+            self._entry_capture_ok = True
             return
+        self._postcompute_capture_required = True
         if item.admission_mono_ns is None or item.admission_utc_ns is None:
             return
         from optionsbeta.execution.postcompute_capture import wait_for_fresh_capture
@@ -235,14 +248,25 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
             admitted,
             ready=ready,
             min_option_points=self._forecasting_config().min_context_bars,
-            admitted_epoch=getattr(self, "_submitted_source_epoch", None),
+            admitted_epoch=self._compute_item_source_epoch,
             admission_mono_ns=item.admission_mono_ns,
             admission_utc_ns=item.admission_utc_ns,
             clock_utc_ns=clock.utc_now_ns,
             clock_mono_ns=clock.monotonic_ns,
+            pump=self._pump_while_waiting,
+            stop_requested=self._stop.is_set,
         )
-        if capture.frame is None:
+        self._last_postcompute_capture = capture
+        try:
+            source.last_postcompute_capture = capture
+        except Exception:
+            pass
+        if not capture.ok or capture.frame is None:
             return
+        expected = {member.contract.instrument_id for member in (admitted, *getattr(admitted, "cycle_candidates", ()))}
+        if set(capture.observations) != expected:
+            return
+        self._entry_capture_ok = True
         updates = tuple(
             BookUpdate(
                 contract=fresh.contract,
@@ -263,7 +287,41 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         if self._separated_compute():
             from optionsbeta.execution.postcompute import score_real_postcompute
 
-            result = score_real_postcompute(computed, fresh=self._fresh_observations(), **kwargs)
+            capture = self._last_postcompute_capture
+            if self._postcompute_capture_required:
+                if capture is not None and capture.ok and self._entry_capture_ok:
+                    fresh = dict(capture.observations)
+                else:
+                    # Cache and admitted books are not executable post-compute evidence.
+                    fresh = {}
+                result = score_real_postcompute(
+                    computed,
+                    fresh=fresh,
+                    require_captured_observation=True,
+                    **kwargs,
+                )
+                if not self._entry_capture_ok:
+                    from optionsbeta.strategy.types import DecisionKind, ResearchDecision
+
+                    reasons = ("post-compute capture failed; entries halted",)
+                    if capture is not None and capture.reasons:
+                        reasons = tuple(dict.fromkeys((*capture.reasons, *reasons)))
+                    result = replace(
+                        result,
+                        decision=ResearchDecision(
+                            kind=DecisionKind.ABSTAIN,
+                            reasons=reasons,
+                            clock_domain_id=result.decision.clock_domain_id,
+                            policy_id=result.decision.policy_id,
+                            fill_model=result.decision.fill_model,
+                        ),
+                        decision_option_book=None,
+                        decision_underlying_book=None,
+                        decision_observed_iv=None,
+                        decision_iv_known=False,
+                    )
+            else:
+                result = score_real_postcompute(computed, fresh=self._fresh_observations(), **kwargs)
         else:
             result = score_real_pipeline(computed, **kwargs)
         # Bind exit/OMS follow-up to the cycle winner, not an automatic primary.
@@ -684,7 +742,9 @@ class RealRuntimeOwner(FixtureRuntimeOwner):
         return super()._auto_submit(tick, decision)
 
     def _after_score(self, result: PipelineResult, *, clock: ClockSample, superseded: bool) -> None:
-        self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
+        self._scored_source_epoch = getattr(self, "_compute_item_source_epoch", None)
+        if self._scored_source_epoch is None:
+            self._scored_source_epoch = getattr(self, "_submitted_source_epoch", None)
         self._scored_ready_ids = ()
         scored_request = self._last_scored_request
         request_id = None if scored_request is None else getattr(scored_request, "request_id", None)

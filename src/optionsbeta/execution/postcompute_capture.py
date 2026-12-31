@@ -25,7 +25,7 @@ from optionsbeta.execution.fixture_pipeline import observational_age_ok, observa
 from optionsbeta.execution.postcompute import FreshObservation
 from optionsbeta.execution.real_pipeline import RealFrame
 
-POSTCOMPUTE_REFRESH_VERSION = "postcompute_refresh_v1_20261229"
+POSTCOMPUTE_REFRESH_VERSION = "postcompute_refresh_v2_20261231"
 # Keep remaining original 5 s budget for score, publication, and final clocks.
 POSTCOMPUTE_SCORE_RESERVE_MS = 400
 POSTCOMPUTE_POLL_S = 0.5
@@ -126,6 +126,7 @@ def capture_once(
     admitted_epoch: tuple[object, ...] | None,
     now_ns: int,
     now_mono_ns: int,
+    timeout_s: float | None = None,
 ) -> PostcomputeCapture:
     """One atomic book/IV/screen/epoch capture. Does not rebuild forecast frames."""
     admission_option = tuple(_age_ms(item.option_book, now_ns) for item in _admitted_members(admitted))
@@ -168,17 +169,34 @@ def capture_once(
             refreshed_underlying_age_ms=empty_ages,
         )
     try:
-        payload = capture(
-            now_ns=now_ns,
-            now_mono_ns=now_mono_ns,
-            ready=ready,
-            min_option_points=min_option_points,
-        )
+        import inspect
+
+        kwargs = {
+            "now_ns": now_ns,
+            "now_mono_ns": now_mono_ns,
+            "ready": ready,
+            "min_option_points": min_option_points,
+        }
+        try:
+            parameters = inspect.signature(capture).parameters
+            accepts_timeout = "timeout_s" in parameters or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            kwargs["timeout_s"] = timeout_s
+        payload = capture(**kwargs)
     except Exception as exc:
+        category = getattr(exc, "category", None)
+        text = str(exc).lower()
         name = type(exc).__name__
-        reason = "post-compute source capture timed out" if "Timeout" in name else "post-compute source fault"
-        if "clock" in str(exc).lower():
+        if category == "timeout" or "Timeout" in name or "timed out" in text:
+            reason = "post-compute source capture timed out"
+        elif category == "clock" or "clock" in text:
             reason = "post-compute clock fault"
+        else:
+            reason = "post-compute source fault"
         return PostcomputeCapture(
             frame=None,
             reasons=(reason,),
@@ -284,35 +302,105 @@ def wait_for_fresh_capture(
     poll_s: float = POSTCOMPUTE_POLL_S,
     budget_ms: int = APPROVED_COMPUTE_BUDGET_MS,
     reserve_ms: int = POSTCOMPUTE_SCORE_RESERVE_MS,
+    pump: Callable[[], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> PostcomputeCapture:
     """Wait only within the remaining original compute budget for a fresh coherent poll."""
     started = time.perf_counter()
     attempts = 0
-    last = capture_once(
-        source,
-        admitted,
-        ready=ready,
-        min_option_points=min_option_points,
-        admitted_epoch=admitted_epoch,
-        now_ns=clock_utc_ns(),
-        now_mono_ns=clock_mono_ns(),
-    )
-    attempts += 1
-    while True:
-        budget_reason = paired_budget_exceeded(
+    last: PostcomputeCapture | None = None
+    admission_option = tuple(_age_ms(item.option_book, clock_utc_ns()) for item in _admitted_members(admitted))
+    admission_underlying = tuple(_age_ms(item.underlying_book, clock_utc_ns()) for item in _admitted_members(admitted))
+    empty_ages = tuple(None for _ in _admitted_members(admitted))
+
+    def _remaining_ms() -> float:
+        mono_elapsed = (clock_mono_ns() - admission_mono_ns) / 1_000_000
+        utc_elapsed = (clock_utc_ns() - admission_utc_ns) / 1_000_000
+        return budget_ms - max(mono_elapsed, utc_elapsed)
+
+    def _budget_reason() -> str | None:
+        return paired_budget_exceeded(
             admission_mono_ns=admission_mono_ns,
             admission_utc_ns=admission_utc_ns,
             now_mono_ns=clock_mono_ns(),
             now_utc_ns=clock_utc_ns(),
             budget_ms=budget_ms,
         )
+
+    def _finish(capture: PostcomputeCapture | None, extra: tuple[str, ...] = ()) -> PostcomputeCapture:
+        base = capture or PostcomputeCapture(
+            frame=None,
+            reasons=(),
+            observations={},
+            capture_epoch=None,
+            refreshed=False,
+            attempts=attempts,
+            wait_ms=0.0,
+            admission_option_age_ms=admission_option,
+            admission_underlying_age_ms=admission_underlying,
+            refreshed_option_age_ms=empty_ages,
+            refreshed_underlying_age_ms=empty_ages,
+        )
+        reasons = tuple(dict.fromkeys((*base.reasons, *extra)))
+        return replace(
+            base,
+            frame=None,
+            observations={},
+            refreshed=False,
+            reasons=reasons,
+            attempts=attempts,
+            wait_ms=round((time.perf_counter() - started) * 1000, 3),
+        )
+
+    def _sleep_bounded(seconds: float) -> None:
+        if pump is None:
+            sleep(max(0.0, seconds))
+            return
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            pump()
+            if stop_requested is not None and stop_requested():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            sleep(min(0.01, remaining))
+
+    while True:
+        if pump is not None:
+            pump()
+        if stop_requested is not None and stop_requested():
+            return _finish(last, ("post-compute refresh stopped",))
+        budget_reason = _budget_reason()
+        remaining_ms = _remaining_ms()
+        if budget_reason is not None:
+            return _finish(last, (budget_reason,))
+        if remaining_ms <= reserve_ms:
+            return _finish(last, ("post-compute refresh exhausted the remaining decision budget",))
+        capture_timeout_s = max(0.001, (remaining_ms - reserve_ms) / 1000)
+        last = capture_once(
+            source,
+            admitted,
+            ready=ready,
+            min_option_points=min_option_points,
+            admitted_epoch=admitted_epoch,
+            now_ns=clock_utc_ns(),
+            now_mono_ns=clock_mono_ns(),
+            timeout_s=capture_timeout_s,
+        )
+        attempts += 1
+        budget_reason = _budget_reason()
+        remaining_ms = _remaining_ms()
         if last.ok:
+            if budget_reason is not None:
+                return _finish(last, (budget_reason,))
+            if remaining_ms <= reserve_ms:
+                return _finish(last, ("post-compute refresh exhausted the remaining decision budget",))
             return replace(
                 last,
                 attempts=attempts,
                 wait_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-        remaining_ms = budget_ms - ((clock_mono_ns() - admission_mono_ns) / 1_000_000)
         recoverable_wait = last.reasons and all(
             reason
             in {
@@ -330,28 +418,10 @@ def wait_for_fresh_capture(
             or remaining_ms <= reserve_ms
             or remaining_ms <= poll_s * 1000
         ):
-            reasons = list(last.reasons)
+            extra: list[str] = []
             if budget_reason is not None:
-                reasons.append(budget_reason)
+                extra.append(budget_reason)
             elif remaining_ms <= reserve_ms or remaining_ms <= poll_s * 1000:
-                reasons.append("post-compute refresh exhausted the remaining decision budget")
-            return replace(
-                last,
-                frame=None,
-                observations={},
-                refreshed=False,
-                reasons=tuple(dict.fromkeys(reasons)),
-                attempts=attempts,
-                wait_ms=round((time.perf_counter() - started) * 1000, 3),
-            )
-        sleep(min(poll_s, max(0.0, (remaining_ms - reserve_ms) / 1000)))
-        last = capture_once(
-            source,
-            admitted,
-            ready=ready,
-            min_option_points=min_option_points,
-            admitted_epoch=admitted_epoch,
-            now_ns=clock_utc_ns(),
-            now_mono_ns=clock_mono_ns(),
-        )
-        attempts += 1
+                extra.append("post-compute refresh exhausted the remaining decision budget")
+            return _finish(last, tuple(extra))
+        _sleep_bounded(min(poll_s, max(0.0, (remaining_ms - reserve_ms) / 1000)))
