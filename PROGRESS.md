@@ -1,5 +1,43 @@
 # Project progress
 
+## December 31, 2026 — HOLD 8264015814 corrections from exact `088229190546f567c69af6d47c82f18793025758`
+
+Offline engineering only. Independent HOLD: [PR #29 comment 8264015814](https://github.com/heyronith/options/pull/29#issuecomment-8264015814). Base HOLD SHA `088229190546f567c69af6d47c82f18793025758`. Accepted preflight monotonic recovery, terminal/unknown classification, post-batch headroom, sliced atomic capture pumping, and prior capture/decision-budget/calendar were not reopened. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. Calendar remains `us_regular_session_calendar_v2_20261229`. Retry remains `preflight_retry_v3_20261231`. Refresh remains `postcompute_refresh_v2_20261231`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. Models, discovery, retry, capture, and the completed 2027 calendar were not reopened. No authentication, paper order, live order, merge, or market-data persistence was started.
+
+### Corrections
+
+1. **Dispatch-time authorization (`webull_token_reuse_v4_20261231`).** After quota admission, the actual CONFIG/VERIFY/LOGIN operation is guarded immediately before dispatch. SDK executor admission uses the same stop, deadline, and pending-native-work check. A quota wait that returns after the grant cutoff or stop cannot dispatch before the 10 ms watchdog wakes.
+2. **Child cancellation.** `_bounded_await` catches `BaseException`, including `asyncio.CancelledError`, and cancels/joins the child quota or HTTP task before re-raising. Challenge `asyncio.timeout` cannot leave a queued VERIFY child alive. No late dispatch and no new request after stop or timeout.
+3. **Native HTTP and Keychain.** Already-dispatched SDK HTTP is tracked on native executor futures that survive loop close. Authorization fails closed and refuses restart until that uninterruptible work drains. Keychain uses a dedicated worker, not the default executor. Native SecItem/ctypes and already-sent HTTP are not claimed cancellable. The local Keychain must already be unlocked. Timed-out native work is bounded by tracking and fail-closed restart, not by a claimed hard elapsed bound.
+
+### Validation
+
+Offline only. Labeled gated fixtures. Not genuine Webull evidence and not paper GO.
+
+```text
+Targeted HOLD 8264015814:
+4 passed in 0.60s
+
+Related HOLD/auth/SDK/probe:
+48 related tests plus the targeted HOLD tests passed in the focused suites.
+
+Full locked CI pytest without OPTIONSBETA_FORECAST_WEIGHTS:
+849 passed, 58 skipped, 2 warnings in 235.86s
+uv lock --check --python 3.12.13 passed.
+Offline mock defaults and $100 / 50% caps remain in force.
+Dashboard: npm test 3 passed; npm run build succeeded.
+```
+
+Weighted one-contract refresh was not re-run in this correction. Prior weighted results remain author-reported fixture evidence, not sustained genuine-market evidence.
+
+Implementation tip before this documentation commit: `b908c4f25b5b56c91335917c19635d91e08ab287`. The submitted review SHA is the branch HEAD that includes this record. This is not an independent ACCEPT and does not authorize authentication or paper trading.
+
+### Next eligible session prerequisites
+
+December 31, 2026 is a verified regular session. January 1, 2027 is closed. January 2–3 are weekend. The next eligible regular session is Monday 2027-01-04, 09:30–16:00 ET. T+1 from January 4 is January 5. The January 4 0–14 DTE window is 2027-01-04 through 2027-01-18; January 18 is a verified 2027 closure, and listed expiries still come from the actual chain.
+
+This SHA is not paper GO. After independent ACCEPT of the exact corrected SHA, a fresh date- and SHA-bound owner grant is required before discovery, authentication, warmup, preflight, paper activation, or `trading_start`. Public recheck on 2026-12-31: fee assumption remains conservative simulated `$0.55` per side (Webull public pricing still lists $0 commission for U.S.-listed equity options; that page is not a verified actual fill fee); Treasury daily par yield 2026-12-30 1-month CMT 4.33% (continuous equivalent `0.042838`); 2026-12-31 CMT was not yet published; Apple latest declared dividend remains 2026-11-02 / record 2026-11-12 / `$0.27`. Operator verified-inputs binding for January 4 is still required. Offline host check: no operator process, no port 8787 listener, local Kronos-mini/Chronos-2 weights present.
+
 ## December 31, 2026 — HOLD 8263462951 corrections from exact `236a2333864a33cc87a83854fa966ccec8e514bb`
 
 Offline engineering only. Independent HOLD: [PR #29 comment 8263462951](https://github.com/heyronith/options/pull/29#issuecomment-8263462951). Base HOLD SHA `236a2333864a33cc87a83854fa966ccec8e514bb`. Accepted scoped capture veto/exact observations and paired before/after decision-budget checks were not reopened. Policy remains `monitoring_retention_v1_20261228`. Config digest remains `4f23fd248be754477e30727bb57a3365394ac7150365ea710cd38121eee7aa26`. Search version remains `discovery_search_v1_20261224`. Calendar remains `us_regular_session_calendar_v2_20261229`. The 32-minute warmup, 5 s compute, 2 s / 1 s / 150 ms freshness, 35% spread, and $100 / 50% caps are unchanged. Models, discovery, and the completed 2027 calendar were not reopened. No authentication, paper order, live order, merge, or market-data persistence was started.
